@@ -95,11 +95,19 @@ pub(super) async fn take_back(
     let admin = ensure_admin_context(&state.data_dir, &context).is_ok();
     let taken = home_door::take_back(&state.data_dir, person, admin, &input.launch, &input.right);
     if taken.grants.is_empty() {
-        return (StatusCode::NOT_FOUND, "The app no longer has that right.").into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            say!("server.the_app_no_longer_has_that_right"),
+        )
+            .into_response();
     }
     if let Err(error) = gateway_inbox::withdraw_app_grants(&state.data_dir, &taken.grants).await {
         tracing::warn!(%error, "a right was taken back in Home only");
-        return (StatusCode::BAD_GATEWAY, "Home could not finish. Try again.").into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            say!("server.home_could_not_finish_try_again"),
+        )
+            .into_response();
     }
     home_door::confirm_gone(&state.data_dir, &taken.grants);
     list(&state.data_dir, person, admin, taken)

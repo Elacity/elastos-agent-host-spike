@@ -17,6 +17,7 @@ import {
   playwrightCoreDir,
   productSmokeLaunchOptions,
   runWithBrowserCrashRetry,
+  untilPageSays,
   watchBrowserDisconnect,
   SmokeAssertionError,
 } from "./product-smoke-browser.mjs";
@@ -186,8 +187,7 @@ test("a cache with only the installed full Chromium is the product smoke browser
   assert.deepEqual(chosen.options, { executablePath: chosen.expected });
 });
 
-// Restored from b9a8af265 (#1906's branch dropped it before merging): the
-// headless shell is not the product smoke browser. The cache here holds only
+// The headless shell is not the product smoke browser. The cache here holds only
 // a chromium_headless_shell-* directory, placed at the exact path Playwright's
 // registry gives the shell, so the row does not depend on which browsers the
 // host installed; when a real shell is installed, its own directory is tried too.
@@ -631,3 +631,109 @@ for (const reason of ["signal=SIGSEGV", "Target page, context or browser has bee
     for (const profile of profiles) assert.equal(existsSync(profile), false);
   });
 }
+
+test("a question that a page answers with a promise is asked until the page says yes", async () => {
+  const answers = [false, "", "blob:one"];
+  assert.equal(await untilPageSays("a picture", async () => answers.shift()), "blob:one");
+  assert.deepEqual(answers, []);
+  await assert.rejects(untilPageSays("a picture", async () => false, 0), /the page never said yes: a picture/);
+  // page.waitForFunction takes the promise itself for a yes, looks once and goes on.
+  const folder = fileURLToPath(new URL("./", import.meta.url));
+  const sources = readdirSync(folder, { recursive: true }).filter((name) => /\.m?js$/.test(name) && !name.includes("node_modules"));
+  assert.ok(sources.length > 300, "the scripts are looked at");
+  const once = sources.filter((name) => /waitForFunction\(\s*async\b/.test(readFileSync(join(folder, name), "utf8")));
+  assert.deepEqual(once, [], "these conditions are looked at only once");
+});
+
+test("the page deadline rejects a late yes even if the timer has yet to run", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  await assert.rejects(untilPageSays("late", () => {
+    t.mock.timers.setTime(11);
+    return true;
+  }, 10), SmokeAssertionError);
+});
+
+test("the page deadline covers a pending look and the pause between looks", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const pending = new Promise(() => {});
+  for (const answers of [[pending], [false], [false, pending]]) {
+    let calls = 0;
+    const result = untilPageSays("waiting", () => answers[calls++], answers.length === 2 ? 60 : 10);
+    if (answers.length === 2) {
+      await new Promise(setImmediate);
+      t.mock.timers.tick(50);
+    }
+    await new Promise(setImmediate);
+    t.mock.timers.tick(10);
+    await assert.rejects(Promise.race([result, new Promise(setImmediate)]), SmokeAssertionError);
+    assert.equal(calls, answers.length);
+  }
+});
+
+// Run only the page callback. The entry point would start a real browser.
+test("Reader releases the observer when the book returns or stays hidden for five seconds", async () => {
+  const source = readFileSync(new URL("./elacity-reader-smoke.mjs", import.meta.url), "utf8");
+  const restore = source.match(/await a\.page\.evaluate\((async \(\) => \{[\s\S]*?\n      \})\);/)[1];
+  for (const hidden of [true, false]) {
+    let changed, disconnected = false, alarm, scrolled = false;
+    const frame = { scrollTop: 42, dispatchEvent() { scrolled = true; } };
+    const result = runInNewContext(`(${restore})()`, {
+      document: { body: { hidden }, querySelector: () => frame },
+      window: { dispatchEvent: () => changed() }, PageTransitionEvent: Event, Event,
+      requestAnimationFrame: (done) => done(),
+      MutationObserver: class {
+        constructor(callback) { changed = callback; }
+        observe() {}
+        disconnect() { disconnected = true; }
+      },
+      setTimeout(callback, ms) { assert.equal(ms, 5000); alarm = callback; return 1; },
+      clearTimeout(id) { assert.equal(id, 1); alarm = null; },
+    });
+    await new Promise(setImmediate);
+    if (hidden) {
+      assert.equal(typeof alarm, "function");
+      alarm();
+      await assert.rejects(result, /hidden/);
+    } else {
+      assert.equal(await result, true);
+      assert.equal(frame.scrollTop, 0);
+    }
+    assert.equal(scrolled, !hidden);
+    assert.equal(disconnected, true);
+    assert.equal(alarm, null);
+  }
+});
+
+test("Assistant accepts only a stopped retry or a new completed answer", async () => {
+  const source = readFileSync(new URL("./sealed-assistant-installed-home-browser.mjs", import.meta.url), "utf8");
+  const retry = source.split('step = "ask again";')[1].split('step = "copy an answer";')[0];
+  function attempt(status, visible, key = "m2", previous = "m2") {
+    // Stop can show the notice while the last article is still aria-busy.
+    let asked = false, busy = true;
+    const again = { click() { asked = true; }, isVisible: () => visible };
+    const turn = {
+      count: () => Number(Boolean(status)),
+      getByText: (text, options) => ({ waitFor() { assert.equal(options.exact, true); assert.equal(status, text); } }),
+    };
+    const last = {
+      and: () => last,
+      waitFor({ state }) { assert.equal(state, "visible"); busy = false; },
+      evaluateAll: read => read(!asked && busy ? [] : [{ dataset: { key: asked ? key : previous } }]),
+      getByText: (name) => ({ waitFor() { assert.equal(name, "Assistant"); } }),
+    };
+    return runInNewContext(`(async () => {${retry}})()`, {
+      assert, wait: {}, again, window: { locator: selector => selector === '[data-id="turn"]' ? turn : {} },
+      button: (_, name) => name === "Ask again" ? again : { waitFor() {} },
+      messages: () => ({ getByRole: () => ({ last: () => last }) }),
+      idle() {}, pressWhileThere() {}, says() {}, // Old messages still contain "Stopped."
+    });
+  }
+  await attempt("Stopped.", true);
+  await attempt("", false, "m3");
+  await assert.rejects(attempt("Stopped.", true, "m3", "m?"), /missing message serial/);
+  await assert.rejects(attempt("This model needs your yes first.", false), assert.AssertionError);
+  await assert.rejects(attempt("The model could not answer.", false, "m3"), assert.AssertionError);
+  await assert.rejects(attempt("Not Stopped.", true), assert.AssertionError);
+  await assert.rejects(attempt("", false), assert.AssertionError);
+  await assert.rejects(attempt("", false, "m1"), assert.AssertionError);
+});

@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+const source = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
 
 function functionBody(name) {
   const start = source.indexOf(`function ${name}(`);
@@ -48,4 +49,11 @@ test("a short state name is still a label", () => {
 
 test("Local apps are off. stays as it is", () => {
   assert.equal(shown("Local apps are off."), "Local apps are off.");
+});
+
+test("device and operation names use the words on the Identity page", () => {
+  vm.runInContext(functionBody("shortDid"), context);
+  assert.equal(context.humanizeName("get_did"), "Get Identity");
+  assert.equal(context.shortDid("did:key:z123"), "z123");
+  assert.equal(context.shortDid("did:key:abcdefghijklmnopqrstuvwxyz0123456789"), "abcdefghij…23456789");
 });

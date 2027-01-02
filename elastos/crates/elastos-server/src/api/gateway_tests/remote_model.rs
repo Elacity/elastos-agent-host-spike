@@ -22,6 +22,8 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const REQUEST_ID: &str = "request-model-1";
 const SEED_PRINCIPAL: &str = "seed-principal-a";
 const OTHER_SEED_PRINCIPAL: &str = "seed-principal-b";
+#[cfg(unix)]
+const SHARE_ENDED: &str = "model_share_ended";
 
 fn keys(value: &Value) -> BTreeSet<&str> {
     let object = value.as_object().unwrap();
@@ -100,6 +102,10 @@ struct FakeModelProvider {
     /// Extra top-level `run_id` that disagrees with `data.run_id`.
     next_create_alias_run_id: std::sync::Mutex<Option<String>>,
     next_create_status_error: std::sync::Mutex<Option<Value>>,
+    /// While set, a cancel changes nothing: "refused" or "silent".
+    ignores_cancel: std::sync::Mutex<Option<&'static str>>,
+    /// The status after a cancel, when it is not "cancelled".
+    answers_cancel: std::sync::Mutex<Option<&'static str>>,
 }
 
 #[async_trait::async_trait]
@@ -244,11 +250,21 @@ impl Provider for FakeModelProvider {
                 run_view(&binding.run_id, &status, &offer_id)
             }
             "runs_cancel" => {
+                let ignores = *self.ignores_cancel.lock().unwrap();
+                match ignores {
+                    Some("refused") => {
+                        return Ok(json!({ "status": "error", "code": "internal_error",
+                            "message": "the run goes on" }))
+                    }
+                    Some(_) => std::future::pending::<()>().await,
+                    None => {}
+                }
+                let status = self.answers_cancel.lock().unwrap().unwrap_or("cancelled");
                 self.run_status
                     .lock()
                     .unwrap()
-                    .insert(binding.run_id.clone(), "cancelled".to_string());
-                run_view(&binding.run_id, "cancelled", &offer_id)
+                    .insert(binding.run_id.clone(), status.to_string());
+                run_view(&binding.run_id, status, &offer_id)
             }
             _ => {
                 let mut pages = self.event_pages.lock().unwrap();
@@ -312,6 +328,20 @@ pub(super) fn accept_seed_contact(
     seed_did: &str,
 ) {
     let now = now_ts().saturating_sub(3);
+    accept_contact(store, owner_key, owner_profile, (seed_key, seed_did), now);
+    let contacts = store.snapshot().unwrap();
+    let contact = &contacts.contacts()[0];
+    assert_eq!(contact.remote_presence_device_did(), seed_did);
+}
+
+/// `now` is another second for each contact: the owner's Home is announced anew.
+fn accept_contact(
+    store: &CollaborationContactStore,
+    owner_key: &SigningKey,
+    owner_profile: &VerifiedCollaborationProfileDocument,
+    (seed_key, seed_did): (&SigningKey, &str),
+    now: u64,
+) {
     let owner_profile_did = owner_profile.document().profile_did.clone();
     let (seed_profile_key, _) = generate_keypair();
     let seed_profile = signed_profile_document_for_test(
@@ -392,9 +422,6 @@ pub(super) fn accept_seed_contact(
     store
         .record_contact_decision_receipt(&receipt, now + 2)
         .unwrap();
-    let contacts = store.snapshot().unwrap();
-    let contact = &contacts.contacts()[0];
-    assert_eq!(contact.remote_presence_device_did(), seed_did);
 }
 
 async fn direct_addr(endpoint: &iroh::Endpoint) -> iroh::EndpointAddr {
@@ -699,6 +726,20 @@ impl TwoRuntimes {
         let index: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(index["schema"], "elastos.services.model-runs/v1");
         index["runs"][run_id].clone()
+    }
+
+    /// Home stops the program by itself, a moment later, and writes it down.
+    #[cfg(unix)]
+    async fn until_cancelled(&self, run_id: &str) {
+        let ended = async {
+            while self.run_record(run_id)["terminal_at"].is_null() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+        assert!(ended.is_ok(), "Home left the run at the program");
+        let status = self.provider.run_status.lock().unwrap()[run_id].clone();
+        assert_eq!(status, "cancelled");
     }
 
     async fn provider_ops(&self) -> Vec<String> {
@@ -1905,14 +1946,7 @@ mod consumer_path {
             .as_object()
             .is_none_or(|p| p.is_empty()));
 
-        // The owner denies the request: no active grant remains on the seed.
-        fx.write_request_record("denied");
-        let refused = fx.route(&[], "runs_create", create).await;
-        assert!(
-            matches!(refused, Err(RemoteRouteError::Rejected { ref code }) if code == "denied"),
-            "{refused:?}"
-        );
-
+        // The seed needs no grant of its own list to read on; the owner decides.
         let page = fx
             .route(
                 &[],
@@ -1924,6 +1958,15 @@ mod consumer_path {
             .expect("settlement route");
         assert_eq!(page["data"]["events"].as_array().unwrap().len(), 2);
         assert_eq!(fx.last_provider_call().await["op"], "runs_events");
+
+        // The owner denies the request: no active grant remains on the seed.
+        fx.write_request_record("denied");
+        let refused = fx.route(&[], "runs_create", create).await;
+        assert!(
+            matches!(refused, Err(RemoteRouteError::Rejected { ref code }) if code == "denied"),
+            "{refused:?}"
+        );
+
         let last = fx
             .route(
                 &[],
@@ -1934,10 +1977,14 @@ mod consumer_path {
             .unwrap()
             .expect("settlement route");
         assert_eq!(last["data"]["events"][0]["terminal"], true);
+        assert_eq!(last["data"]["events"][0]["kind"], "cancelled");
+        assert_eq!(last["data"]["events"][0]["data"]["code"], SHARE_ENDED);
+        assert!(!last.to_string().contains("hello"), "{last}");
         let settled = remote_run_route(fx.seed.path(), SEED_PRINCIPAL, &run_id)
             .unwrap()
             .expect("stored route");
         assert!(settled.terminal_at.is_some(), "{settled:?}");
+        fx.until_cancelled(&run_id).await;
         assert!(fx.run_record(&run_id)["terminal_at"].is_u64());
 
         // A run this Home never routed remotely stays on the local path.
@@ -3508,6 +3555,11 @@ async fn two_principals_holding_one_model_grant_are_refused_as_ambiguous() {
             } },
         }),
     );
+    // The run from before is judged by the same rule as a new one.
+    let run_id = run_id_for(&fx.remote_principal(), "one-owner");
+    let read = fx.run_operation("runs_get", &run_id, SEED_PRINCIPAL).await;
+    let error = &read["result"]["data"]["terminal"]["error"];
+    assert_eq!(error["code"], SHARE_ENDED, "{read}");
     let refused = fx.create_run("two-owners", "qwen-local").await;
     assert_eq!(refused["ok"], false, "{refused}");
     assert_eq!(refused["code"], "denied", "{refused}");
@@ -3620,4 +3672,718 @@ async fn remote_model_refusal_proves_this_invocation_and_preserves_older_uncerta
     assert!(forged.get("result").is_none());
     assert_eq!(fx.create_count().await, baseline + 1);
     fx.shutdown().await;
+}
+
+// Who stops sharing a model stops it at once, for the runs that are open too.
+#[cfg(unix)]
+mod share_ends {
+    use super::*;
+    use crate::api::gateway::gateway_home_runtime::home_people_contact_id;
+    use crate::api::gateway::gateway_model_service::{
+        deny_grant_and_settle, has_run_keeper, look_after_model_runs, KeeperEnd, LooksRepeated,
+    };
+    use crate::collaboration_discovery_runtime::CollaborationDiscoveryService;
+
+    const NOT_SHARED: &str = "This model is no longer shared with you, so the answer ended here.";
+    const LOCAL: &str = "local:provider:model";
+
+    impl TwoRuntimes {
+        fn share_local_model(&self, shared: bool) {
+            let offers: &[&str] = if shared { &[LOCAL] } else { &[] };
+            write_home_principal_object_json_for_authority(
+                self.owner.path(),
+                &self.authority,
+                "services-state.json",
+                json!({
+                    "schema": "elastos.services.state/v1",
+                    "principal_id": self.authority.principal_id,
+                    "localhost_root": self.localhost_root(),
+                    "updated_at": now_ts(),
+                    "local_offer_ids": offers,
+                }),
+            );
+        }
+
+        /// The approved request of the contact, with one field changed.
+        fn change_request(&self, field: &str, value: Value) {
+            self.write_request_record("approved");
+            let context = self.owner_context();
+            let uri = format!(
+                "{}/.AppData/ElastOS/Home/services-requests.json",
+                context.root().localhost_root()
+            );
+            let path = elastos_common::localhost::rooted_localhost_fs_path(self.owner.path(), &uri)
+                .unwrap();
+            let raw = crate::auth::read_principal_root_object_resolved(
+                self.owner.path(),
+                context.root(),
+                &uri,
+                &path,
+            )
+            .unwrap();
+            let mut state: Value = serde_json::from_slice(&raw).unwrap();
+            state["requests"][REQUEST_ID][field] = value;
+            write_home_principal_object_json_for_authority(
+                self.owner.path(),
+                &self.authority,
+                "services-requests.json",
+                state,
+            );
+        }
+
+        /// The owner's Home with its model's program, as its pages reach it.
+        fn owner_state(&self) -> GatewayState {
+            std::fs::create_dir_all(self.owner.path().join("bin")).unwrap();
+            std::fs::write(self.owner.path().join("bin/model-provider"), b"").unwrap();
+            let mut state = test_state(self.owner.path());
+            state.provider_registry = Some(self.registry.clone());
+            state
+        }
+
+        async fn owner_state_with_people(&self) -> GatewayState {
+            let (key, _) = elastos_identity::load_or_create_did(self.owner.path()).unwrap();
+            let (trusted_key, _) = generate_keypair();
+            let service = CollaborationDiscoveryService::new(
+                SigningKey::from_bytes(&key.to_bytes()),
+                configured_discovery_network_profile_for_test(&trusted_key, NETWORK),
+                Arc::new(ProviderRegistry::new()),
+            )
+            .await
+            .unwrap();
+            let mut state = self.owner_state();
+            state.collaboration_discovery_service = Some(service);
+            state
+        }
+
+        fn contact_store(&self) -> CollaborationContactStore {
+            let (_, did) = elastos_identity::load_or_create_did(self.owner.path()).unwrap();
+            let (trusted_key, _) = generate_keypair();
+            CollaborationContactStore::new(
+                self.owner.path(),
+                &self.authority.principal_id,
+                &self.localhost_root(),
+                configured_discovery_network_profile_for_test(&trusted_key, NETWORK),
+                &load_profile_for_authority(self.owner.path(), &self.authority),
+                &did,
+            )
+            .unwrap()
+        }
+
+        /// The contact asks and has read the first words of the answer.
+        async fn answer_begins(&self, request_id: &str, offer_id: &str) -> String {
+            let created = self.create_run(request_id, offer_id).await;
+            assert_eq!(created["ok"], true, "{created}");
+            let run_id = run_id_for(&self.remote_principal(), request_id);
+            let page = self.run_events(&run_id, 0).await;
+            assert_eq!(page["result"]["data"]["events"][1]["sequence"], 2, "{page}");
+            run_id
+        }
+
+        async fn cancelled_runs(&self) -> Vec<String> {
+            let calls = self.provider.calls.lock().await;
+            let cancels = calls.iter().filter(|call| call["op"] == "runs_cancel");
+            cancels
+                .map(|call| call["run_id"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// Changes what Home keeps about the runs of contacts.
+        fn change_run_index(&self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+            let path = self.owner.path().join("services-model-runs.json");
+            let mut index: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            change(index["runs"].as_object_mut().unwrap());
+            std::fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        }
+
+        fn provider_status(&self, run_id: &str) -> String {
+            self.provider.run_status.lock().unwrap()[run_id].clone()
+        }
+
+        /// Whatever the contact asks about the run, they read that it ended and
+        /// why, and no more words of the answer.
+        async fn assert_ended_for_the_contact(&self, run_id: &str) {
+            let page = self.run_events(run_id, 2).await;
+            assert_eq!(page["ok"], true, "{page}");
+            let data = &page["result"]["data"];
+            assert_eq!(data["events"].as_array().unwrap().len(), 1, "{page}");
+            let end = &data["events"][0];
+            assert_eq!(end["kind"], "cancelled", "{page}");
+            assert!(end["sequence"].as_u64() > Some(2), "{page}");
+            assert_eq!(
+                (&end["terminal"], &data["has_more"]),
+                (&json!(true), &json!(false))
+            );
+            assert_eq!(
+                end["data"],
+                json!({ "code": SHARE_ENDED, "message": NOT_SHARED })
+            );
+            for op in ["runs_get", "runs_cancel"] {
+                let view = self.run_operation(op, run_id, SEED_PRINCIPAL).await;
+                assert_eq!(view["ok"], true, "{op}: {view}");
+                let view = &view["result"]["data"];
+                assert_eq!(
+                    (&view["run_id"], &view["status"]),
+                    (&json!(run_id), &json!("cancelled"))
+                );
+                assert_eq!(
+                    view["terminal"],
+                    json!({ "status": "cancelled", "error": { "class": "cancelled",
+                        "code": SHARE_ENDED, "message": NOT_SHARED } }),
+                    "{op}"
+                );
+            }
+        }
+    }
+
+    /// The local model in System, an online one in System, the choice in Sharing
+    /// and the removal of an online connection: each ends the open answer before
+    /// the owner reads that it is done.
+    #[tokio::test]
+    async fn stop_in_the_middle_of_an_answer_ends_it_at_once() {
+        for (place, offer, stop) in [
+            ("system", "qwen-local", LOCAL),
+            ("system", "model:openrouter", "model:openrouter"),
+            ("sharing", "qwen-local", LOCAL),
+            ("connection", "model:openrouter", "model:openrouter"),
+        ] {
+            let fx = TwoRuntimes::start().await;
+            share_hosted_openrouter(&fx).await;
+            let ends = now_ts() + 3600;
+            fx.write_request_record_with_expiry_and_offers("approved", ends, &[offer]);
+            let run_id = fx.answer_begins("open", offer).await;
+            assert!(fx.cancelled_runs().await.is_empty());
+            let app = gateway_router(fx.owner_state());
+            let (path, token, change) = match place {
+                "system" => (
+                    "/api/apps/system/ai-provider/share",
+                    fx.authority.system_token.clone(),
+                    json!({ "id": stop, "enabled": false }),
+                ),
+                "connection" => (
+                    "/api/apps/system/ai-provider",
+                    fx.authority.system_token.clone(),
+                    json!({ "id": stop }),
+                ),
+                _ => (
+                    "/api/apps/services/offers",
+                    app_token_for_authority(fx.owner.path(), SERVICES_CAPSULE_ID, &fx.authority),
+                    json!({ "offer_id": stop, "section": "mine", "selected": false }),
+                ),
+            };
+            if place == "connection" {
+                let removal = test_browser_request("localhost:61180", "null")
+                    .method("DELETE")
+                    .uri(path)
+                    .header("x-elastos-home-token", token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(change.to_string()))
+                    .unwrap();
+                // This program takes no new settings, so Home answers that the
+                // removal is not over. What contacts had open has ended.
+                let answer = app.oneshot(removal).await.unwrap();
+                assert_ne!(answer.status(), StatusCode::UNAUTHORIZED);
+            } else {
+                let (status, body) = home_test_post_json(&app, path, &token, "null", change).await;
+                assert_eq!(status, StatusCode::OK, "{place} {offer}: {body}");
+            }
+            assert_eq!(
+                fx.cancelled_runs().await,
+                [run_id.as_str()],
+                "{place} {offer}"
+            );
+            assert_eq!(fx.provider_status(&run_id), "cancelled");
+            assert_eq!(fx.run_record(&run_id)["share_ended"], true);
+            // Home answers by itself from here on.
+            let asked = fx.provider_ops().await;
+            fx.assert_ended_for_the_contact(&run_id).await;
+            assert_eq!(fx.provider_ops().await, asked);
+            fx.shutdown().await;
+        }
+    }
+
+    /// The model's program refuses the cancel, or never answers it. The contact
+    /// gets nothing more all the same, also after the model is shared again.
+    #[tokio::test]
+    async fn a_program_that_does_not_take_the_cancel_changes_nothing_for_the_contact() {
+        let _repeated = LooksRepeated::begin();
+        for ignores in ["refused", "silent"] {
+            let fx = TwoRuntimes::start().await;
+            let run_id = fx.answer_begins("open", "qwen-local").await;
+            *fx.provider.ignores_cancel.lock().unwrap() = Some(ignores);
+            let app = gateway_router(fx.owner_state());
+            let stop = home_test_post_json(
+                &app,
+                "/api/apps/system/ai-provider/share",
+                &fx.authority.system_token,
+                "null",
+                json!({ "id": LOCAL, "enabled": false }),
+            );
+            let (status, body) = tokio::time::timeout(Duration::from_secs(20), stop)
+                .await
+                .expect("Stop does not wait for the program");
+            assert_eq!(status, StatusCode::OK, "{ignores}: {body}");
+            assert_eq!(fx.provider_status(&run_id), "running", "{ignores}");
+            fx.assert_ended_for_the_contact(&run_id).await;
+
+            fx.share_local_model(true);
+            fx.assert_ended_for_the_contact(&run_id).await;
+            let again = fx.create_run("open", "qwen-local").await;
+            let error = &again["result"]["data"]["terminal"]["error"];
+            assert_eq!(error["code"], SHARE_ENDED, "{again}");
+            assert_eq!(fx.create_count().await, 1, "{ignores}");
+            assert!(fx.run_record(&run_id)["terminal_at"].is_null());
+
+            // Home asks the program again by itself, until that says it stopped.
+            assert!(fx.cancelled_runs().await.iter().all(|run| *run == run_id));
+            *fx.provider.ignores_cancel.lock().unwrap() = None;
+            fx.until_cancelled(&run_id).await;
+            assert!(fx.run_record(&run_id)["terminal_at"].is_u64());
+            let asked = fx.cancelled_runs().await.len();
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            assert_eq!(fx.cancelled_runs().await.len(), asked, "{ignores}");
+            let new = fx.create_run("new", "qwen-local").await;
+            assert_eq!(new["result"]["data"]["status"], "running", "{new}");
+            fx.shutdown().await;
+        }
+    }
+
+    /// Nobody told the open run: Home was started again after the decision, or
+    /// the decision came from the other side. The next look finds it out.
+    #[tokio::test]
+    async fn each_look_at_a_run_asks_whether_the_contact_may_still_have_it() {
+        for decision in [
+            "not shared",
+            "denied",
+            "over",
+            "another model",
+            "no contact",
+            "not authenticated",
+            "another service",
+        ] {
+            let fx = TwoRuntimes::start().await;
+            let run_id = fx.answer_begins("open", "qwen-local").await;
+            match decision {
+                "not shared" => fx.share_local_model(false),
+                "denied" => fx.write_request_record("denied"),
+                "over" => fx.write_request_record_with_expiry("approved", now_ts() - 1),
+                "another model" => {
+                    let ends = now_ts() + 3600;
+                    fx.write_request_record_with_expiry_and_offers("approved", ends, &["other"]);
+                }
+                "not authenticated" => fx.change_request("authenticated_request", json!(false)),
+                "another service" => {
+                    fx.change_request("service_uri", json!("elastos://peer/other"));
+                }
+                _ => {
+                    let store = fx.contact_store();
+                    let person = store.snapshot().unwrap().contacts()[0]
+                        .remote_profile_did()
+                        .to_string();
+                    store.block_person(&person, "Seed", None, now_ts()).unwrap();
+                }
+            }
+            fx.assert_ended_for_the_contact(&run_id).await;
+            fx.until_cancelled(&run_id).await;
+            assert_eq!(fx.cancelled_runs().await, [run_id.as_str()], "{decision}");
+            fx.shutdown().await;
+        }
+    }
+
+    /// A look that Home cannot make in time is no decision: the contact gets
+    /// nothing now, and the answer goes on when Home can look again.
+    #[tokio::test]
+    async fn a_look_that_takes_too_long_ends_no_run_and_gives_nothing_out() {
+        let fx = TwoRuntimes::start().await;
+        let run_id = fx.answer_begins("open", "qwen-local").await;
+        let (release, holder) = hold_home_audit_lock(fx.owner.path());
+        fx.limit_looks(true);
+        let page = fx.run_events(&run_id, 2).await;
+        assert_eq!(page["ok"], false, "{page}");
+        assert_eq!(page["code"], "authority_timeout", "{page}");
+        assert!(!page.to_string().contains("hello"), "{page}");
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        fx.limit_looks(false);
+        let record = fx.run_record(&run_id);
+        assert!(record["share_ended"].is_null(), "{record}");
+        assert!(record["terminal_at"].is_null(), "{record}");
+        assert!(fx.cancelled_runs().await.is_empty());
+        let page = fx.run_events(&run_id, 2).await;
+        let end = &page["result"]["data"]["events"][0];
+        assert_eq!(end["data"]["text"], "hello", "{page}");
+        fx.shutdown().await;
+    }
+
+    /// The owner ends the access of one contact. The answer of the other one
+    /// goes on, and so does the owner's own; the whole Stop then ends the other.
+    #[tokio::test]
+    async fn of_two_contacts_only_the_one_who_was_stopped_loses_the_answer() {
+        const OTHER_REQUEST: &str = "request-model-2";
+        const OTHER_PRINCIPAL: &str = "seed-principal-c";
+        let fx = TwoRuntimes::start().await;
+        share_hosted_openrouter(&fx).await;
+        let (owner_key, _) = elastos_identity::load_or_create_did(fx.owner.path()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::load_or_create_did(home.path()).unwrap();
+        let profile = load_profile_for_authority(fx.owner.path(), &fx.authority);
+        // Later than the first contact, who was accepted three seconds back.
+        let later = now_ts().saturating_sub(2);
+        accept_contact(
+            &fx.contact_store(),
+            &owner_key,
+            &profile,
+            (&key, &did),
+            later,
+        );
+        let node = crate::carrier::start_isolated_carrier_node_with_registry(
+            &key,
+            &did,
+            home.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
+        let now = now_ts();
+        let request = |id: &str, peer: String, did: &str, principal: &str| {
+            json!({
+                "request_id": id, "offer_id": LOCAL, "service_uri": "elastos://peer/model",
+                "service_kind": "remote_model", "service_display_name": "Mac model",
+                "requester_peer_id": peer, "requester_did": did,
+                "requester_principal_id": principal, "requester_display_name": "Contact",
+                "created_at": now, "updated_at": now, "status": "approved",
+                "authenticated_request": true, "grant_expires_at": now + 3600,
+                "approved_offer_ids": ["qwen-local"],
+                "approved_offer_revision": format!("sha256:{}", "a".repeat(64)),
+            })
+        };
+        let seed = fx.seed_node.endpoint.id().to_string();
+        write_home_principal_object_json_for_authority(
+            fx.owner.path(),
+            &fx.authority,
+            "services-requests.json",
+            json!({
+                "schema": "elastos.services.requests/v1",
+                "principal_id": fx.authority.principal_id,
+                "localhost_root": fx.localhost_root(),
+                "updated_at": now,
+                "requests": {
+                    REQUEST_ID: request(REQUEST_ID, seed, &fx.seed_did, SEED_PRINCIPAL),
+                    OTHER_REQUEST:
+                        request(OTHER_REQUEST, node.endpoint.id().to_string(), &did, OTHER_PRINCIPAL),
+                },
+            }),
+        );
+        let remote = json!({ "grant_id": model_grant_id(OTHER_REQUEST),
+            "principal_id": OTHER_PRINCIPAL, "capsule_id": "assistant" });
+        let other_run = run_id_for(&remote_principal_id(&did, OTHER_PRINCIPAL), "other");
+        let read_other = |after: u64| {
+            json!({ "op": "runs_events", "run_id": other_run, "after_sequence": after,
+                "request_id": format!("events:{after}"), "remote_model": remote })
+        };
+
+        let stopped = fx.answer_begins("open", "qwen-local").await;
+        let create = json!({ "op": "runs_create", "offer_id": "qwen-local",
+            "operation": "text.generate", "input": { "prompt": "hello" },
+            "request_id": "other", "remote_model": remote });
+        let created = fx.call_from(&node.endpoint, "runs_create", create).await;
+        assert_eq!(created["result"]["data"]["run_id"], other_run, "{created}");
+        // What the owner asks their own model is in no list of contacts' runs.
+        let own = "run:own";
+        let running = "running".to_string();
+        let status = &fx.provider.run_status;
+        status.lock().unwrap().insert(own.into(), running.clone());
+
+        let denied = deny_grant_and_settle(
+            Some(fx.registry.clone()),
+            fx.owner.path(),
+            &fx.owner_context(),
+            None,
+            REQUEST_ID,
+        )
+        .await;
+        assert!(denied.is_err(), "nobody can be told here: {denied:?}");
+        assert_eq!(fx.cancelled_runs().await, [stopped.as_str()]);
+        fx.assert_ended_for_the_contact(&stopped).await;
+        let page = fx
+            .call_from(&node.endpoint, "runs_events", read_other(0))
+            .await;
+        assert_eq!(
+            page["result"]["data"]["events"][1]["data"]["text"], "lo",
+            "{page}"
+        );
+        assert_eq!(fx.provider_status(&other_run), running);
+        assert!(fx.run_record(&other_run)["share_ended"].is_null());
+
+        // The owner stops another model. Home looks at the open run, and it goes on.
+        stop_model_share(&fx, "model:openrouter").await;
+        assert_eq!(fx.cancelled_runs().await.len(), 1);
+        assert_eq!(fx.provider_status(&other_run), running);
+        assert!(fx.run_record(&other_run)["share_ended"].is_null());
+
+        // Neither contact reads the run of the other.
+        let foreign = fx
+            .run_operation("runs_get", &other_run, SEED_PRINCIPAL)
+            .await;
+        assert_eq!(foreign["code"], "denied", "{foreign}");
+
+        let app = gateway_router(fx.owner_state());
+        let stop = json!({ "id": LOCAL, "enabled": false });
+        let path = "/api/apps/system/ai-provider/share";
+        let token = &fx.authority.system_token;
+        let (status, body) = home_test_post_json(&app, path, token, "null", stop).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fx.cancelled_runs().await, [stopped, other_run.clone()]);
+        let page = fx
+            .call_from(&node.endpoint, "runs_events", read_other(2))
+            .await;
+        let end = &page["result"]["data"]["events"][0];
+        assert_eq!(end["data"]["message"], NOT_SHARED, "{page}");
+        assert_eq!(fx.provider_status(own), running);
+        node.shutdown().await;
+        fx.shutdown().await;
+    }
+
+    /// Whom the owner removes from People or blocks has nothing open any more
+    /// when the owner reads that it is done.
+    #[tokio::test]
+    async fn a_contact_who_is_removed_or_blocked_loses_the_open_answer() {
+        use elastos_compute::providers::screen::words::Service::Contacts;
+        for how in ["remove", "block"] {
+            let fx = TwoRuntimes::start().await;
+            let run_id = fx.answer_begins("open", "qwen-local").await;
+            let state = fx.owner_state_with_people().await;
+            let person = fx.contact_store().snapshot().unwrap().contacts()[0]
+                .remote_profile_did()
+                .to_string();
+            let whom = json!({ "id": home_people_contact_id(&person) });
+            let context = fx.owner_context();
+            let done = crate::api::gateway::people_service::answer(
+                &state, &context, true, Contacts, how, whom,
+            )
+            .await;
+            assert!(done.is_ok(), "{how}: {done:?}");
+            assert_eq!(fx.cancelled_runs().await, [run_id.as_str()], "{how}");
+            assert_eq!(fx.run_record(&run_id)["share_ended"], true, "{how}");
+            fx.assert_ended_for_the_contact(&run_id).await;
+            fx.shutdown().await;
+        }
+    }
+    /// The access runs out, and nobody reads the answer any more. Home stops
+    /// the program all the same.
+    #[tokio::test]
+    async fn home_ends_a_run_without_a_right_that_nobody_reads() {
+        let _repeated = LooksRepeated::begin();
+        let fx = TwoRuntimes::start().await;
+        let run_id = fx.answer_begins("open", "qwen-local").await;
+        fx.write_request_record_with_expiry("approved", now_ts() - 1);
+        fx.until_cancelled(&run_id).await;
+        assert_eq!(fx.run_record(&run_id)["share_ended"], true);
+        fx.shutdown().await;
+    }
+
+    /// The contact is blocked while the program takes their question, and the
+    /// program does not hear the cancel. The run is written down as ended.
+    #[tokio::test]
+    async fn a_question_on_its_way_ends_with_the_contact() {
+        let fx = TwoRuntimes::start().await;
+        *fx.provider.ignores_cancel.lock().unwrap() = Some("refused");
+        let barrier = install_create_race_barrier(fx.owner.path(), CreateRacePoint::BeforeCommit);
+        let (created, ()) = tokio::join!(fx.create_run("on-its-way", "qwen-local"), async {
+            barrier.wait_prepared().await;
+            let store = fx.contact_store();
+            let person = store.snapshot().unwrap().contacts()[0]
+                .remote_profile_did()
+                .to_string();
+            store.block_person(&person, "Seed", None, now_ts()).unwrap();
+            barrier.release();
+        });
+        let run_id = run_id_for(&fx.remote_principal(), "on-its-way");
+        assert_eq!(fx.run_record(&run_id)["share_ended"], true, "{created}");
+        assert_eq!(fx.cancelled_runs().await, [run_id.as_str()]);
+        let error = &created["result"]["data"]["terminal"]["error"];
+        assert_eq!(error["code"], SHARE_ENDED, "{created}");
+        fx.shutdown().await;
+    }
+
+    /// The program answers a question at once and whole. Whoever lost the right
+    /// meanwhile does not get it, now or later. When Home cannot look in time, it
+    /// gives nothing now, and the contact who still may reads it a moment later.
+    #[tokio::test]
+    async fn an_answer_that_is_whole_at_once_waits_for_the_look() {
+        for ends in [true, false] {
+            let fx = TwoRuntimes::start().await;
+            let whole = run_view("run", "completed", "qwen-local");
+            *fx.provider.next_create_data.lock().unwrap() = Some(json!({
+                "status": "completed", "terminal": whole["data"]["terminal"] }));
+            // The program goes on saying that it answered, also to a cancel.
+            *fx.provider.answers_cancel.lock().unwrap() = Some("completed");
+            let owner = fx.owner.path().to_path_buf();
+            let barrier = install_create_race_barrier(&owner, CreateRacePoint::BeforeCommit);
+            let (created, ()) = tokio::join!(fx.create_run("at-once", "qwen-local"), async {
+                barrier.wait_prepared().await;
+                if ends {
+                    fx.write_request_record("denied");
+                    return barrier.release();
+                }
+                fx.limit_looks(true);
+                let (release, holder) = hold_home_audit_lock(&owner);
+                barrier.release();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                release.send(()).unwrap();
+                holder.join().unwrap();
+                fx.limit_looks(false);
+            });
+            assert!(!created.to_string().contains("hello"), "{created}");
+            let run_id = run_id_for(&fx.remote_principal(), "at-once");
+            if ends {
+                let error = &created["result"]["data"]["terminal"]["error"];
+                assert_eq!(error["code"], SHARE_ENDED, "{created}");
+                fx.assert_ended_for_the_contact(&run_id).await;
+            } else {
+                assert_eq!(created["code"], "authority_timeout", "{created}");
+                let record = fx.run_record(&run_id);
+                assert!(record["terminal_at"].is_null(), "{record}");
+                let read = fx.run_operation("runs_get", &run_id, SEED_PRINCIPAL).await;
+                let output = &read["result"]["data"]["terminal"]["output"];
+                assert_eq!(output["text"], "hello", "{read}");
+                assert_eq!(fx.run_record(&run_id)["terminal_status"], "completed");
+            }
+            fx.shutdown().await;
+        }
+    }
+
+    /// Nobody has asked for longer than any answer takes, so Home looks seldom.
+    /// A Stop or a denial that the program does not take is asked again in seconds.
+    #[tokio::test]
+    async fn a_cancel_that_fails_after_a_long_rest_is_soon_asked_again() {
+        let _repeated = LooksRepeated::begin();
+        for stop in [true, false] {
+            let fx = TwoRuntimes::start().await;
+            let run_id = fx.answer_begins("open", "qwen-local").await;
+            *fx.provider.ignores_cancel.lock().unwrap() = Some("refused");
+            let rests = Some(KeeperEnd::LongestTime);
+            assert!(has_run_keeper(fx.owner.path(), rests));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if stop {
+                stop_model_share(&fx, LOCAL).await;
+            } else {
+                let (registry, context) = (Some(fx.registry.clone()), fx.owner_context());
+                let home = fx.owner.path();
+                let denied = deny_grant_and_settle(registry, home, &context, None, REQUEST_ID);
+                assert!(denied.await.is_err(), "nobody can be told here");
+            }
+            let record = fx.run_record(&run_id);
+            assert_eq!(record["share_ended"], true, "{record}");
+            assert!(record["terminal_at"].is_null(), "{record}");
+            *fx.provider.ignores_cancel.lock().unwrap() = None;
+            fx.until_cancelled(&run_id).await;
+            fx.shutdown().await;
+        }
+    }
+
+    /// The list of online models is damaged. That says nothing about the local
+    /// model, so its open answer ends when the owner stops sharing it.
+    #[tokio::test]
+    async fn a_damaged_list_of_online_models_keeps_no_local_run_open() {
+        let fx = TwoRuntimes::start().await;
+        let run_id = fx.answer_begins("open", "qwen-local").await;
+        share_hosted_openrouter(&fx).await;
+        let list = fx.owner.path().join("providers/model-provider/config.json");
+        assert!(list.is_file());
+        std::fs::write(&list, b"{").unwrap();
+        fx.share_local_model(false);
+        crate::api::gateway::gateway_model_service::end_open_runs(fx.owner.path()).await;
+        assert_eq!(fx.cancelled_runs().await, [run_id.as_str()]);
+        assert_eq!(fx.run_record(&run_id)["share_ended"], true);
+        fx.assert_ended_for_the_contact(&run_id).await;
+        fx.shutdown().await;
+    }
+
+    /// Home cannot write its list of runs. It stops the program all the same,
+    /// and the contact gets nothing more.
+    #[tokio::test]
+    async fn a_list_that_cannot_be_written_stops_no_cancel() {
+        let fx = TwoRuntimes::start().await;
+        let run_id = fx.answer_begins("open", "qwen-local").await;
+        // Home writes no list with more runs than it may have.
+        let full = |runs: &mut serde_json::Map<String, Value>| {
+            let mut settled = runs[&run_id].clone();
+            settled["terminal_at"] = json!(now_ts());
+            settled["terminal_status"] = json!("completed");
+            for n in 0..512 {
+                runs.insert(format!("run:sha256:{n:064x}"), settled.clone());
+            }
+        };
+        fx.change_run_index(full);
+        stop_model_share(&fx, LOCAL).await;
+        assert_eq!(fx.cancelled_runs().await, [run_id.as_str()]);
+        assert_eq!(fx.provider_status(&run_id), "cancelled");
+        assert!(fx.run_record(&run_id)["share_ended"].is_null());
+        // Nobody reads that it ended before that is sure to stay so.
+        let page = fx.run_events(&run_id, 2).await;
+        assert_eq!(page["code"], "provider_failure", "{page}");
+        assert!(!page.to_string().contains("hello"), "{page}");
+        fx.change_run_index(|runs| runs.retain(|known, _| *known == run_id));
+        fx.assert_ended_for_the_contact(&run_id).await;
+        fx.share_local_model(true);
+        fx.assert_ended_for_the_contact(&run_id).await;
+        fx.shutdown().await;
+    }
+
+    /// An answer is open from before Home began anew, or for longer than any
+    /// answer takes. A Stop ends it before the contact asks about it, so sharing
+    /// again does not bring it back.
+    #[tokio::test]
+    async fn a_stop_ends_a_run_that_is_open_from_long_before() {
+        for outlasts in [KeeperEnd::NewProcess, KeeperEnd::LongestTime] {
+            let fx = TwoRuntimes::start().await;
+            let run_id = fx.answer_begins("open", "qwen-local").await;
+            *fx.provider.ignores_cancel.lock().unwrap() = Some("refused");
+            let begins_anew = matches!(outlasts, KeeperEnd::NewProcess);
+            let kept = has_run_keeper(fx.owner.path(), Some(outlasts));
+            assert_eq!(kept, !begins_anew);
+            if begins_anew {
+                let (trusted_key, _) = generate_keypair();
+                let network = configured_discovery_network_profile_for_test(&trusted_key, NETWORK);
+                look_after_model_runs(&fx.registry, fx.owner.path(), &network);
+            }
+            // The time in which a keeper whose time is over would go.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop_model_share(&fx, LOCAL).await;
+            assert_eq!(fx.cancelled_runs().await, [run_id.as_str()]);
+            assert_eq!(fx.run_record(&run_id)["share_ended"], true);
+            fx.share_local_model(true);
+            fx.assert_ended_for_the_contact(&run_id).await;
+            fx.shutdown().await;
+        }
+    }
+
+    /// An answer that was whole before the Stop stays with the contact. An open
+    /// one from before Home wrote down which models are online ends with it.
+    #[tokio::test]
+    async fn a_whole_answer_stays_and_an_older_open_run_ends() {
+        for offer in ["qwen-local", "model:openrouter"] {
+            let fx = TwoRuntimes::start().await;
+            share_hosted_openrouter(&fx).await;
+            let ends = now_ts() + 3600;
+            fx.write_request_record_with_expiry_and_offers("approved", ends, &[offer]);
+            let whole = fx.answer_begins("whole", offer).await;
+            let last = fx.run_events(&whole, 2).await;
+            assert_eq!(last["result"]["data"]["events"][0]["terminal"], true);
+            let older = fx.answer_begins("older", offer).await;
+            fx.change_run_index(|runs| {
+                let run = runs[&older].as_object_mut().unwrap();
+                assert!(run.remove("offer_is_hosted").is_some());
+            });
+            // The other kind of model stays shared, and does not count.
+            let id = if offer == "qwen-local" { LOCAL } else { offer };
+            stop_model_share(&fx, id).await;
+            assert_eq!(fx.cancelled_runs().await, [older.as_str()], "{offer}");
+            fx.assert_ended_for_the_contact(&older).await;
+            let read = fx.run_operation("runs_get", &whole, SEED_PRINCIPAL).await;
+            let output = &read["result"]["data"]["terminal"]["output"];
+            assert_eq!(output["text"], "hello", "{offer}: {read}");
+            fx.shutdown().await;
+        }
+    }
 }

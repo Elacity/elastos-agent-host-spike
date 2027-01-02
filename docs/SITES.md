@@ -128,6 +128,20 @@ The public `https://elastos.elacitylabs.com/` root now follows this pattern:
 - reverse-proxied by nginx for TLS only
 - local `elastos site serve --mode local --addr 127.0.0.1:8081` remains an operator preview path, not the canonical public edge
 
+The developer pages are the folder `developers` of the same site. Their source
+is [docs/developers](developers/index.md). After a change there, or in a source
+file that they show, build them and commit the result:
+
+```bash
+python3 scripts/developer-site/build.py
+python3 scripts/developer-site/check.py
+```
+
+The pages are plain files without a script. They load nothing from another
+place, so any server that hands out files can serve the folder `website/elastos`.
+`python3 scripts/developer-site/build.py --out <folder>` writes them to a new
+folder instead.
+
 ### 2. Ephemeral
 
 For temporary public visibility without durable infrastructure.

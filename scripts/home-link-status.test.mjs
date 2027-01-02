@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -6,7 +7,8 @@ import {
   HOME_LINK_RECONNECTING,
   HOME_LINK_STOPPED,
   HOME_START_TEXT,
-} from "../capsules/home-gui/browser/shell-link-status.js";
+  homeStartText,
+} from "../capsules/home/browser/gui/shell-link-status.js";
 import {
   createHomeLinkStatus,
   isGatewayUnreachable,
@@ -35,7 +37,7 @@ function harness() {
     setTimer: (callback, ms) => {
       const id = nextTimer;
       nextTimer += 1;
-      timers.set(id, { callback, ms });
+      timers.set(id, { callback, ms, due: clock + ms });
       return id;
     },
     clearTimer: (id) => timers.delete(id),
@@ -75,8 +77,23 @@ test("the first unreachable failure tells the shell once and schedules a retry",
   assert.equal(link.reportFailure(new TypeError("Failed to fetch")), true);
   assert.deepEqual(posted, [{ type: LINK_STATUS_MESSAGE, reachable: false }]);
   assert.equal(link.reachable(), false);
-  assert.equal(timers.size, 1, "a repeat failure replaces the retry, never stacks one");
+  assert.equal(timers.size, 1, "a repeat failure keeps one retry");
   assert.equal([...timers.values()][0].ms, LINK_RETRY_MS);
+});
+
+test("another failed request just before a retry cannot postpone it", () => {
+  const { link, timers, pass, fireTimers, retries } = harness();
+  link.reportFailure(httpError(503));
+  const first = [...timers.values()][0].due;
+  pass(LINK_RETRY_MS - 1);
+  link.reportFailure(new TypeError("offline"));
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].due, first);
+  pass(1);
+  fireTimers();
+  assert.equal(retries(), 1);
+  link.reportFailure(httpError(503));
+  assert.equal([...timers.values()][0].due, first + LINK_RETRY_MS);
 });
 
 test("the retry asks the gateway again until an answer clears the state", () => {
@@ -180,6 +197,31 @@ test("a stopped Home is named with the command that starts it", () => {
   applyHomeLinkStatus({ reachable: true, stopped: true }, doc);
   assert.equal(doc.body.dataset.homeLink, undefined);
   for (const node of [doc.bar, doc.start]) assert.equal(node.textContent, "");
+});
+
+test("a stopped Home with an icon explains how to open it with either startup setting", () => {
+  for (const on of [true, false]) {
+    const doc = fakeShellDocument();
+    applyHomeLinkStatus({ reachable: false, stopped: true }, doc, on);
+    for (const node of [doc.bar, doc.start]) {
+      assert.match(node.textContent, /ElastOS Home icon/);
+      assert.match(node.textContent, on ? /Home starts with/ : /Automatic startup is off/);
+      assert.doesNotMatch(node.textContent, /terminal/);
+    }
+    // The panel that opens later says the same, and nothing once Home is back.
+    assert.equal(homeStartText(doc), doc.start.textContent);
+    applyHomeLinkStatus({ reachable: true }, doc, on);
+    assert.equal(homeStartText(doc), "");
+  }
+});
+
+test("the desktop passes on how this Home starts, and its panel says the same", () => {
+  const desk = (file) => readFileSync(new URL(`../capsules/home/browser/gui/desk/${file}`, import.meta.url), "utf8");
+  assert.match(desk("mount.js"), /applyHomeLinkStatus\(message, document, summary\?\.runtime\?\.start_with_computer\);/);
+  assert.match(desk("paint.js"), /"notification-center-link-detail", homeStartText\(doc\)\)/);
+  // Two addresses of the module would be two memories.
+  const address = /from "(\.\.\/shell-link-status\.js[^"]*)"/;
+  assert.equal(desk("mount.js").match(address)[1], desk("paint.js").match(address)[1]);
 });
 
 test("the shell ignores anything but a boolean reachable", () => {

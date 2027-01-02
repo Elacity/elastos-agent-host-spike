@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {spoken} from '../words.mjs';
 export const titleSources=JSON.parse(readFileSync(new URL('../fixtures/wallet-connection-title-sources.json',import.meta.url)));
 export const rustTitlePath='elastos/crates/elastos-server/src/api/gateway_inbox.rs';
 export const walletTitlePath='capsules/wallet/browser/wallet-format.js';
@@ -16,7 +17,7 @@ export const canonicalRequestTitles=Object.freeze({
  browser_personal_sign:'Sign a message',browser_typed_data_sign:'Sign typed data',
  bitcoin_bip322_proof:'Confirm this Bitcoin account is yours',revocation:'Review request',unknown_kind:'Review request',
 });
-export const currentTitleSources=Object.fromEntries([rustTitlePath,walletTitlePath].map(path=>[path,{source:readFileSync(new URL('../../'+path,import.meta.url),'utf8')} ]));
+export const currentTitleSources=Object.fromEntries([rustTitlePath,walletTitlePath].map(path=>[path,{source:spoken(readFileSync(new URL('../../'+path,import.meta.url),'utf8'))} ]));
 export async function assertTitleSources(reduce,sources=currentTitleSources){
  const rust=rustRequestTitles(sources[rustTitlePath].source);
  // Import the complete Wallet module; compare exact producer values.

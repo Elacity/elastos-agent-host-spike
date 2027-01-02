@@ -20,6 +20,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
+#[path = "gateway_browser_sessions/open_jobs.rs"]
+mod open_jobs;
+use open_jobs::BrowserOpenJobState;
+pub(in crate::api::gateway) use open_jobs::{end_browser_launch, hand_over_failed_browser_launch};
+
 const DEFAULT_MAX_BROWSER_SESSIONS: usize = 4;
 const DEFAULT_MAX_BROWSER_SESSIONS_PER_PRINCIPAL: usize = 4;
 const MAX_BROWSER_SESSIONS_LIMIT: usize = 32;
@@ -368,6 +373,7 @@ struct BrowserSessionRegistry {
     pending_launch_reconciliations: BTreeMap<String, BrowserLaunchReconciliationObligation>,
     pending_engine_cleanups: BTreeMap<String, BrowserEngineCleanupObligation>,
     pending_stream_cleanups: BTreeMap<String, BrowserStreamCleanupObligation>,
+    launches_left_to_streams: BTreeMap<String, String>,
     loaded_scopes: BTreeSet<String>,
     serial: u64,
 }
@@ -391,25 +397,6 @@ struct BrowserOpenJobRecord {
     instance_release_proven: bool,
     retains_browser_instance: bool,
     updated_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-enum BrowserOpenJobState {
-    Pending,
-    Completed(serde_json::Value),
-    Failed(serde_json::Value),
-}
-
-impl BrowserOpenJobState {
-    fn coalesces_open(&self) -> bool {
-        matches!(self, Self::Pending | Self::Completed(_))
-            || matches!(
-                self,
-                Self::Failed(error)
-                    if error.pointer("/outcome/state").and_then(serde_json::Value::as_str)
-                        == Some("cleanup_pending")
-            )
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -778,7 +765,7 @@ async fn reserve_browser_launch_with_generation(
     {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Browser cleanup is pending for this account; no replacement page may open before terminal provider closure".to_string(),
+            say!("server.browser_cleanup_is_pending_for_this_account_2").to_string(),
         ));
     }
     let active_total = registry
@@ -819,8 +806,9 @@ async fn reserve_browser_launch_with_generation(
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
-                "Browser capacity unavailable: {active_total}/{} Runtime Browser sessions are active or launching",
-                limits.total
+                say!("server.browser_capacity_unavailable_active_total"),
+                active_total = active_total,
+                total = limits.total
             ),
         ));
     }
@@ -828,8 +816,9 @@ async fn reserve_browser_launch_with_generation(
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "Browser capacity unavailable: {active_for_principal}/{} Browser sessions are active or launching for this account",
-                limits.per_principal
+                say!("server.browser_capacity_unavailable_active_for"),
+                active_for_principal = active_for_principal,
+                per_principal = limits.per_principal
             ),
         ));
     }
@@ -952,7 +941,7 @@ pub(in crate::api::gateway) async fn create_browser_open_job(
         job.scope == scope
             && job.principal_id == principal_id
             && job.owner_launch_id == owner_launch_id
-            && job.state.coalesces_open()
+            && job.answers_next_open()
     }) {
         if job.intent_hash != intent_hash {
             return Err((
@@ -1422,6 +1411,7 @@ pub(in crate::api::gateway) async fn record_browser_launch_reconciliation_obliga
     reservation: &BrowserLaunchReservation,
     stream_id: &str,
     stream_cleanup: Option<BrowserStreamCleanup>,
+    dispatched: bool,
 ) -> Result<(), String> {
     let scope = browser_session_scope(data_dir);
     let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
@@ -1444,7 +1434,10 @@ pub(in crate::api::gateway) async fn record_browser_launch_reconciliation_obliga
         record,
         stream_id,
         stream_cleanup,
-        BrowserLaunchDispatchState::Dispatched,
+        match dispatched {
+            true => BrowserLaunchDispatchState::Dispatched,
+            false => BrowserLaunchDispatchState::Prepared,
+        },
     );
     if !browser_launch_reconciliation_is_safe(&reconciliation) {
         return Err("Browser launch reconciliation binding is invalid".to_string());
@@ -2139,7 +2132,13 @@ pub(in crate::api::gateway) async fn forget_browser_stream_cleanup_failure(
             });
         return Err(err);
     }
-    registry.lock().await.pending_stream_cleanups.remove(&key);
+    let mut registry = registry.lock().await;
+    registry.pending_stream_cleanups.remove(&key);
+    let left = registry.launches_left_to_streams.remove(&key);
+    drop(registry);
+    if let Some(launch) = left {
+        release_browser_open_job_instance_for_owner(data_dir, &cleanup.principal_id, &launch).await;
+    }
     Ok(())
 }
 
@@ -2510,8 +2509,7 @@ pub(in crate::api::gateway) async fn browser_gateway_session_status(
             && job.principal_id == principal_id
             && (matches!(job.state, BrowserOpenJobState::Pending)
                 || now.duration_since(job.updated_at) <= OPEN_JOB_TTL)
-            && ((owner_launch_id == Some(job.owner_launch_id.as_str())
-                && job.state.coalesces_open())
+            && ((owner_launch_id == Some(job.owner_launch_id.as_str()) && job.answers_next_open())
                 || (browser_instance
                     .is_some_and(|instance| job.browser_instance.as_deref() == Some(instance))
                     && (job.retains_browser_instance
@@ -3563,6 +3561,9 @@ pub(in crate::api::gateway) async fn clear_browser_lifecycle_memory_for_restart(
     registry
         .pending_stream_cleanups
         .retain(|key, _| !key.starts_with(&format!("{scope}\n")));
+    registry
+        .launches_left_to_streams
+        .retain(|key, _| !key.starts_with(&format!("{scope}\n")));
     registry.loaded_scopes.remove(&scope);
     drop(registry);
 
@@ -4193,6 +4194,23 @@ pub(in crate::api::gateway) async fn plant_active_browser_session_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_restart_in_a_test_forgets_the_launches_left_to_their_streams() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let keys = [&dir, &other]
+            .map(|dir| browser_stream_cleanup_key(&browser_session_scope(dir.path()), "stream:1"));
+        let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+        for key in &keys {
+            let mut registry = registry.lock().await;
+            let left = &mut registry.launches_left_to_streams;
+            left.insert(key.clone(), "launch:failed".to_string());
+        }
+        clear_browser_lifecycle_memory_for_restart(dir.path()).await;
+        let mut registry = registry.lock().await;
+        let left = keys.map(|key| registry.launches_left_to_streams.remove(&key).is_some());
+        assert_eq!(left, [false, true]);
+    }
 
     #[test]
     fn a_long_failure_reason_ends_after_a_whole_letter() {
@@ -5415,6 +5433,52 @@ mod tests {
         assert_eq!(status["fresh_start_allowed"], true);
         clear_browser_lifecycle_memory_for_restart(dir.path()).await;
     }
+    /// A failed start whose machine ended a little later kept Browser's window
+    /// shut for a quarter of an hour: every address got the old failure or a refusal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_open_whose_end_is_proven_lets_the_same_window_open_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (person, launch) = ("person:local:test", "launch:same-window");
+        let instance = "browser:abcdefabcdefabcdefabcdefabcdefab";
+        let open = |intent: &'static str| {
+            create_browser_open_job(dir.path(), person, launch, Some(instance), intent)
+        };
+        let fresh = || async {
+            browser_gateway_session_status(dir.path(), person, Some(launch), Some(instance)).await
+                ["fresh_start_allowed"]
+                .clone()
+        };
+        let failed = open("intent:first").await.unwrap();
+        fail_browser_open_job(
+            &failed.handle,
+            serde_json::json!({"outcome": {"state": "cleanup_pending"}}),
+        )
+        .await;
+        // While its end is open, the window waits for it.
+        assert!(!open("intent:first").await.unwrap().should_spawn);
+        assert_eq!(
+            open("intent:second").await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(fresh().await, false);
+
+        release_browser_open_job_instance_for_owner(dir.path(), person, launch).await;
+        assert_eq!(fresh().await, true);
+        assert!(matches!(
+            browser_open_job_for_owner(dir.path(), &failed.handle.id, person, launch).await,
+            Some(BrowserOpenJobSnapshot::Failed(_))
+        ));
+        let again = open("intent:second").await.unwrap();
+        assert!(again.should_spawn);
+        // The new open is under way and answers for itself.
+        assert!(!open("intent:second").await.unwrap().should_spawn);
+        assert_eq!(
+            open("intent:first").await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        clear_browser_lifecycle_memory_for_restart(dir.path()).await;
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn fresh_start_blocks_ambiguous_matching_active_owners() {
@@ -5479,6 +5543,7 @@ mod tests {
                     &reservation,
                     "stream:cleanup",
                     None,
+                    true,
                 )
                 .await
                 .unwrap();
@@ -6727,6 +6792,7 @@ mod tests {
             &reservation,
             &stream_cleanup.stream_id,
             Some(stream_cleanup.clone()),
+            true,
         )
         .await
         .unwrap();

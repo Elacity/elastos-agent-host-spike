@@ -1,8 +1,11 @@
 #!/usr/bin/env node
+import "./lib/home-desk-pretended.mjs";
 
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { getEventListeners } from "node:events";
+import { spoken } from "./words.mjs";
+import { lateFile } from "../capsules/home/browser/home-later-part.js";
 
 const moduleVersion = "home-update-20261003a";
 const requests = [];
@@ -182,7 +185,7 @@ const summary = {
   active_shell: {
     active: "home-cli",
     candidates: [
-      { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/home/" },
+      { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/home/" },
       { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
     ],
   },
@@ -269,7 +272,7 @@ globalThis.fetch = async (url, init = {}) => {
     return failedResponse(500, "Internal Server Error", "simulated root shell launch failure");
   }
   if (url === "/api/apps/home/active-shell") {
-    assert(body?.active === "home-gui", "failed launch recovery requested the wrong active shell", body);
+    assert(body?.active === "home-desk", "failed launch recovery requested the wrong active shell", body);
     assert(
       init.headers?.["x-elastos-home-token"] === "host-token",
       "failed launch recovery did not use the trusted Home host token",
@@ -277,8 +280,8 @@ globalThis.fetch = async (url, init = {}) => {
     );
     return jsonResponse({
       schema: "elastos.home.active-shell/v1",
-      active: "home-gui",
-      candidates: [],
+      active: "home-desk",
+      candidates: [{ name: "home-desk", title: "Desktop", launchable: true }],
     });
   }
   return jsonResponse({ ok: true });
@@ -344,7 +347,7 @@ assert(
     (request) =>
       request.url === "/api/apps/home/active-shell"
       && request.headers["x-elastos-home-token"] === "host-token"
-      && request.body?.active === "home-gui",
+      && request.body?.active === "home-desk",
   ),
   "failed launch recovery did not drive Desktop activation with trusted Home host authority",
   requests,
@@ -357,7 +360,7 @@ for (const listener of recoveryReload.listeners.get("click") || []) {
 assert(window.location.href === "/home/", "recovery reload fallback did not return to Home", window.location.href);
 
 // Exercise the real event-channel functions with an isolated clock and transport.
-const hostSource = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
+const hostSource = spoken(readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8"));
 const renewalStart = hostSource.indexOf("function renewExpiringFrames() {");
 const eventFunctions = hostSource.slice(renewalStart, hostSource.indexOf("\n}", renewalStart) + 2)
   + "\n" + hostSource.slice(hostSource.indexOf("function bindHomeEventLifecycle() {"));
@@ -366,7 +369,7 @@ const settleEventTasks = () => new Promise(resolve => setImmediate(resolve));
 
 function eventFixture() {
   const timers = new Map(), listeners = new Map(), streams = [], reads = [], broadcasts = [], deadlines = [];
-  let timerId = 0, elapsed = 0, clears = 0, prompts = 0, sessions = 0, summaries = 0;
+  let timerId = 0, elapsed = 0, clears = 0, prompts = 0, sessions = 0, summaries = 0, goodbyes = 0;
   class EventSourceFixture {
     constructor(url, options) { this.url = url; this.options = options; this.listeners = new Map(); this.closed = false; streams.push(this); }
     addEventListener(type, handler) { this.listeners.set(type, handler); }
@@ -405,9 +408,10 @@ function eventFixture() {
     leaveLockedHome: error => error.status === 423,
     clearHomeAuthorityToken: () => { clears++; state.currentSummary = null; },
     showHostAuthGate: async () => { prompts++; },
+    tellSystemPagesGone: () => { goodbyes++; },
     postToActiveShell: message => broadcasts.push(message),
-    requestShellSummaryRefresh: () => {}, console: { warn() {}, error() {} },
-    homeLink: { reportSuccess() {}, reportFailure: () => false },
+    requestShellSummaryRefresh: () => {}, console: { warn() {}, error() {} }, lateFile,
+    homeLink: { reportSuccess() {}, reportFailure: () => false }, homeAway: { linkChanged() {} },
   });
   vm.runInContext(`${eventConstants}\n${eventFunctions}`, context);
   const fireNext = async () => {
@@ -419,7 +423,7 @@ function eventFixture() {
     return next[1].delay;
   };
   return { context, state, timers, listeners, streams, reads, broadcasts, deadlines, fireNext,
-    counts: () => ({ elapsed, clears, prompts, sessions, summaries }) };
+    counts: () => ({ elapsed, clears, prompts, sessions, summaries, goodbyes }) };
 }
 
 {
@@ -450,8 +454,10 @@ function eventFixture() {
   assert(f.reads.every(read => getEventListeners(read.signal, "abort").length === 0),
     "settled event requests retained their owned abort listeners");
   assert(f.broadcasts.some(message => message.events.some(event => event.kind === "home.summary.changed")), "recovery did not notify the active shell");
+  assert(f.counts().goodbyes === 0, "Home said that its page goes away while it was still there");
   f.listeners.get("pagehide")();
   assert(f.streams[1].closed && f.timers.size === 0, "recovered event channel outlived its document");
+  assert(f.counts().goodbyes === 1, "a page that goes away did not end Home's own windows of System");
 }
 
 {

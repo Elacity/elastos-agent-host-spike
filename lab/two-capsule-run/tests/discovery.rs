@@ -15,13 +15,14 @@ const RECORD_STALE: &str =
 const RECORD_PATH: &str = "lab/two-capsule-run/DISCOVERY.md";
 const LOG_PATH: &str = "lab/wasm-capsule/LOG.md";
 const BRIDGE_PATH: &str = "lab/agent-conformance/standin-runtime/mod.rs";
-const AGENT_HOST_SRC: &str = "examples/agent-host/src/lib.rs";
-const AGENT_HOST_MANIFEST: &str = "examples/agent-host/capsule.json";
-const AGENT_HOST_BUILD: &str = "examples/agent-host/build.sh";
-const FALSIFY_PATH: &str = "examples/agent-host/falsify.py";
+const AGENT_HOST_SRC: &str = "capsules/agent-host/src/lib.rs";
+const AGENT_HOST_BUS: &str = "capsules/agent-host/src/bus.rs";
+const AGENT_HOST_MANIFEST: &str = "capsules/agent-host/capsule.json";
+const AGENT_HOST_BUILD: &str = "capsules/agent-host/build.sh";
+const FALSIFY_PATH: &str = "capsules/agent-host/falsify.py";
 
-const LIFECYCLE_MARKER: &str = "impl exports::elastos::bus::lifecycle::Guest for AgentHost";
-const RUN_MARKER: &str = "fn run() -> Result<(), elastos::bus::types::BusError>";
+const LIFECYCLE_MARKER: &str = "impl exports::elastos::core::lifecycle::Guest for AgentHost";
+const RUN_MARKER: &str = "async fn run(mut events: StreamReader<Event>) -> Result<(), BusError>";
 const EXPORT_MARKER: &str = "export!(AgentHost)";
 
 /// The record claims this test checks. A missing claim is a stale record.
@@ -67,7 +68,7 @@ fn record_field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// The last matching LOG line wins because the LOG is append-only. A line
+/// Read the last matching digest in the bundle record. A line
 /// with two distinct 64-digit hex values is ambiguous, so the record cannot
 /// name one component.
 fn component_digest(log: &str) -> String {
@@ -843,13 +844,14 @@ fn observe_sources(
     let log = source(LOG_PATH)?;
     let bridge_source = source(BRIDGE_PATH)?;
     let agent_source = source(AGENT_HOST_SRC)?;
+    let agent_bus = source(AGENT_HOST_BUS)?;
     let manifest = source(AGENT_HOST_MANIFEST)?;
     let build = source(AGENT_HOST_BUILD)?;
     let falsify_source = source(FALSIFY_PATH)?;
 
     let entrypoint = json_string(&manifest, "entrypoint")
         .ok_or_else(|| format!("{AGENT_HOST_MANIFEST} has no entrypoint"))?;
-    let artifact = repo.join("examples/agent-host").join(&entrypoint);
+    let artifact = repo.join("capsules/agent-host").join(&entrypoint);
     let agent_host_component = if artifact.is_file() {
         let bytes = fs::read(&artifact).map_err(|err| format!("{}: {err}", artifact.display()))?;
         if component_bytes(&bytes) {
@@ -866,11 +868,11 @@ fn observe_sources(
         core_module_cid: lab_cid(&log),
         bridge_entry: bridge_entry(&bridge_source),
         agent_host_component,
-        agent_host_world: declared_world(&agent_source).unwrap_or_else(|| "absent".to_string()),
+        agent_host_world: declared_world(&agent_bus).unwrap_or_else(|| "absent".to_string()),
         agent_host_entrypoint: entrypoint,
         agent_host_build: component_build_step(&build),
-        agent_host_lifecycle_entry: marker(&agent_source, LIFECYCLE_MARKER),
-        agent_host_run: marker(&agent_source, RUN_MARKER),
+        agent_host_lifecycle_entry: marker(&agent_bus, LIFECYCLE_MARKER),
+        agent_host_run: marker(&agent_bus, RUN_MARKER),
         agent_host_export: marker(&agent_source, EXPORT_MARKER),
         falsify_command: falsify_command(&falsify_source),
     })
@@ -1782,31 +1784,31 @@ fn commented_world_decoy_is_ignored() {
     let repo = repo_root();
     let source = format!(
         "// world: \"decoy\"\n{}",
-        read(&repo, AGENT_HOST_SRC).expect("agent host source")
+        read(&repo, AGENT_HOST_BUS).expect("agent host source")
     );
     let tree = observe_sources(&repo, |path| {
-        if path == AGENT_HOST_SRC {
+        if path == AGENT_HOST_BUS {
             Ok(source.clone())
         } else {
             read(&repo, path)
         }
     })
     .expect("observe the commented world fixture");
-    assert_eq!(tree.agent_host_world, "product-capsule-v1");
+    assert_eq!(tree.agent_host_world, "elastos:agent-host-app/app");
     assert_record_matches(&repo, &read_record(&repo), &tree);
 }
 
 #[test]
 #[should_panic(
-    expected = "field agent_host_world: record says \"product-capsule-v1\", tree says \"decoy\"\nthe record is stale; this task does not start activations."
+    expected = "field agent_host_world: record says \"elastos:agent-host-app/app\", tree says \"decoy\"\nthe record is stale; this task does not start activations."
 )]
 fn changed_world_stales_the_record() {
     let repo = repo_root();
-    let source = read(&repo, AGENT_HOST_SRC)
+    let source = read(&repo, AGENT_HOST_BUS)
         .expect("agent host source")
-        .replace("world: \"product-capsule-v1\"", "world: \"decoy\"");
+        .replace("world: \"elastos:agent-host-app/app\"", "world: \"decoy\"");
     let tree = observe_sources(&repo, |path| {
-        if path == AGENT_HOST_SRC {
+        if path == AGENT_HOST_BUS {
             Ok(source.clone())
         } else {
             read(&repo, path)
@@ -1834,7 +1836,7 @@ fn record_mutations_fail_the_shared_assertion() {
         ("agent_host_build", "planted-build.sh"),
         (
             "agent_host_lifecycle_entry",
-            "impl exports::elastos::bus::lifecycle::Guest for Planted",
+            "impl exports::elastos::core::lifecycle::Guest for Planted",
         ),
         ("agent_host_run", "fn run() -> Result<(), planted::Error>"),
         ("agent_host_export", "export!(Planted)"),
@@ -1975,7 +1977,7 @@ fn planted_agent_host_fields_are_caught() {
         ("agent_host_build", "planted-build.sh"),
         (
             "agent_host_lifecycle_entry",
-            "impl exports::elastos::bus::lifecycle::Guest for Planted",
+            "impl exports::elastos::core::lifecycle::Guest for Planted",
         ),
         ("agent_host_run", "fn run() -> Result<(), planted::Error>"),
         ("agent_host_export", "export!(Planted)"),

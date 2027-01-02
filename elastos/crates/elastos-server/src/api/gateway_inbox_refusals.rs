@@ -9,7 +9,7 @@ pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> a
     anyhow::anyhow!("Nothing ran. {next}")
 }
 
-fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
+fn bundle_refusal_for_inbox(err: &anyhow::Error) -> Option<(StatusCode, String)> {
     use crate::bundle_admission::BundleRefusal;
     let mut chain = err.chain();
     let refusal = chain.find_map(|cause| cause.downcast_ref::<BundleRefusal>())?;
@@ -21,32 +21,36 @@ fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
     let (status, message) = match cause {
         BundleRefusal::Revoked { reason, .. } => (
             StatusCode::FORBIDDEN,
-            format!("Revoked by publisher: {reason}"),
+            format!(say!("server.revoked_by_publisher_reason"), reason = reason),
         ),
         BundleRefusal::Store(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "App update could not be verified; the Runtime log has the cause.".into(),
+            say!("server.app_update_could_not_be_verified_the_runtime").into(),
         ),
         _ => {
-            let general = || format!("This app update cannot be approved by this Home ({code}).");
+            let general = || {
+                format!(
+                    say!("server.this_app_update_cannot_be_approved_by_this"),
+                    code = code
+                )
+            };
             (
                 StatusCode::FORBIDDEN,
                 cause.advice().unwrap_or_else(general),
             )
         }
     };
-    Some((status, message).into_response())
+    Some((status, message))
 }
 
 /// What Home says to an answer whose question waits no longer. It names no
 /// cause: another window can have answered, but a question also ends with its
 /// time, or with the app or agent that asked.
-pub const QUESTION_OVER: &str = "This question is over.";
+pub const QUESTION_OVER: &str = say!("server.this_question_is_over");
 
 /// What Home says while a question takes no answer from this person but can
 /// still wait: another window approves it, or it is somebody else's to allow.
-pub(crate) const NO_ANSWER_NOW: &str =
-    "This question cannot be answered right now. Look at Inbox again.";
+pub(crate) const NO_ANSWER_NOW: &str = say!("server.this_question_cannot_be_answered_right_now");
 
 /// Whether a refusal in Inbox means that the question never waits again. The
 /// parts of Home that keep questions each say it in words of their own.
@@ -73,17 +77,23 @@ fn question_is_over(text: &str) -> bool {
 }
 
 pub(super) fn inbox_error_response(err: anyhow::Error) -> Response {
-    if let Some(response) = wallet_locked_response(&err) {
-        return response;
+    match gateway_walletconnect::consent_conflict_response(&err) {
+        Some(response) => response,
+        None => inbox_error(err).into_response(),
     }
-    if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
-        return response;
+}
+
+/// The status and the words for a refusal, for Inbox's page and for the
+/// service `inbox`.
+pub(super) fn inbox_error(err: anyhow::Error) -> (StatusCode, String) {
+    if err.is::<WalletLockedError>() {
+        return wallet_locked_conflict();
     }
-    if let Some(response) = protected_record_kept_elsewhere_response(&err) {
-        return response;
+    if let Some(kept) = protected_record_kept_elsewhere(&err) {
+        return (StatusCode::FORBIDDEN, kept);
     }
-    if let Some(response) = bundle_refusal_inbox_response(&err) {
-        return response;
+    if let Some(refusal) = bundle_refusal_for_inbox(&err) {
+        return refusal;
     }
     let profile_required = gateway_home_system::profile_required_message(&err);
     let text = profile_required
@@ -110,6 +120,7 @@ pub(super) fn inbox_error_response(err: anyhow::Error) -> Response {
     {
         StatusCode::FORBIDDEN
     } else if profile_required.is_some()
+        || err.is::<crate::collaboration_discovery_runtime::ProfileContactRequestRefusal>()
         || text == crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
         || text.contains("the asking session has ended")
         || text.contains("provider_scheme_held")
@@ -133,5 +144,5 @@ pub(super) fn inbox_error_response(err: anyhow::Error) -> Response {
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    (status, shown).into_response()
+    (status, shown)
 }

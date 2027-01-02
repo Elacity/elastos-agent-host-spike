@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run after cargo build --locked --release -p elastos-server -p elastos-component-worker -p shell in elastos/."""
+"""Run after cargo build --locked --release -p elastos-server -p elastos-component-worker in elastos/."""
 import hashlib
 import json
 import os
@@ -126,18 +126,18 @@ class WorkerInstall(unittest.TestCase):
         error = self.verify_checksum(expected=1)
         self.assertEqual(error.strip(), f"[installed-provider-verify] missing installed binary for {WORKER}: {self.installed}")
 
-        # Narrow the source stamp to the worker and the mandatory shell.
+        # Narrow the source stamp to the worker alone.
         self.command("/bin/bash", "-c", r"""
             source scripts/setup-source-home.sh
             test "$(source_home_binary_manifest_path "$worker")" = "$ROOT/elastos/crates/$worker/Cargo.toml"
             SOURCE_HOME_BINARY_NAMES_JSON=$(jq -ce --arg w "$worker" 'map(select(. == $w)) |
                 select(. == [$w])' <<< "$SOURCE_HOME_BINARY_NAMES_JSON")
             APP_CAPSULES_JSON='[]'
-            install -m 755 "$CARGO_TARGET_DIR/release/shell" "$DATA_DIR/bin/shell"
             install_source_home_binary "$worker"
             stamp_source_home_components_manifest
         """, worker=WORKER)
         stamped = json.loads(self.manifest.read_text())
+        self.assertFalse((self.data / "bin/shell").exists())
         self.assertIn(WORKER, stamped["profiles"]["source-home"]["components"])
         self.verify_install(digest, platform)
         with self.installed.open("r+b") as f:

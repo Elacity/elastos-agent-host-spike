@@ -1,0 +1,17 @@
+{
+  "name": "camera",
+  "version": 1,
+  "about": "Sees what is in front of it.",
+  "actions": [
+    {
+      "name": "take-picture",
+      "about": "Takes one picture now.",
+      "effect": "looks",
+      "takes": [],
+      "gives": [
+        { "name": "picture", "about": "The picture.", "kind": "picture" },
+        { "name": "brightness", "about": "How bright the picture is, from 0 to 100.", "kind": "whole", "least": 0, "most": 100 }
+      ]
+    }
+  ]
+}

@@ -40,7 +40,7 @@ impl<'a> ReleaseLists<'a> {
         let client = match self.client.take() {
             Some(client) => client,
             None => {
-                println!("Connecting to the release source...");
+                tell!("cli.connecting_to_the_release_source");
                 CarrierClient::connect_trusted_source(self.source, 15).await?
             }
         };
@@ -55,6 +55,37 @@ impl<'a> ReleaseLists<'a> {
             client.close().await;
         }
     }
+}
+
+pub(super) fn admit(descriptor: &serde_json::Value, bytes: &[u8]) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    let hash = hex::encode(sha2::Sha256::digest(bytes));
+    crate::installed_release::admit_descriptor(descriptor, &hash, bytes.len() as u64)?;
+    Ok(hash)
+}
+
+/// Publish only a digest-addressed copy. Setup checks it again like any
+/// other archive. Take the installation writer after the download.
+pub(super) fn keep(
+    data: &Path,
+    source: &crate::sources::TrustedSource,
+    descriptor: &serde_json::Value,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    use crate::install_transaction::InstallTransaction;
+    use anyhow::Context as _;
+    let hash = admit(descriptor, bytes)?;
+    let writer = InstallTransaction::acquire(data, Path::new(&source.install_path))?;
+    anyhow::ensure!(
+        !InstallTransaction::has_pending_recovery(writer.binary_path()),
+        say!("cli.a_home_update_is_still_in_progress_open_home")
+    );
+    let path = digest_path(writer.data_dir(), &hash)?;
+    let folder = path
+        .parent()
+        .with_context(|| said!("cli.destination_has_no_parent_dest", dest = path.display()))?;
+    writer.check_parent(folder, true)?;
+    super::atomic_write_file(&path, bytes)
 }
 
 /// Whether the list that `descriptor` signs is in this folder.

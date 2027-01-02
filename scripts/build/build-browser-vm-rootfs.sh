@@ -493,8 +493,14 @@ done
 cp "$repo_root/scripts/browser-selkies-control-service.mjs" \
   "$initrd_dir/bin/browser-selkies-control-service.mjs"
 chmod 644 "$initrd_dir/bin/browser-selkies-control-service.mjs"
-mkdir -p "$initrd_dir/lib/modules"
-cp -a "$rootfs_dir/lib/modules/$kernel_version" "$initrd_dir/lib/modules/"
+# What the init below loads before it has the real disk. Only this goes in, with
+# what it needs: all of Debian's modules are 300 MB, which every start of Browser
+# unpacks before anything else, and a slow computer ran out of time over it.
+initrd_modules=(crc32c_generic mbcache jbd2 ext4 virtio virtio_ring virtio_pci virtio_rng
+  virtio_console virtio_net virtio_blk vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport)
+python3 "$repo_root/scripts/build/browser-vm-initrd-modules.py" "$rootfs_dir/lib/modules/$kernel_version" \
+  "$initrd_dir/lib/modules/$kernel_version" "${initrd_modules[@]}"
+printf '%s\n' "${initrd_modules[@]}" > "$initrd_dir/lib/modules/load"
 cat > "$initrd_dir/init" <<'SH'
 #!/bin/sh
 set -eu
@@ -556,35 +562,24 @@ trap on_initrd_exit EXIT
 
 initrd_log "starting rootfs handoff"
 
-for module in \
-  crc32c_generic \
-  crc32c_arm64 \
-  mbcache \
-  jbd2 \
-  ext4 \
-  virtio \
-  virtio_ring \
-  virtio_pci \
-  virtio_rng \
-  virtio_console \
-  virtio_net \
-  virtio_blk \
-  vsock \
-  vmw_vsock_virtio_transport_common \
-  vmw_vsock_virtio_transport \
-  virtio_vsock; do
+for module in $(cat /lib/modules/load); do
   modprobe "$module" 2>/dev/null || true
 done
 initrd_log "module load pass complete"
 
-for _ in $(seq 1 100); do
-  [ -b /dev/vda ] && break
+# Seconds since the machine began. Home gives the machine 90 s to answer, and
+# the machine's own init needs the rest of that time.
+until_up=70
+until [ -b /dev/vda ]; do
+  read -r up _ </proc/uptime
+  if [ "${up%%.*}" -ge "$until_up" ]; then
+    initrd_log "start step image failed: block device /dev/vda did not appear"
+    sync || true
+    busybox poweroff -f || true
+    exit 1
+  fi
   sleep 0.1
 done
-[ -b /dev/vda ] || {
-  initrd_log "block device /dev/vda did not appear"
-  exit 1
-}
 
 if ! mount -t ext4 -o rw /dev/vda /newroot; then
   initrd_log "failed to mount /dev/vda on /newroot"

@@ -29,6 +29,8 @@ pub(crate) mod gateway_browser_operator;
 #[cfg(unix)]
 #[path = "gateway_browser_own_computer.rs"]
 mod gateway_browser_own_computer;
+#[path = "gateway_browser_profile_lock.rs"]
+mod gateway_browser_profile_lock;
 #[path = "gateway_browser_remote.rs"]
 pub(crate) mod gateway_browser_remote;
 #[path = "gateway_browser_response.rs"]
@@ -45,6 +47,7 @@ mod gateway_browser_validation;
 mod gateway_browser_wallet;
 
 pub(in crate::api::gateway) use gateway_browser_engine::*;
+use gateway_browser_profile_lock::*;
 pub(in crate::api::gateway) use gateway_browser_response::*;
 #[cfg(unix)]
 pub(crate) use gateway_browser_sessions::browser_closed_with_home;
@@ -112,7 +115,7 @@ fn local_launch_call(
     browser_provider_resource_call(
         "browser-engine",
         "launch",
-        "elastos://browser-engine/launch".into(),
+        "localhost://browser-engine/launch".into(),
         request,
     )
 }
@@ -167,7 +170,7 @@ enum BrowserOpenFailureBody {
         host: String,
     },
     HostSetupRequired {
-        message: &'static str,
+        message: std::borrow::Cow<'static, str>,
     },
 }
 
@@ -179,6 +182,7 @@ enum BrowserOpenFailureCode {
     ExitOff,
     RuntimeError,
     ProviderError,
+    WebsiteDidNotOpen,
     ProfileTransferRequired,
     BrowserCapacityUnavailable,
     ResourcesInUse,
@@ -195,6 +199,7 @@ impl BrowserOpenFailureCode {
             Self::UpdateFinishing => "browser_update_finishing",
             Self::RuntimeError => "runtime_error",
             Self::ProviderError => "provider_error",
+            Self::WebsiteDidNotOpen => "website_did_not_open",
             Self::ProfileTransferRequired => "profile_transfer_required",
             Self::BrowserCapacityUnavailable => "browser_capacity_unavailable",
             Self::ResourcesInUse => "resources_in_use",
@@ -276,6 +281,31 @@ fn browser_launch_reconciliation_pending_outcome() -> serde_json::Value {
     })
 }
 
+#[derive(Debug)]
+struct RemoteToolRefused(String);
+
+impl RemoteToolRefused {
+    fn check(reply: &serde_json::Value) -> anyhow::Result<()> {
+        if reply["status"] == "error" && reply["code"] == "browser_tool_refused" {
+            let label = reply["tool"]
+                .as_str()
+                .and_then(crate::setup::BrowserToolRefused::display_name);
+            if let Some(tool) = label {
+                anyhow::bail!(Self(tool.to_owned()));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for RemoteToolRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote Browser tool refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for RemoteToolRefused {}
+
 impl BrowserOpenFailure {
     fn new(status: StatusCode, public: BrowserOpenFailureBody, diagnostic: anyhow::Error) -> Self {
         Self {
@@ -301,6 +331,37 @@ impl BrowserOpenFailure {
         )
     }
 
+    fn host_setup(
+        message: impl Into<std::borrow::Cow<'static, str>>,
+        diagnostic: anyhow::Error,
+    ) -> Self {
+        let message = message.into();
+        Self::new(
+            StatusCode::CONFLICT,
+            BrowserOpenFailureBody::HostSetupRequired { message },
+            diagnostic,
+        )
+    }
+
+    /// The person reads which tool of Browser was refused and what to do. Any
+    /// other error is handed back.
+    fn changed_tool(error: anyhow::Error) -> Result<Self, anyhow::Error> {
+        let Some(tool) = error.downcast_ref::<crate::setup::BrowserToolRefused>() else {
+            return Err(error);
+        };
+        Ok(Self::host_setup(tool.for_person(), error))
+    }
+
+    fn remote_tool(reply: &serde_json::Value) -> Option<Self> {
+        RemoteToolRefused::check(reply)
+            .err()
+            .map(|error| Self::provider("browser-engine", error))
+    }
+
+    fn own_engine(error: anyhow::Error) -> Self {
+        Self::changed_tool(error).unwrap_or_else(|error| Self::provider("browser-engine", error))
+    }
+
     fn request(message: &'static str, diagnostic: anyhow::Error) -> Self {
         Self::message(
             StatusCode::BAD_REQUEST,
@@ -314,7 +375,7 @@ impl BrowserOpenFailure {
         Self::message(
             StatusCode::FORBIDDEN,
             BrowserOpenFailureCode::UpdateFinishing,
-            "Browser opens websites again when the update finishes.",
+            say!("server.browser_opens_websites_again_when_the_update"),
             diagnostic,
         )
     }
@@ -337,7 +398,7 @@ impl BrowserOpenFailure {
         Self::message(
             StatusCode::FORBIDDEN,
             BrowserOpenFailureCode::InternetGrantRequired,
-            "Browser needs permission to use this computer's internet connection. Review the request in Inbox.",
+            say!("server.browser_needs_permission_to_use_this"),
             error,
         )
     }
@@ -347,25 +408,33 @@ impl BrowserOpenFailure {
         // Preserve Runtime admission guidance as fixed public copy. Even an
         // unexpected engine diagnostic here can only select a fixed message.
         let message = match diagnostic.as_str() {
-            "Browser Exit is off" => return Self::message(
-                status,
-                BrowserOpenFailureCode::ExitOff,
-                "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off.",
-                anyhow::anyhow!(diagnostic),
-            ),
-            "Browser lifecycle already owns a different open intent" =>
-                "Browser lifecycle already owns a different open intent",
-            "Browser instance already owns an active or in-flight open" =>
-                "Browser instance already owns an active or in-flight open",
-            "Browser instance already owns an active or launching lifecycle" =>
-                "Browser instance already owns an active or launching lifecycle",
-            "Browser lifecycle is already active or launching for this verified launch" =>
-                "Browser lifecycle is already active or launching for this verified launch",
-            "Browser cleanup is pending for this account; no replacement page may open before terminal provider closure" =>
-                "Browser cleanup is pending for this account; wait for cleanup, then open Browser again.",
-            text if text.starts_with("Browser capacity unavailable:") =>
-                "Browser capacity is full. Close an unused Browser page, then try again.",
-            _ => "Browser could not open. Try again.",
+            say!("server.browser_exit_is_off") => {
+                return Self::message(
+                    status,
+                    BrowserOpenFailureCode::ExitOff,
+                    say!("server.browser_exit_is_off_open_inbox_and_turn_it"),
+                    anyhow::anyhow!(diagnostic),
+                )
+            }
+            "Browser lifecycle already owns a different open intent" => {
+                "Browser lifecycle already owns a different open intent"
+            }
+            "Browser instance already owns an active or in-flight open" => {
+                "Browser instance already owns an active or in-flight open"
+            }
+            "Browser instance already owns an active or launching lifecycle" => {
+                "Browser instance already owns an active or launching lifecycle"
+            }
+            "Browser lifecycle is already active or launching for this verified launch" => {
+                "Browser lifecycle is already active or launching for this verified launch"
+            }
+            say!("server.browser_cleanup_is_pending_for_this_account_2") => {
+                say!("server.browser_cleanup_is_pending_for_this_account")
+            }
+            text if text.starts_with("Browser capacity unavailable:") => {
+                say!("server.browser_capacity_is_full_close_an_unused")
+            }
+            _ => say!("server.browser_could_not_open_try_again"),
         };
         Self::message(
             status,
@@ -376,12 +445,8 @@ impl BrowserOpenFailure {
     }
 
     fn engine(status: StatusCode, diagnostic: anyhow::Error) -> Self {
-        Self::message(
-            status,
-            BrowserOpenFailureCode::ProviderError,
-            "Browser Engine failed to start cleanly.",
-            diagnostic,
-        )
+        let (code, message) = engine_failure_words(&diagnostic);
+        Self::message(status, code, message, diagnostic)
     }
 
     fn with_outcome(mut self, outcome: serde_json::Value) -> Self {
@@ -396,7 +461,8 @@ impl BrowserOpenFailure {
         let started = matches!(
             self.public.body,
             BrowserOpenFailureBody::Message {
-                code: BrowserOpenFailureCode::ProviderError,
+                code: BrowserOpenFailureCode::ProviderError
+                    | BrowserOpenFailureCode::WebsiteDidNotOpen,
                 ..
             }
         ) && self.public.outcome["state"] != "terminal_pre_effect_failure";
@@ -412,31 +478,37 @@ impl BrowserOpenFailure {
     }
 
     fn provider(scheme: &str, diagnostic: anyhow::Error) -> Self {
+        if let Some(tool) = diagnostic.downcast_ref::<RemoteToolRefused>() {
+            return Self::host_setup(
+                format!(say!("server.browser_remote_tool_refused"), tool = tool.0),
+                diagnostic,
+            );
+        }
         let status = gateway_provider_error_status(scheme, &diagnostic);
         match scheme {
             "browser-engine" => Self::engine(status, diagnostic),
             "net" => Self::message(
                 status,
                 BrowserOpenFailureCode::ProviderError,
-                "net provider unavailable.",
+                say!("server.net_provider_unavailable"),
                 diagnostic,
             ),
             "exit" => Self::message(
                 status,
                 BrowserOpenFailureCode::ProviderError,
                 match diagnostic.to_string().as_str() {
-                    "Remote Carrier Exit is not permitted for this principal" =>
-                        "Remote Carrier Exit is not permitted for this principal",
-                    "Remote Carrier Exit active stream quota is exhausted" =>
-                        "Remote Carrier Exit active stream quota is exhausted",
-                    "Remote Carrier Exit grant is expired" =>
-                        "Remote Carrier Exit grant is expired",
+                    exit_provider::REMOTE_EXIT_DENIED_MESSAGE =>
+                        say!("server.remote_carrier_exit_is_not_permitted_for_this"),
+                    exit_provider::REMOTE_EXIT_QUOTA_MESSAGE =>
+                        say!("server.remote_carrier_exit_active_stream_quota_is"),
+                    exit_provider::REMOTE_EXIT_EXPIRED_MESSAGE =>
+                        say!("server.remote_carrier_exit_grant_is_expired"),
                     "No Browser Exit backend is configured for open_stream; exit-provider refuses direct host networking" =>
                         "No Browser Exit backend is configured for open_stream; exit-provider refuses direct host networking",
                     text if text.starts_with("Selected Browser Exit node does not allow host ")
                         && text.ends_with("; exit-provider refuses direct host networking") =>
                         "Selected Browser Exit node does not allow this host; exit-provider refuses direct host networking",
-                    _ => "exit provider unavailable.",
+                    _ => say!("server.exit_provider_unavailable"),
                 },
                 diagnostic,
             ),
@@ -450,7 +522,7 @@ impl BrowserOpenFailure {
             _ => Self::message(
                 status,
                 BrowserOpenFailureCode::ProviderError,
-                "Browser could not open. Try again.",
+                say!("server.browser_could_not_open_try_again"),
                 diagnostic,
             ),
         }
@@ -500,24 +572,27 @@ impl BrowserOpenFailure {
             }),
             BrowserOpenFailureBody::Refused(refusal) => serde_json::json!({
                 "code": "launch_refused",
-                "message": "Browser cannot open.",
+                "message": say!("server.browser_cannot_open"),
                 "refusal": refusal,
             }),
             BrowserOpenFailureBody::ExitPolicy { host } => serde_json::json!({
                 "code": "exit_policy_blocked",
-                "message": format!("Browser Exit policy blocked {host}. Runtime keeps direct host networking disabled."),
+                "message": format!(say!("server.browser_exit_policy_blocked_host_runtime"), host = host),
             }),
         };
         let code = value["code"]
             .as_str()
             .expect("closed Browser open failure code");
-        if matches!(
-            code,
-            "request_rejected" | "profile_transfer_required" | "browser_host_setup_required"
-        ) {
+        let changed_tool = self.diagnostic.is::<crate::setup::BrowserToolRefused>();
+        if !changed_tool
+            && matches!(
+                code,
+                "request_rejected" | "profile_transfer_required" | "browser_host_setup_required"
+            )
+        {
             tracing::debug!(status = status.as_u16(), code, "Browser open rejected");
         } else if code == "runtime_error"
-            && value["message"] != "Browser could not open. Try again."
+            && value["message"] != say!("server.browser_could_not_open_try_again")
         {
             tracing::debug!(
                 status = status.as_u16(),
@@ -655,7 +730,9 @@ pub(super) async fn browser_app_summary(
         schema: "elastos.browser.runtime/v1".to_string(),
         app: HomeCapsuleIdentity {
             id: BROWSER_CAPSULE_ID.to_string(),
-            route: "/apps/browser/".to_string(),
+            route: home_launch_target(&state.data_dir, BROWSER_CAPSULE_ID)
+                .map(|target| target.route)
+                .unwrap_or_default(),
         },
         sessions: browser_gateway_session_status(
             &state.data_dir,
@@ -669,10 +746,10 @@ pub(super) async fn browser_app_summary(
         net,
         wallet_bridge: serde_json::json!({
             "status": wallet_status,
-            "provider": "elastos://wallet/*",
+            "provider": browser_provider_name("wallet"),
             "injection": "runtime-mediated-eip1193",
             "accounts": wallet_accounts.linked_count,
-            "reason": "Browser pages receive only a constrained Runtime-mediated EIP-1193 bridge. Signing requests become Runtime Wallet/Inbox approval requests."
+            "reason": say!("server.browser_pages_receive_only_a_constrained")
         }),
     })
     .into_response()
@@ -714,7 +791,7 @@ pub(super) async fn browser_app_profile_reset(
     if browser_principal_has_live_sessions(&state.data_dir, context.principal_id()).await {
         return (
             StatusCode::CONFLICT,
-            "Browser profile reset requires all Browser pages for this account to be closed",
+            say!("server.browser_profile_reset_requires_all_browser"),
         )
             .into_response();
     }
@@ -742,20 +819,16 @@ pub(super) async fn browser_app_profile_reset(
     .into_response()
 }
 
-fn browser_profile_reset_error_response(
-    error: crate::api::browser_profile_reset::ProfileResetError,
-) -> Response {
-    use crate::api::browser_profile_reset::ProfileResetError;
-    match error {
-        #[cfg(unix)]
-        ProfileResetError::Busy | ProfileResetError::Unsafe(_) => {
-            (StatusCode::CONFLICT, error.to_string()).into_response()
-        }
-        ProfileResetError::UnsupportedHost => {
-            (StatusCode::CONFLICT, error.to_string()).into_response()
-        }
-        error => gateway_provider_error_response("browser", anyhow::anyhow!(error)),
-    }
+/// Where the app keeps the person's display and way out, beside the stored
+/// data of their websites. A reset leaves it: it is a choice, no trace.
+#[cfg(unix)]
+pub(super) fn browser_choice_path(
+    data_dir: &FsPath,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<PathBuf> {
+    let (disk, _) =
+        browser_profile_launch_descriptor(data_dir, context.principal_id(), context.root())?;
+    Ok(disk.with_file_name("choice.json"))
 }
 
 fn browser_profile_launch_descriptor(
@@ -971,16 +1044,46 @@ fn browser_host_setup_failure(
     platform: &str,
     adapter_id: Option<&str>,
 ) -> Option<BrowserOpenFailure> {
-    if adapter_id.is_some_and(|id| id != "browser-vm-product") {
+    if !crate::setup::names_own_browser_engine(data, adapter_id) {
         return None;
     }
-    crate::setup::host_setup_message(data, platform).map(|message| {
-        BrowserOpenFailure::new(
-            StatusCode::CONFLICT,
-            BrowserOpenFailureBody::HostSetupRequired { message },
-            anyhow::anyhow!(message),
-        )
-    })
+    crate::setup::host_setup_message(data, platform)
+        .map(|message| BrowserOpenFailure::host_setup(message, anyhow::anyhow!(message)))
+}
+
+/// This computer's own Engine cannot be used. Names the tool that keeps it from
+/// starting, or says that Home has to start again. `None` leaves the general
+/// answer: the cause is another one, or it is gone by now.
+async fn own_engine_failure(
+    data_dir: &FsPath,
+    registry: &ProviderRegistry,
+    platform: &str,
+    adapter_id: Option<&str>,
+    error: &BrowserCompatibilityError,
+    tools_read: &crate::setup::BrowserToolsRead,
+) -> Option<BrowserOpenFailure> {
+    let refused = matches!(
+        error,
+        BrowserCompatibilityError::EngineUnavailable
+            | BrowserCompatibilityError::EngineNotReady {
+                reason: BrowserEngineReadinessReason::ArtifactInvalid
+            }
+    );
+    if !refused || !crate::setup::names_own_browser_engine(data_dir, adapter_id) {
+        return None;
+    }
+    match crate::setup::admit_browser_host_use(data_dir, tools_read).await {
+        Err(error) => BrowserOpenFailure::changed_tool(error).ok(),
+        Ok(()) if !crate::setup::own_browser_engine_selected(data_dir, platform) => None,
+        Ok(()) => {
+            let running = registry.sub_provider_schemes().await;
+            let stopped = !running.iter().any(|name| name == "browser-engine");
+            stopped.then(|| {
+                let message = crate::setup::BROWSER_NEEDS_A_START;
+                BrowserOpenFailure::host_setup(message, anyhow::anyhow!(message))
+            })
+        }
+    }
 }
 
 pub(in crate::api::gateway) async fn execute_browser_open(
@@ -1009,14 +1112,16 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     } = input;
     let (url, target) = match browser_url_to_stream_target(&requested_url) {
         Ok(value) => value,
-        Err(err) => return Err(BrowserOpenFailure::request(
-            "Only http and https addresses with a host and known port can be opened by Browser.",
-            err,
-        )),
+        Err(err) => {
+            return Err(BrowserOpenFailure::request(
+                say!("server.only_http_and_https_addresses_with_a_host_and"),
+                err,
+            ))
+        }
     };
     if let Err(err) = validate_browser_launch_contract(display_mode, guarantee_level) {
         return Err(BrowserOpenFailure::request(
-            "Browser requires a VM Engine and a WebRTC display.",
+            say!("server.browser_requires_a_vm_engine_and_a_webrtc"),
             err,
         ));
     }
@@ -1029,13 +1134,12 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             ))
         }
     };
-    if requested_adapter_id
-        .as_deref()
-        .is_none_or(|id| id == "browser-vm-product")
-    {
-        crate::setup::repair_browser_host_components_for_open(&state.data_dir, platform)
+    let tools_read = crate::setup::BrowserToolsRead::of_opening(&state.data_dir);
+    let data = &state.data_dir;
+    if crate::setup::names_own_browser_engine(data, requested_adapter_id.as_deref()) {
+        crate::setup::repair_browser_host_components_for_open(data, platform, &tools_read)
             .await
-            .map_err(|error| BrowserOpenFailure::provider("browser-engine", error))?;
+            .map_err(BrowserOpenFailure::own_engine)?;
     }
     if let Some(failure) =
         browser_host_setup_failure(&state.data_dir, platform, requested_adapter_id.as_deref())
@@ -1080,59 +1184,76 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             Ok(value) => Some(value),
             Err(err) => {
                 return Err(BrowserOpenFailure::request(
-                    "Browser viewport must be within 320x240 and 3840x2160.",
+                    say!("server.browser_viewport_must_be_within_320x240_and"),
                     err,
                 ))
             }
         },
         None => None,
     };
-    let (remote_choice, viewer) = match gateway_browser_remote::select(
-        state,
-        &context,
-        requested_adapter_id.as_deref(),
-        display_mode,
-        guarantee_level,
-    )
-    .await
-    {
-        Ok(Some((choice, takes_viewer))) => (Some(choice), viewer.filter(|_| takes_viewer)),
-        Ok(None) => (None, viewer),
-        Err(error) => {
-            if let Some(transfer) =
-                error.downcast_ref::<gateway_browser_remote::ProfileTransferRequired>()
-            {
-                return Err(BrowserOpenFailure::message(
+    let (remote_choice, viewer) =
+        match gateway_browser_remote::select(
+            state,
+            &context,
+            requested_adapter_id.as_deref(),
+            display_mode,
+            guarantee_level,
+        )
+        .await
+        {
+            Ok(Some((choice, takes_viewer))) => (Some(choice), viewer.filter(|_| takes_viewer)),
+            Ok(None) => (None, viewer),
+            Err(error) => {
+                if let Some(transfer) =
+                    error.downcast_ref::<gateway_browser_remote::ProfileTransferRequired>()
+                {
+                    return Err(BrowserOpenFailure::message(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     BrowserOpenFailureCode::ProfileTransferRequired,
                     match transfer {
                         gateway_browser_remote::ProfileTransferRequired::OwningRuntime =>
-                            "This Browser profile requires an approved transfer from its owning Runtime",
+                            say!("server.this_browser_profile_requires_an_approved"),
                         gateway_browser_remote::ProfileTransferRequired::BeforeRemotePlacement =>
-                            "This Browser profile requires an approved transfer before remote placement",
+                            say!("server.this_browser_profile_requires_an_approved_2"),
                     },
                     error,
                 ));
+                }
+                return Err(BrowserOpenFailure::provider("browser-engine", error));
             }
-            return Err(BrowserOpenFailure::provider("browser-engine", error));
-        }
-    };
+        };
     let viewer = viewer.map(|viewer| viewer.checked());
     let engine_route_provider = if let Some(choice) = &remote_choice {
         choice.2.clone()
     } else {
         match registry
-            .registration_for_uri("elastos://browser-engine/launch")
+            .registration_for_uri("localhost://browser-engine/launch")
             .await
         {
             Some(registration) => registration.provider,
+            // Home gives this computer's Engine its route when it starts, and
+            // only then.
             None => {
-                return Err(BrowserOpenFailure::provider(
-                    "browser-engine",
-                    anyhow::anyhow!("Browser Engine provider route is unavailable"),
-                ))
+                let named = own_engine_failure(
+                    &state.data_dir,
+                    registry.as_ref(),
+                    platform,
+                    requested_adapter_id.as_deref(),
+                    &BrowserCompatibilityError::EngineUnavailable,
+                    &tools_read,
+                );
+                return Err(named.await.unwrap_or_else(|| {
+                    BrowserOpenFailure::provider(
+                        "browser-engine",
+                        anyhow::anyhow!("Browser Engine provider route is unavailable"),
+                    )
+                }));
             }
         }
+    };
+    let check = EngineHostCheck {
+        read: tools_read.clone(),
+        ..Default::default()
     };
     let resolved_adapter = if let Some(choice) = &remote_choice {
         Ok((choice.1.clone(), None))
@@ -1144,6 +1265,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             requested_adapter_id.as_deref(),
             display_mode,
             guarantee_level,
+            &check,
         )
         .await
     };
@@ -1158,6 +1280,20 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             return Err(BrowserOpenFailure::update_finishing(error.into()));
         }
         Err(error) => {
+            if let Some(tool) = check.refused.into_inner() {
+                return Err(BrowserOpenFailure::own_engine(tool.into()));
+            }
+            let named = own_engine_failure(
+                &state.data_dir,
+                registry.as_ref(),
+                platform,
+                requested_adapter_id.as_deref(),
+                &error,
+                &tools_read,
+            );
+            if let Some(failure) = named.await {
+                return Err(failure);
+            }
             return Err(BrowserOpenFailure::new(
                 StatusCode::BAD_REQUEST,
                 BrowserOpenFailureBody::Compatibility(error.clone()),
@@ -1165,13 +1301,21 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             ));
         }
     };
-    let (_, profile) = match browser_profile_launch_descriptor(
+    let (_, mut profile) = match browser_profile_launch_descriptor(
         &state.data_dir,
         context.principal_id(),
         context.root(),
     ) {
         Ok(profile) => profile,
         Err(err) => return Err(BrowserOpenFailure::provider("browser", err)),
+    };
+    // Before anything is started for the page, because the first time can take
+    // some seconds. The disk of a page on another computer is not here.
+    let disk_key = match remote_choice {
+        Some(_) => None,
+        None => profile_under_lock(&state.data_dir, &mut profile)
+            .await
+            .map_err(BrowserOpenFailure::profile_lock)?,
     };
     let profile_key = profile
         .get("profile_key")
@@ -1336,7 +1480,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         .map_err(anyhow::Error::msg)
     };
     let vz_transport_launch = match prepared_transport {
-        Ok(launch) => launch,
+        Ok(launch) => launch.map(|launch| launch.with_disk_key(disk_key)),
         Err(error) => {
             let outcome = release_browser_open_resources(
                 state,
@@ -1457,7 +1601,8 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     };
     if remote_choice.is_none() {
         // The image and the streams were prepared since the last check.
-        if let Err(error) = crate::setup::admit_browser_host_use(&state.data_dir).await {
+        if let Err(error) = crate::setup::admit_browser_host_use(&state.data_dir, &tools_read).await
+        {
             mark_browser_launch_failed(&launch_reservation, error.to_string()).await;
             let outcome = release_browser_open_resources(
                 state,
@@ -1466,7 +1611,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
                 false,
             )
             .await;
-            return Err(BrowserOpenFailure::provider("browser-engine", error).with_outcome(outcome));
+            return Err(BrowserOpenFailure::own_engine(error).with_outcome(outcome));
         }
     }
     if vz_transport_launch.is_some() {
@@ -1526,7 +1671,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         let message = engine_response
             .get("message")
             .and_then(|value| value.as_str())
-            .unwrap_or("Browser Engine Adapter rejected page launch");
+            .unwrap_or(say!("server.browser_engine_adapter_rejected_page_launch"));
         let exact_did_not_act = consume_browser_vz_did_not_act_settlement(
             state,
             &launch_reservation,
@@ -1549,7 +1694,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
                         authority.verified_context().launch_id(),
                         &engine_stream_id,
                         stream_cleanup.clone(),
-                        "Browser launch refused",
+                        say!("server.browser_launch_refused_2"),
                     )
                     .await
                 }
@@ -1604,7 +1749,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
             return Err(BrowserOpenFailure::message(
                 StatusCode::SERVICE_UNAVAILABLE,
                 public_code,
-                "Browser launch refused.",
+                say!("server.browser_launch_refused"),
                 anyhow::anyhow!(message.to_string()),
             )
             .with_outcome(outcome));
@@ -1624,7 +1769,11 @@ pub(in crate::api::gateway) async fn execute_browser_open(
                 .await
             }
         };
-        return Err(BrowserOpenFailure::engine_provider(message).with_outcome(outcome));
+        let failure = remote_choice
+            .as_ref()
+            .and_then(|_| BrowserOpenFailure::remote_tool(&engine_response))
+            .unwrap_or_else(|| BrowserOpenFailure::engine_provider(message));
+        return Err(failure.with_outcome(outcome));
     }
     if let Some(message) = provider_response_error_message(&engine_response) {
         let outcome = reconcile_dispatched_browser_launch_failure(
@@ -1987,188 +2136,9 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     }))
 }
 
-async fn consume_browser_vz_did_not_act_settlement(
-    state: &GatewayState,
-    reservation: &BrowserLaunchReservation,
-    stream_id: &str,
-    stream_cleanup: Option<BrowserStreamCleanup>,
-    engine_response: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    let adapter = engine_response
-        .get("adapter")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| value.len() <= 128 && is_safe_runtime_id(value))?;
-    let settlement = engine_response.get("launch_settlement_result")?;
-    let authority = browser_launch_transport_authority(reservation).await?;
-    if validate_browser_vz_did_not_act_settlement(
-        settlement,
-        &authority,
-        reservation,
-        stream_id,
-        adapter,
-    )
-    .is_err()
-    {
-        return None;
-    }
-    mark_browser_launch_failed(
-        reservation,
-        settlement
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Browser VZ launch did not act")
-            .to_string(),
-    )
-    .await;
-    Some(release_browser_open_resources(state, reservation, stream_cleanup, true).await)
-}
-
-fn validate_browser_vz_did_not_act_settlement(
-    settlement: &serde_json::Value,
-    authority: &serde_json::Value,
-    reservation: &BrowserLaunchReservation,
-    stream_id: &str,
-    adapter: &str,
-) -> Result<(), String> {
-    let (acted, _) = validate_browser_vz_launch_settlement_binding(settlement, authority)?;
-    if settlement.get("state").and_then(serde_json::Value::as_str) != Some("did_not_act")
-        || acted
-        || authority
-            .get("generation")
-            .and_then(serde_json::Value::as_str)
-            != Some(reservation.generation())
-        || authority.get("page_id").and_then(serde_json::Value::as_str)
-            != Some(reservation.page_id())
-        || authority.get("vm_id").and_then(serde_json::Value::as_str) != Some(reservation.vm_id())
-        || authority
-            .pointer("/egress/stream_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(stream_id)
-        || reservation.selected_engine_adapter() != Some(adapter)
-    {
-        return Err("Browser VZ DidNotAct settlement binding is not exact".to_string());
-    }
-    Ok(())
-}
-
-fn browser_vz_launch_settlement_keys_are_exact(
-    settlement: &serde_json::Value,
-    keys: &[&str],
-) -> bool {
-    let Some(object) = settlement.as_object() else {
-        return false;
-    };
-    keys.iter().all(|key| object.contains_key(*key))
-        && object
-            .keys()
-            .all(|key| keys.contains(&key.as_str()) || key == "profile_durability")
-}
-
-fn browser_vz_profile_durability_is_safe(settlement: &serde_json::Value) -> bool {
-    match settlement.get("profile_durability") {
-        None => true,
-        Some(value) => matches!(value.as_str(), Some("failed" | "unknown" | "proved")),
-    }
-}
-
-fn browser_profile_durability_from_receipt(receipt: &serde_json::Value) -> Option<&str> {
-    receipt
-        .get("profile_durability")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| matches!(*value, "failed" | "unknown" | "proved"))
-}
-
-fn validate_browser_vz_launch_settlement_binding(
-    settlement: &serde_json::Value,
-    authority: &serde_json::Value,
-) -> Result<(bool, bool), String> {
-    validate_browser_vz_transport_authority(authority)?;
-    if settlement.as_object().is_none() {
-        return Err("Browser VZ launch settlement must be an object".to_string());
-    }
-    let keys = [
-        "schema",
-        "state",
-        "message",
-        "binding_hash",
-        "generation",
-        "page_id",
-        "vm_id",
-        "stream_id",
-        "media_stream_id",
-        "effects",
-        "absence",
-    ];
-    let effects = settlement
-        .get("effects")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| "Browser VZ DidNotAct settlement effects are missing".to_string())?;
-    let effect_keys = [
-        "session_directory",
-        "control_socket",
-        "ordinary_stream_bridge",
-        "media_stream_bridge",
-        "turn_process",
-        "supervisor_child",
-        "vm",
-    ];
-    let absence = settlement
-        .get("absence")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| "Browser VZ DidNotAct settlement absence proof is missing".to_string())?;
-    let absence_keys = [
-        "child_absent",
-        "supervisor_child_absent",
-        "control_socket_absent",
-        "route_absent",
-        "turn_listener_absent",
-        "turn_relay_ports_absent",
-        "ordinary_stream_bridge_absent",
-        "media_stream_bridge_absent",
-        "session_directory_absent",
-        "vm_absent",
-    ];
-    let message = settlement
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| value.len() <= 8_192 && !value.contains('\0'))
-        .ok_or_else(|| "Browser VZ launch settlement message is invalid".to_string())?;
-    let _ = message;
-    if !browser_vz_launch_settlement_keys_are_exact(settlement, &keys)
-        || !browser_vz_profile_durability_is_safe(settlement)
-        || settlement.get("schema").and_then(serde_json::Value::as_str)
-            != Some("elastos.browser.vz-launch-settlement/v1")
-        || settlement.get("binding_hash") != authority.get("binding_hash")
-        || settlement.get("generation") != authority.get("generation")
-        || settlement.get("page_id") != authority.get("page_id")
-        || settlement.get("vm_id") != authority.get("vm_id")
-        || settlement.get("stream_id") != authority.pointer("/egress/stream_id")
-        || settlement.get("media_stream_id") != authority.pointer("/media/stream_id")
-        || effects.len() != effect_keys.len()
-        || effect_keys.iter().any(|key| {
-            effects
-                .get(*key)
-                .and_then(serde_json::Value::as_bool)
-                .is_none()
-        })
-        || absence.len() != absence_keys.len()
-        || absence_keys
-            .iter()
-            .any(|key| absence.get(*key).and_then(serde_json::Value::as_bool) != Some(true))
-        || browser_terminal_receipt_contains_transport_secret(settlement)
-    {
-        return Err("Browser VZ launch settlement binding is not exact".to_string());
-    }
-    let acted = effect_keys
-        .iter()
-        .any(|key| effects.get(*key).and_then(serde_json::Value::as_bool) == Some(true));
-    let vm_acquired = effects.get("vm").and_then(serde_json::Value::as_bool) == Some(true);
-    match settlement.get("state").and_then(serde_json::Value::as_str) {
-        Some("did_not_act") if !acted => Ok((acted, vm_acquired)),
-        Some("terminal_post_effect_cleanup") if acted => Ok((acted, vm_acquired)),
-        _ => Err("Browser VZ launch settlement classification is invalid".to_string()),
-    }
-}
+#[path = "gateway_browser/settlements.rs"]
+mod settlements;
+use settlements::*;
 
 enum BrowserDispatchedLaunchReconciliation {
     DidNotAct,
@@ -2562,53 +2532,11 @@ async fn reconcile_dispatched_browser_launch_failure(
             page_acquired,
             vm_acquired,
         } => {
-            if let Some(authority) = transport_authority.as_ref() {
-                if let Err(err) =
-                    gateway_browser_remote::close_transport_listener(state, authority).await
-                {
-                    tracing::warn!(
-                        error = %err,
-                        generation = reservation.generation(),
-                        "Browser terminal reconciliation could not retire its VZ media listener"
-                    );
-                    return browser_cleanup_pending_outcome(page_acquired, vm_acquired, true);
-                }
-            }
-            if let Err(err) = close_browser_stream_cleanup(state, stream_cleanup).await {
-                tracing::warn!(
-                    error = %err,
-                    "Browser post-dispatch terminal reconciliation could not close its stream"
-                );
-                browser_cleanup_pending_outcome(page_acquired, vm_acquired, true)
-            } else {
-                if let Err(error) = gateway_browser_remote::mark_consumer_terminal_retirement(
-                    &state.data_dir,
-                    principal_id,
-                    reservation.generation(),
-                ) {
-                    tracing::warn!(%error, "Remote Engine terminal retirement could not be retained");
-                    return browser_cleanup_pending_outcome(page_acquired, vm_acquired, true);
-                }
-                if let Err(err) =
-                    discard_browser_vz_transport_preparation(&state.data_dir, reservation).await
-                {
-                    tracing::warn!(
-                        error = %err,
-                        generation = reservation.generation(),
-                        "Browser terminal reconciliation could not retire transport authority"
-                    );
-                    return browser_cleanup_pending_outcome(page_acquired, vm_acquired, true);
-                }
-                release_browser_launch(reservation).await;
-                if let Err(error) = gateway_browser_remote::retire_consumer_generation(
-                    &state.data_dir,
-                    principal_id,
-                    reservation.generation(),
-                ) {
-                    tracing::warn!(%error, "Remote Engine terminal route retirement remains pending");
-                }
-                browser_terminal_post_dispatch_outcome(page_acquired, vm_acquired)
-            }
+            let mut outcome =
+                release_browser_open_resources(state, reservation, stream_cleanup, true).await;
+            outcome["effects"]["page_acquired"] = page_acquired.into();
+            outcome["effects"]["vm_acquired"] = vm_acquired.into();
+            outcome
         }
         BrowserLaunchReconciliationDecision::CloseExactEffect(effect) => {
             let effect = *effect;
@@ -2640,6 +2568,7 @@ async fn reconcile_dispatched_browser_launch_failure(
                 reservation,
                 stream_id,
                 stream_cleanup,
+                true,
             )
             .await
             {
@@ -2678,7 +2607,7 @@ async fn attempt_browser_launch_reconciliation(
         engine_route_provider,
     ) {
         let registration = registry
-            .registration_for_uri("elastos://browser-engine/meta/status")
+            .registration_for_uri("localhost://browser-engine/meta/status")
             .await
             .ok_or_else(|| {
                 "browser-engine provider status route unavailable during launch reconciliation"
@@ -2693,7 +2622,7 @@ async fn attempt_browser_launch_reconciliation(
     let call = browser_provider_resource_call(
         "browser-engine",
         "status",
-        "elastos://browser-engine/meta/status".to_string(),
+        "localhost://browser-engine/meta/status".to_string(),
         serde_json::json!({
             "principal_id": principal_id,
             "lifecycle_generation": generation,
@@ -2971,7 +2900,7 @@ fn browser_terminal_receipt_contains_transport_secret(value: &serde_json::Value)
         serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
             matches!(
                 key.as_str(),
-                "credential" | "auth_secret" | "transport_secret"
+                "credential" | "auth_secret" | "transport_secret" | "profile_disk_key"
             ) || browser_terminal_receipt_contains_transport_secret(value)
         }),
         _ => false,
@@ -3591,7 +3520,7 @@ async fn attempt_browser_engine_cleanup(
     let call = browser_provider_resource_call(
         "browser-engine",
         "close_page",
-        "elastos://browser-engine/close_page".to_string(),
+        "localhost://browser-engine/close_page".to_string(),
         request,
     )
     .map_err(|(_, message)| message)?;
@@ -3611,7 +3540,11 @@ async fn attempt_browser_engine_cleanup(
     Ok(receipt)
 }
 
-fn browser_page_is_on_this_computer(data_dir: &FsPath, principal_id: &str, page_id: &str) -> bool {
+pub(super) fn browser_page_is_on_this_computer(
+    data_dir: &FsPath,
+    principal_id: &str,
+    page_id: &str,
+) -> bool {
     let page = serde_json::json!({"principal_id": principal_id, "page_id": page_id});
     matches!(
         gateway_browser_remote::consumer_binding(data_dir, &page),
@@ -3651,7 +3584,7 @@ async fn require_browser_engine_provider_binding(
         "browser-engine provider unavailable while cleanup is pending".to_string()
     })?;
     let registration = registry
-        .registration_for_uri("elastos://browser-engine/close_page")
+        .registration_for_uri("localhost://browser-engine/close_page")
         .await
         .ok_or_else(|| {
             "browser-engine provider route unavailable while cleanup is pending".to_string()
@@ -3664,7 +3597,7 @@ async fn require_browser_engine_provider_binding(
     let status_call = browser_provider_resource_call(
         "browser-engine",
         "status",
-        "elastos://browser-engine/meta/status".to_string(),
+        "localhost://browser-engine/meta/status".to_string(),
         serde_json::json!({
             "principal_id": cleanup.principal_id,
         }),
@@ -3709,6 +3642,16 @@ async fn release_browser_open_resources(
             }
         }
     }
+    let stream = stream_cleanup.as_ref();
+    let hand_over = |only_stream| {
+        hand_over_failed_browser_launch(
+            state,
+            reservation,
+            stream,
+            provider_dispatched,
+            only_stream,
+        )
+    };
     if let Some(authority) = browser_launch_transport_authority(reservation).await {
         if let Err(err) = gateway_browser_remote::close_transport_listener(state, &authority).await
         {
@@ -3717,20 +3660,12 @@ async fn release_browser_open_resources(
                 generation = reservation.generation(),
                 "Browser VZ prepared media listener could not be retired"
             );
+            hand_over(false).await;
             return browser_cleanup_pending_outcome(false, false, true);
         }
     }
-    if let Err(err) = close_browser_stream_cleanup(state, stream_cleanup).await {
-        // The existing stream queue owns local Engine cleanup after this
-        // failure. A remote Engine retains its consumer reservation separately.
-        if gateway_browser_remote::consumer_reservation_absent(&state.data_dir, reservation)
-            .unwrap_or(false)
-            && discard_browser_vz_transport_preparation(&state.data_dir, reservation)
-                .await
-                .is_ok()
-        {
-            release_browser_launch(reservation).await;
-        }
+    if let Err(err) = close_browser_stream_cleanup(state, stream_cleanup.clone()).await {
+        hand_over(true).await;
         tracing::warn!(
             error = %err,
             "Browser open resource cleanup failed"
@@ -3741,6 +3676,7 @@ async fn release_browser_open_resources(
         gateway_browser_remote::mark_consumer_reservation_terminal(&state.data_dir, reservation)
     {
         tracing::warn!(%error, "Remote Engine terminal retirement could not be retained");
+        hand_over(false).await;
         return browser_cleanup_pending_outcome(false, false, true);
     }
     if let Err(err) = discard_browser_vz_transport_preparation(&state.data_dir, reservation).await {
@@ -3749,6 +3685,7 @@ async fn release_browser_open_resources(
             generation = reservation.generation(),
             "Browser VZ prepared transport authority could not be retired"
         );
+        hand_over(false).await;
         return browser_cleanup_pending_outcome(false, false, true);
     }
     release_browser_launch(reservation).await;
@@ -3903,7 +3840,7 @@ async fn close_browser_stream_cleanup(
         Some(registry) => match browser_provider_resource_call(
             "exit",
             "close_stream",
-            "elastos://exit/close_stream".to_string(),
+            "localhost://exit/close_stream".to_string(),
             serde_json::json!({
                 "stream_id": cleanup.stream_id,
                 "principal_id": cleanup.principal_id,
@@ -4075,7 +4012,7 @@ async fn read_browser_page_status(
     let call = browser_provider_resource_call(
         "browser-engine",
         "page_status",
-        "elastos://browser-engine/page/status".to_string(),
+        "localhost://browser-engine/page/status".to_string(),
         request,
     )
     .map_err(|(_status, message)| message)?;
@@ -4189,7 +4126,7 @@ pub(super) async fn browser_app_page_diagnostics(
     let call = match browser_provider_resource_call(
         "browser-engine",
         "diagnostics",
-        "elastos://browser-engine/page/diagnostics".to_string(),
+        "localhost://browser-engine/page/diagnostics".to_string(),
         serde_json::json!({
             "page_id": page_id,
             "principal_id": principal_id.clone(),
@@ -4242,7 +4179,7 @@ fn browser_inspection_error(error: BrowserInspectionError) -> Response {
         StatusCode::from_u16(error.http_status()).unwrap(),
         Json(serde_json::json!({
             "schema": "elastos.browser.inspect-error/v1", "code": error.code(),
-            "error": "Browser page inspection could not complete.",
+            "error": say!("server.browser_page_inspection_could_not_complete"),
         })),
     )
         .into_response()
@@ -4287,7 +4224,7 @@ async fn browser_page_inspection(
             &owner.engine_route_provider,
         ) {
             let registration = registry
-                .registration_for_uri("elastos://browser-engine/page/inspect")
+                .registration_for_uri("localhost://browser-engine/page/inspect")
                 .await
                 .ok_or(BrowserInspectionError::Unsupported)?;
             if registration.provider != owner.engine_route_provider {
@@ -4300,7 +4237,7 @@ async fn browser_page_inspection(
         let call = browser_provider_resource_call(
             "browser-engine",
             "inspect",
-            "elastos://browser-engine/page/inspect".into(),
+            "localhost://browser-engine/page/inspect".into(),
             serde_json::json!({
                 "page_id": page_id, "principal_id": principal, "request": request,
             }),
@@ -4463,7 +4400,7 @@ pub(super) async fn browser_app_page_input(
     let call = match browser_provider_resource_call(
         "browser-engine",
         "input",
-        "elastos://browser-engine/page/input".to_string(),
+        "localhost://browser-engine/page/input".to_string(),
         serde_json::json!({
             "page_id": page_id,
             "event": event,
@@ -4567,12 +4504,34 @@ pub(super) async fn browser_app_page_close(
                 .into_response()
         }
     };
-    let page_cleanup = match browser_page_cleanup_for_principal(
-        &state.data_dir,
+    close_browser_page(
+        &state,
         &page_id,
         &principal_id,
         &owner_launch_id,
         &cleanup_id,
+        requested_browser_instance.as_deref(),
+    )
+    .await
+}
+
+/// Closes the exact page of this launch. The caller has the launch from a
+/// verified token, or holds the app's run itself. A run that is over closes
+/// its page also when the person's session ended with it.
+pub(super) async fn close_browser_page(
+    state: &GatewayState,
+    page_id: &str,
+    principal_id: &str,
+    owner_launch_id: &str,
+    cleanup_id: &str,
+    requested_browser_instance: Option<&str>,
+) -> Response {
+    let page_cleanup = match browser_page_cleanup_for_principal(
+        &state.data_dir,
+        page_id,
+        principal_id,
+        owner_launch_id,
+        cleanup_id,
     )
     .await
     {
@@ -4580,18 +4539,18 @@ pub(super) async fn browser_app_page_close(
         Ok(None) => {
             match browser_reaped_page_tombstone_matches(
                 &state.data_dir,
-                &page_id,
-                &principal_id,
-                &owner_launch_id,
-                &cleanup_id,
-                requested_browser_instance.as_deref(),
+                page_id,
+                principal_id,
+                owner_launch_id,
+                cleanup_id,
+                requested_browser_instance,
             )
             .await
             {
                 Ok(Some(receipt)) => {
                     return Json(browser_public_already_absent_close_receipt(
-                        &page_id,
-                        &cleanup_id,
+                        page_id,
+                        cleanup_id,
                         receipt.browser_instance.as_deref(),
                         receipt.profile_durability.as_deref(),
                     ))
@@ -4609,7 +4568,6 @@ pub(super) async fn browser_app_page_close(
     let cleanup_owner_launch_id = page_cleanup.engine_cleanup.owner_launch_id.clone();
     let cleanup_browser_instance = page_cleanup.engine_cleanup.browser_instance.as_deref();
     let supplied_instance_matches = requested_browser_instance
-        .as_deref()
         .is_some_and(|instance| cleanup_browser_instance == Some(instance));
     if (cleanup_owner_launch_id != owner_launch_id || requested_browser_instance.is_some())
         && !supplied_instance_matches
@@ -4619,10 +4577,10 @@ pub(super) async fn browser_app_page_close(
     // The page ends in its own task. When the person closes the tab meanwhile,
     // the page still ends, and the next open waits for nothing else.
     tokio::spawn(close_browser_page_for_owner(
-        state,
-        page_id,
-        principal_id,
-        owner_launch_id,
+        state.clone(),
+        page_id.to_owned(),
+        principal_id.to_owned(),
+        owner_launch_id.to_owned(),
         page_cleanup,
     ))
     .await
@@ -4642,12 +4600,15 @@ async fn close_browser_page_for_owner(
     owner_launch_id: String,
     page_cleanup: BrowserPageCleanup,
 ) -> Response {
+    let state = &state;
+    let (page_id, principal_id) = (page_id.as_str(), principal_id.as_str());
+    let owner_launch_id = owner_launch_id.as_str();
     let cleanup_owner_launch_id = page_cleanup.engine_cleanup.owner_launch_id.clone();
     if page_cleanup.active_session {
         let _ = mark_browser_page_retiring(
             &state.data_dir,
-            &page_id,
-            &principal_id,
+            page_id,
+            principal_id,
             &cleanup_owner_launch_id,
         )
         .await;
@@ -4662,28 +4623,28 @@ async fn close_browser_page_for_owner(
     {
         return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
     }
-    let engine_result = attempt_browser_engine_cleanup(&state, &engine_cleanup).await;
+    let engine_result = attempt_browser_engine_cleanup(state, &engine_cleanup).await;
     let stream_result = if page_cleanup.active_session {
         release_browser_page_and_stream_for_principal(
-            &state,
-            &page_id,
-            &principal_id,
+            state,
+            page_id,
+            principal_id,
             &cleanup_owner_launch_id,
         )
         .await
     } else {
-        close_browser_stream_cleanup(&state, page_cleanup.stream_cleanup).await
+        close_browser_stream_cleanup(state, page_cleanup.stream_cleanup).await
     };
     // Explicit close owns result retirement. Automatic open-failure cleanup
     // keeps the job so its pending callback can publish the public error.
-    forget_browser_open_job_for_owner(&state.data_dir, &principal_id, &cleanup_owner_launch_id)
+    forget_browser_open_job_for_owner(&state.data_dir, principal_id, &cleanup_owner_launch_id)
         .await;
 
     let terminal = if engine_result.is_ok() && stream_result.is_ok() {
         commit_browser_terminal_cleanup(
-            &state,
+            state,
             &engine_cleanup,
-            Some(&owner_launch_id),
+            Some(owner_launch_id),
             engine_result.as_ref().ok(),
         )
         .await
@@ -4874,6 +4835,18 @@ fn display_attach_flight_key(
     )
 }
 
+#[cfg(all(test, unix))]
+pub(super) fn display_attach_waiters(
+    dir: &std::path::Path,
+    principal: &str,
+    page: &str,
+    request: &str,
+) -> usize {
+    let key = display_attach_flight_key(dir, principal, page, request);
+    let flights = display_attach_flights().lock().unwrap();
+    flights.get(&key).map_or(0, Vec::len)
+}
+
 fn join_display_attach_flight(
     key: String,
 ) -> Result<(bool, oneshot::Receiver<BrowserDisplayAttachOutcome>), ()> {
@@ -4914,7 +4887,7 @@ async fn execute_browser_display_attach(
         let call = browser_provider_resource_call(
             "browser-engine",
             "webrtc_signal",
-            "elastos://browser-engine/page/webrtc_signal".to_string(),
+            "localhost://browser-engine/page/webrtc_signal".to_string(),
             request,
         )
         .map_err(|_| BrowserDisplayError::Uncertain)?;
@@ -5174,7 +5147,7 @@ pub(super) async fn browser_app_page_webrtc(
         let call = browser_provider_resource_call(
             "browser-engine",
             "webrtc_signal",
-            "elastos://browser-engine/page/webrtc_signal".to_string(),
+            "localhost://browser-engine/page/webrtc_signal".to_string(),
             request,
         )
         .map_err(|_| BrowserDisplayError::Uncertain)?;
@@ -5288,6 +5261,49 @@ fn browser_display_error_response(error: BrowserDisplayError) -> Response {
 mod browser_open_outcome_tests {
     use super::*;
 
+    /// Browser's Engine starts only together with Home. When it was refused then
+    /// and its parts were put back since, only a new start of Home helps, so the
+    /// person is not sent to another Engine.
+    #[tokio::test]
+    async fn an_engine_that_did_not_start_with_home_asks_for_a_new_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config/browser-engine-adapter.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let select = |launcher: &str| {
+            let program = serde_json::json!({"program": launcher});
+            let adapter = serde_json::json!({"kind": "chromium_microvm", "supervisor": program});
+            std::fs::write(
+                &config,
+                serde_json::json!({"adapters": [adapter]}).to_string(),
+            )
+            .unwrap();
+        };
+        let registry = ProviderRegistry::new();
+        let gone = BrowserCompatibilityError::EngineUnavailable;
+        let ask = |adapter: Option<&'static str>, error: BrowserCompatibilityError| {
+            let (data, registry) = (dir.path(), &registry);
+            async move {
+                let read = Default::default();
+                own_engine_failure(data, registry, "darwin-arm64", adapter, &error, &read).await
+            }
+        };
+        select("bin/browser-vm-engine-supervisor");
+        for adapter in [None, Some("browser-vm-product")] {
+            let body = ask(adapter, gone.clone()).await.unwrap().status_value();
+            assert_eq!(body["code"], "browser_host_setup_required");
+            assert_eq!(
+                body["message"],
+                "Browser did not start together with Home. Its parts are in order now. Close Home, start it again, then open Browser."
+            );
+        }
+        // Another Engine, another cause and an Engine elsewhere keep their answer.
+        assert!(ask(Some("other"), gone.clone()).await.is_none());
+        let other = BrowserCompatibilityError::NoCompatibleEngine;
+        assert!(ask(None, other).await.is_none());
+        select("bin/browser-vm-remote-vz-launcher");
+        assert!(ask(None, gone).await.is_none());
+    }
+
     #[test]
     fn runtime_viewer_ingress_capacity_copy_keeps_its_cause_private() {
         let diagnostic = anyhow::anyhow!("private listener configuration")
@@ -5348,14 +5364,22 @@ mod browser_open_outcome_tests {
 
     #[test]
     fn exit_failure_copy_preserves_each_known_reason_and_keeps_diagnostics_private() {
-        for message in [
+        let unset = "No Browser Exit backend is configured for open_stream; exit-provider refuses direct host networking";
+        let known = [
             "Remote Carrier Exit is not permitted for this principal",
-            "Remote Carrier Exit active stream quota is exhausted",
             "Remote Carrier Exit grant is expired",
-            "No Browser Exit backend is configured for open_stream; exit-provider refuses direct host networking",
-        ] {
-            let public = BrowserOpenFailure::provider("exit", anyhow::anyhow!(message)).status_value();
-            assert_eq!(public["message"], message);
+            "Remote Carrier Exit active stream quota is exhausted",
+            unset,
+        ];
+        let shown = [
+            "The remote Exit is not permitted for this principal",
+            "The grant for the remote Exit is expired",
+            "All streams on the remote Exit are in use",
+            unset,
+        ];
+        for (message, shown) in known.into_iter().zip(shown) {
+            let failure = BrowserOpenFailure::provider("exit", anyhow::anyhow!(message));
+            assert_eq!(failure.status_value()["message"], shown);
         }
         let public = BrowserOpenFailure::provider("exit", anyhow::anyhow!(
             "exit provider unavailable: No Browser Exit provider is configured for stream; /private/exit/socket failed"
@@ -5612,6 +5636,61 @@ mod browser_open_outcome_tests {
     }
 
     #[test]
+    fn each_browser_host_tool_has_a_label_on_both_computers() {
+        let components: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../components.json")).unwrap();
+        let host = &components["profiles"]["browser-host"]["components"];
+        for name in host.as_array().unwrap() {
+            let name = name.as_str().unwrap();
+            let label = crate::setup::BrowserToolRefused::display_name(name).unwrap();
+            let tool = crate::setup::BrowserToolRefused::changed_for_test(name, "private");
+            assert!(tool.for_person().contains(label));
+            assert!(!label.contains("network"));
+        }
+    }
+
+    #[test]
+    fn remote_tool_refusal_names_the_tool_and_the_computer_after_cleanup() {
+        let tool = crate::setup::BrowserToolRefused::changed_for_test("python3", "lib/os.py");
+        let reply = gateway_browser_remote::launch_failure(&tool.into());
+        assert_eq!(reply["status"], "error");
+        assert!(!reply.to_string().contains("lib/os.py"));
+        let outcome = browser_cleanup_pending_outcome(false, false, true);
+        let body = BrowserOpenFailure::remote_tool(&reply)
+            .unwrap()
+            .with_outcome(outcome.clone())
+            .status_value();
+        assert_eq!(body["outcome"], outcome);
+        assert_eq!(body["code"], "browser_host_setup_required");
+        assert_eq!(body["message"], "Browser could not use python3. On the computer running the Engine, close Home, run elastos setup, then start Home again.");
+        let spoofed = serde_json::json!({"status":"error","code":"browser_tool_refused","tool":"python3/private"});
+        assert!(BrowserOpenFailure::remote_tool(&spoofed).is_none());
+        let other = gateway_browser_remote::launch_failure(&anyhow::anyhow!("private detail"));
+        assert_eq!(other["code"], "browser_engine_unavailable");
+        assert!(BrowserOpenFailure::remote_tool(&other).is_none());
+    }
+
+    /// Browser's page shows this message as it is. The log keeps the file.
+    #[test]
+    fn a_refused_tool_of_browser_is_named_on_its_page_without_technical_words() {
+        let refused = crate::setup::BrowserToolRefused::changed_for_test("python3", "lib/os.py");
+        let error = anyhow::Error::from(refused).context("private place /home/me");
+        let body = BrowserOpenFailure::own_engine(error).status_value();
+        assert_eq!(body["code"], "browser_host_setup_required");
+        assert_eq!(body["stage"], "engine_readiness");
+        assert_eq!(
+            body["message"],
+            "A part of Browser was changed or is damaged: python3. Open Browser again, and Home fetches this part anew. If this message stays, close Home, run: elastos setup, then start Home."
+        );
+        assert!(!body.to_string().contains("private"), "{body}");
+        let other = BrowserOpenFailure::own_engine(anyhow::anyhow!("private diagnostic"));
+        assert_eq!(
+            other.status_value()["message"],
+            "Browser Engine failed to start cleanly."
+        );
+    }
+
+    #[test]
     fn failed_open_serializes_cleanup_pending_separately_from_pre_effect_failure() {
         let pending = BrowserOpenFailure::runtime(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -5708,6 +5787,40 @@ mod r4_root_tests {
         }
     }
 
+    /// The files of Home that hold a key, each where Home itself says that it is.
+    #[cfg(unix)]
+    #[test]
+    fn browsers_machine_reads_no_key_of_home() {
+        let name =
+            "api::gateway::gateway_browser::r4_root_tests::browsers_machine_reads_no_key_of_home";
+        if !crate::binaries::run_isolated(name) {
+            return;
+        }
+        let around = tempfile::tempdir().unwrap();
+        let home = around.path().join("elastos");
+        std::fs::create_dir(&home).unwrap();
+        let links = crate::shares::share_signing_key_path();
+        let links = links.strip_prefix(crate::sources::default_data_dir());
+        let keys = [
+            home.join(links.unwrap()),
+            crate::publisher_key::publisher_key_path(&home),
+            crate::home_opens_itself::key_path(&home).unwrap(),
+            home.join("ElastOS/System/Auth/recovery-archive.key"),
+            home.join("identity/device.key"),
+        ];
+        for key in &keys {
+            std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+            std::fs::write(key, b"private").unwrap();
+        }
+        let cat = FsPath::new("/bin/cat").canonicalize().unwrap();
+        for key in &keys {
+            let plan = elastos_runtime::provider::FencePlan::vm_host(&home, vec![], vec![]);
+            let mut machine = plan.unwrap().command(&cat).unwrap();
+            let read = machine.arg(key).output().unwrap();
+            assert!(read.stdout.is_empty() && !read.status.success(), "{key:?}");
+        }
+    }
+
     /// The machine runs in its box before anybody has a disk. It then makes the
     /// disk of a new person, and it finds the one that an earlier Home made.
     #[cfg(unix)]
@@ -5767,5 +5880,18 @@ mod r4_root_tests {
             assert_eq!(std::fs::read_to_string(there).unwrap(), kept);
             std::fs::rename(&home, dir.path()).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn method_examples_close_receipt() {
+    let receipt =
+        browser_public_already_absent_close_receipt("page:one", "cleanup", None, Some("proved"));
+    for app in ["browser", "browser/sealed"] {
+        crate::api::method_examples::check_output(
+            &format!("{app}/page.close"),
+            std::slice::from_ref(&receipt),
+        );
     }
 }

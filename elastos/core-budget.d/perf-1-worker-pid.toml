@@ -1,0 +1,2 @@
+delta = 7
+reason = "WorkerChannel reports its worker PID so Home can include the desktop in idle memory."

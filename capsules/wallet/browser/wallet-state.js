@@ -1,3 +1,4 @@
+import "./words.js";
 import {
   BALANCE_NETWORKS,
   parseBalanceValue,
@@ -66,7 +67,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         amount: 0,
         rawValue: 0n,
         available: false,
-        note: "Home cannot look up balances on this chain yet",
+        note: say("wallet.home_cannot_look_up_balances_on_this_chain"),
       };
     }
     let refused = false;
@@ -83,7 +84,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
       if (payload.status !== "ok") {
         refused = payload.code === WEB_ACCESS_REFUSED;
         hidden = payload.code === REAL_ADDRESS_HIDDEN;
-        throw new Error(readText(payload.message) || "balance unavailable");
+        throw new Error(readText(payload.message) || say.english("wallet.balance_unavailable"));
       }
       const data = payload.data || {};
       const rawValue = parseBalanceValue(data.balance_hex ?? data.balance_sats);
@@ -109,7 +110,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         refused,
         hidden,
         network: config.network,
-        note: String(error.message || error),
+        note: say.again(String(error.message || error)),
       };
     }
   }

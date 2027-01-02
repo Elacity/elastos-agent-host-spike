@@ -52,7 +52,12 @@ fn resource_invoke(
     with_client(
         |client| match client.resource_invoke(uri, operation, body, token) {
             Ok(value) => Ok(value),
-            Err(err) => Err(anyhow!("Action {} {} failed: {}", operation, uri, err)),
+            Err(err) => Err(anyhow!(
+                say!("terminal.action_operation_uri_failed_err"),
+                operation = operation,
+                uri = uri,
+                err = err
+            )),
         },
     )
 }
@@ -142,7 +147,7 @@ fn storage_write(token: &str, path: &str, content: Vec<u8>) -> Result<()> {
 fn main() -> Result<()> {
     let session_root = std::env::args()
         .nth(1)
-        .ok_or_else(|| anyhow!("Home CLI capsule missing session root argument"))?;
+        .ok_or_else(|| anyhow!(say!("terminal.home_cli_capsule_missing_session_root")))?;
     // Home exposes just this snapshot and intent on its renderer connection.
     let (read_token, write_token) = (String::new(), String::new());
     let snapshot_path = format!("{}/snapshot.json", session_root.trim_end_matches('/'));
@@ -345,7 +350,10 @@ fn dashboard_line_loop(
 ) -> Result<()> {
     loop {
         render_line_dashboard(&snapshot)?;
-        print!("Select action (number, r refresh, q exit, ? help): ");
+        print!(
+            "{}",
+            said!("terminal.select_action_number_r_refresh_q_exit_help")
+        );
         io::stdout().flush()?;
 
         if !stdin_has_input(LIVE_REFRESH_POLL_MS)? {
@@ -390,7 +398,7 @@ fn dashboard_line_loop(
                 }
                 Err(error) => {
                     println!();
-                    println!("invoke: {}", error);
+                    tell!("terminal.invoke_error", error = error);
                     wait_for_enter()?;
                     continue;
                 }
@@ -405,7 +413,7 @@ fn dashboard_line_loop(
             Ok(None) => {}
             Err(error) => {
                 println!();
-                println!("people: {}", error);
+                tell!("terminal.people_error", error = error);
                 wait_for_enter()?;
                 continue;
             }
@@ -419,7 +427,7 @@ fn dashboard_line_loop(
             Ok(None) => {}
             Err(error) => {
                 println!();
-                println!("system: {}", error);
+                tell!("terminal.system_error", error = error);
                 wait_for_enter()?;
                 continue;
             }
@@ -431,24 +439,34 @@ fn dashboard_line_loop(
         }
 
         let Ok(index) = trimmed.parse::<usize>() else {
-            println!("Unknown command: {}. Type ? for help.", trimmed);
+            tell!(
+                "terminal.unknown_command_trimmed_type_for_help",
+                trimmed = trimmed
+            );
             wait_for_enter()?;
             continue;
         };
 
         let quick_actions = quick_launch_action_indices(&snapshot);
         let Some(action_idx) = quick_actions.get(index.saturating_sub(1)).copied() else {
-            println!("No action {}. Pick 1-{}.", index, quick_actions.len());
+            tell!(
+                "terminal.no_action_index_pick_1_quick_actions",
+                index = index,
+                quick_actions = quick_actions.len()
+            );
             wait_for_enter()?;
             continue;
         };
         let action = &snapshot.actions[action_idx];
 
         if !action.ready {
-            println!(
-                "{} is not ready: {}",
-                action.label,
-                action.reason.as_deref().unwrap_or("missing prerequisites")
+            tell!(
+                "terminal.label_is_not_ready_reason",
+                label = action.label,
+                reason = action
+                    .reason
+                    .as_deref()
+                    .unwrap_or(told!("terminal.missing_prerequisites"))
             );
             wait_for_enter()?;
             continue;
@@ -461,7 +479,7 @@ fn dashboard_line_loop(
 
 fn quit_action(snapshot: &HomeSnapshot) -> &'static str {
     if snapshot.session.mode == "browser_pty" {
-        "shell-switch:home-gui"
+        DESKTOP_SWITCH
     } else {
         "quit"
     }

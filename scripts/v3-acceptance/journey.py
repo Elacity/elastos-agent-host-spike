@@ -44,20 +44,20 @@ class Journey:
                 if state == "NOT CONNECTED"]
 
     @contextlib.contextmanager
-    def step(self, name):
+    def step(self, name, size=None):
         """One step in the path file itself. As in v3home.Case.check, only a failed assertion is a FAIL."""
         try:
             yield
         except NotConnected as why:
-            self.tell(name, "NOT CONNECTED", why)
+            self.tell(name, "NOT CONNECTED", why, size)
         except AssertionError as wrong:
-            self.tell(name, "FAIL", wrong)
+            self.tell(name, "FAIL", wrong, size)
             raise
         except Exception as error:
-            self.tell(name, "NO RESULT", f"{type(error).__name__}: {error}")
+            self.tell(name, "NO RESULT", f"{type(error).__name__}: {error}", size)
             raise
         else:
-            self.tell(name, "PASS", "as it should")
+            self.tell(name, "PASS", "as it should", size)
 
     def browser(self, script, *words, size="", seconds=1500, **answers):
         """Run scripts/<script> in a real browser. Its steps become steps of this journey."""
@@ -100,14 +100,18 @@ class Journey:
             raise NoResult(f"the browser part did not end within {seconds} seconds")
         assert run.returncode == 0, f"the browser part stopped: {one_line(words)}"
 
-    def in_the_worker(self, step, home, names):
-        """Whether these parts of Home are programs that the worker without keys runs, as their installed manifests say."""
+    def in_the_worker(self, step, looks, names):
+        """Whether these parts of Home are programs that the worker without keys runs. `looks`: for each size what was
+        seen while the person had the app open: (app, a program by its installed manifest, the app of that run on the
+        Runtime's list, whether every worker is confined)."""
         with self.step(step):
-            pages = [name for name in names if json.loads(
-                (home.data / "capsules" / name / "capsule.json").read_text()).get("execution") != "component"]
-            if pages:
-                raise NotConnected(f"still pages of Home, not programs in the worker: {', '.join(pages)}")
-            raise NoResult("they are programs now, and this step does not look at their workers yet")
+            for size, seen in looks.items():
+                for app, program, running, confined in seen:
+                    assert program, f"{size}: {app} is a page of Home again, not a program in the worker"
+                    assert running == app, f"{size}: {app} is not running for the screen that she sees"
+                    assert confined, f"{size}: cannot confirm the worker of {app}"
+                missing = sorted({*names} - {app for app, *_ in seen})
+                assert not missing, f"{size}: nobody looked at the worker of {', '.join(missing)}"
 
     def end(self, proven, what):
         """The whole journey: proven when every step is offered, else what is not offered yet."""

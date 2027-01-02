@@ -71,6 +71,13 @@ fn safe_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
 }
 
+impl crate::setup::BrowserToolRefused {
+    /// The calling Home supplies the words. Only the component name travels.
+    pub(crate) fn remote_reply(&self) -> Value {
+        json!({"status":"error","code":"browser_tool_refused","tool":self.tool()})
+    }
+}
+
 /// The serving Runtime supplies only bounded contract facts, never host routes.
 fn project_response(operation: &str, request: &Value, response: Value) -> Result<Value> {
     anyhow::ensure!(response["status"] == "ok", "Engine unavailable");
@@ -305,20 +312,28 @@ pub(super) async fn invoke(
         let grant = read_authority(data_dir, &network, source, &data["request"]).await?;
         let mut provider_request =
             json!({"op":operation,"principal_id":grant.provider_principal_id});
-        if operation == "readiness" {
+        let admission = if operation == "readiness" {
             provider_request["adapter_id"] = data["request"]["adapter_id"].clone();
             // This question makes the Engine's host programs run.
-            crate::setup::admit_browser_host_use(data_dir).await?;
-        }
-        let response = registry
-            .send_raw("browser-engine", &provider_request)
-            .await?;
+            crate::setup::admit_browser_host_use(data_dir, &Default::default()).await
+        } else {
+            Ok(())
+        };
+        let response = match admission {
+            Ok(()) => Ok(registry
+                .send_raw("browser-engine", &provider_request)
+                .await?),
+            Err(error) => Err(error.downcast::<crate::setup::BrowserToolRefused>()?),
+        };
         // Recheck current authority after the provider await before publishing facts.
         anyhow::ensure!(
             read_authority(data_dir, &network, source, &data["request"]).await? == grant,
             "Engine grant changed during observation"
         );
-        let mut projected = project_response(operation, &provider_request, response)?;
+        let mut projected = match response {
+            Ok(response) => project_response(operation, &provider_request, response)?,
+            Err(tool_refusal) => return Ok(tool_refusal.remote_reply()),
+        };
         if operation == "status" {
             let transport_ready =
                 crate::api::gateway::browser_remote_provider_transport_ready(data_dir);

@@ -9,6 +9,7 @@
 // actually opened, so opening a picture never pays for the document or the
 // model code.
 
+import "./words.js";
 import { createPager, openComic } from "./cbz.js";
 import { openBook } from "./epub.js";
 
@@ -53,11 +54,11 @@ export const MAX_TEXT_CHARACTERS = 1_000_000;
 /** Widest a page canvas is drawn, in device pixels. */
 export const MAX_PAGE_CANVAS_PIXELS = 2400;
 
-const NOT_TEXT = "This file is not text this reader can show.";
-const NOT_A_DOCUMENT = "This document could not be opened.";
-const NOT_A_MODEL = "This model could not be opened.";
-const NO_3D = "This device cannot show 3D.";
-const MODEL_REACHES_OUT = "This model needs files it does not carry, so it cannot be shown.";
+const NOT_TEXT = say("elacity-reader.this_file_is_not_text_this_reader_can_show");
+const NOT_A_DOCUMENT = say("elacity-reader.this_document_could_not_be_opened");
+const NOT_A_MODEL = say("elacity-reader.this_model_could_not_be_opened");
+const NO_3D = say("elacity-reader.this_device_cannot_show_3d");
+const MODEL_REACHES_OUT = say("elacity-reader.this_model_needs_files_it_does_not_carry_so");
 
 function fail(message) {
   throw new Error(message);
@@ -102,13 +103,13 @@ export function isCodeText(contentType) {
 
 /** Plain words for the kind of file on screen. */
 export function describeKind(kind) {
-  if (kind === "image") return "Picture";
-  if (kind === "document") return "Document";
-  if (kind === "text") return "Text";
-  if (kind === "model") return "3D model";
-  if (kind === "book") return "Book";
-  if (kind === "comic") return "Comic";
-  return "File";
+  if (kind === "image") return say("elacity-reader.picture");
+  if (kind === "document") return say("elacity-reader.document");
+  if (kind === "text") return say("elacity-reader.text");
+  if (kind === "model") return say("elacity-reader.3d_model");
+  if (kind === "book") return say("elacity-reader.book");
+  if (kind === "comic") return say("elacity-reader.comic");
+  return say("elacity-reader.file");
 }
 
 function clear(stage) {
@@ -153,7 +154,7 @@ function decodeText(bytes) {
  */
 export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
   const type = baseContentType(contentType);
-  if (!IMAGE_TYPES.has(type)) fail("This picture could not be opened.");
+  if (!IMAGE_TYPES.has(type)) fail(say.english("elacity-reader.this_picture_could_not_be_opened"));
   clear(stage);
   const url = urlObject.createObjectURL(new Blob([bytes], { type }));
   const frame = addElement(stage, "div", "view view-image");
@@ -168,8 +169,8 @@ export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
     urlObject.revokeObjectURL(url);
     clear(stage);
     addMessage(stage, "view view-empty", [
-      "This picture could not be displayed.",
-      "Open it again to retry.",
+      say("elacity-reader.this_picture_could_not_be_displayed"),
+      say("elacity-reader.open_it_again_to_retry"),
     ]);
   }, { once: true });
   image.src = url;
@@ -197,7 +198,7 @@ export function renderText({ stage, bytes, contentType }) {
   body.textContent = shown;
   if (shown.length < decoded.length) {
     addElement(frame, "p", "view-note").textContent =
-      `Showing the first ${MAX_TEXT_CHARACTERS.toLocaleString("en-US")} characters of this file.`;
+      say("elacity-reader.showing_the_first_max_text_characters", { max_text_characters: MAX_TEXT_CHARACTERS.toLocaleString(elastosWords.language() === "en" ? "en-US" : elastosWords.locale()) });
   }
   return { release() {} };
 }
@@ -259,7 +260,7 @@ export async function renderPdf({ stage, bytes, setStatus = () => {}, loadLibrar
   let task = null;
 
   async function show(index) {
-    setStatus(`Drawing page ${index + 1} of ${count}...`);
+    setStatus(say("elacity-reader.drawing_page_index_of_count", { index: index + 1, count }));
     task?.cancel?.();
     task = null;
     const page = await document_.getPage(index + 1);
@@ -276,7 +277,7 @@ export async function renderPdf({ stage, bytes, setStatus = () => {}, loadLibrar
   }
 
   return {
-    pager: { count, unit: "Page", show },
+    pager: { count, unit: say("elacity-reader.page"), show },
     release() {
       task?.cancel?.();
       task = null;
@@ -321,13 +322,13 @@ export async function renderComic({ stage, bytes, urlObject = URL }) {
     await new Promise((resolve, reject) => {
       settle = resolve;
       image.onload = resolve;
-      image.onerror = () => reject(new Error("This comic page could not be displayed."));
+      image.onerror = () => reject(new Error(say.english("elacity-reader.this_comic_page_could_not_be_displayed")));
       image.src = url;
     });
   }
 
   return {
-    pager: { count: comic.pageCount, unit: "Page", show },
+    pager: { count: comic.pageCount, unit: say("elacity-reader.page"), show },
     release: drop,
   };
 }
@@ -369,7 +370,7 @@ export async function renderBook({ stage, bytes }) {
   }
 
   return {
-    pager: { count: book.chapterCount, unit: "Chapter", show, rightToLeft },
+    pager: { count: book.chapterCount, unit: say("elacity-reader.chapter"), show, rightToLeft },
     release() {
       book.release();
     },
@@ -572,9 +573,9 @@ export function renderUnsupported({ stage, contentType }) {
   clear(stage);
   const type = baseContentType(contentType);
   addMessage(stage, "view view-empty", [
-    "This reader has no way to show this file.",
-    type ? `The file is a ${type} file.` : "The file did not say what it is.",
-    "You still own it. A later version of this reader may be able to show it.",
+    say("elacity-reader.this_reader_has_no_way_to_show_this_file"),
+    type ? say("elacity-reader.the_file_is_a_type_file", { type }) : say("elacity-reader.the_file_did_not_say_what_it_is"),
+    say("elacity-reader.you_still_own_it_a_later_version_of_this"),
   ]);
   return { release() {} };
 }

@@ -14,6 +14,7 @@ import {
   validateAuthority,
   validateSecret,
   writeOwnerOnlyAtomic,
+  writeOwnerOnlyBytes,
 } from "./browser-vm-vz-transport-bootstrap.mjs";
 
 function canonicalJson(value) {
@@ -211,10 +212,23 @@ test("bootstrap direct-network probe fails closed on a reachable target", async 
   );
 });
 
-test("bootstrap flushes its bound receipt and closes without waiting for the descriptor deadline", async () => {
+const DISK_KEY = "0123456789abcdef".repeat(8);
+
+test("the key of a sealed profile disk is a part of the secret, whole or refused", () => {
+  const { authority, secret } = fixture("d");
+  assert.equal(validateSecret(authority, { ...secret, profile_disk_key: DISK_KEY }).profile_disk_key, DISK_KEY);
+  for (const wrong of ["", DISK_KEY.slice(2), `${DISK_KEY}00`, DISK_KEY.toUpperCase(), `${DISK_KEY.slice(1)}\n`, null, 7]) {
+    assert.throws(() => validateSecret(authority, { ...secret, profile_disk_key: wrong }), /secret is invalid/);
+  }
+  assert.throws(() => validateSecret(authority, { ...secret, disk_key: DISK_KEY }), /secret is invalid/);
+});
+
+for (const diskKey of [null, DISK_KEY]) test(`bootstrap flushes its bound receipt and closes without waiting for the descriptor deadline${diskKey ? ", with the key of a sealed disk" : ""}`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vz-bootstrap-close-"));
   const socketPath = path.join(root, "relay.sock");
   const descriptor = fixture("f");
+  if (diskKey) descriptor.secret.profile_disk_key = diskKey;
+  const keyPath = path.join(root, "disk.key");
   const sockets = new Set();
   let data = "";
   let peerEnded;
@@ -253,9 +267,10 @@ test("bootstrap flushes its bound receipt and closes without waiting for the des
     setTimeout(callback, delay) { const timer = setTimeout(callback, delay); deadlineTimers.add(timer); return timer; },
     clearTimeout(timer) { clearTimeout(timer); deadlineTimers.delete(timer); },
     readConfig: () => ({ relay_socket_path: socketPath,
-      authority_path: path.join(root, "authority.json"), ice_servers_path: path.join(root, "ice.json") }),
+      authority_path: path.join(root, "authority.json"), ice_servers_path: path.join(root, "ice.json"),
+      profile_key_path: keyPath }),
     exactObjectKeys: (value, keys) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)),
-    validateAuthority, validateSecret, writeOwnerOnlyAtomic,
+    validateAuthority, validateSecret, writeOwnerOnlyAtomic, writeOwnerOnlyBytes,
     guestNetworkState: () => ({ interfaces: ["lo"], default_route_absent: true }),
     proveDirectNetworkUnavailable: async () => true,
   });
@@ -272,7 +287,15 @@ test("bootstrap flushes its bound receipt and closes without waiting for the des
     assert.equal(receipt.terminal, true);
     assert.equal(deadlineTimers.size, 0, "a completed descriptor has no pending read deadline");
     assert.deepEqual(stages.map(event => event.stage), ["descriptor_wait", "descriptor_received",
-      "authority_validated", "direct_network_checked", "authority_written", "ice_written", "receipt_write_callback"]);
+      "authority_validated", "direct_network_checked", "authority_written", "ice_written",
+      ...(diskKey ? ["profile_key_written"] : []), "receipt_write_callback"]);
+    assert.equal(fs.existsSync(keyPath), Boolean(diskKey));
+    if (diskKey) {
+      assert.equal(fs.readFileSync(keyPath, "utf8"), diskKey);
+      assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+      assert.ok(!data.includes(diskKey) && !JSON.stringify(stages).includes(diskKey));
+      assert.ok(!["authority.json", "ice.json"].some((file) => fs.readFileSync(path.join(root, file), "utf8").includes(diskKey)));
+    }
     for (const event of stages) {
       assert.deepEqual(Object.keys(event).sort(), ["at", "elapsed_ms", "schema", "stage"]);
       assert.equal(event.schema, "elastos.browser.vz-bootstrap-stage/v1");

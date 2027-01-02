@@ -2,34 +2,36 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { spoken } from "./words.mjs";
 
 const textEncoder = new TextEncoder();
 const homeClipboardClientUrl = new URL(
   "../capsules/home/browser/home-clipboard-client.js",
   import.meta.url,
 ).href;
-const katexModuleUrl = new URL(
-  "../capsules/assistant/browser/vendor/katex/katex.mjs",
+const mathModuleUrl = new URL(
+  "../scripts/fixtures/former-pages/assistant/browser/math.js",
   import.meta.url,
 ).href;
-const originalSource = readFileSync(
-  new URL("../capsules/assistant/browser/assistant.js", import.meta.url),
+const originalSource = spoken(readFileSync(
+  new URL("../scripts/fixtures/former-pages/assistant/browser/assistant.js", import.meta.url),
   "utf8",
-);
-const originalIndexSource = readFileSync(
-  new URL("../capsules/assistant/browser/index.html", import.meta.url),
+));
+const originalIndexSource = spoken(readFileSync(
+  new URL("../scripts/fixtures/former-pages/assistant/browser/index.html", import.meta.url),
   "utf8",
-);
+));
 const source = `${originalSource
   .replace(
-    '"/apps/home/home-clipboard-client.js?v=home-20261111a"',
+    '"/apps/home/home-clipboard-client.js?v=home-20261227a"',
     JSON.stringify(homeClipboardClientUrl),
   )
   .replace(
-    '"./vendor/katex/katex.mjs"',
-    JSON.stringify(katexModuleUrl),
-  ).replace('"./model-selection.js"', JSON.stringify(new URL("../capsules/_shared/model-selection.js", import.meta.url).href))
-  .replace('"./model-contract.js"', JSON.stringify(new URL("../capsules/assistant/browser/model-contract.js", import.meta.url).href))}
+    '"./math.js"',
+    JSON.stringify(mathModuleUrl),
+  ).replace('"./agent-state.js"', JSON.stringify(new URL("../scripts/fixtures/former-pages/assistant/browser/agent-state.js", import.meta.url).href))
+    .replace('"./model-selection.js"', JSON.stringify(new URL("../capsules/_shared/model-selection.js", import.meta.url).href))
+  .replace('"./model-contract.js"', JSON.stringify(new URL("../scripts/fixtures/former-pages/assistant/browser/model-contract.js", import.meta.url).href))}
 export { fetchMath, renderMarkdown, renderMessageBody, readHashParam, readQueryParam, readLaunchContext };
 `;
 const assistantModule = await import(
@@ -952,7 +954,7 @@ for (const [exact, editDuringCreate] of [[true, null], [true, "Newer edit"], [tr
       } }) };
       if (editDuringCreate !== null) appRef.setDraft(editDuringCreate);
       return { ok: false, status: 409, json: async () => ({ status: "error", code: "model_invocation_refused",
-        reason: "request_expired", message: "This request is no longer valid. Check your device's clock, then try again.",
+        reason: "request_expired", message: "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.",
         refusal: { schema: "elastos.model.invocation-refusal/v1", scope: "invocation", dispatch: "provider_refused",
           request_id: exact ? body.request_id : "different-request", offer_id: body.offer_id,
           operation: body.operation, input_hash: `sha256:${"b".repeat(64)}` },
@@ -2084,9 +2086,11 @@ for (const [exact, editDuringCreate] of [[true, null], [true, "Newer edit"], [tr
 
 assert(!/\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b/.test(originalSource));
 assert(!/navigator\.clipboard|execCommand/.test(originalSource));
-assert(originalSource.includes('"/apps/home/home-clipboard-client.js?v=home-20261111a"'));
-assert(originalSource.includes('"./vendor/katex/katex.mjs"'));
-assert(originalIndexSource.includes('./vendor/katex/katex.min.css'));
+assert(originalSource.includes('"/apps/home/home-clipboard-client.js?v=home-20261227a"'));
+assert(originalSource.includes('"./math.js"'));
+const mathSource = readFileSync(new URL(mathModuleUrl), "utf8");
+assert(mathSource.includes('"./vendor/katex/katex.mjs"'));
+assert(mathSource.includes('"./vendor/katex/katex.min.css"'));
 assert(originalSource.includes("copyNode.hidden = view.copyHidden;"));
 assert(originalSource.includes("chatNode.disabled = view.modeSwitchDisabled;"));
 assert(originalSource.includes("buildNode.disabled = view.modeSwitchDisabled;"));

@@ -424,14 +424,34 @@ pub(super) async fn home_tx_review<const CONFIRM: bool>(
     let auth =
         require_paired_wallet_authority(&state, &headers, WALLET_CAPSULE_ID, &input.wallet_token)
             .map_err(|_| StatusCode::FORBIDDEN)?;
-    let CheckedTxReview { view, binding, .. } = checked_tx_review(&state, &auth.wallet, &id)
+    tx_consent::<CONFIRM>(
+        &state,
+        &auth.wallet,
+        &id,
+        &input.payload_hash,
+        input.review_id,
+    )
+    .await
+    .map(private_review)
+}
+
+/// Shows a payment that another wallet signs, or takes the person's yes to
+/// exactly the shown one. `review_id` ties the two together.
+pub(super) async fn tx_consent<const CONFIRM: bool>(
+    state: &GatewayState,
+    wallet: &RuntimeWalletAuthority,
+    id: &str,
+    payload_hash: &str,
+    review_id: Option<String>,
+) -> Result<Value, StatusCode> {
+    let CheckedTxReview { view, binding, .. } = checked_tx_review(state, wallet, id)
         .await
         .map_err(|_| StatusCode::CONFLICT)?;
-    let key = consent_key(&state.data_dir, &auth.wallet, &id);
+    let key = consent_key(&state.data_dir, wallet, id);
     let mut map = consents();
     let expires = view["expires_at"].as_u64().ok_or(StatusCode::CONFLICT)?;
-    let expected = (expires, binding.clone(), input.review_id);
-    if view["payload_hash"] != input.payload_hash
+    let expected = (expires, binding.clone(), review_id);
+    if view["payload_hash"] != payload_hash
         || CONFIRM && (expected.2.is_none() || map.get(&key) != Some(&expected))
         || consent_full(&map, &key)
     {
@@ -439,7 +459,7 @@ pub(super) async fn home_tx_review<const CONFIRM: bool>(
     }
     let challenge = (!CONFIRM).then(gateway_home_token::uuid_like_token);
     map.insert(key, (expires, binding, challenge.clone()));
-    Ok(private_review(json!({"review":view,"review_id":challenge})))
+    Ok(json!({"review":view,"review_id":challenge}))
 }
 
 pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
@@ -503,13 +523,20 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                     ));
                 }
             };
+            let chains: Vec<_> = match &handoff.transaction {
+                Some(tx) => payment_chain(&state, &tx.chain_id)
+                    .await
+                    .into_iter()
+                    .collect(),
+                None => home_add_chain_descriptors().to_vec(),
+            };
             Json(json!({
                 "schema": HOME_WALLET_CONNECTOR_RESULT_SCHEMA,
                 "action": "approval_handoff",
                 "connector_id": input.connector_id,
                 "request_id": request_id,
                 "handoff": handoff,
-                "evm_chains": home_add_chain_descriptors(),
+                "evm_chains": chains,
             }))
             .into_response()
         }
@@ -517,13 +544,40 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
     }
 }
 
+// An empty list still lets a wallet switch to a chain it already knows.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn payment_chain(state: &GatewayState, id: &str) -> Option<Value> {
+    let (network, chain_id) = match u64::from_str_radix(id.strip_prefix("0x")?, 16).ok()? {
+        20 => ("esc-mainnet", "0x14"),
+        8453 => ("base-mainnet", "0x2105"),
+        _ => return None,
+    };
+    let request = json!({
+        "op": crate::chain_web_access::ADDRESSES_OP, "network": network, "wallet_chain": true
+    });
+    let registry = state.provider_registry.as_ref()?;
+    let answer = registry.send_raw("chain", &request).await.ok()?;
+    if answer["status"] != "ok" {
+        return None;
+    }
+    let rpc = answer["data"]["public_rpc"].as_str()?;
+    home_add_chain_descriptors()
+        .into_iter()
+        .find(|chain| chain["chainId"] == chain_id && chain["rpcUrls"][0] == rpc)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn payment_chain(_state: &GatewayState, _id: &str) -> Option<Value> {
+    None
+}
+
 // Only trusted Home supplies RPC addresses to wallet_addEthereumChain.
 fn home_add_chain_descriptors() -> [serde_json::Value; 2] {
     let mut chains = wallet_connector_evm_chains();
     for chain in &mut chains {
         let url = match chain["chainId"].as_str() {
-            Some("0x14") => "https://api.elastos.io/esc",
-            Some("0x2105") => "https://mainnet.base.org",
+            Some("0x14") => WALLET_ESC_RPC,
+            Some("0x2105") => WALLET_BASE_RPC,
             _ => continue,
         };
         chain["rpcUrls"] = json!([url]);
@@ -738,4 +792,56 @@ fn home_add_chain_descriptors_keep_rpc_urls() {
             }
         ])
     );
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[tokio::test]
+async fn payment_chain_requires_a_public_route_and_the_owners_permission() {
+    use crate::carrier_www::{recent_refusals, set_policy};
+    use crate::chain_web_access::{OwnerAllowedChain, ADDRESSES_OP};
+    use elastos_runtime::provider::bridge::ProviderBridge;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut state = gateway_tests::test_state(home.path());
+    let registry_for = async |base: &str| {
+        let registry = Arc::new(ProviderRegistry::new());
+        let bridge = ProviderBridge::from_io(tokio::io::empty(), tokio::io::sink());
+        let mut chain = OwnerAllowedChain::new(Arc::new(bridge), home.path(), None);
+        chain.test_routes = [
+            (
+                "esc-mainnet".into(),
+                vec!["https://api.elastos.io/esc".into()],
+            ),
+            ("base-mainnet".into(), vec![base.into()]),
+        ]
+        .into();
+        registry
+            .register_sub_provider("chain", Arc::new(chain))
+            .await
+            .unwrap();
+        registry
+    };
+    let registry = registry_for("https://mainnet.base.org").await;
+    state.provider_registry = Some(registry.clone());
+    let base = json!({"op":ADDRESSES_OP, "network":"base-mainnet", "wallet_chain":true});
+    let public = async || registry.send_raw("chain", &base).await.unwrap();
+    let empty = json!({"status":"ok", "data":{"public_rpc":null}});
+    for (enabled, hosts) in [(false, None), (true, Some(vec!["api.elastos.io".into()]))] {
+        set_policy(home.path(), enabled, hosts).unwrap();
+        assert_eq!(public().await, empty);
+        assert_eq!(payment_chain(&state, "0x2105").await, None);
+        assert!(recent_refusals(home.path()).is_empty());
+    }
+    let [esc, base_chain] = home_add_chain_descriptors();
+    assert_eq!(payment_chain(&state, "0x14").await, Some(esc));
+    set_policy(home.path(), true, Some(vec!["mainnet.base.org".into()])).unwrap();
+    assert_eq!(payment_chain(&state, "0x2105").await, Some(base_chain));
+    assert_eq!(payment_chain(&state, "0x14").await, None);
+    assert_eq!(payment_chain(&state, "0x1").await, None);
+
+    // Even on an allowed host, the operator's path belongs to the helper.
+    let overridden = registry_for("https://mainnet.base.org/operator").await;
+    assert_eq!(overridden.send_raw("chain", &base).await.unwrap(), empty);
+    state.provider_registry = Some(overridden);
+    assert_eq!(payment_chain(&state, "0x2105").await, None);
 }

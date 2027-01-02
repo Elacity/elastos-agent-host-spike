@@ -95,12 +95,19 @@ assert_contains "Home service worker" "$service_worker" "self.registration.unreg
 assert_contains "Home service worker" "$service_worker" "key.startsWith(CACHE_PREFIX)"
 assert_not_contains "Home service worker" "$service_worker" "caches.open("
 
+echo "[home-live-smoke] verify the page for a silent Home"
+away_worker="$(get "/home/away-worker.js")"
+assert_contains "Home away worker" "$away_worker" 'if (first && !GONE.has(first.status)) return first;'
+for name in away.html away.js home-link-status.js; do
+    curl -fsS -o /dev/null "$GATEWAY_URL/home/${name}"
+done
+
 for module in shell-core shell-auth; do
     curl -fsS -o /dev/null "$GATEWAY_URL/apps/home/${module}.js?v=${HOME_VERSION}"
 done
 
-for module in shell-chrome shell-surface shell-windows shell-window-geometry home-gui; do
-    curl -fsS -o /dev/null "$GATEWAY_URL/apps/home-gui/${module}.js?v=${HOME_VERSION}"
+for module in shell-core desk/here desk/mount desk/markup screen/window; do
+    curl -fsS -o /dev/null "$GATEWAY_URL/apps/home/gui/${module}.js?v=${HOME_VERSION}"
 done
 
 if configure_home_auth; then

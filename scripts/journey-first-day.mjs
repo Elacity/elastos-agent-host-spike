@@ -2,56 +2,99 @@
 // Maya's first day on a new Home, in a real browser and with clicks only: she makes her account, saves her Recovery Kit,
 // makes a wallet, finds her own ID and opens every app. Path 21 of scripts/v3-acceptance runs this.
 import { readFileSync } from "node:fs";
-import { WAIT, ask, assert, installedHomePassphrase, journey, until } from "./lib/journey.mjs";
+import { WAIT, ask, assert, copyProfileId, firstModel, installedHomePassphrase, journey, until } from "./lib/journey.mjs";
+import { runOf } from "./lib/home-place.mjs";
 import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
 import { installTestWallet, testWallet } from "./lib/test-wallet.mjs";
 import { BROWSER_MACHINES } from "./lib/update-hop-kept.mjs";
+import { buildStoredZip } from "../capsules/elacity-reader/browser/zip-fixture.test-helper.mjs";
 
-const [screens, base, size] = process.argv.slice(2);
-assert(screens && base && size, "usage: journey-first-day.mjs <folder for pictures> <Home URL> <desk|phone>");
+const [folder, base, scenario] = process.argv.slice(2);
+assert(folder && base && /^(extras|home)-(desk|phone)$/.test(scenario),
+  "usage: journey-first-day.mjs <folder for pictures> <Home URL> <extras|home>-<desk|phone>");
+const [mode, size] = scenario.split("-");
+const screens = mode === "home" ? folder : `${folder}/extras`;
 const KIT_PASSWORD = "a password for the kit";
+// Path 21 looks at the worker of an app while she has its screen open: a window can end with the browser.
+const worker = (app, run) => ask("app worker", { app, run });
 const APPS = {
-  library: "Documents", "chat-room": "Community", wallet: "Addresses", marketplace: "Discover",
+  library: '"Documents"', wallet: '"Addresses"', marketplace: '"Discover"',
+  "chat-room": /^(Community|On this Home)$/, // a Home without Community has a room of its own
 };
 
 // What every Home has. An empty list of icons is no proof that all of them open.
-const ALWAYS = ["chat-room", "gba-nonogram", "gba-ucity", "inbox", "library", "marketplace", "people", "wallet"];
-// Browser has no Engine for Linux on Intel, and there Home shows no icon that could not open.
-const HAS_BROWSER = BROWSER_MACHINES.includes(`${process.platform}-${process.arch}`);
+const ALWAYS = ["chat-room", "inbox", "library", "marketplace", "people", "wallet",
+  "media-viewer", "gba-emulator", "gba-nonogram"];
+// Linux on Intel has no engine for Browser. The sealed Browser of a release opens there and can use another Home's
+// engine, so its icon stands on the desktop there too, and the press below shows that it opens.
+const HAS_BROWSER = [...BROWSER_MACHINES, "linux-x64"].includes(`${process.platform}-${process.arch}`);
 
 // Documents has no icon, because it opens a file. Marketplace offers to open every installed app: then Documents shows
 // what is open, and without a document it says how to come to one.
 async function documents(maya, words) {
   const market = await maya.open("marketplace");
-  await market.locator('.store-row[data-app="documents"] [data-action="open"]').first().click(WAIT);
-  const shown = maya.page.locator('#home-v2-frame[data-app="documents"]');
+  const row = market.getByRole("group", { name: "Viewers", exact: true }).getByRole("option", { name: /^Documents\b/ }).first();
+  await row.getByRole("button", { name: "Open", exact: true, includeHidden: true }).click(WAIT);
+  const shown = await maya.smallScreen("documents");
   await shown.getByText(words).waitFor(WAIT);
-  await maya.look(`6-documents-itself-${words.split(" ")[0].toLowerCase()}`);
-  await shown.getByRole("button", { name: "Close", exact: true }).click(WAIT);
+  await maya.look(`6-documents-itself-${words.split(" ")[0].toLowerCase()}`, await maya.desktop());
+  await maya.close("documents");
   await shown.waitFor({ state: "hidden", ...WAIT });
   await maya.close("marketplace");
 }
 
-// She keeps a note in Library and opens it with a double click: Documents shows it.
-async function note(maya) {
+const NOTE = { name: "note.md", mimeType: "text/markdown", buffer: Buffer.from("# Shopping\n\nBread and milk.\n") };
+const BOOK = { name: "Story.epub", mimeType: "application/epub+zip", buffer: Buffer.from(buildStoredZip({
+  mimetype: "application/epub+zip",
+  "META-INF/container.xml": '<container><rootfiles><rootfile full-path="book.opf"'
+    + ' media-type="application/oebps-package+xml"/></rootfiles></container>',
+  "book.opf": '<package><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest>'
+    + '<spine><itemref idref="a"/></spine></package>',
+  "a.xhtml": "<html><body><h1>One</h1><p>It was a quiet morning.</p></body></html>",
+})) };
+
+// She keeps a file in Library and opens it with a double click: `app` shows it, with these words of it.
+async function keepAndOpen(maya, file, app, words) {
   const library = await maya.open("library");
-  await library.locator("#places button", { hasText: "Documents" }).first().click(WAIT);
-  await library.locator("#more-button").click(WAIT);
+  // On a narrow screen Library shows her places on a page of their own, and one button leads there.
+  const places = library.getByRole("button", { name: "Places", exact: true });
+  const folder = library.getByRole("option", { name: /^Documents\b/ }).first();
+  await places.or(folder).first().waitFor(WAIT);
+  if (await places.isVisible()) await places.click(WAIT);
+  await folder.click(WAIT);
+  await library.getByRole("button", { name: /^Add( photos and files)?$/ }).first().click(WAIT);
   const [chosen] = await Promise.all([maya.page.waitForEvent("filechooser", WAIT),
-    library.getByText("Upload Here", { exact: true }).click(WAIT)]);
-  await chosen.setFiles({ name: "note.md", mimeType: "text/markdown", buffer: Buffer.from("# Shopping\n\nBread and milk.\n") });
-  await library.locator("#content .item", { hasText: "note.md" }).dblclick(WAIT);
-  const shown = maya.page.locator("#home-v2-frame");
-  await shown.getByText("Bread and milk.").waitFor(WAIT);
-  await maya.look("6-documents");
-  await shown.getByRole("button", { name: "Close" }).click(WAIT);
+    library.getByRole("button", { name: "From this device…", exact: true }).click(WAIT)]);
+  await chosen.setFiles(file);
+  await library.getByRole("row", { name: new RegExp(`^${file.name.replace(".", "\\.")}`) }).first().dblclick(WAIT);
+  // The desktop draws Documents itself. Media Viewer has the larger screen, in a frame of its own.
+  const shown = app === "documents" ? await maya.smallScreen(app) : await maya.window(app, { screen: true });
+  await shown.getByText(words).waitFor(WAIT);
+  await maya.look(`6-${app}`, await maya.desktop());
+  await maya.close(app);
   await maya.close("library");
+}
+
+// Wallet shows all of her first address, since a short one can look like another. The rest of the page stays plain.
+async function lookAtWallet(maya, label, wallet) {
+  const [whole] = (await wallet.locator('[data-id="card.address"]').innerText(WAIT)).match(/0x[0-9a-fA-F]{40}/) || [];
+  assert(whole, "the card does not show all of her address");
+  await maya.look(label, wallet, { controls: ['[data-id="copied"]'], whole });
 }
 
 await journey(screens, async ({ person, step }) => {
   const maya = await person("Maya", base, size);
+  const checkName = async desktop => {
+    const button = desktop.locator('[data-id="bar.home"]');
+    await button.click(WAIT);
+    const menu = desktop.locator('[data-panel="home-menu"]');
+    assert.equal(await menu.locator('[data-kind="heading"] .desk-cell-label').textContent(WAIT), "Maya");
+    await button.click(WAIT);
+    await menu.waitFor({ state: "hidden", ...WAIT });
+  };
   await installTestWallet(maya.context, testWallet());
   let setupKey;
+  const launches = [];
   const cookies = async () => (await maya.context.cookies()).filter((one) => one.name.includes("owner-claim") && one.value);
 
   await step("Home greets a new person in plain words", async () => {
@@ -62,9 +105,26 @@ await journey(screens, async ({ person, step }) => {
   await step("a name, a passkey and a passphrase make the account", async () => {
     const begun = maya.page.waitForResponse((answer) => answer.url().endsWith("/passkey/register/begin"), WAIT);
     begun.then(async () => { setupKey = (await cookies())[0]?.value; }).catch(() => {});
+    // Home loads the desktop once more while the first steps end. The last launch is the one that she sees.
+    // Each answer is read when it comes: a browser does not keep it for long.
+    maya.page.on("response", (answer) => {
+      if (new URL(answer.url()).pathname !== "/api/apps/home/launch" || answer.request().postDataJSON()?.target !== "home-desk") return;
+      const at = launches.push(null) - 1;
+      answer.json().then((launched) => { launches[at] = launched; }, () => {});
+    });
     const desktop = await maya.signUp();
-    assert.equal(await desktop.locator("#toolbar-identity-menu-name").textContent(), "Maya");
-    await maya.look("2-setup", desktop, { controls: ["#setup-sheet-close"] });
+    await maya.look("2-setup", desktop, { controls: ['[data-id="wish.around"]'] });
+  });
+
+  await step("Home opens the installed desktop and runs its sealed view in its worker", async () => {
+    const desktop = await maya.desktop();
+    assert.equal(desktop.parentFrame(), null, "the desktop stands in Home's own page");
+    const view = await until("the launch of the desktop that she sees", () => launches.at(-1));
+    assert.equal(view.attach_kind, "component");
+    assert.equal(view.launch_status, "launched");
+    assert.equal(view.capsule_id, "home-desk");
+    assert(view.opening);
+    await ask("desktop worker", { opening: view.opening });
   });
 
   await step("the key that set Home up is gone from the disk", async () => {
@@ -74,7 +134,8 @@ await journey(screens, async ({ person, step }) => {
   });
 
   await step("the Recovery Kit is saved with a password", async () => {
-    await maya.later();
+    const desktop = await maya.later();
+    await checkName(desktop);
     const system = await maya.system("security");
     for (const field of ["#recovery-password", "#recovery-password-repeat"]) await system.locator(field).fill(KIT_PASSWORD, WAIT);
     await maya.look("3-recovery", system, { controls: ["#recovery-download"] });
@@ -94,14 +155,20 @@ await journey(screens, async ({ person, step }) => {
   await step("a wallet is made without leaving Home", async () => {
     const wallet = await maya.open("wallet");
     // Home made her first address when she set her passphrase. She makes a second one herself.
-    const addresses = wallet.locator("#wallet-accounts .wallet-account");
+    const at = (id) => wallet.locator(`[data-id="${id}"]`);
+    const addresses = at("addresses").getByRole("option");
     const shown = async (many) => (await addresses.allInnerTexts()).filter((text) => /0x/.test(text)).length === many;
     await until("the address that Home made", () => shown(1));
-    await wallet.locator('[data-wallet-create-account][aria-label="Create address"]').click(WAIT);
-    await wallet.getByRole("button", { name: /^EVM/ }).click(WAIT);
-    await wallet.getByRole("button", { name: "Create", exact: true }).last().click(WAIT);
+    await at("create").click(WAIT);
+    await wallet.getByText("Your passkey protects both.").waitFor(WAIT);
+    await at("create.evm").click(WAIT);
+    await wallet.getByRole("textbox", { name: "Name" }).fill("Shopping", WAIT);
+    await maya.page.keyboard.press("Enter");
+    await wallet.getByText("A Recovery Kit you saved before does not hold this address.").waitFor(WAIT);
+    await maya.page.keyboard.press("Escape");
     await until("the new address", () => shown(2));
-    await maya.look("4-wallet", wallet);
+    assert.equal(await addresses.filter({ hasText: "Shopping" }).count(), 1, "her new address has another name");
+    await lookAtWallet(maya, "4-wallet", wallet);
     await maya.close("wallet");
   });
 
@@ -109,6 +176,7 @@ await journey(screens, async ({ person, step }) => {
   await step("every app on the desktop opens from its icon", async () => {
     const icons = await maya.icons();
     assert.deepEqual(ALWAYS.filter((target) => !icons.includes(target)), [], `icons are missing: she sees ${icons}`);
+    assert.equal(icons.includes("gba-second"), mode === "extras", "the second game of the tests belongs only to the extra fixture");
     assert.equal(icons.includes("browser"), HAS_BROWSER, `Browser's icon belongs only where Browser can open: ${icons}`);
     assert(!icons.includes("demo"), "Home offers an app that only shows something made up");
     assert(!icons.includes("documents"), "Documents has an icon, and it opens nothing by itself");
@@ -124,32 +192,43 @@ await journey(screens, async ({ person, step }) => {
     return `${icons.length} icons: ${icons.join(", ")}`;
   });
 
-  await step("People shows the person their own ID", async () => {
+  await step("People hides the Profile ID and copies it on request", async () => {
     const people = await maya.people();
-    await people.getByRole("button", { name: "Your Profile", exact: true }).click(WAIT);
-    await people.getByRole("button", { name: "Copy", exact: true }).waitFor({ state: "visible", ...WAIT });
-    await maya.look("5-own-id", maya.page, { ownId: true, controls: ["#home-v2-frame code"] });
+    await maya.context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
+    const view = await maya.desktop();
+    await copyProfileId(maya.page, people, () => maya.look("5-own-id", view, { controls: ['section.window[data-target="people"] [data-id="me.id.copy"]'] }));
     await maya.closePeople();
   });
 
   await step("Documents, Library, People, Chat, Assistant, Wallet and Marketplace open", async () => {
     for (const [target, words] of Object.entries(APPS)) {
       const page = await maya.open(target);
-      await page.locator(`text="${words}" >> visible=true`).first().waitFor(WAIT);
-      await maya.look(`6-${target}`, page);
+      await page.locator(`text=${words} >> visible=true`).first().waitFor(WAIT);
+      await worker(target, await runOf(page));
+      if (target === "wallet") await lookAtWallet(maya, "6-wallet", page);
+      else await maya.look(`6-${target}`, page);
       await maya.close(target);
     }
-    await maya.people();
-    await maya.look("6-people", maya.page);
+    const people = await maya.people();
+    await worker("people", await runOf(people));
+    await maya.look("6-people", await maya.desktop());
     await maya.closePeople();
     const assistant = await maya.assistant();
-    await assistant.getByText("Get a model", { exact: true }).waitFor(WAIT);
+    const { here } = await ask("models", {});
+    await assistant.getByText(firstModel(here), { exact: true }).first().waitFor(WAIT);
+    await assistant.getByRole("button", { name: "Get a model", exact: true }).waitFor(WAIT);
+    await worker("assistant", await runOf(assistant));
     await maya.look("6-assistant", assistant);
-    await assistant.locator("#agent-shelf-flip-back").click(WAIT);
-    await (await maya.desktop()).locator("#assistant-space").waitFor({ state: "hidden", ...WAIT });
+    await maya.leaveRoom();
+    await worker("inbox", await runOf(await maya.inbox()));
+    await maya.closeInbox();
     await documents(maya, "No document is open");
-    await note(maya);
+    await keepAndOpen(maya, NOTE, "documents", "Bread and milk.");
     await documents(maya, "Bread and milk.");
+  });
+
+  await step("a book of her own opens from Library in Media Viewer", async () => {
+    await keepAndOpen(maya, BOOK, "media-viewer", "It was a quiet morning.");
   });
 
   await step("signing in with the person's own wallet", async () => {
@@ -157,7 +236,7 @@ await journey(screens, async ({ person, step }) => {
     await system.locator("#wallet-signin-add:not([aria-busy])").click(WAIT);
     const dialog = maya.page.locator(".signin-dialog");
     const hers = dialog.locator(".connection-option", { hasText: "MetaMask" });
-    // Home draws this over System's own frame, which would take a press that comes before it.
+    // Home draws this over System, which would take a press that comes before it.
     await pressTopPageControl(hers, WAIT);
     await dialog.getByRole("button", { name: "Sign message", exact: true }).click(WAIT);
     await dialog.getByRole("button", { name: "Approve with passkey", exact: true }).click(WAIT);
@@ -170,6 +249,6 @@ await journey(screens, async ({ person, step }) => {
     // The question for the passphrase stands behind the wallet's window already. What is typed before that has gone is lost.
     await dialog.waitFor({ state: "detached", ...WAIT });
     const desktop = await maya.unlock();
-    assert.equal(await desktop.locator("#toolbar-identity-menu-name").textContent(), "Maya", "the wallet opened another account");
+    await checkName(desktop);
   });
 });

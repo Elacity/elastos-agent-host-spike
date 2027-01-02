@@ -149,10 +149,11 @@ function validateLaunchRequest(request) {
   if (typeof request.url !== "string" || !/^https?:\/\//.test(request.url)) {
     fail("launch request url must use http or https");
   }
-  validateBrowserProfileDescriptor(request.profile);
+  validateBrowserProfileDescriptor(request.profile, Object.hasOwn(request.transport_secret || {}, "profile_disk_key"));
 }
 
-function validateBrowserProfileDescriptor(profile) {
+// A disk is called encrypted exactly when its key comes with it.
+function validateBrowserProfileDescriptor(profile, sealed) {
   if (!profile || typeof profile !== "object") {
     fail("Browser VM supervisor requires an explicit Browser profile descriptor");
   }
@@ -162,7 +163,7 @@ function validateBrowserProfileDescriptor(profile) {
     profile.storage !== "principal_owned_profile_disk" ||
     profile.storage_posture !== "principal_owned_reset_scoped_unprotected" ||
     profile.protected_storage !== false ||
-    profile.encrypted !== false ||
+    profile.encrypted !== sealed ||
     profile.recoverable !== false ||
     profile.recovery !== "not_recovery_kit_packaged" ||
     profile.reset !== "whole_profile"

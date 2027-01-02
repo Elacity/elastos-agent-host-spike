@@ -19,6 +19,10 @@ const repoRoot = resolve(packageDir, "../..");
 
 const read = (path) => readFileSync(resolve(repoRoot, path), "utf8");
 const espTypes = read("elastos/esp/esp_v0.ts");
+for (const name of ["CapsuleSummary", "CapsuleInterfaceSummary"]) {
+  const fields = espTypes.split(`export interface ${name} {`)[1]?.split("\n}")[0];
+  assert.ok(fields?.includes("wit_interfaces?: Record<string, string>;"), `${name} must type the interface pins`);
+}
 const helperFiles = [
   "elastos/esp/audit_views.ts",
   "elastos/esp/authority.ts",

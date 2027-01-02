@@ -1,4 +1,4 @@
-#![cfg(all(feature = "prototype-agents", target_os = "macos"))]
+#![cfg(feature = "prototype-agents")]
 //! The hosted rows reach the egress broker through the production model spawn.
 //! `spawn_confined_model` starts the existing hosted-effect probe as a real
 //! child and stores that child's pid and birth. `from_io` is not used here,
@@ -78,24 +78,6 @@ pub(crate) fn end_hosted_decision_for_test(
     owner_proof: &str,
 ) -> anyhow::Result<()> {
     super::model_provider_egress_decision::end_decision(data_dir, id, owner_proof)
-}
-
-fn compile_hosted_probe(base: &Path) -> anyhow::Result<std::path::PathBuf> {
-    let source = base.join("hosted-effect-probe.c");
-    std::fs::write(
-        &source,
-        include_str!("../../../tests/fixtures/hosted_effect_probe.c"),
-    )?;
-    let binary = base.join("hosted-effect-probe");
-    let status = std::process::Command::new("/usr/bin/clang")
-        .args(["-O2", "-Wall", "-Wextra", "-o"])
-        .arg(&binary)
-        .arg(&source)
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("hosted-effect probe did not compile");
-    }
-    Ok(binary)
 }
 
 // The 120 s row deadline covers launch and forwarding under load. The bridge
@@ -294,7 +276,7 @@ pub(crate) fn prepare_hosted_probe(
     dir: &Path,
 ) -> anyhow::Result<(CheckedExecutable, ProviderConfig)> {
     let base = dir.canonicalize()?;
-    let binary = compile_hosted_probe(&base)?;
+    let binary = super::compile_hosted_probe(&base)?;
     let journal = base.join("providers/model-provider/journal");
     let config = ProviderConfig {
         base_path: base.to_string_lossy().into_owned(),
@@ -402,9 +384,14 @@ pub(crate) async fn forward_hosted_text_for_test(
 #[tokio::test]
 async fn s3_h_hosted_literal_listener_registry_and_refresh_forward() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    })
+    .unwrap();
     let base = root.path().canonicalize().unwrap();
-    let binary = compile_hosted_probe(&base).unwrap();
+    let binary = super::compile_hosted_probe(&base).unwrap();
     let checked = crate::test_support::fixture_executable(&binary);
     let config = ProviderConfig {
         base_path: base.to_string_lossy().into_owned(),

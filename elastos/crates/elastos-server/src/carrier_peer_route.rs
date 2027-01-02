@@ -3,6 +3,7 @@
 //! keys, addresses, an address book and stream transport; the wrapper owns policy.
 
 use super::*;
+use crate::collaboration_direct_messages::app_calls::APP_CALL_OP;
 use crate::collaboration_direct_messages::app_inbox::APP_DELIVER_OP;
 use crate::collaboration_direct_messages::DIRECT_MESSAGE_PROVIDER_SCHEME;
 
@@ -19,6 +20,13 @@ pub(super) struct RememberedPeerTicket<A> {
 pub(super) trait PeerAddressBook<K, A> {
     fn forget_addrs(&self, key: K);
     fn remember_addrs(&self, key: K, endpoints: &[A]);
+}
+
+/// What a caller hears when no answer came. Never the peer's own words.
+pub(super) fn peer_route_failed(cause: &str) -> ProviderError {
+    ProviderError::Provider(format!(
+        "Carrier provider invocation peer_did route failed: {cause}"
+    ))
 }
 
 #[async_trait::async_trait]
@@ -44,6 +52,9 @@ pub(super) trait CarrierPeerRoute: Send + Sync {
         addr: Self::Addr,
         timeout_secs: u64,
     ) -> Result<Self::Client>;
+    /// A client for a peer on this same computer. None: this node has no line
+    /// to it, and [`dial`](Self::dial) looks for it. An error is final.
+    async fn dial_here(&self, key: Self::Key, timeout_secs: u64) -> Option<Result<Self::Client>>;
     type Send: tokio::io::AsyncWrite + Unpin + Send;
     type Recv: tokio::io::AsyncRead + Unpin + Send;
     fn client_key(client: &Self::Client) -> [u8; 32];
@@ -86,12 +97,16 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
         timeout_secs: u64,
     ) -> Result<Arc<B::Client>> {
         let peer = B::addr_key(&addr);
+        let dial = async {
+            let (client, way) = match self.dial_here(peer, timeout_secs).await {
+                Some(client) => (client?, "pipe"),
+                None => (B::dial(peer_endpoint, addr, timeout_secs).await?, "usual"),
+            };
+            tracing::debug!(way, peer = %B::client_peer(&client), "Carrier peer connected");
+            Ok(client)
+        };
         self.clients()
-            .connected_client_with(
-                peer,
-                B::is_closed,
-                B::dial(peer_endpoint, addr, timeout_secs),
-            )
+            .connected_client_with(peer, B::is_closed, dial)
             .await
     }
 
@@ -293,12 +308,18 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                             // alternate addresses only recover a failed connect.
                             // A lost create reply may hide accepted work. A later
                             // endpoint's refusal cannot settle that first attempt.
-                            // The same is true for an app's message.
+                            // The same is true for an app's message and for a
+                            // question of one app to another.
                             if bounded
                                 || matches!(
                                     (invocation.target.as_str(), invocation.op.as_str()),
                                     ("model", "runs_create")
-                                        | (DIRECT_MESSAGE_PROVIDER_SCHEME, APP_DELIVER_OP)
+                                        | (
+                                            DIRECT_MESSAGE_PROVIDER_SCHEME,
+                                            APP_DELIVER_OP | APP_CALL_OP
+                                        )
+                                        // It may hold an app's message.
+                                        | (crate::sealed::call::TARGET, _)
                                 )
                             {
                                 break;
@@ -315,7 +336,10 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                 "no verified Carrier route to the requested peer".to_string(),
             ));
         }
-        let message = format!("Carrier provider invocation failed: {}", errors.join(" | "));
+        let message = format!(
+            say!("server.carrier_provider_invocation_failed_errors"),
+            errors = errors.join(" | ")
+        );
         Err(match transit_kind.filter(|_| bounded) {
             Some(kind) => ProviderError::Io(std::io::Error::new(kind, message)),
             None => ProviderError::Provider(message),
@@ -525,9 +549,7 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                         }
                         None => "failed",
                     };
-                    Err(ProviderError::Provider(format!(
-                        "Carrier provider invocation peer_did route failed: {cause}"
-                    )))
+                    Err(peer_route_failed(cause))
                 }
             };
         }
@@ -707,6 +729,9 @@ mod tests {
         fn routes(&self) -> &Mutex<BTreeMap<u8, RememberedPeerTicket<Address>>> {
             &self.routes
         }
+        async fn dial_here(&self, _: u8, _: u64) -> Option<Result<Client>> {
+            None
+        }
         async fn dial(peer: &Arc<Peer>, addr: Address, _: u64) -> Result<Client> {
             peer.dials.fetch_add(1, Ordering::SeqCst);
             anyhow::ensure!(
@@ -775,8 +800,12 @@ mod tests {
         async fn finish(send: &mut RequestStream) -> Result<()> {
             let request: serde_json::Value = serde_json::from_slice(&send.bytes)?;
             assert_eq!(request["op"], "provider_invoke");
-            assert!(["content", DIRECT_MESSAGE_PROVIDER_SCHEME]
-                .contains(&request["target"].as_str().unwrap()));
+            assert!([
+                "content",
+                DIRECT_MESSAGE_PROVIDER_SCHEME,
+                crate::sealed::call::TARGET
+            ]
+            .contains(&request["target"].as_str().unwrap()));
             send.peer.requests.fetch_add(1, Ordering::SeqCst);
             // End the reply only after accepting the complete request, so
             // both EOF and reset exercise a post-connect stream failure.
@@ -1032,6 +1061,14 @@ mod tests {
         backend: &Backend,
         endpoints: Vec<Address>,
     ) -> std::result::Result<serde_json::Value, ProviderError> {
+        send_message_with(backend, endpoints, DIRECT_MESSAGE_PROVIDER_SCHEME).await
+    }
+
+    async fn send_message_with(
+        backend: &Backend,
+        endpoints: Vec<Address>,
+        target: &str,
+    ) -> std::result::Result<serde_json::Value, ProviderError> {
         // Without an address the route goes by the plain key.
         if !endpoints.is_empty() {
             Route(backend)
@@ -1043,8 +1080,8 @@ mod tests {
         let request = serde_json::json!({"op": APP_DELIVER_OP, "message_id": "m-1"});
         let reply_wait_ms = Some(500);
         let invocation = ProviderInvocation {
-            source: DIRECT_MESSAGE_PROVIDER_SCHEME.into(),
-            target: DIRECT_MESSAGE_PROVIDER_SCHEME.into(),
+            source: target.into(),
+            target: target.into(),
             op: APP_DELIVER_OP.into(),
             request: request.clone(),
             transfer: ProviderTransfer::Json,
@@ -1105,18 +1142,21 @@ mod tests {
             (Answer::NeverOpens, Err(UNREACHABLE)),
         ] {
             for (addresses, reachable_from) in [(0, 0), (4, 0), (4, 1)] {
-                let backend = backend(answer);
-                let endpoints = (0..addresses)
-                    .map(|path| Address {
-                        key: 1,
-                        reachable: path >= reachable_from,
-                        path,
-                    })
-                    .collect();
-                let result = send_message(&backend, endpoints).await;
-                assert_eq!(outcome_of_delivery(&result), expected, "{result:?}");
-                let requests = usize::from(expected != Err(UNREACHABLE));
-                assert_eq!(backend.peer.requests.load(Ordering::SeqCst), requests);
+                // Sealed for a person, it is still a message.
+                for target in [DIRECT_MESSAGE_PROVIDER_SCHEME, crate::sealed::call::TARGET] {
+                    let backend = backend(answer);
+                    let endpoints = (0..addresses)
+                        .map(|path| Address {
+                            key: 1,
+                            reachable: path >= reachable_from,
+                            path,
+                        })
+                        .collect();
+                    let result = send_message_with(&backend, endpoints, target).await;
+                    assert_eq!(outcome_of_delivery(&result), expected, "{result:?}");
+                    let requests = usize::from(expected != Err(UNREACHABLE));
+                    assert_eq!(backend.peer.requests.load(Ordering::SeqCst), requests);
+                }
             }
         }
     }

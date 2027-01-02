@@ -778,7 +778,7 @@ async function main() {
         })(),
       })`);
       assert(system.ok, "System frame was not reachable", system);
-      assert(system.title === "System · ElastOS", "System frame title mismatch", system);
+      assert(system.title === "This Home · ElastOS", "System frame title mismatch", system);
       assert(system.heading === "Accounts", "System frame should open on Accounts", system);
       assert(system.panelLabels.includes("Accounts"), "System frame is missing Accounts", system);
       assert(system.panelLabels.includes("Shell"), "System frame is missing Shell", system);
@@ -819,7 +819,7 @@ async function main() {
       assert(!system.fieldLabels.includes("Overlay"), "System Appearance should not render Overlay as a separate box", system);
       assert(system.overlayIsInsideBackgroundField, "System overlay controls should live inside the Background box", system);
       assert(system.backgroundActionsSameRow, "System background Choose image and Reset actions should stay on one row", system);
-      assert(system.backgroundPreviewImage.includes("/apps/home-gui/wallpaper.webp"), "System Appearance did not preview the default wallpaper", system);
+      assert(system.backgroundPreviewImage.includes("/apps/home/gui/wallpaper.webp"), "System Appearance did not preview the default wallpaper", system);
       assert(system.backgroundPreviewEmpty === "true", "System Appearance did not label the default wallpaper state", system);
       assert(system.hasBackgroundOverlay && system.backgroundOverlayDisabled === false, "System Appearance did not expose the background overlay setting", system);
       assert(system.hasBackgroundOverlayRange && system.hasBackgroundOverlayOpacity, "System Appearance did not expose the overlay opacity control", system);

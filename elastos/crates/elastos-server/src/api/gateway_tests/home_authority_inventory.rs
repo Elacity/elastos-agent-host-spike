@@ -30,8 +30,11 @@ struct AuthorityRow {
 fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
     BTreeMap::from([
         ("require_home_launch_token_context", (true, "")),
+        // The same for one app, also from Home's own page, which draws its screen.
+        ("require_drawn_app_launch_context", (true, "")),
         ("require_home_page_or_cli_launch_context", (true, "")),
         ("require_app_change_grant", (true, "")),
+        ("require_key_command_grant", (true, "")),
         (
             "require_home_page_launch_request",
             (false, "Page provenance only"),
@@ -127,6 +130,7 @@ fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_passkey_add_launch", (true, "")),
         ("require_full_recovery_import_launch", (true, "")),
         ("require_library_object_viewer_context", (true, "")),
+        ("require_opened_file", (true, "")),
         ("require_viewer_library_launch_context", (true, "")),
         ("require_viewer_bound_launch_token_context", (true, "")),
         (
@@ -175,6 +179,10 @@ fn other_api_header_gate_decisions() -> BTreeMap<&'static str, &'static str> {
         (
             "require_system_passkey_admin",
             "System actor and admin passkey (require_system_admin)",
+        ),
+        (
+            "require_hosted_setup",
+            "System actor and admin passkey (require_system_passkey_admin), after the question whether this computer can keep an online model apart",
         ),
         ("require_custody_admin", "Custody actor and admin passkey"),
         (
@@ -235,25 +243,32 @@ fn every_home_token_gate_has_a_counted_decision() {
 
 fn rows() -> Vec<AuthorityRow> {
     const AUTH: &str = "elastos-server/src/api/auth_gateway.rs";
+    const ROOTS: &str = "elastos-server/src/api/auth_gateway/root_readiness.rs";
     const CATALOG: &str = "elastos-server/src/api/gateway_capsule_catalog.rs";
     const EXTERNAL: &str = "elastos-server/src/api/gateway_home_external_link.rs";
+    const INBOX_SERVICE: &str = "elastos-server/src/api/gateway_inbox_service.rs";
     const HOME_RUNTIME: &str = "elastos-server/src/api/gateway_home_runtime.rs";
     const FRONTDOOR: &str = "elastos-server/src/api/gateway_frontdoor.rs";
     const SUPERVISOR: &str = "elastos-server/src/api/handlers/supervisor_api.rs";
     const SHARED: &str = "elastos-server/src/api/gateway_home_shared_content.rs";
+    const SHARE_FILE: &str = "elastos-server/src/api/gateway_share_person.rs";
     const HOME_SYSTEM: &str = "elastos-server/src/api/gateway_home_system.rs";
+    const APP_QUESTION: &str = "elastos-server/src/api/gateway_app_question.rs";
     const STEP_UP: &str = "elastos-server/src/api/gateway_passkey_step_up.rs";
     const CLI_MINT: &str = "elastos-server/src/api/gateway_home_cli_mint.rs";
     const ROOM: &str = "elastos-server/src/api/gateway_room.rs";
+    const SEARCH: &str = "elastos-server/src/api/gateway_search.rs";
     const ROUTES: &str = "elastos-server/src/api/routes.rs";
     const VIEWER: &str = "elastos-server/src/api/viewer_gateway.rs";
     const SITE: &str = "elastos-server/src/api/gateway_site.rs";
     const CONNECTORS: &str = "elastos-server/src/api/gateway_wallet_connectors.rs";
     const HOME_CONNECTOR: &str = "elastos-server/src/api/gateway_home_wallet_connector.rs";
     const WALLET_ACCOUNTS: &str = "elastos-server/src/api/gateway_wallet_accounts.rs";
+    const WALLET_SERVICE: &str = "elastos-server/src/api/gateway_wallet_service/questions.rs";
     const WALLET_SIGNIN: &str = "elastos-server/src/api/gateway_wallet_signin.rs";
     const WALLETCONNECT: &str = "elastos-server/src/api/gateway_walletconnect.rs";
     const WEB_ACCESS: &str = "elastos-server/src/api/gateway_web_access.rs";
+    const MOVE: &str = "elastos-server/src/api/gateway_person_move.rs";
     let row = |file, function, gate, count, authority| AuthorityRow {
         file,
         function,
@@ -267,7 +282,14 @@ fn rows() -> Vec<AuthorityRow> {
             "owner_session",
             "require_home_page_or_cli_launch_context",
             1,
-            "runtime-admin:active human admin with a Home session or a passkey-approved CLI grant",
+            "runtime-admin:active human admin with a Home session",
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_key_command.rs",
+            "approved",
+            "require_key_command_grant",
+            1,
+            "runtime-admin:human Home owner approved exactly this command about Home's keys with a passkey",
         ),
         row(
             "elastos-server/src/api/gateway_home_publisher_trust.rs",
@@ -277,7 +299,7 @@ fn rows() -> Vec<AuthorityRow> {
             "runtime-admin:home_admin_context+require_hosted_step_up_launch+fresh intent-bound passkey",
         ),
         row(
-            "elastos-server/src/api/home_lock_gateway.rs",
+            "elastos-server/src/api/home_key_store_gateway.rs",
             "confirmed_on_home_page",
             "require_home_launch_token_binding",
             1,
@@ -355,6 +377,41 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             AUTH,
+            "moving_person",
+            "require_auth_home_or_system_context",
+            1,
+            "home-own:require_active_passkey_principal_for_context; every step of a move is the caller's own, and a Home without the switch answers none",
+        ),
+        row(
+            AUTH,
+            "open_moved_account",
+            "require_full_recovery_import_launch",
+            1,
+            "home-own:moving_person; the caller's own move, after their passkey for it, and whoever comes stays a guest; no did proof is taken",
+        ),
+        row(
+            MOVE,
+            "approved",
+            "require_home_launch_token_binding",
+            1,
+            "home-own:fresh intent-bound passkey for the caller's own move, after moving_person",
+        ),
+        row(
+            MOVE,
+            "end_other_windows",
+            "require_home_launch_token_binding",
+            1,
+            "home-own:names the caller's session, which is the one that stays",
+        ),
+        row(
+            MOVE,
+            "wallet_authority",
+            "require_home_launch_token_binding",
+            1,
+            "home-own:runtime_wallet_authority of the caller",
+        ),
+        row(
+            AUTH,
             "refresh_session_inner",
             "require_home_token_context",
             1,
@@ -404,6 +461,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             EXTERNAL,
+            "home_external_link",
+            "require_home_token_context",
+            1,
+            "home-own",
+        ),
+        row(
+            EXTERNAL,
             "home_external_link_app",
             "require_home_token_context",
             1,
@@ -436,6 +500,34 @@ fn rows() -> Vec<AuthorityRow> {
             "require_home_token_context",
             1,
             "delegates:ipfs+content via content_pinned_here -> local_cid_pinned -> registry.send_raw and invoke_provider",
+        ),
+        row(
+            SHARE_FILE,
+            "home_share_file_look",
+            "require_home_token_context",
+            1,
+            "home-own:the person's own file and contacts",
+        ),
+        row(
+            SHARE_FILE,
+            "home_share_file_send",
+            "require_home_token_context",
+            1,
+            "delegates:content+peer via person_share::share and send_text_authorized",
+        ),
+        row(
+            SHARE_FILE,
+            "home_share_file_stop",
+            "require_home_token_context",
+            1,
+            "delegates:content+ipfs via person_share::stop and stop_sharing_one_with_contacts",
+        ),
+        row(
+            SHARE_FILE,
+            "home_share_file_list",
+            "require_home_token_context",
+            1,
+            "home-own:the person's own shares and contacts",
         ),
         row(
             HOME_SYSTEM,
@@ -488,6 +580,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_SYSTEM,
+            "home_v2_frame_shown",
+            "require_frame_launch",
+            1,
+            "home-own: /api/apps/home/frame/shown admits the signed-in caller's Home token, including a Guest, and records only when that opening's first frame painted in Home's local speed table",
+        ),
+        row(
+            HOME_SYSTEM,
             "home_v2_press",
             "require_frame_launch",
             1,
@@ -499,6 +598,20 @@ fn rows() -> Vec<AuthorityRow> {
             "require_frame_launch",
             1,
             "home-own: Home sends the verified principal's frame input through its managed Runtime attach shell",
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_desk.rs",
+            "person",
+            "require_frame_launch",
+            1,
+            "home-own: /api/apps/home/desk admits the signed-in caller's Home token, including a Guest, before a turn is read, and again before a scene is returned; /api/residents/desk uses the bound attach-shell principal on the managed Runtime",
+        ),
+        row(
+            APP_QUESTION,
+            "looker",
+            "require_frame_launch",
+            1,
+            "home-own: /api/apps/home/frame/question, /api/apps/home/frame/answer and /api/apps/home/frame/picture admit the signed-in caller's Home token, as the app's frame does; the question is one that Inbox shows this person, the answer passes the checks of an answer in Inbox, and the picture is one of this person's own",
         ),
         row(
             HOME_SYSTEM,
@@ -535,6 +648,76 @@ fn rows() -> Vec<AuthorityRow> {
             "require_home_launch_token_for_any_context",
             1,
             "home-own",
+        ),
+        row(
+            "elastos-server/src/api/gateway_library_service.rs",
+            "home_film",
+            "require_home_page_or_cli_launch_context",
+            1,
+            "delegates:object via gateway_provider_proxy(object/stat) and gateway_library_download, as Library's page of the same person; Home's page gets the bytes of a film or a sound and of no other file",
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_tab.rs",
+            "from_home",
+            "require_home_token_context",
+            1,
+            "home-own:Home's page asks how a tab of the same person and sign-in goes, ends it, makes a new link for the same item and answers what the tab asked; it never gets the launch of the app",
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_tab.rs",
+            "home_tab_copy",
+            "require_home_token_context",
+            1,
+            "delegates:object via viewer_opened_file_content, as the tab of Viewer that this person has open and that waits for exactly this answer; the bytes of the version that the tab shows, and of no other file",
+        ),
+        row(
+            "elastos-server/src/api/gateway_screen.rs",
+            "screen_of",
+            "require_drawn_app_launch_context",
+            1,
+            "home-own:the launch of exactly the app in the path, before the body is read and again before an answer goes out; verify_screen_launch then refuses Home, its shells and agents",
+        ),
+        row(
+            "elastos-server/src/api/gateway_screen.rs",
+            "window_closed",
+            "require_home_token_context",
+            1,
+            "home-own:Home's page says that the person closed a window; verify_screen_window then takes only a launch of that app from the same person and the same sign-in, and only that launch's own System window counts as closed",
+        ),
+        row(
+            "elastos-server/src/api/gateway_screen.rs",
+            "screen_news",
+            "require_home_token_context",
+            2,
+            "home-own:Home's page asks which of its windows have news, before and after the wait; verify_screen_launch then takes for each only a launch of that app from the same person and the same sign-in, and the answer names places in the list and nothing of an app",
+        ),
+        row(
+            "elastos-server/src/api/gateway_screen.rs",
+            "home_picture",
+            "require_drawn_app_launch_context",
+            1,
+            "home-own:a picture of one of Home's services for the person of that same launch; the Runtime said before that the app's screen shows this very name",
+        ),
+        row(
+            "elastos-server/src/api/gateway_screen.rs",
+            "with_files_of_chat",
+            "require_drawn_app_launch_context",
+            1,
+            "home-own:for a run of the release's Chat of that same sign-in, Home names beside a notice that a press made the app that shows the file; the service library looks at it as that person",
+        ),
+        row(
+            STEP_UP,
+            "launch_of_question",
+            "require_carried_home_launch_token",
+            1,
+            "home-own:only chooses for which page a step-up is; the launch must be of an app this sign-in has open and Home must have put this exact question to this person; passkey_step_up_begin_inner runs its own checks on the chosen launch",
+        ),
+        row(
+            "elastos-server/src/api/gateway_photos.rs",
+            "person",
+            "require_home_launch_token_for_any_context",
+            1,
+            "app-own:Library's page, for the photos of the person who is signed in",
         ),
         row(
             STEP_UP,
@@ -656,6 +839,13 @@ fn rows() -> Vec<AuthorityRow> {
             "app-grant:list not resolved: counted; target grant verified; conditional model+peer via Inbox services sync, conditional object via home_view",
         ),
         row(
+            INBOX_SERVICE,
+            "launch",
+            "require_carried_home_launch_token",
+            1,
+            "home-own:Home makes this launch of Inbox itself, for a minute and for the person whose app asks, and reads it back at once with the checks of Inbox's page; no answer has it",
+        ),
+        row(
             HOME_SYSTEM,
             "home_active_shell_get",
             "require_home_active_shell_token_context",
@@ -675,6 +865,13 @@ fn rows() -> Vec<AuthorityRow> {
             "require_home_active_shell_token_context",
             1,
             "home-own",
+        ),
+        row(
+            SEARCH,
+            "home_search",
+            "require_home_shell_state_token_context",
+            1,
+            "home-own:Home page or shell grant; object looks in the files of the signed-in caller only",
         ),
         row(
             HOME_SYSTEM,
@@ -776,7 +973,7 @@ fn rows() -> Vec<AuthorityRow> {
             "runtime-admin:WalletConnect internet consent; a new request needs ensure_admin_context"),
         row(AUTH, "recovery_kit_import_inner_with_creator_recovery_wraps", "require_auth_home_or_system_context", 1,
             "runtime-admin:active passkey principal+request binding; conditional did via verify_did_recovery_import_proof"),
-        row(AUTH, "recovery_status_inner", "require_auth_home_or_system_context", 1,
+        row(ROOTS, "recovery_status_inner", "require_auth_home_or_system_context", 1,
             "runtime-admin:active passkey principal"),
         row(AUTH, "revoke_session", "require_auth_home_or_system_context", 1,
             "runtime-admin:active principal+self or admin"),
@@ -787,6 +984,10 @@ fn rows() -> Vec<AuthorityRow> {
         row(CATALOG, "capsule_interfaces", "require_capsule_catalog_token", 1,
             "home-own:interface read"),
         row(HOME_CONNECTOR, "home_tx_review", "require_paired_wallet_authority", 1, "delegates:wallet review"),
+        row(WALLET_SERVICE, "home_wallet_question", "require_home_token_context", 1,
+            "home-own:Home's page reads the question that Home put to this person; the number names it and the person and sign-in must be its own"),
+        row(WALLET_SERVICE, "home_wallet_answer", "require_home_token_context", 1,
+            "delegates:wallet+chain via the Wallet page's own functions, once, for the question that stood in front of this person"),
         row(HOME_CONNECTOR, "require_home_wallet_connector_authority", "require_paired_wallet_authority", 1, "delegates:wallet connector"),
         row(HOME_CONNECTOR, "home_wallet_connector_evm_link_challenge", "require_home_wallet_connector_authority", 1,
             "delegates:wallet via connector authority"),
@@ -810,6 +1011,14 @@ fn rows() -> Vec<AuthorityRow> {
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
         row(VIEWER, "viewer_storage_target", "require_viewer_bound_launch_token_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
+        row(VIEWER, "require_opened_file", "require_home_viewer_launch_token_context", 1,
+            "app-own: actor equals URL viewer, which must be Viewer; the grant names the one file; Home refused by is_viewer_capsule"),
+        row(VIEWER, "viewer_opened_file", "require_opened_file", 1,
+            "app-own: Viewer's grant for one file; name, size, kind and time of that file"),
+        row(VIEWER, "viewer_opened_file_content", "require_opened_file", 1,
+            "app-own: Viewer's grant for one file; the bytes of that file"),
+        row(VIEWER, "opened_file_is_there", "require_opened_file", 1,
+            "app-own: Viewer's grant for one file; whether that file is there and the same"),
         row(VIEWER, "viewer_library_object_get", "require_library_object_viewer_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule; object via viewer_object_provider_request"),
         row(
@@ -913,6 +1122,10 @@ fn viewer_route_rows_pin_capsule_check_before_token() {
         (
             ["require_library_", "object_viewer_context"].concat(),
             ["require_viewer_", "library_launch_context"].concat(),
+        ),
+        (
+            ["require_", "opened_file"].concat(),
+            ["require_home_", "viewer_launch_token_context"].concat(),
         ),
     ];
     for (name, token) in sites {
@@ -1356,6 +1569,60 @@ fn every_home_admitting_route_has_an_authority_row() {
     );
 }
 
+/// Every question whether a header is there at all: `contains_key(name)`, and
+/// `get(name)` that is only looked at for something or nothing.
+fn presence_questions(raw: &str) -> Vec<String> {
+    let lines = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"));
+    let text: String = lines.flat_map(str::split_whitespace).collect();
+    let mut asked = Vec::new();
+    for call in ["contains_key(", ".get("] {
+        for (at, _) in text.match_indices(call) {
+            let rest = &text[at + call.len()..];
+            let Some((name, after)) = rest.split_once(')') else {
+                continue;
+            };
+            if call == ".get("
+                && !after.starts_with(".is_none()")
+                && !after.starts_with(".is_some()")
+            {
+                continue;
+            }
+            let name = name.rsplit("::").next().unwrap_or(name);
+            let name = name.trim_matches(['"', '&', '*', ',']);
+            asked.push(name.to_ascii_lowercase().replace('_', "-"));
+        }
+    }
+    asked
+}
+
+/// `from_terminal` alone decides whether a program asks or a page. A door that
+/// looks for one of its headers itself can decide otherwise than the check
+/// behind it. The front door reads the value of an Origin that is there: once
+/// to compare it with this Home, and once to refuse one that nobody can read.
+#[test]
+fn one_question_decides_whether_a_terminal_asks() {
+    assert_eq!(
+        presence_questions(
+            "if !headers.contains_key(\n    axum::http::header::ORIGIN,\n) || \
+             headers.get(\"Sec-Fetch-Site\").is_none() || headers.get(\"referer\") == own {"
+        ),
+        ["origin", "sec-fetch-site"]
+    );
+    let mut asks = BTreeMap::new();
+    for (file, raw) in source::production_sources() {
+        for name in presence_questions(&raw) {
+            if matches!(&*name, "origin" | "referer" | "sec-fetch-site") {
+                *asks.entry((file.clone(), name)).or_insert(0) += 1;
+            }
+        }
+    }
+    let front_door = "elastos-server/src/api/gateway_frontdoor.rs";
+    let known = (front_door.to_string(), "origin".to_string());
+    assert_eq!(asks, BTreeMap::from([(known, 2)]), "ask from_terminal");
+}
+
 #[test]
 fn existing_documents_home_token_refusal_remains_present() {
     let name = [
@@ -1647,7 +1914,10 @@ fn home_sources_name_only_the_listed_protected_key_and_share_symbols() {
     let mut files = BTreeMap::new();
     for (file, text) in source::production_sources() {
         if file == "elastos-server/src/api/gateway.rs"
+            || file == "elastos-server/src/api/gateway_creator_channel_models.rs"
+            || file == "elastos-server/src/api/gateway_error_text.rs"
             || file == "elastos-server/src/api/auth_gateway.rs"
+            || file.starts_with("elastos-server/src/api/auth_gateway/")
             || file == "elastos-server/src/api/viewer_gateway.rs"
             || file == "elastos-server/src/api/gateway_provider_proxy.rs"
             // Upstream 2.0.2 split the proxy into these three files.

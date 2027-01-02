@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-update-20261003a";
 const requests = [];
@@ -11,6 +12,7 @@ const hostStaticSelectors = new Set([
   ".home-host-shell",
   ".home-unlock-card",
   "#active-shell-frame",
+  "#home-desktop",
   "#active-shell-root",
   "#home-shell-boot-mask",
   "#home-unlock",
@@ -260,7 +262,7 @@ function summaryFor(activeShell) {
     active_shell: {
       active: activeShell,
       candidates: [
-        { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+        { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
         { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
       ],
     },
@@ -351,9 +353,9 @@ globalThis.fetch = async (url, init = {}) => {
       );
       assert(elementForSelector("#active-shell-root").hidden === true, "no-hint boot showed root shell before Runtime summary");
       assert(elementForSelector("#active-shell-frame").hidden === true, "no-hint boot showed shell frame before Runtime launch");
-      return jsonResponse(summaryFor("home-gui"));
+      return jsonResponse(summaryFor("home-desk"));
     }
-    return jsonResponse(summaryFor("home-gui"));
+    return jsonResponse(summaryFor("home-desk"));
   }
   if (url === "/api/auth/sessions/refresh") {
     return jsonResponse({ home_token: "host-token" });
@@ -370,7 +372,7 @@ globalThis.fetch = async (url, init = {}) => {
     );
     assert(elementForSelector("#active-shell-root").hidden === false, "no-hint runtime settle hid the active GUI shell");
     assert(
-      elementForSelector("#active-shell-frame").dataset.route?.includes("/apps/home-gui/"),
+      elementForSelector("#active-shell-frame").dataset.route?.includes("/home/desktop"),
       "no-hint runtime settle did not keep the isolated GUI shell",
       elementForSelector("#active-shell-frame").dataset,
     );
@@ -378,13 +380,9 @@ globalThis.fetch = async (url, init = {}) => {
     return jsonResponse({ ok: true });
   }
   if (url === "/api/apps/home/launch") {
-    assert(body?.target === "home-gui", "no-hint boot launched the wrong root shell", body);
+    assert(body?.target === "home-desk", "no-hint boot launched the wrong root shell", body);
     assert(body?.query?.shell_mode === "root", "no-hint GUI shell did not use root mode", body);
-    return jsonResponse({
-      attach_kind: "iframe",
-      route: "/apps/home-gui/?shell_mode=root&home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=gui-token",
-      target: "home-gui",
-    });
+    return jsonResponse(VIEW);
   }
   return jsonResponse({ ok: true });
 };
@@ -416,7 +414,7 @@ assert(
 );
 assert(!requests.some((request) => request.url === "/api/apps/home/active-shell"), "no-hint boot switched shell using ambient state", requests);
 assert(
-  requests.some((request) => request.url === "/api/apps/home/launch" && request.body?.target === "home-gui"),
+  requests.some((request) => request.url === "/api/apps/home/launch" && request.body?.target === "home-desk"),
   "no-hint boot did not launch Home GUI through Runtime",
   requests,
 );

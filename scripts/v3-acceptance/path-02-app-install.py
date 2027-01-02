@@ -1,4 +1,5 @@
 """Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2). app_interfaces.py says what BUS-1 promises."""
+import contextlib
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import app_interfaces
 import app_parts
 import local_names
 import native_programs
+import v3home
 from v3home import (LIMIT, PERSON, ROOT, Case, NoResult, Outside, edit_manifest, let_macos_check, said, script, sha,
                     stand_in_kubo)
 
@@ -81,16 +83,18 @@ BROWSER_NAMES = {"ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": "browser-vz-engine-super
                  "ELASTOS_DEBUGFS_BIN": "debugfs"}
 BROWSER_STARTS, BROWSER_SKIPPED = "browser-engine-adapter capsule from", "Skipping browser-engine-adapter"
 BROWSER_FILE = "is missing or differs from its signed release digest"
+BESIDE = "lib/part-of-the-program"  # in each of Browser's tools that comes in an archive
 BROWSER_LINK = "does not lead to the program of this Home's release"
 BROWSER_SETTING = "is not one this Home's release accepts"
 BROWSER_MISSING = "is missing"
-UNNAMED = "Installed component differs from its signed checksum"
+CHANGED = "A part of Home was changed or is damaged: {name}. "
+WHAT_NEXT = "Close Home, run `elastos setup"
 UNAPPROVED = "Nobody on this Home has approved this app's publisher (key {did})."
 SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
 SERVER = "elastos/crates/elastos-server/src/"
 SAID_IN = {CHECKSUM: SERVER + "setup.rs", RECORD.split(": ", 1)[1]: SERVER + "bundle_admission.rs",
            EXECUTABLE: "elastos/crates/elastos-runtime/src/provider/checked_executable.rs",
-           UNNAMED: SERVER + "installed_release.rs", UNAPPROVED: SERVER + "ask_publisher.rs",
+           **{words: SERVER + "changed_part.rs" for words in (CHANGED, WHAT_NEXT)}, UNAPPROVED: SERVER + "ask_publisher.rs",
            **{words: SERVER + "setup/browser_config.rs" for words in
               (BROWSER_FILE, BROWSER_LINK, BROWSER_SETTING, BROWSER_MISSING)},
            **{words: SERVER + "server_infra.rs" for words in (BROWSER_STARTS, BROWSER_SKIPPED)},
@@ -199,8 +203,6 @@ def with_browser_host(home):
     shipped = json.loads((ROOT / "components.json").read_text())
     manifest = json.loads((home.data / "components.json").read_text())
     manifest["external"]["browser"] = shipped["external"]["browser"]
-    shutil.copytree(ROOT / "capsules/browser", home.data / "capsules/browser",
-                    ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
 
     def digest(content):
         return hashlib.sha256(content).hexdigest()
@@ -233,9 +235,15 @@ def with_browser_host(home):
         own = home.data / place / binary
         content = program(name, own)
         (home.data / "bin" / name).symlink_to(own)
-        archive = f"the archive {name} came in".encode()
+        archive, part = f"the archive {name} came in".encode(), home.data / place / BESIDE
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"what the program loads")
+        files = json.dumps({"schema": "elastos.content.object.manifest/v1", "kind": "capsule", "files": [
+            {"path": path, "sha256": digest(data), "size": len(data)}
+            for path, data in ((binary, content), (BESIDE, part.read_bytes()))]}).encode()
+        (home.data / place / "_elastos_object.json").write_bytes(files)
         row(name, place, archive, extract_path=listed[name]["extract_path"], binary_path=binary,
-            executable_checksum="sha256:" + digest(content))
+            executable_checksum="sha256:" + digest(content), files_checksum="sha256:" + digest(files))
         (home.data / place / ".elastos-cid").write_text(raw_cid(hashlib.sha256(archive).digest()) + "\n")
     image, files = home.data / "browser-vm/image-set", {"rootfs.ext4": b"root", "vmlinux": b"kernel", "initrd": b"ram"}
     parts = {name: {"size": len(content), "sha256": digest(content)} for name, content in files.items()}
@@ -306,8 +314,10 @@ class ControlService(threading.Thread):
                 caller, _ = self.socket.accept()
             except OSError:
                 return
-            with caller:
+            with caller, contextlib.suppress(OSError):  # whoever asked has gone
                 line = caller.recv(65536).decode(errors="replace").split("\r\n")[0]
+                if not line:
+                    continue  # the adapter only looks whether somebody is there
                 self.asked.append(line)
                 body = json.dumps({"schema": "elastos.browser.engine-readiness/v1",
                                    "readiness": {"state": "unavailable", "reason": "host_unsupported"}})
@@ -338,11 +348,11 @@ def browser_start(home):
     return BROWSER_STARTS in words(), ran.read_text(), words()
 
 
-def person_start_refused(home, component, unnamed=False):
+def person_start_refused(home, component, not_fetched=False):
     """A person's start compares the installed parts with the signed release before Home runs, so it notices a changed
     one first. Home wants the signed one again, this release has no place to fetch it from, and Home does not start.
-    A part that not every Home has is not fetched. With `unnamed` Home may refuse that one without wanting it again, by
-    its name for a service and else only by saying that a part differs.
+    A part that not every Home has is not fetched. With `not_fetched` Home may refuse that one without wanting it again,
+    but then it says first which part it is and what to do.
     Returns which of the Browser's programs ran all the same, and what Home said."""
     ran = home.folder / "browser-ran"
     home.stop()
@@ -359,7 +369,9 @@ def person_start_refused(home, component, unnamed=False):
     assert home.process.returncode > 0 and "panicked at" not in words, f"Home did not end in order: {said(words)}"
     # By name, and no other part: so it was this change that Home noticed.
     wanted = set(re.findall(r"Download of (\S+) failed", words))
-    differs = unnamed and not wanted and (UNNAMED in words or re.search(refusal(component, "bin/"), words))
+    first = re.search(r"^Error: (.*)$", words, re.M)
+    differs = not_fetched and not wanted and first and \
+        first[1].startswith(CHANGED.format(name=component)) and ("ask for help at" in first[1] or WHAT_NEXT in first[1])
     assert wanted == {component} or differs, f"Home wanted {wanted or 'nothing'} again, not {component}: {said(words)}"
     left = home.children()
     assert not left, f"programs of a Home that did not start: {left}"
@@ -374,14 +386,24 @@ def open_browser(home, page):
         "guarantee_level": "mechanism_microvm"}, token=page)
 
 
+def constant(file, name):
+    """The English text of a constant of the product. A sentence stands in words/, and the source names its key."""
+    source = (ROOT / SERVER / file).read_text()
+    found = re.search(rf'const {name}: &str =\s*(say!\(\s*)?"([^"]+)"', source)
+    if not found:
+        raise NoResult(f"the text {name} is not where this test looks for it, in {file}")
+    if not found[1]:
+        return found[2]
+    area = json.loads((ROOT / "words/en" / f"{found[2].partition('.')[0]}.json").read_text())
+    return area[found[2]]
+
+
 def allow_browser(home, page):
     """The owner allows Browser to open websites, in Inbox and with the passkey."""
     asked = open_browser(home, page)
     assert asked.status == 403, f"Browser opens an address before the owner allowed it: {asked}"
     wish = json.loads((home.data / "browser-internet.json").read_text())
-    source = (ROOT / SERVER / "api/gateway_browser_internet.rs").read_text()
-    text = re.search(r'CONSENT_TEXT: &str =\s*"([^"]+)"', source).group(1)
-    resource = re.search(r'const RESOURCE: &str = "([^"]+)"', source).group(1)
+    text, resource = (constant("api/gateway_browser_internet.rs", name) for name in ("CONSENT_TEXT", "RESOURCE"))
     inbox = home.open_app("inbox")
     proof = home.step_up("browser.internet.grant", {
         "resource": resource, "text": text, "request_id": wish["request_id"],
@@ -395,6 +417,9 @@ def programs_of_the_browser(home, service):
     """Browser's adapter starts, makes its supervisor run and is asked anything only with the host programs of the
     release. Returns what this system could not show."""
     programs = browser_programs(home)
+    listed = json.loads((home.data / "components.json").read_text())["external"]
+    beside = {name: home.data / listed[name]["platforms"][home.platform_key()]["install_path"] / BESIDE
+              for name, (_, from_archive) in programs.items() if from_archive}
     supervisor, link = home.data / "bin/browser-vm-engine-supervisor", home.data / "bin/node"
     planted = home.folder / "planted-node"
     selection = home.data / "config/browser-engine-adapter.json"
@@ -483,10 +508,11 @@ def programs_of_the_browser(home, service):
         selection.chmod(0o600)
     if can_ask:
         is_asked("after the selection was put back")
-        for name, (file, _) in programs.items():  # beside the Engine that runs
+        parts = [(name, file) for name, (file, _) in programs.items()] + list(beside.items())
+        for name, file in parts:  # beside the Engine that runs
             put_back = changed_file(file)
             try:
-                is_not_asked(f"a changed {name}", component=name)
+                is_not_asked(f"a changed {file.name} of {name}", component=name)
             finally:
                 put_back()
             is_asked(f"after {name} was put back")
@@ -498,6 +524,12 @@ def programs_of_the_browser(home, service):
             refuses(f"a changed {name}", f"{name} {BROWSER_FILE}", component=None if from_archive else name)
         finally:
             put_back()
+    # What came in the archive beside a tool is compared too, already at the start.
+    put_back = changed_file(beside["python3"])
+    try:
+        refuses("a changed file beside python3", f"python3 {BROWSER_FILE}: {BESIDE} was changed")
+    finally:
+        put_back()
     shutil.copy2(node, planted)  # the same bytes: only the link is wrong
     link.unlink()
     link.symlink_to(planted)
@@ -517,8 +549,7 @@ def programs_of_the_browser(home, service):
     # The same Home on a computer without KVM: Browser says what it needs, and Home asks its Engine nothing.
     home.start = without_kvm(home)
     starts_with("without KVM")
-    kvm = (ROOT / SERVER / "setup/browser_linux.rs").read_text()
-    needs = re.search(r'KVM_MESSAGE: &str =\s*"([^"]+)"', kvm).group(1)
+    needs = constant("setup/browser_linux.rs", "KVM_MESSAGE")
     service.asked.clear()
     ran, answer = ran_for_the_engine(), open_browser(home, page)
     assert answer.status == 409 and answer.json.get("message") == needs, \
@@ -641,7 +672,7 @@ def nobody_approved(home, bundle, signature, signed):
     assert not home.ok(asked, {})["requests"], "a new Home already asks its owner about a publisher"
     accepted, why = home.stage(bundle, signature)
     assert not accepted, "an app whose publisher nobody approved was let in"
-    assert UNAPPROVED.format(did=did) in why, f"refused, but not because nobody approved the publisher {did}: {why}"
+    assert UNAPPROVED.format(did=signed["fingerprint"]) in why, f"refused, but not because nobody approved the publisher {did}: {why}"
     waiting = [(row["did"], row["app_name"]) for row in home.ok(asked, {})["requests"]]
     assert waiting == [(did, "notes-demo")], f"Home asks its owner about another publisher or app: {waiting}"
     started = home.launch(signed["cid"])
@@ -673,7 +704,7 @@ def declined(home, name, cid):
                                stderr=subprocess.PIPE, env=home.env, cwd=home.folder)
 
     def answered():
-        asked[:] = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+        asked[:] = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1", "shows_changes": True})["requests"]
         return asked or waiting.poll() is not None
     try:
         if not home.until(answered):
@@ -756,7 +787,9 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
             EXECUTABLE)
         service, other = ControlService(), case.home("browser")
         try:
-            unseen = programs_of_the_browser(other.install(edit=with_browser_host), service)
+            with mock.patch.object(v3home, "PAGES", (*v3home.PAGES, "browser")):  # the app itself, as the release packs it
+                other.install(edit=with_browser_host)
+            unseen = programs_of_the_browser(other, service)
         finally:
             other.stop()
             service.close()
@@ -764,21 +797,29 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         proven("only a signed, unchanged app of an approved publisher installs, not under a release app's name; a "
                "person can add it to Home only with the owner's yes and open it from the launcher; the parts it needs "
                "must be there under their exact content and name; each native program of this Home's release list is "
-               f"refused when it was changed ({len(started)} seen running and {len(checked)} not), and so is every "
-               "host program of Browser (stand-ins here), also beside a running Engine"
+               f"refused by its name when it was changed ({len(started)} seen running and {len(checked)} not), and so "
+               "are every host program of Browser and the files that came with it (stand-ins here), also beside a "
+               "running Engine"
                + (f" ({unseen})" if unseen else ""))
 
     with case.check("BUS-1") as proven:
-        home.stop()  # the person's start has one port
+        case.stop_earlier()  # also one that CORE-1 left running when it ended early
         home = case.home("interfaces").install().start()
         home.enrol()
         app_interfaces.prove(home, add, works, proven)
 
     with case.check("NS-1") as proven:
-        home.stop()
-        home = case.home("names").install().start()
+        case.stop_earlier()
+        home = case.home("names")
+        pages = v3home.PAGES if home.platform_key() == "linux-amd64" else (*v3home.PAGES, "browser")
+        with mock.patch.object(v3home, "PAGES", pages):
+            home.install()
+        home.start()
         home.enrol()
         local_names.prove(case, home, proven)
 
     with case.check("KIT-2") as proven:
+        if not home.process:  # NS-1 ended early, while its other Home had the port
+            case.stop_earlier()
+            home.start(port=home.port)
         app_parts.prove(home, proven)

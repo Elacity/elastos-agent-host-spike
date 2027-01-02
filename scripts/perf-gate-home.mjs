@@ -1,19 +1,39 @@
 #!/usr/bin/env node
 // The browser half of scripts/perf-gate.py: sign in to a fresh installed Home,
-// leave it idle, then open Documents for the first time and time the frame.
-// Protocol: print one JSON line per finished step; after the first, wait for a line.
+// leave it idle, then open the app that its owner installed and time the frame.
+// Protocol: the owner's passkey is the first line in. One JSON line goes out per
+// finished step; after all but the last, wait for a line.
 import assert from "node:assert/strict";
+import { Person } from "./lib/journey.mjs";
 import { createInterface } from "node:readline";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+import { desktopOf } from "./lib/home-place.mjs";
 
-const [base] = process.argv.slice(2);
-assert(base, "usage: perf-gate-home.mjs <Home URL>");
+const [base, target] = process.argv.slice(2);
+assert(base && target, "usage: perf-gate-home.mjs <Home URL> <the app to open>");
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const say = value => console.log(JSON.stringify(value));
+const owner = JSON.parse((await lines.next()).value);
 const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch(productSmokeLaunchOptions());
 
-async function openHome(credentials) {
+// `Server-Timing: name;dur=1.2, …`: what Home says each part of its answer took.
+const parts = text => (text || "").split(",").map(part => part.trim().split(";dur=")).filter(part => part.length === 2)
+  .map(([name, ms]) => ({ name, ms: Number(ms) }));
+
+// The files of Home's own pages, each from its request to its last byte.
+function watchFiles(page) {
+  const times = [];
+  page.on("requestfinished", request => {
+    if (/^\/(home|apps)\//.test(new URL(request.url()).pathname)) times.push(request.timing().responseEnd);
+  });
+  return () => {
+    const real = times.filter(ms => ms > 0).sort((a, b) => a - b);
+    return { files: real.length, middle_ms: real[Math.floor(real.length / 2)] ?? 0, slowest_ms: real.at(-1) ?? 0 };
+  };
+}
+
+async function openHome() {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
@@ -22,94 +42,95 @@ async function openHome(credentials) {
     protocol: "ctap2", transport: "internal", hasResidentKey: true,
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
   } });
-  for (const credential of credentials) await cdp.send("WebAuthn.addCredential", { authenticatorId, credential });
+  await cdp.send("WebAuthn.addCredential", { authenticatorId, credential: {
+    credentialId: owner.id, isResidentCredential: true, rpId: "localhost", privateKey: owner.key, signCount: owner.count,
+    userHandle: Buffer.from(owner.name).toString("base64"),
+  } });
+  owner.count += 1000;
   const ensured = page.waitForResponse(r => r.url().endsWith("/api/apps/home/runtime/ensure"), { timeout: 180000 });
+  ensured.catch(() => {});
+  const files = watchFiles(page);
+  const asked = performance.now();
   assert((await page.goto(`${base}/home/`)).ok(), "Home answers");
-  if (credentials.length) {
-    await page.locator("#home-unlock-person").click({ timeout: 60000 });
-  } else {
-    await page.locator("#home-unlock-name").fill("Performance gate", { timeout: 60000 });
-    await page.locator("#home-unlock-primary").click();
-  }
+  const pageMs = performance.now() - asked;
+  await page.locator("#home-unlock-person").click({ timeout: 60000 });
+  const signing = performance.now();
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
-  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
+  const shell = await desktopOf(page);
   await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
-  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
+  // No limit is promised for these. They say where a slower Home got slower.
+  const pages = { first_page_ms: pageMs, desktop_ms: performance.now() - signing, ...files() };
+  assert.equal(shell.parentFrame(), null, "the desktop stands in Home's own page");
+  const person = new Person(owner.name, base, "desk", context, page);
   // Home starts its app Runtime after sign-in, for as long as this request of
   // its page lasts. Going on sooner would time that start as an app's, and
   // closing sooner would end it.
   const started = await ensured;
   assert((await started.json()).running, "Home's app Runtime runs");
-  return { context, page, shell, credentials: async () => (await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials };
+  return { context, page, shell, person, pages, runtime: parts(started.headers()["server-timing"]) };
 }
 
 try {
-  const first = await openHome([]);
-  const credentials = await first.credentials();
+  const first = await openHome();
+  await first.person.later();
   await first.context.close();
-  say({ step: "idle" });
+  say({ step: "idle", app_runtime_start: first.runtime });
   await lines.next();
 
-  const { context, page, shell } = await openHome(credentials);
-  const homeToken = await page.locator("#active-shell-frame").evaluate(frame =>
-    new URLSearchParams(new URL(frame.dataset.route || frame.src, location.href).hash.slice(1)).get("home_token"));
-  const launch = async (target, query = {}) => {
-    const answer = page.waitForResponse(r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target);
-    // The click comes from Home's page, which reads its clock in the same step: this script's own way to the browser is
-    // not counted. It reaches the desktop as an event, as a person's does, and the desktop asks Home for the app. Both
-    // ends are read in Home's page: a frame's clock begins at the computer's time of day, which may be set back.
-    await shell.evaluate(message => addEventListener("message", function clicked(event) {
-      if (event.source !== parent || event.data !== message.requestId) return;
-      removeEventListener("message", clicked);
-      parent.postMessage(message, "*");
-    }), { type: "home:launch-target", requestId: `perf-${target}`, target, query, homeToken });
-    const started = await page.evaluate(click => {
-      const started = performance.now();
-      document.querySelector("#active-shell-frame").contentWindow.postMessage(click, "*");
-      return started;
-    }, `perf-${target}`);
-    const response = await answer;
-    const reply = await response.json();
-    assert.equal(response.status(), 200, `${target} launch: ${reply.code || "unexpected answer"}`);
-    return { started, reply };
-  };
-  // Library saves the one file Documents will show. Documents itself has not run yet.
-  const library = (await launch("library")).reply;
-  const token = new URLSearchParams(new URL(library.route, base).hash.slice(1)).get("home_token");
-  const root = await page.evaluate(async () => {
-    const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
-    return (await fetchJson("/api/apps/home/summary")).browser_state.localhost_root;
-  });
-  const uri = `${root}/Documents/perf-gate.md`;
-  const written = await context.request.post(`${base}/api/provider/object/write`, {
-    headers: { "x-elastos-home-token": token, origin: "null", referer: `${base}/apps/library/` },
-    data: { uri, data: Buffer.from("# First open\n\nBody.\n").toString("base64") },
-  });
-  assert.equal(written.status(), 200, "the document is saved");
-  // The page itself records the first painted frame that holds the app's button.
-  await page.evaluate(() => {
-    window.perfGateVisible = new Promise(resolve => {
+  const { context, page, shell, person, pages } = await openHome();
+  // Later is remembered on the second visit.
+  assert(!await shell.locator('[data-id="wish.around"]').isVisible(), "Home greets this person once");
+  // Home prepares its own apps now. The gate waits for that, so that the
+  // opening is not timed together with it.
+  say({ step: "desktop" });
+  await lines.next();
+
+  // The click and the frame are in one page, so one clock reads both.
+  await shell.evaluate(target => {
+    window.perfGate = new Promise(resolve => {
+      let pressed;
+      window.addEventListener("click", event => {
+        if (pressed === undefined && event.target.closest(`[data-id="app.${target}"]`)) pressed = event.timeStamp;
+      }, true);
       const look = () => {
-        const button = [...document.querySelectorAll('#home-v2-frame[data-app="documents"] button')]
-          .find(item => item.textContent.trim() === "Outline" && item.getClientRects().length);
-        if (button) resolve(performance.now());
-        else requestAnimationFrame(look);
+        const frame = [...document.querySelectorAll(`section.window[data-target="${target}"] .desk-screen`)].at(-1);
+        if (pressed !== undefined && frame?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+          const body = frame.querySelector('[data-frame-part="body"]');
+          if (body?.innerText.trim() && body.getClientRects().length) {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - pressed)));
+            return;
+          }
+        }
+        requestAnimationFrame(look);
       };
       look();
     });
-  });
-  const { started, reply } = await launch("documents", { uri });
-  assert.equal(reply.attach_kind, "component", "Documents opens as a standard component app");
+  }, target);
+
+  const answer = page.waitForResponse(
+    r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target,
+  );
+  const painted = page.waitForResponse(async r => r.url().endsWith("/api/apps/home/frame/shown")
+    && r.request().postDataJSON().app === (await (await answer).json()).opening, { timeout: 60000 });
+  // What fails first is reported, not one of these waits when the browser closes.
+  for (const wait of [answer, painted]) wait.catch(() => {});
+  await person.press(target);
+  const response = await answer;
+  const reply = await response.json();
+  assert.equal(response.status(), 200, `${target} launch: ${reply.code || "unexpected answer"}`);
+  assert.equal(reply.attach_kind, "component", `${target} opens as a standard component app`);
+  const steps = parts(response.headers()["server-timing"]);
   const visible = await Promise.race([
-    page.evaluate(() => window.perfGateVisible),
-    new Promise((_, refuse) => setTimeout(() => refuse(new Error("Documents showed no frame in 60 seconds")), 60000).unref()),
+    shell.evaluate(() => window.perfGate),
+    new Promise((_, refuse) => setTimeout(() => refuse(new Error(`${target} showed no readable frame in 60 seconds`)), 60000).unref()),
   ]);
+  assert.equal((await painted).status(), 204, "Home recorded the painted opening");
   const answered = await page.evaluate(() => {
-    const calls = performance.getEntriesByType("resource").filter(row => row.name.endsWith("/api/apps/home/launch"));
-    return calls.at(-1).responseEnd;
+    const call = performance.getEntriesByType("resource").filter(row => row.name.endsWith("/api/apps/home/launch")).at(-1);
+    return call.responseEnd - call.startTime;
   });
   await context.close();
-  say({ step: "opened", visible_ms: visible - started, launch_answer_ms: answered - started });
+  say({ step: "opened", opening: reply.opening, visible_ms: visible, launch_answer_ms: answered, steps, pages });
 } finally {
   process.stdin.destroy();
   await browser.close();

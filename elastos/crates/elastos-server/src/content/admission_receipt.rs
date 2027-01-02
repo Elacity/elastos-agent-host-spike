@@ -1,4 +1,4 @@
-use super::{ContentProvider, CONTENT_ADMISSION_DOMAIN};
+use super::{receipt_not_signed, ContentProvider, CONTENT_ADMISSION_DOMAIN};
 use elastos_runtime::provider::ProviderError;
 use serde_json::{json, Value};
 
@@ -13,20 +13,20 @@ impl ContentProvider {
         if request["mint_handoff_protocol"].as_str() == Some(MINT_HANDOFF_PROTOCOL) {
             admission["mint_handoff_protocol"] = json!(MINT_HANDOFF_PROTOCOL);
         }
-        let (signing_key, _) =
-            elastos_identity::load_or_create_did(&self.data_dir).map_err(|err| {
-                ProviderError::Provider(format!(
-                    "content admission receipt signer unavailable: {err}"
-                ))
-            })?;
+        let signing_key = elastos_identity::runtime_signer(&self.data_dir).map_err(|err| {
+            ProviderError::Provider(format!(
+                "content admission receipt signer unavailable: {err}"
+            ))
+        })?;
         let payload = serde_json::to_string(admission).map_err(|err| {
             ProviderError::Provider(format!("content admission receipt encode failed: {err}"))
         })?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             &signing_key,
             CONTENT_ADMISSION_DOMAIN,
             payload.as_bytes(),
-        );
+        )
+        .map_err(receipt_not_signed)?;
         Ok(json!({
             "payload": admission,
             "signature": signature,

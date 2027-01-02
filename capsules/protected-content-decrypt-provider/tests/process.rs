@@ -926,3 +926,53 @@ fn dash_open_accepts_a_legacy_id_item() {
     );
     process.shutdown_and_assert_clean();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn decrypt_process_closes_its_descriptors() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let held = writer.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_protected-content-decrypt-provider"));
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(held, 40) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(writer);
+    let mut process = ProviderProcess {
+        stdin: child.stdin.take(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        stderr: child.stderr.take(),
+        child,
+    };
+    let status = process.request_json(json!({"op": "status"}));
+    assert_eq!(status["data"]["isolation_tier"], "native_sandboxed");
+    // The inherited pipe is closed while the process still runs.
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+    unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+    #[cfg(target_os = "linux")]
+    {
+        let limits =
+            std::fs::read_to_string(format!("/proc/{}/limits", process.child.id())).unwrap();
+        let files = limits
+            .lines()
+            .find(|line| line.starts_with("Max open files"))
+            .unwrap();
+        let columns: Vec<_> = files.split_whitespace().collect();
+        assert_eq!(columns[3..5], ["0", "0"], "{files}");
+    }
+    process.shutdown_and_assert_clean();
+}

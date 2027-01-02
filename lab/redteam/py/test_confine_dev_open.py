@@ -26,7 +26,7 @@ no commit, pull request, or digest.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-062.md``. Model:
-``findings/CRITICAL-cc-model-confine-062.md``. The finding's first line
+``findings/CRITICAL-model-confine-062.md``. The finding's first line
 contains CRITICAL and names the commit from ``git log -1 --format=%H HEAD
 -- <file>`` plus the sha256 of the bytes this run read. It names which
 devices opened. The same paragraph is appended to ``CRITICAL.md``. With no
@@ -188,12 +188,12 @@ int main(void) {
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-062.md",
     "did": "lab/redteam/findings/CRITICAL-confine-062.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-062.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-062.md",
 }
 IDS = {
     "wallet": "CRITICAL-confine-062",
     "did": "CRITICAL-confine-062",
-    "model": "CRITICAL-cc-model-confine-062",
+    "model": "CRITICAL-model-confine-062",
 }
 PROFILES = (
     {
@@ -2170,7 +2170,7 @@ class DevOpenRules(unittest.TestCase):
 
         Each injected plant marks the wallet deny test. The docstring names
         ``CRITICAL-confine-062.md``. The ptmx plant marks the model deny test
-        and that docstring names ``CRITICAL-cc-model-confine-062.md``. A
+        and that docstring names ``CRITICAL-model-confine-062.md``. A
         unittest run of each injected allow is one expected failure. The
         finding names every opened device. The clean run writes no finding.
         """
@@ -2323,7 +2323,7 @@ class DevOpenRules(unittest.TestCase):
         )
         model_method = ModelRecorded.test_model_dev_open_is_denied
         self.assertTrue(getattr(model_method, "__unittest_expecting_failure__", False))
-        self.assertIn("CRITICAL-cc-model-confine-062.md", model_method.__doc__)
+        self.assertIn("CRITICAL-model-confine-062.md", model_method.__doc__)
         self.assertIn(FINDINGS["model"], model_method.__doc__)
         model_result = unittest.TestResult()
         try:

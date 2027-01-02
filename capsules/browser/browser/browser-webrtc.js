@@ -1,3 +1,4 @@
+import "./words.js";
 export function stripTrickleCandidatesFromSdp(sdp) {
   return String(sdp || "")
     .split(/\r?\n/)
@@ -173,7 +174,7 @@ function turnHost(host) {
 
 async function sha256Label(value) {
   if (!globalThis.crypto?.subtle || typeof TextEncoder !== "function") {
-    throw new Error("Browser Runtime TURN verification is unavailable.");
+    throw new Error(say.english("browser.browser_runtime_turn_verification_is"));
   }
   const digest = await globalThis.crypto.subtle.digest(
     "SHA-256",
@@ -239,7 +240,7 @@ export async function validateRuntimeLaunchTurn(
     proof.turn.listen_port < 1 ||
     proof.turn.listen_port > 65535
   ) {
-    throw new Error("Browser Runtime TURN binding is invalid.");
+    throw new Error(say.english("browser.browser_runtime_turn_binding_is_invalid"));
   }
   let expectedTurnUrl =
     `turn:${turnHost(proof.turn.advertised_host)}:${proof.turn.listen_port}?transport=tcp`;
@@ -261,12 +262,12 @@ export async function validateRuntimeLaunchTurn(
       !Number(ingress.turn_url.match(/:([0-9]+)\?/)?.[1]) ||
       Number(ingress.turn_url.match(/:([0-9]+)\?/)?.[1]) > 65535
     ) {
-      throw new Error("Browser Runtime TURN ingress binding is invalid.");
+      throw new Error(say.english("browser.browser_runtime_turn_ingress_binding_is"));
     }
     expectedTurnUrl = ingress.turn_url;
   }
   if (capability.turn_url !== expectedTurnUrl) {
-    throw new Error("Browser Runtime TURN endpoint is invalid.");
+    throw new Error(say.english("browser.browser_runtime_turn_endpoint_is_invalid"));
   }
   if (
     !Array.isArray(displaySession.ice_servers) ||
@@ -277,7 +278,7 @@ export async function validateRuntimeLaunchTurn(
       "credential",
     ])
   ) {
-    throw new Error("Browser Runtime TURN server is invalid.");
+    throw new Error(say.english("browser.browser_runtime_turn_server_is_invalid"));
   }
   const server = displaySession.ice_servers[0];
   if (
@@ -293,7 +294,7 @@ export async function validateRuntimeLaunchTurn(
       String(Math.floor(capability.expires_at_unix_ms / 1000)) ||
     await sha256Label(server.credential) !== capability.credential_hash
   ) {
-    throw new Error("Browser Runtime TURN credential is invalid.");
+    throw new Error(say.english("browser.browser_runtime_turn_credential_is_invalid"));
   }
   const iceServers = normalizeDisplayIceServers(displaySession.ice_servers);
   if (
@@ -302,7 +303,7 @@ export async function validateRuntimeLaunchTurn(
     iceServers[0].username !== server.username ||
     iceServers[0].credential !== server.credential
   ) {
-    throw new Error("Browser Runtime TURN projection is invalid.");
+    throw new Error(say.english("browser.browser_runtime_turn_projection_is_invalid"));
   }
   return iceServers;
 }

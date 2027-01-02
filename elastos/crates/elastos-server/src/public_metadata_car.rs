@@ -921,6 +921,7 @@ mod tests {
     #[test]
     #[ignore = "requires explicit ELASTOS_TEST_KUBO_PATH (Kubo 0.40.1); runs offline"]
     fn kubo_export_validate_import_pin() {
+        use elastos_common::test_process::TestCommand as _;
         use std::path::{Path, PathBuf};
         use std::process::Command;
 
@@ -934,7 +935,7 @@ mod tests {
             let output = Command::new(&kubo)
                 .env("IPFS_PATH", repo)
                 .args(args)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),

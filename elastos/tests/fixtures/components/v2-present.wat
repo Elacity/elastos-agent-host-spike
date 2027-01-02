@@ -1,7 +1,7 @@
 ;; A guest reads one object it holds, then presents those bytes.
 ;; The bytes are the UI document. Home reads that frame back.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $request (record (field "resource" string) (field "operation" string)
       (field "grant" (option string)) (field "params" (list u8))))
     (export "invoke-request" (type (eq $request)))
@@ -30,14 +30,14 @@
   (type $trailer (future $unit-result))
   (type $invoke-result (result (tuple $status $body $trailer) (error $error)))
   (type $invoke (func async (param "request" $request) (param "body" (option $body)) (result $invoke-result)))
-  (import "elastos:bus/providers@2.0.0" (instance $providers
+  (import "elastos:core/providers@0.1.0" (instance $providers
     (export "invoke-request" (type (eq $request)))
     (export "invoke-status" (type (eq $status)))
     (export "bus-error" (type (eq $error)))
     (export "invoke" (func (type $invoke)))))
   (alias export $providers "invoke" (func $invoke-f))
   ;; Name exported types explicitly; inline option types also consume indices.
-  (import "elastos:bus/ui@2.0.0" (instance $ui
+  (import "elastos:ui/ui@0.2.0" (instance $ui
     (type $span-record (variant
       (case "plain" string) (case "strong" string)
       (case "emphasis" string) (case "code" string)))
@@ -377,4 +377,4 @@
   (func $run (type $run)
     (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

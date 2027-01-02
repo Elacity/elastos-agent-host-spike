@@ -1,8 +1,8 @@
 ;; A real Bus v2 random caller. Tests replace $requested with the request size.
 (component
-  (import "elastos:bus/random@2.0.0" (instance $random
+  (import "elastos:core/random@0.1.0" (instance $random
     (export "fill" (func (param "len" u32) (result (list u8))))))
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -83,4 +83,4 @@
     (canon lift (core func $guest-i "run") (memory $memory) async
       (callback $callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

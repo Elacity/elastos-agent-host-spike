@@ -447,6 +447,12 @@ mod tests {
         crate::protected_content_runtime::persist_runtime_custody_listing(&data_dir, &folder)
             .unwrap();
         check("3", &hex::encode(folder_mint.as_bytes()));
+        // One that a person here bought on the market is served as well.
+        let mut bought = crate::protected_content_runtime::tests::adopted_listing_record_for_test();
+        bought.package.token_id = "0x4".to_string();
+        crate::protected_content_runtime::persist_runtime_custody_listing(&data_dir, &bought)
+            .unwrap();
+        check("4", &bought.package.mint_id);
         for (chain_id, ledger, token_id) in [
             (8453, ledger, "2"),
             (8453, "0x0000000000000000000000000000000000000023", "1"),

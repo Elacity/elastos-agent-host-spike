@@ -78,9 +78,14 @@ pub(crate) struct FuelBucket {
     pub(crate) host_arm: Option<u64>,
     /// Refill below one fuel unit, kept across wakes.
     remainder: u64,
+    /// Refill per second. Home raises it for its own view, and while a person
+    /// looks at the app's larger screen. See [`Self::refill_at`].
+    rate: u64,
     /// `get_fuel` or `set_fuel` failed. The run ends with this name.
     pub(crate) fault: Option<&'static str>,
     clock_ms: u64,
+    /// The latest time that the guest read. Its clock never goes back.
+    seen_ms: u64,
     #[cfg(test)]
     pub(crate) wall_origin: Option<Instant>,
 }
@@ -99,8 +104,10 @@ impl FuelBucket {
             sleep_wait: GuestWait::default(),
             host_arm: None,
             remainder: 0,
+            rate: V2_BUCKET_REFILL_PER_SEC,
             fault: None,
             clock_ms: 0,
+            seen_ms: 0,
             #[cfg(test)]
             wall_origin: None,
         }
@@ -125,8 +132,8 @@ impl FuelBucket {
         }
         let burned = self.lent.saturating_sub(remaining);
         self.balance = self.balance.saturating_sub(burned);
-        let add =
-            refill(now.saturating_duration_since(self.at), &mut self.remainder).min(self.capacity);
+        let elapsed = now.saturating_duration_since(self.at);
+        let add = refill_at(self.rate, elapsed, &mut self.remainder).min(self.capacity);
         self.at = now;
         self.balance = self.balance.saturating_add(add).min(self.capacity);
         self.open = true;
@@ -136,6 +143,25 @@ impl FuelBucket {
         }
         self.lent = self.balance;
         Some(self.lent)
+    }
+
+    /// The refill from now on, for a view of Home and for an app of the larger
+    /// screen.
+    pub(crate) fn refill_at(&mut self, per_second: u64) {
+        self.rate = per_second;
+    }
+
+    /// How long this app has to pause so that its bucket is never empty: its
+    /// own work goes on as fast as the bucket fills, and no call ends it.
+    pub(crate) fn pause(&self) -> Duration {
+        let low = self.capacity / 10;
+        let missing = low.saturating_sub(self.balance);
+        Duration::from_secs_f64(missing as f64 / self.rate.max(1) as f64)
+    }
+
+    /// A wait inside a call of the larger screen has ended.
+    pub(crate) fn waited(&mut self) {
+        self.window_ticks = 0;
     }
 
     /// Idle time counts only while the guest is suspended (`parked`).
@@ -209,8 +235,24 @@ impl FuelBucket {
         self.at = Instant::now() + Duration::from_secs(1);
     }
 
-    pub(crate) fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ms(&mut self) -> u64 {
+        self.seen_ms = self.clock_ms;
         self.clock_ms
+    }
+
+    pub(crate) fn clock_ms(&self) -> u64 {
+        self.clock_ms
+    }
+
+    /// The wait for `deadline_ms` is over. When something else ended it early,
+    /// only the time that went by counts. `from_ms` is what the clock said when
+    /// the wait began. A longer wait beside it keeps the clock where it is.
+    pub(crate) fn woke(&mut self, from_ms: u64, deadline_ms: u64, waited: Duration) {
+        if self.clock_ms == deadline_ms {
+            let waited = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            let now = from_ms.saturating_add(waited).max(self.seen_ms);
+            self.clock_ms = now.min(deadline_ms);
+        }
     }
 
     /// How long a `sleep-until` blocks. The wait is the gap on this guest's
@@ -227,30 +269,64 @@ impl FuelBucket {
 
 /// Whole fuel units in `elapsed`, plus any fraction still held in `remainder`.
 /// A 0.9 ms gap is 900 µs and is not dropped.
+#[cfg(test)]
 pub(crate) fn refill(elapsed: Duration, remainder: &mut u64) -> u64 {
+    refill_at(V2_BUCKET_REFILL_PER_SEC, elapsed, remainder)
+}
+
+fn refill_at(per_second: u64, elapsed: Duration, remainder: &mut u64) -> u64 {
     let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    let acc = remainder.saturating_add(V2_BUCKET_REFILL_PER_SEC.saturating_mul(us));
+    let acc = remainder.saturating_add(per_second.saturating_mul(us));
     *remainder = acc % 1_000_000;
     acc / 1_000_000
 }
 
+/// What one guest holds, and how much it may hold now. An app at rest may not
+/// grow, and one that Home woke while it was short of room may grow less.
+/// Memory held by running app parts comes out of the same total and is returned
+/// when a part's store is gone.
+pub(crate) struct Held {
+    used: AtomicUsize,
+    parts: AtomicUsize,
+    may: AtomicUsize,
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            parts: AtomicUsize::new(0),
+            may: AtomicUsize::new(V2_GUEST_MEMORY),
+        }
+    }
+}
+
+impl Held {
+    pub(crate) fn all(&self) -> usize {
+        self.used.load(Ordering::Acquire) + self.parts.load(Ordering::Acquire)
+    }
+
+    /// No app ever gets more than one app may hold.
+    pub(crate) fn allow(&self, bytes: usize) {
+        self.may
+            .store(bytes.min(V2_GUEST_MEMORY), Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct GuestMemory {
-    used: usize,
-    /// Memory held by this guest's running app parts. It comes out of the
-    /// same total and is returned when a part's store is gone.
-    parts: Arc<AtomicUsize>,
+    held: Arc<Held>,
 }
 
 /// One running part's share of its app's memory. Dropping it returns the share.
 pub(crate) struct PartMemory {
-    parts: Arc<AtomicUsize>,
+    held: Arc<Held>,
     bytes: usize,
 }
 
 impl Drop for PartMemory {
     fn drop(&mut self) {
-        self.parts.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.held.parts.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -280,27 +356,31 @@ impl ResourceLimiter for GuestMemory {
 }
 
 impl GuestMemory {
+    pub(crate) fn held(&self) -> Arc<Held> {
+        self.held.clone()
+    }
+
+    fn has_room(&self, bytes: usize) -> bool {
+        let held = self.held.all().checked_add(bytes);
+        held.is_some_and(|held| held <= self.held.may.load(Ordering::Acquire))
+    }
+
     fn grow(&mut self, bytes: usize) -> Result<bool> {
-        let Some(next) = self.used.checked_add(bytes) else {
-            return Ok(false);
-        };
-        if next > V2_GUEST_MEMORY.saturating_sub(self.parts.load(Ordering::Acquire)) {
-            return Ok(false);
+        let fits = self.has_room(bytes);
+        if fits {
+            self.held.used.fetch_add(bytes, Ordering::AcqRel);
         }
-        self.used = next;
-        Ok(true)
+        Ok(fits)
     }
 
     /// Only the guest's own thread grows or reserves; other threads only return.
     pub(crate) fn reserve_part(&mut self, bytes: usize) -> Option<PartMemory> {
-        let held = self.parts.load(Ordering::Acquire).checked_add(bytes)?;
-        if held.checked_add(self.used)? > V2_GUEST_MEMORY {
-            return None;
-        }
-        self.parts.fetch_add(bytes, Ordering::AcqRel);
-        Some(PartMemory {
-            parts: self.parts.clone(),
-            bytes,
+        self.has_room(bytes).then(|| {
+            self.held.parts.fetch_add(bytes, Ordering::AcqRel);
+            PartMemory {
+                held: self.held.clone(),
+                bytes,
+            }
         })
     }
 }
@@ -308,6 +388,54 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_that_ends_early_counts_only_the_time_that_went_by() {
+        let ms = Duration::from_millis;
+        let mut bucket = FuelBucket::full(V2_BUCKET_CAPACITY, Instant::now());
+        // Something came after 200 ms of a minute.
+        assert_eq!(bucket.sleep_for(60_000), ms(60_000));
+        bucket.woke(0, 60_000, ms(200));
+        assert_eq!(bucket.now_ms(), 200);
+        // The next wait is as long as it says, and ends where it was to end.
+        assert_eq!(bucket.sleep_for(1_200), ms(1_000));
+        bucket.woke(200, 1_200, ms(1_003));
+        assert_eq!(bucket.now_ms(), 1_200);
+        // A longer wait beside it goes on, and its end is not taken back.
+        bucket.sleep_for(1_500);
+        bucket.sleep_for(9_000);
+        bucket.woke(1_200, 1_500, ms(300));
+        assert_eq!(bucket.clock_ms(), 9_000);
+        // What the guest has read stays true.
+        assert_eq!(bucket.now_ms(), 9_000);
+        bucket.woke(1_500, 9_000, ms(10));
+        assert_eq!(bucket.now_ms(), 9_000);
+        // A wait without an end leaves a clock that goes on.
+        bucket.sleep_for(u64::MAX);
+        bucket.woke(9_000, u64::MAX, ms(5));
+        assert_eq!(bucket.now_ms(), 9_005);
+    }
+
+    /// What an app may hold follows its place. It keeps what it has, and what
+    /// it asks for beyond that fails as it does at the limit of every app.
+    #[test]
+    fn an_app_grows_only_as_far_as_its_place_allows() {
+        let mut memory = GuestMemory::default();
+        let page = 64 * 1024;
+        assert!(memory.memory_growing(0, page, None).unwrap());
+        memory.held().allow(memory.held().all());
+        assert!(!memory.memory_growing(page, 2 * page, None).unwrap());
+        assert!(memory.reserve_part(1).is_none());
+        assert_eq!(memory.held().all(), page);
+        memory.held().allow(2 * page);
+        assert!(memory.memory_growing(page, 2 * page, None).unwrap());
+        assert!(!memory.memory_growing(2 * page, 3 * page, None).unwrap());
+        memory.held().allow(usize::MAX);
+        assert!(!memory.memory_growing(0, V2_GUEST_MEMORY, None).unwrap());
+        assert!(memory
+            .memory_growing(2 * page, V2_GUEST_MEMORY, None)
+            .unwrap());
+    }
 
     fn model(steps: &[(u64, u64)]) -> (u64, bool, u64) {
         let mut balance = V2_BUCKET_CAPACITY;

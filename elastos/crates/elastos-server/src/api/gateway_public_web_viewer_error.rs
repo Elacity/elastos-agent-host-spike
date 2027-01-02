@@ -102,8 +102,7 @@ impl PublicWebViewerError {
             Self::NotListedHere => json!({
                 "error": message,
                 "code": "item_not_listed_here",
-                "hint": "This Home does not list this item yet. Its owner can add it in \
-                         Marketplace with Add listing, using the item's listing link.",
+                "hint": say!("server.this_home_does_not_list_this_item_yet_its"),
             }),
             Self::AccessEnded => json!({ "error": message, "code": "access_ended" }),
             Self::PendingFinality { ready_at, .. } => json!({

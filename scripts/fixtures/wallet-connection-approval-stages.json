@@ -543,7 +543,7 @@
   ],
   "styleSource": {
     "design": "58aaafe6db48f8a3600f1e3bb8312499405502fc:capsules/_shared/wallet-connection-view.css:22",
-    "token": "capsules/wallet-metamask/browser/elastos-ui.css:51",
+    "token": "capsules/wallet-walletconnect/browser/elastos-ui.css:51",
     "contrast": "Main round-four acceptance: minimum 4.5:1",
     "gap": "Main round-four acceptance: maximum 8 CSS pixels"
   },

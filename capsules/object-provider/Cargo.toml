@@ -25,5 +25,6 @@ lto = true
 [workspace]
 
 [patch.crates-io]
+iroh-base = { path = "../../elastos/vendor/iroh-base" }
 iroh-relay = { path = "../../elastos/vendor/iroh-relay" }
 iroh-gossip = { path = "../../elastos/vendor/iroh-gossip" }

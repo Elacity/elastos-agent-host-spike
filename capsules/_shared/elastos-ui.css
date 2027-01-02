@@ -7,8 +7,10 @@
  *
  * Contents: Inter (OFL, latin variable subset), palette, type scale, radii,
  * hairlines, blur/elevation steps, motion tokens, minimal control
- * primitives, and the phone push drawer (with elastos-drawer.js). Layout is
- * otherwise each app's business — tokens only.
+ * primitives, the phone push drawer (with elastos-drawer.js), and what every
+ * page owes to everybody (docs/HOME_FOR_EVERYBODY.md): the mark of the
+ * keyboard, more contrast, the colours of the system, less motion, room for a
+ * finger. Layout is otherwise each app's business — tokens only.
  */
 
 @font-face {
@@ -22,6 +24,13 @@
 :root {
   color-scheme: dark;
 
+  /* The way a line runs: a movement to its end is translateX(calc(16px * var(--el-side))). */
+  --el-side: 1;
+
+  /* The notch of a phone, at the start and at the end of a line. */
+  --el-safe-start: env(safe-area-inset-left, 0px);
+  --el-safe-end: env(safe-area-inset-right, 0px);
+
   /* Palette */
   --el-bg: #0b0d10;
   --el-surface: rgba(22, 24, 29, 0.92);
@@ -32,8 +41,10 @@
   --el-soft: rgba(245, 247, 250, 0.48);
   --el-brand: #f6921a;
   --el-brand-strong: #ffb457;
-  /* Focus rings follow the live system accent. */
-  --el-focus: color-mix(in srgb, var(--el-accent) 55%, transparent);
+  /* The mark of the keyboard follows the live system accent. Half of it is
+     white here and ink in the light look, so it has 3 : 1 against every ground
+     of the look, whatever accent a person chose. */
+  --el-focus: color-mix(in srgb, var(--el-accent) 50%, #ffffff);
   --el-danger: #ff8f8f;
   --el-ok: #34d399;
 
@@ -87,6 +98,16 @@
   --el-accent-strong: color-mix(in srgb, var(--el-accent) 78%, #ffffff);
   --el-accent-soft: color-mix(in srgb, var(--el-accent) 22%, transparent);
   --el-accent-faint: color-mix(in srgb, var(--el-accent) 11%, transparent);
+  /* Words in the accent colour, and the ground of words on it: 4.5 : 1 with
+     every accent of the set, which the plain colour has not. */
+  --el-accent-words: color-mix(in srgb, var(--el-accent) 50%, #ffffff);
+  --el-accent-fill: color-mix(in srgb, var(--el-accent) 82%, #000000);
+}
+
+:root[dir="rtl"] {
+  --el-side: -1;
+  --el-safe-start: env(safe-area-inset-right, 0px);
+  --el-safe-end: env(safe-area-inset-left, 0px);
 }
 
 /* ElastOS accent set (not Apple Personalization octad). */
@@ -167,7 +188,7 @@
 
 .el-accent-picker-pop {
   position: absolute;
-  left: 0;
+  inset-inline-start: 0;
   top: calc(100% + 8px);
   z-index: 40;
   display: grid;
@@ -266,7 +287,8 @@
   --el-soft: rgba(29, 36, 56, 0.66);
   --el-brand: #f6921a;
   --el-brand-strong: #e07f0a;
-  --el-focus: color-mix(in srgb, var(--el-accent) 55%, transparent);
+  --el-accent-words: color-mix(in srgb, var(--el-accent) 35%, #1d2438);
+  --el-focus: color-mix(in srgb, var(--el-accent) 45%, #1d2438);
   --el-danger: #b14c5a;
   --el-ok: #0a7a52;
 
@@ -294,9 +316,23 @@
   text-rendering: optimizeLegibility;
 }
 
-.el-app :focus-visible {
-  outline: 2px solid var(--el-focus);
+/* The mark of the keyboard: one rule for Home and every app, so that whoever
+   goes through a page with the keyboard always sees where they are. It wins
+   over an app's own `outline: none`. An app sets `outline-offset` where the
+   ring would be cut off, and `--el-focus-ring: 0 none` on a bare field whose
+   frame carries the mark (`.frame:has(:focus-visible)`).
+   A part that only a program focuses, such as a window or a dialog, has no
+   ring; in a list box the chosen entry shows the place. `data-el-by-key` is
+   set by elastos-keyboard.js where a key led to a place and the web browser
+   does not know it, because the key was pressed in another frame. */
+:where(:focus-visible) {
   outline-offset: 2px;
+}
+
+:focus-visible:not([tabindex="-1"], [role="listbox"][aria-activedescendant], [role="grid"][aria-activedescendant]),
+:focus[data-el-by-key]:not(iframe, [role="listbox"][aria-activedescendant], [role="grid"][aria-activedescendant]),
+[tabindex="-1"]:focus-visible:is(button, a, input, select, textarea, summary, [role="option"], [role="tab"], [role="radio"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="row"], [role="gridcell"], [role="treeitem"]) {
+  outline: var(--el-focus-ring, 2px solid var(--el-focus)) !important;
 }
 
 /* Minimal control primitives — enough that a capsule needs no bespoke button
@@ -351,20 +387,6 @@
 
 .el-button-primary:hover {
   background: var(--el-brand-strong);
-}
-
-.el-input {
-  min-height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--el-hairline);
-  border-radius: var(--el-radius-md);
-  background: var(--el-inset);
-  color: var(--el-text);
-  font: 400 var(--el-text-md) / 1.2 var(--el-font);
-}
-
-.el-input::placeholder {
-  color: var(--el-soft);
 }
 
 /* Copy affordance: icon flips to a check briefly after a successful copy.
@@ -454,14 +476,14 @@
   position: fixed;
   top: 0;
   bottom: 0;
-  left: 0;
+  inset-inline-start: 0;
   z-index: 40;
   width: var(--el-drawer-w);
   max-width: none;
   overflow-y: auto;
   overscroll-behavior: contain;
   outline: none;
-  transform: translateX(-105%);
+  transform: translateX(calc(-105% * var(--el-side)));
   visibility: hidden;
   transition:
     transform var(--el-drawer-ms) var(--el-drawer-ease),
@@ -481,19 +503,151 @@
 }
 
 :root[data-el-form-factor="phone"] [data-el-drawer-room][data-el-drawer-state="open"] {
-  transform: translateX(var(--el-drawer-w));
-  border-radius: var(--el-drawer-room-radius) 0 0 var(--el-drawer-room-radius);
+  transform: translateX(calc(var(--el-drawer-w) * var(--el-side)));
+  border-start-start-radius: var(--el-drawer-room-radius); border-start-end-radius: 0; border-end-end-radius: 0; border-end-start-radius: var(--el-drawer-room-radius);
   overflow: hidden;
-  box-shadow: -1px 0 0 var(--el-hairline);
+  box-shadow: calc(-1px * var(--el-side)) 0 0 var(--el-hairline);
   cursor: pointer;
 }
 
+/* ---- Home for everybody (docs/HOME_FOR_EVERYBODY.md) ---- */
+
+/* A mouse in an unsteady hand meets nothing smaller than 24 px, a finger
+   nothing smaller than 44 px. Home's own desktop sizes itself. */
+:where(body:not([data-home-gui])) :where(button, summary, select, input[type="range"], [role="button"], [role="link"], [role="tab"], [role="switch"], [role="option"], [role="menuitem"]) {
+  min-height: 24px;
+}
+
+:where(body:not([data-home-gui])) :where(label):where(:has(> input[type="checkbox"], > input[type="radio"])) {
+  min-height: 24px;
+}
+
+@media (pointer: coarse) {
+  body:not([data-home-gui]) :is(button, summary, select, textarea, [role="button"], [role="tab"], [role="switch"], [role="option"], [role="menuitem"], input:not([type="checkbox"], [type="radio"], [type="hidden"], [type="file"], .el-accent-picker-hue)) {
+    min-height: var(--el-touch-target) !important;
+  }
+
+  body:not([data-home-gui]) :is(button, summary, [role="button"], [role="tab"], [role="switch"]) {
+    min-width: var(--el-touch-target) !important;
+  }
+
+  body:not([data-home-gui]) label:has(> :is(input[type="checkbox"], input[type="radio"])) {
+    min-height: var(--el-touch-target);
+    align-items: center;
+  }
+}
+
+/* A person who asked their system for more contrast: no half-transparent words
+   or panels, and an edge around everything that can be pressed. */
+@media (prefers-contrast: more) {
+  :root {
+    --el-surface: #16181d;
+    --el-inset: rgba(255, 255, 255, 0.1);
+    --el-muted: #e6e9ee;
+    --el-soft: #ced3db;
+    --el-hairline: rgba(255, 255, 255, 0.55);
+    --el-hairline-strong: rgba(255, 255, 255, 0.8);
+    --el-lift: rgba(255, 255, 255, 0.14);
+    --el-lift-strong: rgba(255, 255, 255, 0.2);
+    --el-focus: #ffffff;
+    --el-accent-words: color-mix(in srgb, var(--el-accent) 30%, #ffffff);
+    /* Dark enough for white with every accent. */
+    --el-accent-fill: color-mix(in srgb, var(--el-accent) 45%, #000000);
+    --el-accent-ink: #ffffff !important;
+    --el-ok: #7ef0c4;
+    --el-danger: #ffb3b3;
+    --el-focus-ring: 3px solid var(--el-focus);
+    --el-blur-1: 0px;
+    --el-blur-2: 0px;
+    --el-blur-3: 0px;
+  }
+
+  :root[data-el-theme="light"] {
+    --el-surface: #ffffff;
+    --el-inset: rgba(29, 36, 56, 0.08);
+    --el-text: #0c1020;
+    --el-muted: #262d43;
+    --el-soft: #3a4259;
+    --el-hairline: rgba(12, 16, 32, 0.6);
+    --el-hairline-strong: rgba(12, 16, 32, 0.85);
+    --el-lift: rgba(12, 16, 32, 0.1);
+    --el-lift-strong: rgba(12, 16, 32, 0.16);
+    --el-focus: #0c1020;
+    --el-accent-words: color-mix(in srgb, var(--el-accent) 20%, #0c1020);
+    --el-ok: #05573a;
+    --el-danger: #8a2433;
+  }
+
+  :is(button, select, input, textarea, [role="button"], [role="switch"], [role="tab"]):not(:disabled) {
+    border-color: var(--el-hairline-strong);
+  }
+
+  /* An app's own sign for what is chosen comes first; without one, a frame. */
+  :where([aria-selected="true"], [aria-current]:not([aria-current="false"]), [aria-pressed="true"], [role="radio"][aria-checked="true"]) {
+    box-shadow: inset 0 0 0 2px currentColor;
+  }
+}
+
+/* A person whose system paints pages in its own few colours. Shadows and
+   tints are gone there, so what is chosen, on or pressed takes the system's
+   colour for "chosen", and what can be pressed has an edge. */
+@media (forced-colors: active) {
+  /* A sign cut out of its ground has no colour there unless it says so. */
+  :root[data-el-form-factor="phone"] .el-drawer-toggle::before {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+
+  :root,
+  :root[data-el-theme="light"] {
+    --el-focus: Highlight;
+    --el-focus-ring: 3px solid Highlight;
+  }
+
+  :is(button, summary, [role="button"], [role="switch"], [role="tab"], [role="option"], [role="menuitem"]) {
+    border: 1px solid ButtonBorder !important;
+  }
+
+  :is(button, [role="button"], [role="menuitem"]):is(:disabled, [aria-disabled="true"]) {
+    border-color: GrayText !important;
+    color: GrayText !important;
+    opacity: 1 !important;
+  }
+
+  :is([aria-selected="true"], [aria-current]:not([aria-current="false"]), [aria-pressed="true"], [role="radio"][aria-checked="true"], [role="switch"][aria-checked="true"]):not(input, [data-accent-option]) {
+    forced-color-adjust: none;
+    border-color: Highlight !important;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  :is([aria-selected="true"], [aria-current]:not([aria-current="false"]), [aria-pressed="true"], [role="radio"][aria-checked="true"], [role="switch"][aria-checked="true"]) * {
+    color: inherit !important;
+  }
+
+  :is([role="dialog"], [role="menu"], dialog) {
+    border: 1px solid CanvasText;
+  }
+
+  progress,
+  [role="progressbar"] {
+    border: 1px solid CanvasText;
+  }
+}
+
+/* A person who asked their system for less motion. A transition has no length
+   at all: even the shortest one keeps what appears hidden for a moment, and the
+   keyboard could not go there. Code that waits for the end of one has to ask
+   for this setting or keep a transition of its own. */
 @media (prefers-reduced-motion: reduce) {
-  .el-app *,
-  .el-app *::before,
-  .el-app *::after {
+  *,
+  *::before,
+  *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
   }
 }

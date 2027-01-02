@@ -12,7 +12,7 @@
 //!   file means [`HostTrustReadV1::Refused`]: hosting is refused, as on an
 //!   everyday Home, with a `warn` log.
 //! - A WCI-operated host also records its storage maximum (Plan B POOL-MINT,
-//!   Anders #388): the most bytes of other parties' custody data it keeps,
+//!   #388): the most bytes of other parties' custody data it keeps,
 //!   across every pool it serves. Setup refuses `wci-operated` without it,
 //!   and a host whose record has none refuses pool shares
 //!   ([`HOST_STORAGE_MAX_UNSET`]).

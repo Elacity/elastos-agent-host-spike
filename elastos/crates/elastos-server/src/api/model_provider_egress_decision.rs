@@ -3,9 +3,10 @@
 //! A notification displays a pending request. This private record is the
 //! authority: only an active admin passkey decision can authorize dispatch.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -24,6 +25,8 @@ pub(super) const DENY_PREFIX: &str = "model-egress-deny:";
 pub(super) const END_PREFIX: &str = "model-egress-end:";
 const SCHEMA: &str = "elastos.model.egress-decisions/v1";
 const DURATION_MS: u64 = 10 * 60 * 1000;
+/// Clocks are corrected by seconds all the time. That ends nothing.
+const CLOCK_STEP_MS: u64 = 60 * 1000;
 const MAX_DECISIONS: usize = 1024;
 static DECISION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TRANSITION_GATES: OnceLock<super::model_provider_config::HostedHomeGates> = OnceLock::new();
@@ -100,7 +103,7 @@ pub(super) struct HostedRouteSummary {
     pub(super) id: String,
     connection: bool,
     pub(super) provider: String,
-    offer_id: String,
+    pub(super) offer_id: String,
     method: String,
     pub(super) origin: String,
     path: String,
@@ -108,11 +111,14 @@ pub(super) struct HostedRouteSummary {
     recipient: String,
     payer: String,
     purpose: String,
-    status: &'static str,
+    pub(super) status: &'static str,
     pub(super) requested_at: u64,
     decided_at: Option<u64>,
     ended_at: Option<u64>,
     expires_at: u64,
+    /// The same was allowed before, and the start of Home ended it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) once_more: bool,
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -125,7 +131,7 @@ pub(super) struct StagedConnectionSummary {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(super) fn staged_connections(data_dir: &Path) -> anyhow::Result<Vec<StagedConnectionSummary>> {
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let file = read(data_dir)?;
     let mut seen = std::collections::HashSet::new();
     Ok(file
@@ -137,7 +143,7 @@ pub(super) fn staged_connections(data_dir: &Path) -> anyhow::Result<Vec<StagedCo
             if !seen.insert(connection.offer_id.clone()) {
                 return None;
             }
-            let status = if decision.expires_at_ms <= now {
+            let status = if decision.is_over(now) {
                 "expired"
             } else {
                 match decision.status {
@@ -160,6 +166,15 @@ impl HostedRouteSummary {
     pub(super) fn is_pending(&self) -> bool {
         self.status == "pending"
     }
+
+    pub(super) fn is_approved(&self) -> bool {
+        self.status == "approved"
+    }
+
+    /// When it ends by itself. A connection goes on until the owner ends it.
+    pub(super) fn ends_at(&self) -> Option<u64> {
+        (self.expires_at > 0).then_some(self.expires_at)
+    }
 }
 
 fn lock() -> &'static Mutex<()> {
@@ -172,8 +187,83 @@ pub(super) fn transition_gate(data_dir: &Path) -> std::sync::Arc<tokio::sync::Mu
     super::model_provider_config::hosted_home_gate(&TRANSITION_GATES, data_dir)
 }
 
-fn now_ms() -> anyhow::Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
+/// When this process looked last at the time of each Home, and what it was.
+static LAST_LOOKS: Mutex<BTreeMap<PathBuf, (Instant, u64)>> = Mutex::new(BTreeMap::new());
+
+/// The time by which a permission of this Home ends. While Home runs it never goes back,
+/// also when the clock does, so a permission that has ended stays ended.
+fn now_ms(data_dir: &Path) -> anyhow::Result<u64> {
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let home = crate::auth_state_files::home_key(data_dir);
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    let clock = tests::clock_of(&home).unwrap_or(clock);
+    let mut looks = LAST_LOOKS.lock().unwrap_or_else(|error| error.into_inner());
+    let at = Instant::now();
+    let now = going_on(looks.get(&home).copied(), at, clock);
+    looks.insert(home, (at, now));
+    Ok(now)
+}
+
+/// The clock, or what has passed since the last look when the clock says less.
+fn going_on(last: Option<(Instant, u64)>, at: Instant, clock: u64) -> u64 {
+    last.map_or(clock, |(seen, time)| {
+        let passed = at.saturating_duration_since(seen).as_millis() as u64;
+        clock.max(time.saturating_add(passed))
+    })
+}
+
+/// What only this run of Home knows. A start of Home empties it.
+struct ThisRun {
+    /// The approvals with an end that the owner gave since Home started, one for each press.
+    given: BTreeSet<String>,
+    /// What the start ended before its time and the owner has not answered again: the Home,
+    /// what was allowed, and who had asked.
+    cut_short: Vec<(PathBuf, EgressScope, Option<String>)>,
+}
+
+static THIS_RUN: Mutex<ThisRun> = Mutex::new(ThisRun {
+    given: BTreeSet::new(),
+    cut_short: Vec::new(),
+});
+
+fn this_run() -> std::sync::MutexGuard<'static, ThisRun> {
+    THIS_RUN.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+impl ThisRun {
+    fn was_cut_short(&self, home: &Path, decision: &EgressDecision) -> bool {
+        self.cut_short.iter().any(|(at, scope, asked_by)| {
+            at == home && *scope == decision.scope && *asked_by == decision.requested_by_proof
+        })
+    }
+
+    /// The owner said yes or no to it, or ended it, so it is not asked about "once more" any longer.
+    fn answered(&mut self, home: &Path, decision: &EgressDecision) {
+        self.cut_short.retain(|(at, scope, asked_by)| {
+            at != home || *scope != decision.scope || *asked_by != decision.requested_by_proof
+        });
+    }
+}
+
+impl EgressDecision {
+    /// An approval with an end that the owner gave before this start of Home. Home cannot tell
+    /// how late it was when it stopped, because the clock can be put back in between. So every
+    /// start ends these, and the owner is asked once more. One without an end goes on.
+    fn ended_by_the_start(&self) -> bool {
+        self.status == DecisionStatus::Approved
+            && self.expires_at_ms != u64::MAX
+            && !this_run().given.contains(&self.id)
+    }
+
+    /// Over at its end, and for an approval also with the next start of Home. A question or a
+    /// no goes on over a start. But none lasts longer than [`DURATION_MS`], so one that would
+    /// is from before the clock was put back, and it is over too.
+    fn is_over(&self, now: u64) -> bool {
+        let longest = now.saturating_add(DURATION_MS + CLOCK_STEP_MS);
+        self.expires_at_ms <= now
+            || (self.expires_at_ms != u64::MAX && self.expires_at_ms > longest)
+            || self.ended_by_the_start()
+    }
 }
 
 fn read(data_dir: &Path) -> anyhow::Result<DecisionFile> {
@@ -241,7 +331,7 @@ fn archive_expired(data_dir: &Path, file: &mut DecisionFile, now: u64) -> anyhow
     let expired = file
         .decisions
         .iter()
-        .filter(|decision| decision.expires_at_ms <= now)
+        .filter(|decision| decision.is_over(now))
         .collect::<Vec<_>>();
     for decision in &expired {
         archive_hosted_egress_decision(
@@ -249,11 +339,20 @@ fn archive_expired(data_dir: &Path, file: &mut DecisionFile, now: u64) -> anyhow
             &format!("{:020}-{}.json", decision.requested_at_ms, decision.id),
             &serde_json::to_vec(decision)?,
         )?;
+        if decision.ended_by_the_start() && decision.expires_at_ms > now {
+            let home = crate::auth_state_files::home_key(data_dir);
+            let mut run = this_run();
+            if !run.was_cut_short(&home, decision) {
+                let asked_by = decision.requested_by_proof.clone();
+                run.cut_short.push((home, decision.scope.clone(), asked_by));
+            }
+        }
     }
     if !expired.is_empty() {
-        file.decisions
-            .retain(|decision| decision.expires_at_ms > now);
+        let over: Vec<String> = expired.iter().map(|it| it.id.clone()).collect();
+        file.decisions.retain(|decision| !decision.is_over(now));
         write(data_dir, file)?;
+        this_run().given.retain(|id| !over.contains(id));
     }
     Ok(())
 }
@@ -266,14 +365,14 @@ pub(super) fn request(
 ) -> anyhow::Result<String> {
     validate_scope(scope)?;
     let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let mut file = read(data_dir)?;
     archive_expired(data_dir, &mut file, now)?;
     let existing = file.decisions.iter().rev().find(|decision| {
         decision.connection.is_none()
             && decision.scope == *scope
             && decision.requested_by_proof.as_deref() == requested_by_proof
-            && decision.expires_at_ms > now
+            && !decision.is_over(now)
     });
     if let Some(existing) = existing {
         if existing.status == DecisionStatus::Approved {
@@ -333,7 +432,7 @@ pub(super) fn request_connection(
 ) -> anyhow::Result<String> {
     validate_connection(scope, connection)?;
     let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let mut file = read(data_dir)?;
     archive_expired(data_dir, &mut file, now)?;
     if let Some(existing) = file.decisions.iter().rev().find(|decision| {
@@ -347,7 +446,7 @@ pub(super) fn request_connection(
                 decision.status,
                 DecisionStatus::Pending | DecisionStatus::Approved | DecisionStatus::Denied
             )
-            && decision.expires_at_ms > now
+            && !decision.is_over(now)
     }) {
         anyhow::ensure!(
             existing.status != DecisionStatus::Denied,
@@ -403,7 +502,7 @@ pub(super) fn approve(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<
         "hosted egress owner unavailable"
     );
     let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let mut file = read(data_dir)?;
     let decision = file
         .decisions
@@ -420,7 +519,7 @@ pub(super) fn approve(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<
         Some(_) => false,
     };
     anyhow::ensure!(
-        decision.status == DecisionStatus::Pending && decision.expires_at_ms > now,
+        decision.status == DecisionStatus::Pending && !decision.is_over(now),
         "hosted egress request is no longer pending"
     );
     anyhow::ensure!(requested_matches, crate::api::gateway::NO_ANSWER_NOW);
@@ -433,7 +532,14 @@ pub(super) fn approve(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<
     } else {
         now + DURATION_MS
     };
-    write(data_dir, &file)
+    let decision = decision.clone();
+    // Before the file says so, or a look in between would see an approval of an earlier run.
+    if decision.expires_at_ms != u64::MAX {
+        this_run().given.insert(decision.id.clone());
+    }
+    write(data_dir, &file)?;
+    this_run().answered(&crate::auth_state_files::home_key(data_dir), &decision);
+    Ok(())
 }
 
 pub(super) fn deny(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()> {
@@ -455,12 +561,15 @@ pub(super) fn deny(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()>
         .find(|decision| decision.id == id)
         .ok_or_else(|| anyhow::anyhow!("hosted egress request unavailable"))?;
     anyhow::ensure!(
-        decision.status == DecisionStatus::Pending && decision.expires_at_ms > now_ms()?,
+        decision.status == DecisionStatus::Pending && !decision.is_over(now_ms(data_dir)?),
         "hosted egress request is no longer pending"
     );
     decision.status = DecisionStatus::Denied;
-    decision.decided_at_ms = Some(now_ms()?);
-    write(data_dir, &file)
+    decision.decided_at_ms = Some(now_ms(data_dir)?);
+    let decision = decision.clone();
+    write(data_dir, &file)?;
+    this_run().answered(&crate::auth_state_files::home_key(data_dir), &decision);
+    Ok(())
 }
 
 pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<()> {
@@ -475,7 +584,7 @@ pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Re
         "hosted egress owner unavailable"
     );
     let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let mut file = read(data_dir)?;
     let decision = file
         .decisions
@@ -486,7 +595,7 @@ pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Re
         matches!(
             decision.status,
             DecisionStatus::Pending | DecisionStatus::Approved
-        ) && decision.expires_at_ms > now,
+        ) && !decision.is_over(now),
         "hosted egress decision is no longer active"
     );
     decision.status = DecisionStatus::Ended;
@@ -494,7 +603,10 @@ pub(super) fn end_decision(data_dir: &Path, id: &str, proof: &str) -> anyhow::Re
     if decision.connection.is_some() {
         decision.expires_at_ms = now + DURATION_MS;
     }
-    write(data_dir, &file)
+    let decision = decision.clone();
+    write(data_dir, &file)?;
+    this_run().answered(&crate::auth_state_files::home_key(data_dir), &decision);
+    Ok(())
 }
 
 pub(super) fn endable_decision_offer_id(
@@ -523,14 +635,14 @@ pub(super) fn endable_decision_offer_id(
         matches!(
             decision.status,
             DecisionStatus::Pending | DecisionStatus::Approved
-        ) && decision.expires_at_ms > now_ms()?,
+        ) && !decision.is_over(now_ms(data_dir)?),
         "hosted egress decision is no longer active"
     );
     Ok(decision.scope.offer_id.clone())
 }
 
 pub(super) fn inbox_history(data_dir: &Path) -> anyhow::Result<Vec<HostedRouteSummary>> {
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let file = read(data_dir)?;
     let mut decisions = file.decisions;
     let mut known = decisions
@@ -544,13 +656,14 @@ pub(super) fn inbox_history(data_dir: &Path) -> anyhow::Result<Vec<HostedRouteSu
         }
     }
     decisions.sort_by_key(|decision| decision.requested_at_ms);
+    let home = crate::auth_state_files::home_key(data_dir);
     decisions
         .iter()
         .rev()
         .map(|decision| {
             validate_scope(&decision.scope)?;
             let url = Url::parse(&decision.scope.url)?;
-            let status = if decision.expires_at_ms <= now
+            let status = if decision.is_over(now)
                 && matches!(
                     decision.status,
                     DecisionStatus::Pending | DecisionStatus::Approved
@@ -577,12 +690,15 @@ pub(super) fn inbox_history(data_dir: &Path) -> anyhow::Result<Vec<HostedRouteSu
                 payer: decision.scope.payer.clone(),
                 purpose: decision.scope.purpose.clone(),
                 status,
+                once_more: status == "pending" && this_run().was_cut_short(&home, decision),
                 requested_at: decision.requested_at_ms / 1000,
                 decided_at: decision.decided_at_ms.map(|value| value / 1000),
                 ended_at: decision.ended_at_ms.map(|value| value / 1000),
                 expires_at: if decision.connection.is_some()
                     && decision.status == DecisionStatus::Approved
+                    || decision.ended_by_the_start() && decision.expires_at_ms > now
                 {
+                    // It has no end, or the start of Home came before it.
                     0
                 } else {
                     decision.expires_at_ms / 1000
@@ -595,7 +711,7 @@ pub(super) fn inbox_history(data_dir: &Path) -> anyhow::Result<Vec<HostedRouteSu
 /// Current decisions as Home events compare them: a request, decision, End or
 /// expiry changes what Inbox and System show for hosted access.
 pub(super) fn realtime_signature(data_dir: &Path) -> anyhow::Result<Vec<String>> {
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     Ok(read(data_dir)?
         .decisions
         .iter()
@@ -604,7 +720,7 @@ pub(super) fn realtime_signature(data_dir: &Path) -> anyhow::Result<Vec<String>>
                 "hosted-route:{}:{:?}:{}",
                 decision.id,
                 decision.status,
-                decision.expires_at_ms <= now
+                decision.is_over(now)
             )
         })
         .collect())
@@ -614,13 +730,11 @@ pub(super) fn realtime_signature(data_dir: &Path) -> anyhow::Result<Vec<String>>
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn approved_ids(data_dir: &Path) -> anyhow::Result<std::collections::HashSet<String>> {
     let file = read(data_dir)?;
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     Ok(file
         .decisions
         .into_iter()
-        .filter(|decision| {
-            decision.status == DecisionStatus::Approved && decision.expires_at_ms > now
-        })
+        .filter(|decision| decision.status == DecisionStatus::Approved && !decision.is_over(now))
         .map(|decision| decision.id)
         .collect())
 }
@@ -632,7 +746,7 @@ pub(super) fn active(
 ) -> anyhow::Result<ActiveDecision> {
     validate_scope(scope)?;
     let file = read(data_dir)?;
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let decision = file
         .decisions
         .iter()
@@ -640,7 +754,7 @@ pub(super) fn active(
             decision.connection.is_none()
                 && decision.scope == *scope
                 && decision.status == DecisionStatus::Approved
-                && decision.expires_at_ms > now
+                && !decision.is_over(now)
                 && decision
                     .requested_by_proof
                     .as_deref()
@@ -675,7 +789,7 @@ pub(super) fn active_connection(
 ) -> anyhow::Result<ActiveDecision> {
     validate_connection(scope, connection)?;
     let file = read(data_dir)?;
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let decision = file
         .decisions
         .iter()
@@ -683,7 +797,7 @@ pub(super) fn active_connection(
         .find(|decision| {
             decision.connection.as_ref() == Some(connection)
                 && decision.status == DecisionStatus::Approved
-                && decision.expires_at_ms > now
+                && !decision.is_over(now)
                 && proof.is_none_or(|proof| {
                     decision
                         .requested_by_proof
@@ -720,9 +834,9 @@ pub(super) fn connection_state(
 ) -> anyhow::Result<&'static str> {
     validate_connection(scope, connection)?;
     let file = read(data_dir)?;
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let Some(decision) = file.decisions.iter().rev().find(|decision| {
-        decision.connection.as_ref() == Some(connection) && decision.expires_at_ms > now
+        decision.connection.as_ref() == Some(connection) && !decision.is_over(now)
     }) else {
         return Ok("none");
     };
@@ -747,10 +861,10 @@ pub(super) fn refusal_state(
     if let Some(connection) = connection {
         validate_connection(scope, connection)?;
     }
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let file = read(data_dir)?;
     let latest = file.decisions.iter().rev().find(|decision| {
-        decision.expires_at_ms > now
+        !decision.is_over(now)
             && if let Some(connection) = connection {
                 decision.connection.as_ref() == Some(connection)
             } else {
@@ -769,7 +883,7 @@ pub(super) fn end_offer(data_dir: &Path, offer_id: &str) -> anyhow::Result<usize
     let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
     let mut file = read(data_dir)?;
     let mut ended = 0;
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     for decision in &mut file.decisions {
         if decision.scope.offer_id == offer_id
             && matches!(
@@ -777,6 +891,11 @@ pub(super) fn end_offer(data_dir: &Path, offer_id: &str) -> anyhow::Result<usize
                 DecisionStatus::Pending | DecisionStatus::Approved
             )
         {
+            // The end of a live one holds off the next question for the rest of its time.
+            // One that the start of Home had ended already holds off nothing.
+            if decision.ended_by_the_start() {
+                decision.expires_at_ms = decision.expires_at_ms.min(now);
+            }
             decision.status = DecisionStatus::Ended;
             decision.ended_at_ms = Some(now);
             if decision.connection.is_some() {
@@ -788,15 +907,19 @@ pub(super) fn end_offer(data_dir: &Path, offer_id: &str) -> anyhow::Result<usize
     if ended > 0 {
         write(data_dir, &file)?;
     }
+    let home = crate::auth_state_files::home_key(data_dir);
+    this_run()
+        .cut_short
+        .retain(|(at, scope, _)| *at != home || scope.offer_id != offer_id);
     Ok(ended)
 }
 
 pub(super) fn offer_state(data_dir: &Path, offer_id: &str) -> anyhow::Result<&'static str> {
-    let now = now_ms()?;
+    let now = now_ms(data_dir)?;
     let file = read(data_dir)?;
     let mut pending = false;
     for decision in file.decisions.iter().rev() {
-        if decision.scope.offer_id != offer_id || decision.expires_at_ms <= now {
+        if decision.scope.offer_id != offer_id || decision.is_over(now) {
             continue;
         }
         match decision.status {
@@ -925,7 +1048,7 @@ pub(crate) fn current_run_configurations(
                 _ => "cancel_url",
             };
             let url = adapter[field].as_str()?.to_string();
-            let credential = adapter["bearer_token"].as_str().map(str::to_string);
+            let credential = super::model_provider_config::job_bearer(data_dir, offer).ok()?;
             (url, credential)
         };
         let url = Url::parse(&raw_url).ok()?;
@@ -1063,7 +1186,7 @@ pub(crate) fn approved_for_owner(data_dir: &Path, offer_id: &str, owner_proof: &
         return false;
     }
     let _guard = lock().lock().unwrap_or_else(|error| error.into_inner());
-    let (Ok(now), Ok(file)) = (now_ms(), read(data_dir)) else {
+    let (Ok(now), Ok(file)) = (now_ms(data_dir), read(data_dir)) else {
         return false;
     };
     file.decisions.iter().any(|decision| {
@@ -1073,7 +1196,7 @@ pub(crate) fn approved_for_owner(data_dir: &Path, offer_id: &str, owner_proof: &
             .is_none_or(|requested| requested == owner_proof);
         decision.scope.offer_id == offer_id
             && decision.status == DecisionStatus::Approved
-            && decision.expires_at_ms > now
+            && !decision.is_over(now)
             && decision.owner_proof_binding_id.as_deref() == Some(owner_proof)
             && requester
             && if let Some((_, connection)) = connection.as_ref() {
@@ -1101,6 +1224,23 @@ pub(crate) fn stage_broker_connection_request(
     let (scope, connection) = broker_text_connection(data_dir, offer_id)
         .ok_or_else(|| anyhow::anyhow!("hosted connection unavailable"))?;
     request_connection(data_dir, &scope, &connection, None)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests;
+
+/// This Home starts anew: what only its running process knew is gone. The tests of one process
+/// have many Homes, so only what belongs to this one goes.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(super) fn home_starts(data_dir: &Path) {
+    let home = crate::auth_state_files::home_key(data_dir);
+    let known = inbox_history(data_dir).unwrap();
+    LAST_LOOKS.lock().unwrap().remove(&home);
+    let mut run = this_run();
+    run.cut_short.retain(|(at, ..)| *at != home);
+    for decision in known {
+        run.given.remove(&decision.id);
+    }
 }
 
 /// Writes one approved text decision for `offer_id` under `owner_proof`.
@@ -1191,10 +1331,12 @@ fn write_planted_decision(
     effect: &str,
     configuration: &str,
 ) {
+    let id = format!("model-egress-plant-{offer_id}");
+    this_run().given.insert(id.clone());
     let file = DecisionFile {
         schema: SCHEMA.into(),
         decisions: vec![EgressDecision {
-            id: "model-egress-plant".into(),
+            id,
             scope: EgressScope {
                 offer_id: offer_id.into(),
                 effect: effect.into(),

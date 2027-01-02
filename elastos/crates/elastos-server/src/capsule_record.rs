@@ -590,7 +590,8 @@ impl Admission {
                     .sha256
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "No sha256 checksum for capsule '{name}'. Integrity verification is mandatory."
+            say!("server.no_sha256_checksum_for_capsule_name_integrity"),
+            name = name
         );
         let info = serde_json::from_value(serde_json::json!({
             "cid": entry.cid, "checksum": format!("sha256:{}", entry.sha256),

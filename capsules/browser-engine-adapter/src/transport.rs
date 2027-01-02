@@ -109,6 +109,11 @@ fn validate_live_vz_transport_authority(authority: &Value) -> Result<(), String>
     Ok(())
 }
 
+/// 64 bytes in hex, as dm-crypt takes them.
+fn is_disk_key(text: &str) -> bool {
+    text.len() == 128 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub(super) fn validate_vz_transport_secret(
     authority: &Value,
     secret: &Value,
@@ -117,10 +122,13 @@ pub(super) fn validate_vz_transport_secret(
     let object = secret
         .as_object()
         .ok_or_else(|| "Browser VZ transport secret must be an object".to_string())?;
-    if object.len() != 4
+    // The key of the person's sealed disk comes along when their Home has a lock.
+    let disk_key = object.get("profile_disk_key").map(Value::as_str);
+    if object.len() != 4 + usize::from(disk_key.is_some())
         || !["schema", "binding_hash", "credential", "auth_secret"]
             .iter()
             .all(|key| object.contains_key(*key))
+        || !disk_key.is_none_or(|key| key.is_some_and(is_disk_key))
         || secret.get("schema").and_then(Value::as_str) != Some(VZ_TRANSPORT_SECRET_SCHEMA)
         || secret.get("binding_hash") != authority.get("binding_hash")
     {
@@ -392,7 +400,7 @@ pub(super) fn value_contains_transport_secret(value: &Value) -> bool {
         Value::Object(values) => values.iter().any(|(key, value)| {
             matches!(
                 key.as_str(),
-                "credential" | "auth_secret" | "transport_secret"
+                "credential" | "auth_secret" | "transport_secret" | "profile_disk_key"
             ) || value_contains_transport_secret(value)
         }),
         _ => false,
@@ -402,10 +410,9 @@ pub(super) fn value_contains_transport_secret(value: &Value) -> bool {
 pub(super) fn value_contains_exact_transport_secret(value: &Value, secret: &Value) -> bool {
     let credential = secret.get("credential").and_then(Value::as_str);
     let auth_secret = secret.get("auth_secret").and_then(Value::as_str);
+    let disk_key = secret.get("profile_disk_key").and_then(Value::as_str);
     match value {
-        Value::String(text) => {
-            credential == Some(text.as_str()) || auth_secret == Some(text.as_str())
-        }
+        Value::String(text) => [credential, auth_secret, disk_key].contains(&Some(text.as_str())),
         Value::Array(values) => values
             .iter()
             .any(|value| value_contains_exact_transport_secret(value, secret)),
@@ -729,6 +736,53 @@ mod tests {
                 "hibernation_disabled": true,
             },
         })
+    }
+
+    #[test]
+    fn the_key_of_a_sealed_disk_is_whole_or_refused_and_never_comes_back() {
+        let (authority, secret) = fixture();
+        let key = "0123456789abcdef".repeat(8);
+        let mut sealed = secret.clone();
+        sealed["profile_disk_key"] = json!(key);
+        validate_vz_transport_secret(&authority, &sealed).unwrap();
+        for wrong in [
+            json!(""),
+            json!(key[2..]),
+            json!(key.to_uppercase()),
+            json!(7),
+            Value::Null,
+        ] {
+            sealed["profile_disk_key"] = wrong;
+            assert!(validate_vz_transport_secret(&authority, &sealed).is_err());
+        }
+        sealed["profile_disk_key"] = json!(key);
+        sealed["other"] = json!("");
+        assert!(validate_vz_transport_secret(&authority, &sealed).is_err());
+        assert!(value_contains_transport_secret(
+            &json!({"profile_disk_key": 1})
+        ));
+        let renamed = json!({"renamed_private_value": [key]});
+        assert!(value_contains_exact_transport_secret(&renamed, &sealed));
+    }
+
+    #[test]
+    fn a_disk_is_called_encrypted_exactly_when_its_key_comes_with_it() {
+        let (authority, secret) = fixture();
+        for (encrypted, key) in [(false, false), (true, true), (true, false), (false, true)] {
+            let mut profile = crate::tests::test_browser_profile();
+            profile.encrypted = encrypted;
+            let mut transport = VzTransportLaunchContext {
+                page_id: "page:vz-adapter".into(),
+                vm_id: "vm:vz-adapter".into(),
+                authority: authority.clone(),
+                secret: secret.clone(),
+            };
+            if key {
+                transport.secret["profile_disk_key"] = json!("0123456789abcdef".repeat(8));
+            }
+            let accepted = validate_browser_profile(&profile, Some(&transport)).is_ok();
+            assert_eq!(accepted, encrypted == key, "{encrypted} {key}");
+        }
     }
 
     #[test]

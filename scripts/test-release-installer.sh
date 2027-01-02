@@ -15,7 +15,7 @@ test_release_notice() {
 # be read. Every mode asks this before it changes anything, and again when nobody else can write here any more. No
 # option names another publisher. sources.json is the only record: it comes first and goes last. While the program that
 # it names is there, this Home is changed only together with it. A new Home that was stopped while it wrote its record
-# has sources.json.part and no other file: that is nobody's Home yet.
+# has sources.json.part and no other file: that is nobody's Home yet. Nor is the empty lock file of a removal.
 test_release_refuse_other_home() {
     local data_dir="$1" binary="$2" record="$1/sources.json" publisher program files
     publisher="$(json_get "$record" '" ".join(d["sources"][0]["publisher_dids"])' 2>/dev/null || true)"
@@ -27,7 +27,8 @@ test_release_refuse_other_home() {
             die_exact "This test Home was installed in ${program}. Nothing was changed. Run the command again with that place: write --install-dir ${program} after \"bash -s --\"."
         fi
         [[ -e "$data_dir" || -L "$data_dir" ]] || return 0
-        files="$(find "$data_dir/" ! -type d ! -name .elastos.install.lock ! -name sources.json.part)" && [[ -z "$files" ]] && return 0
+        files="$(find "$data_dir/" ! -type d ! -name .elastos.install.lock ! -name sources.json.part \
+            ! \( -type f -path '*/update-controller/owner-action.lock' -size 0 \))" && [[ -z "$files" ]] && return 0
     elif [[ "$publisher" == "__MAINTAINER_DID__" && "$program" -ef "$binary" ]]; then
         return 0
     fi

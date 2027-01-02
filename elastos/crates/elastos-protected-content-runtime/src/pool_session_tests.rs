@@ -1304,7 +1304,7 @@ async fn dash_read_passes_the_staged_proof_to_the_decrypt_read() {
 // F6: the session ends with the operation
 // ---------------------------------------------------------------------------
 
-/// Plan B S4 session lifetime (user 2026-11-13 04:45): the session lives to
+/// Plan B S4 session lifetime: the session lives to
 /// the signed rights expiry, capped by the earliest attestation expiry. A
 /// read after the operation's own expiry still answers; the session ends,
 /// and is purged, exactly at its end.

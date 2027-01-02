@@ -1,3 +1,4 @@
+import "./words-client.js";
 import {walletConnectorId,walletConnectorKind} from './wallet-signin-options.mjs?v=wallet-signin-4';
 // Home owns ceremonies. Signatures, secrets and retry bodies live in this tab only.
 export function walletBrowserSecret() {
@@ -7,36 +8,36 @@ export function walletSigninOriginAllowed(value) {
   const url=new URL(value),host=url.hostname;
   return url.protocol==='https:' || url.protocol==='http:' && (host==='localhost' || host==='[::1]' || /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host));
 }
-export const connectorName = id => ({metamask:'MetaMask',walletconnect:'WalletConnect',unisat:'UniSat'})[walletConnectorKind(id)] || 'Wallet';
+export const connectorName = id => ({metamask:'MetaMask',walletconnect:'WalletConnect',unisat:'UniSat'})[walletConnectorKind(id)] || say("home.wallet");
 export const walletNetwork = wallet => walletConnectorKind(wallet.connector) === 'unisat'
   ? (wallet.network === 'bitcoin' ? 'Bitcoin' : `Bitcoin ${wallet.network}`)
-  : ({20:'Elastos Smart Chain',8453:'Base',1:'Ethereum',11155111:'Sepolia'})[wallet.chain_id] || `Network ${wallet.chain_id}`;
+  : ({20:'Elastos Smart Chain',8453:'Base',1:'Ethereum',11155111:'Sepolia'})[wallet.chain_id] || say("home.network_chain_id", { chain_id: wallet.chain_id });
 export const shortWalletAddress = value => value.length > 16 ? `${value.slice(0,6)}…${value.slice(-4)}` : value;
 export function walletSigninError(error, action) {
-  if(error?.code === 'status-unavailable')return 'Home could not check wallet sign-in; check the connection, then try again.';
-  if(error?.code === 'already-added')return 'Choose another account because this wallet already signs in to this Home.';
-  if(error?.code === 'expired') return 'Close the expired request in your wallet, then select Try again.';
-  if(error?.code === 'changed') return 'Your wallet is using a different account or network; select Try again.';
-  if(error?.code === 'wallet-unavailable') return 'Open the wallet with this account, then try again.';
-  if(error?.code === 'payment-pending')return 'Finish or check the payment in Wallet, then select Try again.';
-  if(error?.code === 'walletconnect_internet_off') return action === 'signin' ? 'Choose another way to sign in.' : 'Allow WalletConnect internet access in Inbox to continue.';
-  if(error?.code === 'walletconnect_update_finishing') return `WalletConnect continues when the update finishes.${action === 'signin' ? ' Choose another way to sign in.' : ''}`;
-  if(error?.code === 'permission-cleanup') return action === 'signin' ? 'Choose another way to sign in.' : 'Choose Finish disconnecting in Inbox before you allow internet access again.';
-  if(error?.code === 'permission' && action==='signin')return 'Choose another way to sign in.';
-  if(error?.code === 'permission') return 'Allow WalletConnect internet access in Inbox, then select Try again.';
-  if(error?.code === 'missing') return 'Choose another wallet or use a browser with this wallet installed.';
-  if(error?.code === 'network') return 'Use Elastos Smart Chain or Base with your wallet.';
-  if(error?.code === 'bitcoin-network') return 'Switch UniSat to Bitcoin mainnet, then try again.';
-  if(error?.code === 'disconnected') return 'The connection to your wallet ended; select Try again.';
-  if([4001,5000,5001,5002,5003].includes(Number(error?.code))) return 'Your wallet declined the request; select Try again or choose another wallet.';
+  if(error?.code === 'status-unavailable')return say("home.home_could_not_check_wallet_sign_in_check_the");
+  if(error?.code === 'already-added')return say("home.choose_another_account_because_this_wallet");
+  if(error?.code === 'expired') return say("home.close_the_expired_request_in_your_wallet_then");
+  if(error?.code === 'changed') return say("home.your_wallet_is_using_a_different_account_or");
+  if(error?.code === 'wallet-unavailable') return say("home.open_the_wallet_with_this_account_then_try");
+  if(error?.code === 'payment-pending')return say("home.finish_or_check_the_payment_in_wallet_then");
+  if(error?.code === 'walletconnect_internet_off') return action === 'signin' ? say("home.choose_another_way_to_sign_in") : say("home.allow_walletconnect_internet_access_in_inbox_2");
+  if(error?.code === 'walletconnect_update_finishing') return (action === 'signin' ? say("home.walletconnect_continues_when_the_update_2") : say("home.walletconnect_continues_when_the_update"));
+  if(error?.code === 'permission-cleanup') return action === 'signin' ? say("home.choose_another_way_to_sign_in") : say("home.choose_finish_disconnecting_in_inbox_before");
+  if(error?.code === 'permission' && action==='signin')return say("home.choose_another_way_to_sign_in");
+  if(error?.code === 'permission') return say("home.allow_walletconnect_internet_access_in_inbox");
+  if(error?.code === 'missing') return say("home.choose_another_wallet_or_use_a_browser_with");
+  if(error?.code === 'network') return say("home.use_elastos_smart_chain_or_base_with_your");
+  if(error?.code === 'bitcoin-network') return say("home.switch_unisat_to_bitcoin_mainnet_then_try");
+  if(error?.code === 'disconnected') return say("home.the_connection_to_your_wallet_ended_select");
+  if([4001,5000,5001,5002,5003].includes(Number(error?.code))) return say("home.your_wallet_declined_the_request_select_try");
   if(error?.status === 429) {
     const seconds=Number.isFinite(error.retryAfter)&&error.retryAfter>0?Math.ceil(error.retryAfter):180;
-    return `Home is busy. Try again in ${seconds} seconds.${action==='signin'?' You can also use your passkey.':''}`;
+    return (action==='signin' ? say("home.home_is_busy_try_again_in_seconds_seconds_you", { seconds }) : say("home.home_is_busy_try_again_in_seconds_seconds", { seconds }));
   }
-  if(error?.status === 409) return action === 'signin' ? 'Use your passkey or choose another wallet because this wallet cannot sign in to this Home.' : 'Home could not make this change; select Try again to choose another wallet.';
-  if(error?.status === 403) return action === 'signin' ? 'Use your passkey or choose another wallet because this wallet cannot sign in to this Home.' : 'Home could not approve this change; select Try again to choose another wallet.';
-  if(error?.status === 503) return 'The wallet connection is unavailable; select Try again.';
-  return action === 'signin' ? 'Check the connection to Home, then select Try again to sign in.' : 'Check the connection to Home, then select Try again to change this wallet.';
+  if(error?.status === 409) return action === 'signin' ? say("home.use_your_passkey_or_choose_another_wallet") : say("home.home_could_not_make_this_change_select_try");
+  if(error?.status === 403) return action === 'signin' ? say("home.use_your_passkey_or_choose_another_wallet") : say("home.home_could_not_approve_this_change_select_try");
+  if(error?.status === 503) return say("home.the_wallet_connection_is_unavailable_select");
+  return action === 'signin' ? say("home.check_the_connection_to_home_then_select_try") : say("home.check_the_connection_to_home_then_select_try_2");
 }
 const fault = code => Object.assign(new Error(code),{code});
 export function createWalletSigninFlow({api,select,approve,render,onComplete=()=>{},randomSecret=walletBrowserSecret,now=()=>Date.now()/1000}) {
@@ -97,7 +98,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
           ...(['add'].includes(state.action)?{action:state.action}:{}),connector:walletConnectorId(connector),address:'',chain_id:20,network:'',
         });
         current.wallet=await select(connector,{
-          signal:current.controller.signal,transport,method,providerId:state.providerId,action:state.action,
+          signal:current.controller.signal,transport,method,providerId:state.providerId,action:state.action,api,
           pairing:pairing=>{if(live(current))show('pairing',{pairing});},
           changed:(code='changed')=>{
             if(!live(current))return;
@@ -156,7 +157,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
           await prepare(current,'walletconnect');return;
         }
         const stage=permission.cleanup_pending?'internet-clearing':permission.status==='requested'?'internet-pending':'internet-off';
-        const message=permission.cleanup_pending?'Choose Finish disconnecting in Inbox before you allow internet access again.':'Allow WalletConnect internet access in Inbox to continue.';
+        const message=permission.cleanup_pending?say("home.choose_finish_disconnecting_in_inbox_before"):say("home.allow_walletconnect_internet_access_in_inbox_2");
         if(state.stage!==stage)show(stage,{message});
         current.permissionTimer=setTimeout(()=>{if(live(current))void check();},1000);
       } catch(error) {fail(current,error);}
@@ -176,7 +177,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
       current.rechecks=(current.rechecks||0)+1;
       timer=setTimeout(()=>{if(live(current))void reconcile(current);},delay);
     }
-    show('unknown',{message:state.action==='signin'?'Home has not confirmed sign-in; select Check again.':'Home is still checking.'});
+    show('unknown',{message:state.action==='signin'?say("home.home_has_not_confirmed_sign_in_select_check"):say("home.home_is_still_checking")});
   }
   async function reconcile(current) {
     if(!live(current) || current.effect==='dispatched' || current.reading)return;
@@ -197,7 +198,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
         && !list.open_changes.includes(current.ceremony.ceremony_id)) {
         current.effect='not-applied';clearTimeout(timer);run=null;stopLocal(current);
         if(current.cancelRequested){show('closed');void clear(current);}
-        else show('error',{message:current.refusal||'Home did not save this change.',refresh:Boolean(current.refusal)});
+        else show('error',{message:current.refusal||say("home.home_did_not_save_this_change"),refresh:Boolean(current.refusal)});
       } else unknown(current);
     } catch { if(live(current))unknown(current); }
     finally {current.reading=false;}
@@ -287,7 +288,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
       } catch(error) {
         if(!live(current))return;
         if(error?.code==='expired')fail(current,error);
-        else show('approval',{message:'Home could not confirm your passkey. Try again or cancel.'});
+        else show('approval',{message:say("home.home_could_not_confirm_your_passkey_try_again")});
       }
     },
     async retry() { if(run && state.stage==='unknown')try{run.cancelRequested=false;if(state.action==='signin')await complete(run);else await reconcile(run);}catch(error){fail(run,error);} },
@@ -303,7 +304,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
       if(current && state.action!=='signin' && current.effect!=='open') {
         current.cancelRequested=true;
         current.wallet?.close?.();
-        show('unknown',{message:'Home is still checking.'});
+        show('unknown',{message:say("home.home_is_still_checking")});
         if(current.effect==='unknown')await reconcile(current);
         return;
       }

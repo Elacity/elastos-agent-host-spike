@@ -856,7 +856,7 @@ async fn f5_file_request_responder_receipt_open_today(carrier: &dyn CarrierUnder
     assert!(file.answer["data"].get("receipt").is_none());
 }
 
-// open: waits for Rong (verb or WebSpace files)
+// The contract leaves the choice between a verb and files open.
 #[cfg(unix)]
 async fn v1_voice_open(carrier: &dyn CarrierUnderTest) {
     let answer = carrier.voice_probe().await.unwrap();

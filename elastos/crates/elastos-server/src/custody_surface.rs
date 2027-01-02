@@ -217,7 +217,7 @@ pub(crate) const OPERATOR_SETTING_HOST_TRUST: &str = "protected-content.host_tru
 /// gives names its three duties. The Inbox approval card shows the same
 /// sentence.
 pub(crate) const NODE_REQUEST_DUTIES: &str =
-    "This Home will hold a key share, keep a copy of this pool's files and serve them to other Homes.";
+    say!("server.this_home_will_hold_a_key_share_keep_a_copy");
 pub(crate) const INBOX_KIND_NODE_REQUEST: &str = "custody_node_request";
 pub(crate) const INBOX_KIND_NODE_APPROVING: &str = "custody_node_approving";
 pub(crate) const INBOX_KIND_NODE_RESUMABLE: &str = "custody_node_resumable";
@@ -546,7 +546,7 @@ const STAGE_META_PUBLIC: &str = "meta-public";
 
 /// A5 (META-PUBLIC amendment §2.1): the `config.toml` key that offers public
 /// metadata sharing on this Home, beside protected content, and its default.
-/// MP-U11 (user ruling 2026-11-16): offered by default once protected content
+/// MP-U11: offered by default once protected content
 /// is on. The admin's Inbox consent is the only switch for the public IPFS
 /// store; `public_metadata = false` still closes the offer.
 pub(crate) const PUBLIC_METADATA_CONFIG_KEY: &str = "public_metadata";

@@ -2,9 +2,9 @@
 //! read back the receipt. Nothing here runs in the capsule; it only drives
 //! `tools/build` and inspects its output.
 
+use elastos_common::test_process::TestCommand as _;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -33,7 +33,7 @@ pub fn lane_paths(lane: &Path) -> Vec<String> {
             "--exclude-standard",
         ])
         .current_dir(lane)
-        .output()
+        .test_output()
         .expect("run git ls-files in the lane");
     assert!(
         output.status.success(),
@@ -126,7 +126,7 @@ impl Drop for TempDir {
 const LANE_PATH: &str = "lab/wasm-capsule";
 
 /// The folders outside the lane, relative to the repository root, that hold
-/// the workspace's path dependencies: cc-capsule-identity's crate (from
+/// the workspace's path dependencies: capsule-identity's crate (from
 /// `tools/`) and the Runtime's `elastos/` (from that crate and from the root
 /// package's dev-dependency; Cargo also reads `elastos/Cargo.toml` for the
 /// inherited `version.workspace`). Cargo loads each of their manifests to
@@ -154,7 +154,7 @@ pub fn copy_lane_source(src: &Path, root: &Path) -> PathBuf {
             .arg("-R")
             .arg(&from)
             .arg(lane.join(entry))
-            .status()
+            .test_status()
             .expect("spawn cp");
         assert!(status.success(), "cp -R {} failed", from.display());
     }
@@ -224,12 +224,14 @@ pub fn run_build_with_env(lane: &Path, out_dir: &Path, env: &[(&str, &str)]) {
 
 /// The lowercase hex sha256 of a file, from the system tool: the same one
 /// `tools/build` hashes the receipt's files with, so a receipt check compares
-/// like with like. (The lab CID uses no system tool: cc-capsule-identity's
+/// like with like. (The lab CID uses no system tool: capsule-identity's
 /// crate, which the tools crate re-exports, hashes it in-process.)
 pub fn sha256_file(path: &Path) -> String {
     for (bin, args) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
-        let Ok(output) = Command::new(bin).args(args).arg(path).output() else {
-            continue;
+        let output = match Command::new(bin).args(args).arg(path).test_output() {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => panic!("{error}"),
+            Err(_) => continue,
         };
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -283,7 +285,7 @@ pub fn rustc_version(lane: &Path) -> String {
     let output = Command::new(&rustc)
         .arg("--version")
         .current_dir(lane)
-        .output()
+        .test_output()
         .expect("spawn rustc --version");
     assert!(output.status.success(), "rustc --version failed");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -300,13 +302,9 @@ pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("spawn fixture writer for {}: {e}", path.display()));
-    let write_res = {
-        let mut stdin = writer.stdin.take().expect("fixture writer stdin");
-        stdin.write_all(contents.as_ref())
-    };
-    let output = writer
-        .wait_with_output()
-        .unwrap_or_else(|e| panic!("wait for fixture writer for {}: {e}", path.display()));
+    let input = contents.as_ref().to_vec();
+    let output = elastos_common::test_process::finish(&mut writer, Some(input))
+        .unwrap_or_else(|e| panic!("write fixture {}: {e}", path.display()));
     assert!(
         output.status.success(),
         "fixture writer for {} failed ({}): {}",
@@ -314,7 +312,6 @@ pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    write_res.unwrap_or_else(|e| panic!("write fixture {}: {e}", path.display()));
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
 }

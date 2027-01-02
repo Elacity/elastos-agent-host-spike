@@ -3,11 +3,10 @@
 The lab's foundation: one minimal **core Wasm** capsule that anyone can rebuild
 byte for byte on this one Mac, and whose lab CID names one bundle whichever
 path it is built at (see "Claim scope"). A lab bundle of it is named by
-cc-capsule-identity's lab CID (task 010); wc-004 verifies a test-key signature
+capsule-identity's lab CID (task 010); wc-004 verifies a test-key signature
 over that name and audits its module; wc-005a runs it on one engine,
 wc-005b (task 015) on two, and wc-005c (task 016) writes a receipt of that run
-with the engine versions as the engines printed them. This is lab tooling
-Anders may adopt; it is not a second Runtime.
+with the engine versions as printed. These tools exercise the component in isolation.
 
 ## What the capsule is
 
@@ -22,7 +21,7 @@ with **no imports**. It exports `digest` and, since task 068, the
 
 `digest` is a splitmix64-style mix: total (no panics), deterministic, `core`
 only. The capsule is a small self-contained computer that traps down to nothing
-(Rong's DigitCapsule; PRINCIPLES P3, P18). `digest_impl` is the single shared
+(DigitCapsule; PRINCIPLES P3, P18). `digest_impl` is the single shared
 implementation the Wasm export and the host test both call, so there is one path
 for the behaviour (P10). The world's `run` returns `Ok(())` and calls no Bus
 import, so the capsule is a real `elastos:bus@1.0.0` capsule of
@@ -36,7 +35,7 @@ Cargo.toml            root package `capsule` + members `audit`, `tools`; its own
 Cargo.lock            committed; the one lockfile for every member and path dependency
 capsule/src/lib.rs    the guest (std on wasm32; `wit-bindgen` bindings) + the digest host test
 capsule/capsule.json  this capsule's `elastos.capsule/v1` manifest
-audit/                the `wasm-capsule-audit` crate (owned by the cx-wasm-audit lane)
+audit/                the `wasm-capsule-audit` crate (owned by the wasm-audit lane)
 tools/build           the reproducible build script (bash)
 tools/bundle          writes a new lab bundle and prints its lab CID (bash wrapper)
 tools/Cargo.toml      the `wasm-capsule-tools` crate: the lab's host-side library
@@ -63,7 +62,7 @@ workspace), so the lane gates — `cargo fmt` and `cargo test` from this folder 
 act on `capsule` without `--all`/`--workspace`. Its other
 members are `audit/` and `tools/`. `audit/` is the `wasm-capsule-audit` crate:
 the one import-audit path (P10), which wc-004's verifier calls through a path
-dependency. The cx-wasm-audit lane owns it; this lane does not edit it. Test it
+dependency. The wasm-audit lane owns it; this lane does not edit it. Test it
 from this directory with `cargo test -p wasm-capsule-audit --locked`. `tools/`
 is the `wasm-capsule-tools` crate, the lab's host-side library (the lab name
 the verifier and the runner, below).
@@ -77,8 +76,8 @@ cargo fmt -- --check
 cargo test --locked
 ```
 
-The runner (`tools/src/run.rs`) starts two host engines. Rong's ruling (26 Oct):
-Both engines, wasmtime and wasmer, are test-only and not endorsed. The engine choice is Anders's.
+The runner (`tools/src/run.rs`) starts two host engines. The rule here:
+Both engines, wasmtime and wasmer, are test-only and not endorsed. The engine choice belongs to Runtime.
 
 `capsule` itself has **one dependency**: `wit-bindgen = "0.57.1"` (task 068),
 the Runtime's component-app template's own line, which generates the
@@ -90,7 +89,7 @@ Runtime's `elastos-common` (a read-only path dependency, for its
 `capsule-identity`, `wasm-capsule-audit`, the Runtime's `elastos-identity`
 (read-only, for `encode_signing_key_did`), `ed25519-dalek` and `rand` (fresh
 test keys in memory). `tools/` path-depends on `lab/capsule-identity/` (the
-cc-capsule-identity lane's crate, read-only here), on `wasm-capsule-audit`
+capsule-identity lane's crate, read-only here), on `wasm-capsule-audit`
 (`../audit`), and on `elastos-common` with `serde_json` (the Runtime's
 manifest reader). `capsule-identity` path-depends on `elastos/crates/elastos-common` and
 `elastos/crates/elastos-identity`. `Cargo.lock` pins all their crates: the
@@ -158,7 +157,7 @@ from two clean builds at different temp paths on 2026-10-29:
 - target: `wasm32-unknown-unknown`
 - `capsule.wasm` sha256 (both builds): `e7f17f707a1d12600f5ffe8d0376e1ef8a3fe4b7d89b539f644363556d9b8774`
   (29 Oct 2026, re-pinned by task 068: two `tools/build` builds and a
-  `python3 -I` `hashlib` recomputation agree, LOG.md task 068; it was
+  `python3 -I` `hashlib` recomputation agree, task 068; it was
   `2002429e73ee1a5e983df008f5b53728882646f109d55a9d1a93e831690631e1`, 180
   bytes, `no_std` with the `digest` export only)
 - size: 17,658 bytes (one memory: minimum 17 pages, maximum 1024 pages)
@@ -169,13 +168,13 @@ or a dependency). F-WC1 is realised by embedding `env!("CARGO_MANIFEST_DIR")`,
 an absolute path `--remap-path-prefix` does not rewrite, which is why the two
 builds then differ.
 
-## The lab name: cc-capsule-identity's lab CID
+## The lab name: capsule-identity's lab CID
 
 ### What a lab bundle is
 
 A lab bundle of this capsule is a folder holding this capsule's manifest as
 `capsule.json` and the module as `capsule.wasm`. Its name is
-cc-capsule-identity's **lab CID**: the CIDv1 SHA-256 UnixFS directory root of
+capsule-identity's **lab CID**: the CIDv1 SHA-256 UnixFS directory root of
 the bundle, printed as 59 characters that start `bafybei` (that lane's task
 018 swapped the printed form to this root; the rules are in
 `lab/capsule-identity/README.md`, "The encoding"). The lab CID covers every regular file in the folder, so a file added beside the two
@@ -190,7 +189,7 @@ Every lab tool names a bundle through one function:
 wasm_capsule_tools::bundle_identity(bundle: &Path) -> Result<LabCid, Refusal>
 ```
 
-It is cc-capsule-identity's `lab_cid`, re-exported once and unchanged in
+It is capsule-identity's `lab_cid`, re-exported once and unchanged in
 `tools/src/lib.rs` (`pub use ... lab_cid as bundle_identity;`). Its `LabCid`
 result and `Refusal` are that lane's. This lane adds no function body and no
 identity rule: that lane owns the hash, the walk and the manifest check (the
@@ -199,7 +198,7 @@ Runtime's `CapsuleManifest` parse, then `validate()`). Callers treat a
 prefix, the hash and any CID codec to that lane. The encoding and the walk's
 rules are in `lab/capsule-identity/README.md` ("The encoding").
 
-The direction is cc-capsule-identity's too. Anders proposed a CIDv1 SHA-256
+The direction is capsule-identity's too. The proposal uses a CIDv1 SHA-256
 UnixFS directory root as the bundle identity, and that lane's task 018 made
 `lab_cid` print it; `bundle_identity` needed no change. The root is still a
 prototype: that lane owns it, and its reproducibility tests are the gate before
@@ -227,12 +226,11 @@ bafybeihtyzfql54i7irft23lg2mk44toqdww53ryuhs2psrknfjw4qhpcy
 ```
 
 Task 024 recomputed it outside the lab code, with a `python3 -I` script
-(standard library only) written from cc-capsule-identity's README rules, not
+(standard library only) written from capsule-identity's README rules, not
 from its Rust code. The script first gave that lane's committed
 `content-sample` pin, and a different value after one byte of that fixture
 changed. It was pinned only because it equals what `bundle_identity` prints for
-the same folder. The script is not committed; LOG quotes its full text and the
-runs. It also guards this lane: if the shared rule changes under it, this test
+the same folder. The pin also guards this implementation. if the shared rule changes under it, this test
 fails.
 
 ### This capsule's manifest
@@ -245,8 +243,7 @@ as `wasm_capsule_tools::CAPSULE_MANIFEST`, so nothing reads the file by a path
 at run time. Nothing in the lane parses it except the Runtime's type, inside
 `bundle_identity` and in `lab_manifest_passes_runtime_validate`.
 
-It lists no Wasm imports, and the Runtime's type has no field for them. Rong's
-ruling (26 Oct): the module's own import section is the declaration. It sits
+The manifest lists no Wasm imports. The module's import section is the declaration. It sits
 inside the lab CID, and the audit crate's import list is its one reader. This
 module's import section is empty.
 
@@ -255,7 +252,7 @@ module's import section is empty.
 The tools crate path-depends on `lab/capsule-identity/`, so this workspace's
 `Cargo.lock` holds that crate's dependencies. A dependency change in
 `lab/capsule-identity/Cargo.toml` therefore breaks `cargo test --locked` here
-(and in cx-wasm-audit's gate, which runs in this workspace) until this lane
+(and in wasm-audit's gate, which runs in this workspace) until this lane
 re-locks. It also breaks capsule-identity's own
 `wc001_capsule_bundle_gets_a_stable_lab_cid`, which runs this lane's
 `tools/build --locked`. Such a change needs a coordinated owner and order
@@ -271,16 +268,15 @@ manifests to resolve the lockfile, even though `tools/build` compiles only
 
 **C4.** A copy of `lab/wasm-capsule/` alone no longer builds: its
 `tools/build` stops with cargo's "failed to load manifest" error for
-`capsule-identity`. cc-redteam's probe
+`capsule-identity`. redteam's probe
 `lab/redteam/py/test_wasm_capsule_receipt.py` makes such copies. The fix is
-cc-redteam's: lay its copies out the same way. It is finding C4, owned by
-cc-redteam.
+redteam's: lay its copies out the same way. It is finding C4, owned by
+redteam.
 
 ### History
 
-007's lane-own name rule (PR #105) was retired by task 010, on Rong's one-rule
-note: one bundle-identity rule for the two lab lanes. Its library, its 18 tests
-and its 24 falsifiers are deleted. cc-capsule-identity's own tests and
+Both labs use one bundle identity rule. The old library, its 18 tests
+and its 24 falsifiers are deleted. capsule-identity's own tests and
 falsifiers cover the walk and the encoding.
 
 Task 017: the retired name label is checked in every git-listed lane file,
@@ -388,7 +384,7 @@ bafybeigbjo5l3o5wmqf3ccdwfpcyci455r4c3elfpg2i6lhj5qwp2qwvou
 (`REFERENCE_LAB_CID`). Task 024 recomputed it with the same outside
 `python3 -I` script, over the bundle `tools/bundle` wrote on this Mac, and
 pinned it only because it equals what `bundle_identity` prints for that folder.
-Task 068 did the same for the new `capsule.wasm` (LOG.md, task 068); the value
+Task 068 did the same for the new `capsule.wasm`; the value
 before it was `bafybeiebyzg55l4s6kb6daroty4prlkximwp6uvo32ovacfzdx7cahywqm`.
 It is a lab CID, not the Runtime's CID.
 
@@ -411,20 +407,20 @@ wasm_capsule_tools::verify::verify_bundle(bundle: &Path, signature: Option<&Name
 ```
 
 **One call, four checks, in order.** `verify_checked` takes a
-`CheckedBundle` from cc-capsule-identity's `checked_bundle` (the lab CID with
+`CheckedBundle` from capsule-identity's `checked_bundle` (the lab CID with
 the bytes its one walk read), the bundle's in-memory `NameSignature` and the
-accepted signer DIDs. Task 065 removed its granted imports (Rong's WC-1 and
+accepted signer DIDs. Task 065 removed its granted imports (WC-1 and
 WC-2; "Bus v1 import contract (wc-009b)", below). The first refusal is the
 answer:
 
 1. no signature (`None`): refused as unsigned;
-2. cc-capsule-identity's `verify_checked_signature` on the checked value: a
+2. capsule-identity's `verify_checked_signature` on the checked value: a
    canonical `did:key`, the accepted list, the signed name against the checked
    bytes, then Ed25519;
 3. the manifest's `entrypoint`, read from the checked `capsule.json` with the
    Runtime's `CapsuleManifest` (the one reader of that file), names the module
    among the checked entries;
-4. the cx-wasm-audit crate's `audit(module, &[])` on that module's checked
+4. the wasm-audit crate's `audit(module, &[])` on that module's checked
    bytes: no core-module import is granted (task 065), so the module's first
    import, if it has one, is refused by its own name.
 
@@ -438,7 +434,7 @@ signature or import code of its own (no `wasmparser`).
 - unsigned: `the bundle has no signature: an unsigned bundle is refused`;
 - the entrypoint is not in the bundle:
   `the manifest's entrypoint "<path>" is not a file in the bundle`;
-- every cc-capsule-identity refusal (the walk's, a malformed signer DID, a
+- every capsule-identity refusal (the walk's, a malformed signer DID, a
   signer not in the accepted list, which an empty list gives every signer,
   bytes that do not match the signed name, naming both values, and a
   signature that does not verify), carried unchanged and printed exactly as
@@ -469,15 +465,15 @@ folder changes after `checked_bundle`, `verify_checked`
 on the held value still judges the held bytes, and `verify_bundle` on the
 changed folder is refused with the identity lane's mismatch reason.
 
-**No command and no signature file.** cc-capsule-identity's answer to ask C2:
+**No command and no signature file.** capsule-identity's answer to ask C2:
 reuse its `sign_bundle`, `verify_checked_signature` and `NameSignature`, and
 keep the signature in memory only. So there is no `tools/sign` or
 `tools/verify`, no signature file and no serialized signature here. Signing and
 verifying are library calls, tested in process with keys made fresh in memory
-inside each test. If a file form is ever wanted, cc-capsule-identity owns it.
+inside each test. If a file form is ever wanted, capsule-identity owns it.
 
-**No core import.** The module's own import section is the declaration
-(Rong, 26 Oct, ruling (c)). Since task 065 the one `audit` call gets an empty
+**No core import.** The module's own import section is the declaration.
+Since task 065 the one `audit` call gets an empty
 list, so the module may import nothing; wc-009a's granted list (task 020) is
 retired ("Granted imports only (wc-009a)", below).
 
@@ -550,7 +546,7 @@ a killed runner). A run folder name is still never reused while it exists
 a new one.
 
 That argv is the one wc-005's discovery recorded for `wasmtime` 45.0.1 and
-`wasmer` 7.5.0 (task 006's LOG); both engines take it unchanged.
+`wasmer` 7.5.0; both engines take it unchanged.
 
 **The reasons.** Each has its own exact text, after `<path>: `:
 
@@ -619,7 +615,7 @@ cap argument (`wasmtime` only; "Memory cap (wc-010b)") and exits with the
 status and stderr that task 038 measured on the pinned wasmtime 45.0.1 for a
 `-W` argument it rejects is refused with the rejected-cap reason above, which
 names the argument. The measured values, from two probes (an unknown `-W` key
-and a bad value; LOG.md, task 038): exit status 2, and a first stderr line
+and a bad value; task 038): exit status 2, and a first stderr line
 that starts with `error: ` and holds ` -W `. Each is one `const` in
 `tools/src/run.rs`. The module is never started again without its cap: no
 retry, no fallback, and `wasmer` is not started after it. Any other nonzero
@@ -756,7 +752,7 @@ either engine and no run folder is made. There is no range or list of
 accepted versions. An engine upgrade is refused until the pin is changed, and
 changing a pin is a deliberate edit after a fresh probe like 021 and 030.
 A pin names the version the facts were measured on, not an engine choice:
-both engines stay test-only and not endorsed, and the choice is Anders's.
+both engines stay test-only and not endorsed, and Runtime selects the production engine.
 
 A version query is refused, with its own reason after `<path>: `, and no
 module run starts:
@@ -880,9 +876,7 @@ recording shims (041, 049) and `argv_faults` read. `wait4` reads the same
 counter with the argv unchanged.
 
 No linear-memory peak is recorded, because nothing here measures one: no
-receipt line has a key that names linear memory. Flint's answer (INBOX,
-28 Oct 00:25) asked for exactly this label, and for a linear-memory peak only
-if it is actually measured, never cited.
+receipt line has a key that names linear memory. Report a peak only if the test measures it.
 
 **Writing it.** `write_receipt` writes `render`'s text to a caller-given path
 with the shared `bundle::write_new_file` (`create_new`). An existing file, a
@@ -949,7 +943,7 @@ projection, provider, shell, microVM or data metadata, or is refused outright;
 with no `runtime_abi` the manifest validates, but both Runtime run paths refuse
 a `wasm` capsule that is not a Component. The file:line facts are in
 ADOPTION.md ("Runtime ABI for a bare capsule (wc-008)"), and both gaps are in
-its "Gaps for Anders". `capsule/capsule.json` and the pinned lab CID are
+its "Integration gaps". `capsule/capsule.json` and the pinned lab CID are
 unchanged: the lane picks no near-fit ABI and invents no field.
 
 The tests, in `tests/runtime_abi.rs`:
@@ -975,15 +969,15 @@ The tests, in `tests/runtime_abi.rs`:
 
 ## Granted imports only (wc-009a)
 
-Retired by task 065 (Rong WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
+Retired by task 065 (WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
 
 ```rust
 wasm_capsule_tools::verify::read_grants(path: &Path) -> Result<Vec<DeclaredImport>, GrantsRefusal>
 ```
 
-**The link rule, in Rong's words (W2 (c), through Flint, 26 Oct 08:27).** "The
+**The link rule.** "The
 module's own import section in the signed capsule.wasm IS the declaration; it is
-in the lab-cid closure and covered by the signature, and cx-wasm-audit's cwa-001
+in the lab-cid closure and covered by the signature, and wasm-audit's cwa-001
 import list is the one reader for it (P10). Link rule: link an import only if it
 is in the signed module AND in the lab grants file; the grants file stays
 outside the bundle, labelled 'lab stand-in, not admission'. No unsigned
@@ -1052,7 +1046,7 @@ engine is given a function for it. This capsule has zero imports, so its run
 needs none. Hosting a granted import in both engines is wc-009b, after this
 task, and starts with a read-only discovery.
 
-**Who decides (Q8, Flint, 26 Oct 10:40).** The Runtime's launch path verifies
+**Who decides.** The Runtime's launch path verifies
 the accepted record, the selected platform variant and the installed contents.
 Those checks are Runtime work, outside this lane. The grants file is "lab
 stand-in, not admission" everywhere: this lane decides no admission, launch or
@@ -1060,9 +1054,9 @@ publisher trust, and its lab name is not the Runtime's CID.
 
 ### Typed lab operations (M1 B4 lab half)
 
-Retired by task 065 (Rong WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
+Retired by task 065 (WC-1, WC-2): no core-module import is granted; see 'Bus v1 import contract (wc-009b)'.
 
-Task 031 (Flint, INBOX 26 Oct 23:50, "one permission model"). Each import the
+Each import the
 lab runner can link is listed once as a typed operation in `pub const
 LAB_OPERATIONS` (`tools/src/verify.rs`): its module and name, its inputs and
 outputs (Wasm value type names), the one right a grant of it must name, and its
@@ -1093,10 +1087,10 @@ Gap: the lab checks Bus interface names only, never their WIT types, so a linked
 Task 065 reworded task 046's gap from the typed table to the Bus path: the
 audit's `audit_component` returns each import's interface name only
 (`audit/INTERFACE.md`), so `bus_imports` matches by name; task 046 keeps
-this as ADOPTION's "Gaps for Anders" item 4, and
+this as ADOPTION's "Integration gaps" item 4, and
 `import_type_gap_is_a_named_row_and_nothing_claims_a_type_check` holds it.
 The table and the grants are a lab stand-in, not admission: input for
-Anders's typed-operations model, not the Runtime's rights model.
+The proposed typed-operations model, not the Runtime's rights model.
 
 ## Memory cap discovery (wc-010a)
 
@@ -1184,7 +1178,7 @@ writes to stdout and stderr when replying journal events to bootstrap a
 module" (journal replay; `trap` matches inside "bootstrap"), and
 `--COREDUMP_PATH <COREDUMP_PATH>` with "Generate a coredump at this path if a
 WebAssembly trap occurs" (where to write a crash dump after a trap; it sets no
-limit). Task 060 re-ran each search and lists every matched line in LOG. So
+limit). So
 this CLI gives no way to cap a module's linear memory, and a cap cannot be claimed for
 wasmer. The contrast and start runs, engine path `/opt/homebrew/bin/wasmer`,
 from the same folder (stderr empty, 0 bytes, on each):
@@ -1205,7 +1199,7 @@ from the same folder (stderr empty, 0 bytes, on each):
 - wasmer: **SKIPPED** (no memory cap flag in `wasmer run --help` or
   `wasmer --help`); no flag turns a failed grow into a trap, and with no cap
   the grow past 64 MB succeeds.
-- The two engines differ. Rong's draft name
+- The two engines differ. The draft name
   `memory_grow_past_limit_traps_on_both` is not right: only wasmtime traps,
   and only with the extra flag. wc-010b's wasmer memory test must report
   SKIPPED with the reason above, never PASS.
@@ -1232,7 +1226,7 @@ the run receipt with exactly that label ("The peak lines", in "Run receipt
 [Proposal] The claim, exactly: "a self-contained capsule in a fixed flat space
 with a host-enforced cap", on wasmtime by its flag (task 027) and, since task
 033, on both engines by the module's own maximum, on this one Mac; not the ~4 GB
-DigitCapsule, not any-RTOS loading. The memory flag is a test-only limit, never an engine choice; the engine choice is Anders's.
+DigitCapsule, not any-RTOS loading. The memory flag is a test-only limit, never an engine choice; Runtime selects the production engine.
 Phase 2 groundwork; it claims no spike grade row.
 
 **The declared size.** The cap is the Runtime manifest's existing
@@ -1260,16 +1254,15 @@ memory on its own, so the declared size is the capsule's whole linear memory
 only with `max-memories=1` ("Maximum number of WebAssembly linear memories
 allowed to be created", `wasmtime -W help`): a module with a second memory is
 refused at start with "resource limit exceeded: memory count too high at 2"
-(task 027 round 2, from the Codex review; the verifier's import audit accepts
+(the verifier's import audit accepts
 such a module). Since task 033 such a module never reaches wasmtime: `run`
 refuses a second memory before any start. With `trap-on-grow-failure=y` a `memory.grow`
 past the cap traps (exit 1, "forcing trap when growing memory to 67174400
 bytes") instead of returning -1, so the runner refuses the run with
 `EngineFailed` and wasmtime's stderr. The `--version` query is unchanged.
-Checked once by hand in this order before the code (LOG.md, task 027): `run
+Checked once by hand in this order before the code: `run
 --invoke grow -W max-memory-size=67108864,trap-on-grow-failure=y grow.wat 1024`
-exits 1 with that trap line, and `... 1023` exits 0 and prints `1`. Round 2,
-by hand with `max-memories=1` added: the same two results, and the two-memory
+exits 1 with that trap line, and `... 1023` exits 0 and prints `1`. Repeating the check with `max-memories=1` added: the same two results, and the two-memory
 module under a 2 MB cap exits 1 with the memory count line (exit 0 and `64`
 without it).
 
@@ -1299,7 +1292,7 @@ or reaches the guest.
 
 ## Module memory maximum discovery (wc-010d0)
 
-Read-only discovery for the C0 refusal (Flint, 26 Oct 23:50: refuse to start
+Read-only discovery for the C0 refusal (refuse to start
 an engine that cannot apply the capsule's declared memory cap, never run it
 uncapped). wasmer 7.5.0 has no cap flag (wc-010a), so the question here is
 the other route: the cap written into the module itself, as its memory's
@@ -1376,7 +1369,7 @@ keeps running.
 
 Read by a `python3 -I` script written from the Wasm core binary format
 (section id 5; limits flag 0x00 = minimum only, 0x01 = minimum and maximum),
-never committed; its full text is in LOG.md, task 030. The audit crate's v1
+used for the measurement only. The audit crate's v1
 API returns imports only (`audit/INTERFACE.md`), so it cannot answer this.
 
 - Today's capsule, `tools/build target/wc010d/r1/today` (exit 0): sha256
@@ -1429,8 +1422,8 @@ the capsule.
 
 What the C0 refusal still needs that this lane cannot write: a reader of the
 module's memory maximum (each memory's maximum, and that there is only one
-memory), and the audit crate (cx-wasm-audit) is the one module reader, so that
-ask goes to cx-wasm-audit through Flint, not into a second reader here.
+memory), and the audit crate (wasm-audit) is the one module reader, so that
+audit crate owns that check.
 
 ### The capsule declares its maximum (task 032)
 
@@ -1489,10 +1482,9 @@ wasmtime traps, because task 027 gives it `trap-on-grow-failure=y`, so the
 runner refuses that run as `EngineFailed`. wasmtime's argv is unchanged. The
 claim stays "a self-contained capsule in a fixed flat space with a
 host-enforced cap", on this one Mac only. Both engines stay test-only; the
-engine choice is Anders's.
+engine choice belongs to Runtime.
 
-**One test for the whole cap claim (task 063, wc-010c's cap half).** Flint's
-note (INBOX, 28 Oct 00:25) asked for one named test that runs the capsule on
+**One test for the memory cap.** The test runs the capsule on
 each engine with its declared cap and shows it never exceeds it.
 `capsule_stays_under_declared_memory_cap` (`tests/run.rs`) reads the rules of
 tasks 027, 033 and 034 through both receipts, per engine, and adds no rule:
@@ -1529,7 +1521,7 @@ no Docker), in the runner's shape: `env -i` (an empty environment), stdin from
 `/dev/null`, and `run --invoke digest <absolute module path> 1592590337` plus
 only the flag under test.
 
-Rong's ruling (26 Oct), which every answer below is read under:
+The following rule applies to both engines.
 Discovery only: no engine-specific host-function route (a preload module or a CLI flag) becomes the lab's import path; granted imports stay a stand-in for the Runtime/provider contract (P10, P18).
 
 **The probe modules** (WAT text under the git-ignored `target/wc009b0/`, never
@@ -1638,7 +1630,7 @@ guest variable. Three flags give the guest environment variables:
 "Load environment variables from a dotenv file"; and `--forward-host-env`,
 "Forward all host env variables to guest".
 All three are ambient, not imports: they hand the guest host environment.
-Task 060 re-ran each search and lists every matched line in LOG. Two lines
+Two lines
 look close, and each was tried once:
 
 ```text
@@ -1681,8 +1673,7 @@ hosting cannot be claimed for wasmer.
 ## Bus v1 import contract (wc-009b)
 
 Task 064, the first half of wc-009b (M1 B4 and C0 lab half, one permission
-model and fail closed; P10, one canonical path). Rong's import contract (28
-Oct, relayed by Flint in INBOX 28 Oct 00:30, verdict C+) says the contract
+model and fail closed; P10, one canonical path). The import contract
 already exists and must be used, not rewritten: world `product-capsule-v1` of
 package `elastos:bus@1.0.0` in `elastos/wit/elastos-bus-v1.wit`. It imports
 `runtime`, `identity`, `capabilities` and `providers` (with their shared
@@ -1697,7 +1688,7 @@ ABI that will never ship. Everything below is a lab stand-in, not admission.
   The lab keeps no second copy of the list.
   `bus_interfaces_are_the_runtime_admission_list` calls it and fails if the
   read fails or if `tools/src/verify.rs` holds a second copy.
-- `bus_imports(component)` is cx-wasm-audit's `audit_component` with exactly
+- `bus_imports(component)` is wasm-audit's `audit_component` with exactly
   the names that read returned, and nothing else; a refusal comes back as
   `VerifyRefusal::Audit`, unchanged: `undeclared interface <name>` for an
   import outside Bus v1 (exact name and version, so
@@ -1718,10 +1709,9 @@ ABI that will never ship. Everything below is a lab stand-in, not admission.
   `runtime_componentize_wraps_the_built_capsule_with_no_bus_import`): the built capsule is a core module with the required
   shape, the wrapper is a component (exit 0), and `bus_imports` lists exactly
   `["elastos:bus/types@1.0.0"]` for it, each name the allowlist read returned
-  (measured first, LOG.md, task 068).
+  (measured first, task 068).
   `runtime_componentize_refuses_the_env_f_module`: the same tool refuses
-  `IMPORTING_MODULE` (exit 1), with this stderr line (measured first, LOG.md,
-  task 064). That is the Runtime's own tool refusing WC-1's import.
+  `IMPORTING_MODULE` (exit 1), with this stderr line (measured first, task 064). That is the Runtime's own tool refusing WC-1's import.
 
   ```
       2: module requires an import interface named `env`
@@ -1735,7 +1725,7 @@ Not covered:
   Runtime also lets through the generated names `import-type-*` and
   `import-func-run`, and checks embedded core imports for its authority
   markers (`env`, `wasi` and others). Neither is applied here.
-- No engine runs the component or calls `lifecycle.run`. Rong's contract (one
+- No engine runs the component or calls `lifecycle.run`. The contract (one
   bounded run, 100M fuel, 128 MiB) is cited, not tested.
 - `audit_component` reads imports only, so the `lifecycle.run` export is
   proved by the core shape reader (`tests/common/wasm_shape.rs`) and by the
@@ -1755,14 +1745,14 @@ not admission.
 
 - The contract is `elastos/wit/elastos-bus-v1.wit`: `interface lifecycle` at
   :84-87 declares `run: func() -> result<_, bus-error>`, and world
-  `product-capsule-v1` at :90 exports it. Rong's import contract (28 Oct; its
+  `product-capsule-v1` at :90 exports it. The import contract (its
   row for the export: `lifecycle.run`, `func() -> result<_, bus-error>`, one
   bounded run, 100M fuel, 128 MiB, `component.rs:29-30`) says the contract
   exists and must be used, not rewritten. No new contract, WIT file, world or
   interface name is written here.
-- Flint's notes decide the shape. His 28 Oct 04:18 note chose route (a): accept
+- The loader accepts
   a `component-type*` custom section whose bytes parse as a type-only
-  component, which cx-wasm-audit task 030 landed (PR #912, merge
+  component, which wasm-audit task 030 landed (PR #912, merge
   `235e390c9`). His 29 Oct 03:25 note asked for this capsule to export
   `lifecycle.run`, so it is a real `product-capsule-v1` capsule of
   `elastos:bus@1.0.0`.
@@ -1778,14 +1768,14 @@ not admission.
   cargo says "no global memory allocator found but one is required; link to
   std or add #[global_allocator]" for the generated bindings (measured in 067).
   The guest still calls no import; `std` supplies the allocator they need.
-- Measured on this Mac (LOG.md, task 068): two `tools/build` builds are
+- Measured on this Mac: two `tools/build` builds are
   byte-identical, 17,658 bytes, sha256
   `e7f17f707a1d12600f5ffe8d0376e1ef8a3fe4b7d89b539f644363556d9b8774`; the
   core module has no imports and exports `digest (i32) -> (i64)` and
   `elastos:bus/lifecycle@1.0.0#run () -> (i32)`; the Runtime's componentize
   wraps it with exit 0; `bus_imports` on the component gives
   `["elastos:bus/types@1.0.0"]`. The `component-type:*` custom section the
-  bindings write is the 1,382-byte world encoding that cx-wasm-audit task
+  bindings write is the 1,382-byte world encoding that wasm-audit task
   030's audit rule accepts.
 - Named tests: `componentized_capsule_is_a_product_capsule_v1_with_lifecycle_run`
   (`tests/run.rs`; "Named tests", below) and
@@ -1794,8 +1784,7 @@ not admission.
 
 ### Core imports retired, grants name resource and actions (task 065)
 
-The second half of wc-009b, Rong's WC-1 (High) and WC-2 (Medium), relayed by
-Flint (INBOX 28 Oct 00:30). WC-2, in his words: "Grants file v2 names a
+The second part of wc-009b defines the import rule. "Grants file v2 names a
 `right` per import. In the Runtime the import is fixed and the grant is per
 resource and action, carried in `providers.invoke` ... Skip it and two grant
 models drift. Fix: lab grants name `resource` and `actions` exactly as
@@ -1899,7 +1888,7 @@ Limits, not claimed:
   and the verifier is not cancelled mid-call; a cancel is seen at the next
   check.
 - A runner process that is itself killed leaves its engine and its run folder.
-- It is lab input for Anders (M1 A10 lab half), not a Runtime claim; the lane
+- It is lab input (M1 A10 lab half), not a Runtime claim; the lane
   claims no spike grade row.
 
 ## Cleanup census (M1 A12)
@@ -1925,7 +1914,7 @@ The four counts, and how each is read:
 - Open files (`open file: <lsof line>`): `/usr/sbin/lsof +D <work root>`. None
   is exit 1 with nothing on stdout or stderr. This Mac's `lsof` exits 1 even
   when it lists an open file (measured by `census_reports_each_kind_of_leftover`,
-  LOG.md, task 040), so a listing with exit 0 or 1 is read as open files.
+  task 040), so a listing with exit 0 or 1 is read as open files.
 - Preopened folders: checked on the live engine in the killed run, from its own
   argv (`/bin/ps -o args= -p <pid>`): no `--dir`, `--mapdir`, `--env`, `--net`
   or `-S` flag (a prefix match, so `--dir=x` or `-Sinherit-network` too), no
@@ -2162,7 +2151,7 @@ The lab name, in `tests/lab_cid.rs` (through `wasm_capsule_tools::bundle_identit
   the one export line only. wc-004's imports of the checked bundle and the name
   signature are allowed. If git cannot run, it fails.
 - `the_lane_tests_list_files_in_one_place` (task 056) — of the lane's listed
-  `.rs` files under `tests/` and `tools/` (not `audit/`, cx-wasm-audit's
+  `.rs` files under `tests/` and `tools/` (not `audit/`, wasm-audit's
   crate), only `tests/common/build.rs` runs git's file lister, and only once:
   `lane_paths` there is the lane tests' one lister (P10). A failure names each
   file and line where the quoted lister word appears.
@@ -2486,9 +2475,9 @@ lab grants file, before task 065). "Each engine once" is exactly one
 Task 065 removed `valid_signature_with_empty_grants_file_links_nothing`,
 `grant_for_an_import_the_module_does_not_have_links_nothing_and_is_reported`,
 `granted_import_is_linked` and `module_import_with_no_typed_operation_is_refused`
-with their rules (LOG.md, task 065).
+with their rules.
 
-Task 026's two, in `tests/docs.rs`. Each holds one of Rong's two rulings
+Task 026's two, in `tests/docs.rs`. Each holds one of two contract rules
 (26 Oct) as one exact sentence, read through `lane_file`:
 
 - `engines_are_labelled_test_only_not_endorsed` — the label "not endorsed":
@@ -2517,7 +2506,7 @@ Task 046's gap guard, in `tests/docs.rs` (reusing `lane_file`, `sections`,
 - `import_type_gap_is_a_named_row_and_nothing_claims_a_type_check` — README
   holds the import type gap sentence (`TYPE_GAP`) exactly once, inside "###
   Typed lab operations (M1 B4 lab half)"; ADOPTION holds it exactly once, on
-  the numbered item of "## Gaps for Anders" whose first line starts
+  the numbered item of "## Integration gaps" whose first line starts
   `**Import Wasm types are not checked.**`; and in README, ADOPTION and
   `tools/src/verify.rs`, each line that names a check by type (the five
   spellings in `TYPE_CHECK_WORDS`, ignoring case) also holds the word "not".
@@ -2797,7 +2786,7 @@ gives `67108864` on both (`real_receipt_names_both_installed_engines`).
 Task 063, the cap half of wc-010c (`tests/run.rs`; README "The runner checks
 the module's maximum (task 033)"):
 
-- `capsule_stays_under_declared_memory_cap` — Flint's one named test: (a) the
+- `capsule_stays_under_declared_memory_cap` — (a) the
   built capsule through `run` on both real engines, read through the v4
   receipt; (b) one page past the declared 64 MB, refused through `run` because
   wasmtime traps (read through the refusal receipt), and `-1` on wasmer
@@ -2886,7 +2875,7 @@ named test fails → revert method with `cargo test` in this workspace. Their
 labels stay until each is run by the canonical runner and its summary line is
 quoted.
 
-R1 is done: the canonical runner `examples/agent-host/falsify.py` has a `lab`
+R1 is done: the canonical runner `capsules/agent-host/falsify.py` has a `lab`
 command (`cargo test --workspace` on this workspace). Its recovery targets
 (`PROVIDER_TARGETS`, the provider lane's) name every lane file a falsifier
 edits, so a killed run can restore each one. Ask **R2** is done: provider 026
@@ -2899,12 +2888,12 @@ task 068 (README "Claim scope" has F-WC1):
 - F-WC1 — an embedded `CARGO_MANIFEST_DIR` breaks the byte-identical build.
   Task 068 re-anchored it on the `digest` export block (the `no_std` panic
   handler it was anchored on is gone), with the same planted `BUILD_DIR`
-  static, and the canonical runner reports it CAUGHT (LOG.md, task 068).
+  static, and the canonical runner reports it CAUGHT.
 - F-WC1-SPACED-PATH — whitespace-split `RUSTFLAGS` break the build when the
   path has a space. Task 032 re-anchored it, the same bug as before: a second
   edit turns the new link-argument line into the same `RUSTFLAGS` form. Without
   it, the planted script stops at an unbound `CARGO_ENCODED_RUSTFLAGS`, and
-  `tools/build` then exited 0 with no capsule (LOG.md, task 032; since task
+  `tools/build` then exited 0 with no capsule (task 032; since task
   035 it exits 1), so the test would fail for another reason. By hand after the re-anchor, the named test
   fails at its "tools/build failed" assertion with rustc's
   `--remap-path-prefix must contain '=' between FROM and TO`. The canonical
@@ -2971,7 +2960,7 @@ assertion with the bug in, and passed again after the revert):
   another module with a matching receipt; only the pinned sha256 catches it.
 
 Task 012's one, runner-caught (the canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC3-CREATE-NEW`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC3-CREATE-NEW`
 reported `summary: 1 CAUGHT of 1` and restored `tools/src/bundle.rs`; by hand,
 the named test failed at its assertion with the bug in and passed after the
 revert). `tools/src/bundle.rs` was not a recovery target at that run; it is
@@ -3025,7 +3014,7 @@ updated `the_lane_keeps_no_bundle_name_rule_of_its_own`.
 wc-008's four, and one reused entry, each hand-proven, pending R1 (every named
 test failed at its assertion with the bug in, and passed again after the
 revert). They are not in the runner-caught count. A canonical runner run,
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC8 F-WC3-LABCID-PIN`,
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC8 F-WC3-LABCID-PIN`,
 reported `summary: 5 CAUGHT of 5`; it stays pending R1 (at that run the
 recovery targets named neither `capsule/capsule.json` nor `tools/src/lib.rs`;
 both are recovery targets now), not a PASS.
@@ -3053,7 +3042,7 @@ both are recovery targets now), not a PASS.
   entry for it (F-WC8-ONE-BYTE).
 
 wc-005a's 23 (task 014), runner-caught. The canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
 reported `summary: 44 CAUGHT of 44` (these 23 and wc-004's 21, re-run because
 `tools/src/verify.rs` changed), exit 0, and restored every file. Each named test
 passed unmutated first. `tools/src/run.rs` is not in the runner's recovery
@@ -3104,7 +3093,7 @@ the same bug as before: F-WC4-ENTRY-SUBSTITUTE, -ENTRY-HARDCODED,
 field) and -SECOND-AUDIT. All six are in the 44 above.
 
 wc-005b's 11 (task 015), runner-caught. The canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
 reported `summary: 55 CAUGHT of 55` (these 11, wc-005a's 21 F-WC5 entries and
 the 23 F-WC4 entries), exit 0, with every named test passing unmutated first
 (its baseline line) and no backup left. Both engines were found on PATH, so
@@ -3134,7 +3123,7 @@ NOT RUN. `tools/src/run.rs` is still not a recovery target (ask R2):
   not the verified value's (`run_returns_the_verified_name_and_both_outputs`).
 
 wc-005c's 20 (task 016), runner-caught. The canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5`
 reported `summary: 52 CAUGHT of 52` (these 20, wc-005a's 21 F-WC5 entries and
 wc-005b's 11, re-run because `tools/src/run.rs` changed), exit 0, with its
 baseline line `baseline: 22 named tests pass without an edit, 0 do not` and no
@@ -3177,7 +3166,7 @@ No falsifier plants a fixed exit status: a passing run always exited 0, so a
 hard-coded 0 would print the same text and no test could tell them apart.
 
 Task 019's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 019). `tools/src/run.rs` is not a recovery target (ask R2), so a
+task 019). `tools/src/run.rs` is not a recovery target (ask R2), so a
 killed run cannot restore it for F-WC5-START-TWICE; `README.md` is one:
 
 - F-WC5-START-TWICE — `run_engine` starts the engine twice, drops the first
@@ -3188,7 +3177,7 @@ killed run cannot restore it for F-WC5-START-TWICE; `README.md` is one:
   at its comparison).
 
 wc-009a's 17 (task 020), runner-caught (the canonical runner's summary line is
-in LOG.md, task 020). Every anchor is in `tools/src/verify.rs`, a recovery
+in task 020). Every anchor is in `tools/src/verify.rs`, a recovery
 target:
 
 - F-WC9-LINK-ALL — the verifier drops the audit's `Undeclared` refusal, so a
@@ -3225,19 +3214,19 @@ planted constructor fills the new `unused` field, so it still compiles and is
 caught by `verified_bundle_is_sealed`). That `run` forwards `input.granted` is
 held by `runner_uses_only_explicit_inputs` and `granted_import_is_linked`; its
 planted bug (`&[]` in place of `input.granted`, in `tools/src/run.rs`) was
-hand-proven when task 020 ran (LOG.md, task 020), and is now runner-caught as
+hand-proven when task 020 ran, and is now runner-caught as
 F-WC9-RUN-DROPS-GRANTS (task 029, below), counted in the totals above.
 
 Task 023's eight planted bugs in the `"about"` text, each hand-proven
 (`falsifiers.json` is the canonical runner's own input and not a recovery
 target, so they have no `falsifiers.json` entry and are outside every count
-above; LOG.md, task 023). Each makes
+above; task 023). Each makes
 `falsifiers_about_states_no_evidence_status` fail at its assertion: the base's
 evidence sentence put back, each of the five evidence words planted alone, and
 the pointer losing `README.md` or `## Falsifiers`.
 
 Task 026's seven, runner-caught (the canonical runner's summary line is in
-LOG.md, task 026). Every anchor is in `README.md`, a recovery target, and each
+task 026). Every anchor is in `README.md`, a recovery target, and each
 entry's one named test fails at its assertion:
 
 - F-WC-ENGINE-ENDORSED — the engine ruling's "not endorsed" loses its "not"
@@ -3263,7 +3252,7 @@ Task 026's two planted bugs in `tools/src/run.rs` are runner-caught since task
 052; they are listed under "Task 052's three, runner-caught" below. Task 026's
 three planted bugs in `ADOPTION.md`, each hand-proven, pending R1
 (`ADOPTION.md` is not a recovery target, so they have no `falsifiers.json`
-entry and are outside every count above; LOG.md, task 026):
+entry and are outside every count above; task 026):
 
 - F-WC-ENGINE-ADOPTION — ADOPTION loses the engine ruling
   (`engines_are_labelled_test_only_not_endorsed`, which says "not endorsed",
@@ -3274,12 +3263,12 @@ entry and are outside every count above; LOG.md, task 026):
   (`hosting_discovery_is_not_the_import_path`, at its ADOPTION assertion).
 
 wc-010b's seven (task 027), runner-caught (the canonical runner's summary line is
-in LOG.md, task 027). Every anchor is in `tools/src/run.rs` or
+in task 027). Every anchor is in `tools/src/run.rs` or
 `tools/src/verify.rs`, both recovery targets, and each named test fails at its
 assertion:
 
 - F-WC10-CAP-IGNORED — the runner drops the cap argument, so it ignores the
-  declared limit (Rong's falsifier)
+  declared limit
   (`runner_passes_no_directory_env_or_network_flags` and
   `declared_memory_cap_comes_from_the_manifest` at their argv comparison;
   `memory_grow_past_the_declared_cap_traps_on_wasmtime`, where wasmtime is
@@ -3296,7 +3285,7 @@ assertion:
   `memory_grow_past_the_declared_cap_traps_on_wasmtime`, not refused).
 - F-WC10-TWO-MEMORIES — `max-memories=1` is dropped, so the cap holds each
   linear memory on its own and a module with a second memory gets twice its
-  declared size (round 2 of task 027, from the Codex review) (the argv test
+  declared size (the argv test
   and `declared_memory_cap_comes_from_the_manifest` at their argv comparison;
   task 033 dropped `second_memory_cannot_double_the_declared_cap_on_wasmtime`,
   which it removed, from the named tests, the same bug and anchor; since task
@@ -3325,7 +3314,7 @@ the new `memory_mb` field, so it still compiles and is caught by
 re-anchored entry keeps its own evidence label above.
 
 wc-010c's two (task 028), runner-caught (the canonical runner's summary line is
-in LOG.md, task 028). Both anchors are in `tools/src/receipt.rs`, a recovery
+in task 028). Both anchors are in `tools/src/receipt.rs`, a recovery
 target, and each named test fails at its assertion:
 
 - F-WC10C-WASMER-ENFORCED — `render` prints every engine's cap line from
@@ -3344,7 +3333,7 @@ re-anchors F-WC-README-COUNT to the new total, the same bug as before. Both
 keep their runner-caught label above.
 
 Task 029's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 029). Each bug was first planted by hand in an earlier task; it
+task 029). Each bug was first planted by hand in an earlier task; it
 gets its entry now that its file is a recovery target (R2 done). Each named
 test fails at its assertion:
 
@@ -3364,7 +3353,7 @@ Task 029 also re-anchors F-WC-README-COUNT to the new total, the same bug as
 before.
 
 Task 031's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 031). Both anchors are in `tools/src/verify.rs`, a recovery
+task 031). Both anchors are in `tools/src/verify.rs`, a recovery
 target, and each named test fails at its assertion:
 
 - F-WC-B4-UNTYPED-LINKED — `verify_checked` drops the typed-entry check, so a
@@ -3379,7 +3368,7 @@ Task 031 also re-anchors F-WC-README-COUNT to the new total, the same bug as
 before.
 
 Task 032's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 032). Both anchors are on `tools/build`'s new link-argument line,
+task 032). Both anchors are on `tools/build`'s new link-argument line,
 and each named test fails at its assertion:
 
 - F-WC10D-NO-MODULE-MAX — the line is removed, so the capsule declares no
@@ -3395,7 +3384,7 @@ Task 032 also re-anchors F-WC1-SPACED-PATH (above, still hand-proven) and
 F-WC-README-COUNT to the new total, each the same bug as before.
 
 Task 035's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 035). Its anchor is `tools/build`'s cleanup trap line, and its
+task 035). Its anchor is `tools/build`'s cleanup trap line, and its
 named test fails at its exit-status assertion:
 
 - F-WC1-TRAP-STATUS — the trap goes back to `trap 'rm -rf "$TARGET_DIR"'
@@ -3406,13 +3395,13 @@ named test fails at its exit-status assertion:
   kept status 0 after exit 0").
 
 The trap is armed to fail: `/bin/bash` 3.2.57 hands it `$?` 0 after a `set -u`
-error, the same as at the script's end (LOG.md, task 035, has the probes), so
+error, the same as at the script's end (task 035, has the probes), so
 it turns 0 into 1 and keeps any other status. The script's last line re-arms
 a plain `rm -rf` trap, so a finished build exits 0. Task 035 also re-anchors
 F-WC-README-COUNT to the new total, the same bug as before.
 
 Task 036's three, runner-caught (the canonical runner's summary line is in
-LOG.md, task 036). `tools/build` now makes its target dir inside `$TMPDIR`, so
+task 036). `tools/build` now makes its target dir inside `$TMPDIR`, so
 each anchor is a `tools/build` line and each named test fails at its
 assertion:
 
@@ -3430,7 +3419,7 @@ assertion:
 
 Before task 036 the empty-TMPDIR check watched nothing: with `rm -rf
 "$TARGET_DIR"; ` taken out of the armed trap, the status test still passed
-(LOG.md, task 036, has the probe). Task 036 also re-runs F-WC1-TRAP-STATUS
+(task 036, has the probe). Task 036 also re-runs F-WC1-TRAP-STATUS
 (still caught) and re-anchors F-WC-README-COUNT to the new total, the same bug
 as before.
 
@@ -3447,7 +3436,7 @@ either. The old gate (the test failed unless `--version` named 3.2) is no
 longer a separate hand proof.
 
 Task 038's five, runner-caught (the canonical runner's summary line is in
-LOG.md, task 038). Each anchor is a new line of `tools/src/run.rs`, a recovery
+task 038). Each anchor is a new line of `tools/src/run.rs`, a recovery
 target, and the named test fails at its assertion:
 
 - F-WC5-VERSION-UNPINNED — the pin check `check_pinned` returns success at its
@@ -3474,7 +3463,7 @@ from this Mac's real lines) and re-anchors F-WC-README-COUNT to the new total,
 the same bug as before.
 
 Task 039's three, runner-caught (the canonical runner's summary line is in
-LOG.md, task 039). Each anchor is a new line of `tools/src/run.rs`, a recovery
+task 039). Each anchor is a new line of `tools/src/run.rs`, a recovery
 target, and each named test fails at its assertion:
 
 - F-WC5-RUN-DIR-KEPT — `remove_run_dir` returns at its first line, so every
@@ -3489,8 +3478,7 @@ target, and each named test fails at its assertion:
   so the run passes and its folder stays
   (`run_folder_that_cannot_be_removed_is_refused`, at its refusal).
 
-Task 039 also re-runs, in one canonical runner run with its three (LOG.md,
-task 039, has the summary line), the 60 existing entries that edit
+Task 039 also re-runs, in one canonical runner run with its three (task 039, has the summary line), the 60 existing entries that edit
 `tools/src/run.rs` or name a test whose body or stand-in helper (`CAT_MODULE`,
 `counting`, `recording`) it changed; each is still caught. It changes F-WC5-DISK-REREAD's planted line to find the bundle beside the run
 folder (`run_dir.with_file_name("bundle")`, since the write now sits in
@@ -3499,7 +3487,7 @@ anchor unchanged, and re-anchors F-WC-README-COUNT to the new total, the same
 bug as before. Each keeps its own evidence label above.
 
 Task 040's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 040). Its anchor is `run_engine`'s `make_run_dir` line in
+task 040). Its anchor is `run_engine`'s `make_run_dir` line in
 `tools/src/run.rs`, a recovery target, on a line no other entry anchors; each
 named test fails at its census assertion:
 
@@ -3514,7 +3502,7 @@ Task 040 also re-anchors F-WC-README-COUNT to the new total, the same bug as
 before, and keeps its runner-caught label above.
 
 Task 041's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 041). Its anchor is `start_engine`'s `memory_cap_args` line in
+task 041). Its anchor is `start_engine`'s `memory_cap_args` line in
 `tools/src/run.rs`, a recovery target (F-WC10-CAP-IGNORED anchors the same
 line; each falsifier is applied alone), and its named test fails at its
 assertion:
@@ -3531,7 +3519,7 @@ before, and keeps its runner-caught label above.
 
 Task 042's killed-run stop, hand-proven, pending R1 (no `falsifiers.json`
 entry: `tests/run.rs` is not a recovery target; it is counted once in the
-hand-proven total above, never in the runner-caught one; LOG.md, task 042, has
+hand-proven total above, never in the runner-caught one; task 042, has
 the runs). The planted fault is a census tool that fails during the wait, in
 `killed_run_leaves_nothing_under_the_scratch_root`, each restored byte for
 byte, each followed by `/usr/bin/pgrep -f run40-killed`:
@@ -3557,7 +3545,7 @@ runner-caught count (111) were unchanged; the hand-proven total (64 entries
 before) gains this proof and task 036's guard, 66.
 
 Task 043's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 043). Each anchor is a new line of `tools/src/run.rs`, a recovery
+task 043). Each anchor is a new line of `tools/src/run.rs`, a recovery
 target, and its named test fails at its assertion:
 
 - F-WC-A7-BUDGET-IGNORED — the wait loop's budget check is made `false`, so
@@ -3577,11 +3565,11 @@ F-WC5-BYPASS-RUN-ENGINE's planted direct `start_engine` calls in `run` now pass
 `input.control`, so they still build; the same bug as before, anchors
 unchanged. Task 043 also re-anchors F-WC-README-COUNT to the new total, the
 same bug as before. In the same canonical runner run every other entry that
-edits `tools/src/run.rs` was re-run and is still caught (LOG.md, task 043).
+edits `tools/src/run.rs` was re-run and is still caught.
 Each keeps its own evidence label above.
 
 Task 044's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 044). Its anchor is a new line of `tools/src/receipt.rs`, a
+task 044). Its anchor is a new line of `tools/src/receipt.rs`, a
 recovery target, found exactly once, and both named tests fail at an
 assertion:
 
@@ -3595,7 +3583,7 @@ Task 044 also re-anchors F-WC-README-COUNT to the new total, the same bug as
 before, and keeps its runner-caught label above.
 
 Task 033's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 033). Its anchor is a new line of `tools/src/run.rs`, a recovery
+task 033). Its anchor is a new line of `tools/src/run.rs`, a recovery
 target, found exactly once, and each named test fails at its assertion:
 
 - F-WC10E-CAP-CHECK-DROPPED — `check_module_memory` returns success at its
@@ -3617,7 +3605,7 @@ F-WC-README-COUNT to the new total, the same bug as before. All four were re-run
 by the canonical runner and keep their runner-caught label above.
 
 Task 034's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 034). Each anchor is a new line of `tools/src/receipt.rs`, a
+task 034). Each anchor is a new line of `tools/src/receipt.rs`, a
 recovery target, found exactly once, and its named test fails at its
 assertion:
 
@@ -3635,10 +3623,10 @@ before. F-WC10-CAP-REJECTED-RETRY's planted `EngineRun` now also sets the new
 `memory_maximum: None`, so it builds again; the same bug, anchor unchanged.
 Both were re-run by the canonical runner and keep their runner-caught label
 above, as does every other entry that edits `tools/src/run.rs` or
-`tools/src/receipt.rs` (LOG.md, task 034).
+`tools/src/receipt.rs`.
 
 Task 045's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 045). Its anchor is a new line of `tools/src/run.rs`, a recovery
+task 045). Its anchor is a new line of `tools/src/run.rs`, a recovery
 target, found exactly once, and its named test fails at its assertion:
 
 - F-WC-A10-CANCEL-CLEANUP-SKIPPED — on a cancel while the engine runs,
@@ -3653,7 +3641,7 @@ longer a `const fn` (a control now holds its cancel flag), so the test file's
 two shared controls are made on first use (`LazyLock`); no anchor changed.
 
 Task 046's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 046). Both anchors are in `README.md`, a recovery target, each
+task 046). Both anchors are in `README.md`, a recovery target, each
 found exactly once, and the one named test fails at its assertion:
 
 - F-WC-B4-TYPE-GAP-HIDDEN — README's import type gap loses its word "not",
@@ -3672,7 +3660,7 @@ before, and keeps its runner-caught label above.
 Task 049's two environment record proofs, hand-proven, pending R1 (no
 `falsifiers.json` entry: `tests/run.rs` is not a recovery target; each is
 counted once in the hand-proven total above, never in the runner-caught one;
-LOG.md, task 049, has the runs). Each planted change is in `host_secret_shim`,
+task 049, has the runs). Each planted change is in `host_secret_shim`,
 both lines at once, restored byte for byte, and
 `host_secret_fixture_never_reaches_either_real_engine` fails at "the child
 host_secret_fixture_run_inside_the_child did not pass":
@@ -3691,12 +3679,12 @@ host_secret_fixture_run_inside_the_child did not pass":
 Task 049 also adds `host_secret_fixture_never_reaches_either_real_engine` to
 F-WC5-ENGINE-ENV's named tests (dropping `env_clear()` gives the child's fixture
 `HOME` to both shims' records). The canonical runner reports it CAUGHT with
-both named tests failing (LOG.md, task 049), and it keeps its runner-caught
+both named tests failing, and it keeps its runner-caught
 label above. No entry is added, so the total (184) and the runner-caught count
 (120) are unchanged; the hand-proven total (66 before) gains these two, 68.
 
 Task 050's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 050). Its anchor is the create reason's `write!` line in
+task 050). Its anchor is the create reason's `write!` line in
 `tools/src/bundle.rs`, a recovery target, found exactly once, and both named
 tests fail at an assertion:
 
@@ -3713,12 +3701,12 @@ the new names and texts, each the same bug as before: F-WC3-IO-CAUSE-MANIFEST,
 F-WC3-IO-CAUSE-WRITE, F-WC5-IO-MODULE-CREATE, F-WC5-IO-MODULE-WRITE and
 F-WC5-RECEIPT-OVERWRITE (its planted `fs::write` builds the renamed
 `FileNotCreated`, so it compiles). It also re-anchors F-WC-README-COUNT to the
-new total. The canonical runner reports all six CAUGHT (LOG.md, task 050). Each
+new total. The canonical runner reports all six CAUGHT. Each
 keeps its own evidence label above: F-WC3-IO-CAUSE-MANIFEST and -WRITE stay in
 task 009's hand-proven count, and this task changes no label.
 
 Task 052's three, runner-caught (the canonical runner's summary line is in
-LOG.md, task 052). Two were planted by hand in task 026 and get their entries
+task 052). Two were planted by hand in task 026 and get their entries
 now: `tools/src/run.rs` has been a recovery target since provider 026 (PR
 #242), which merged before task 026 did, so task 026's reason for leaving them
 out did not hold. Each anchor is found exactly once, and each named test fails
@@ -3739,7 +3727,7 @@ at its assertion:
 Task 052 also re-anchors F-WC-README-COUNT to the new total, the same bug as
 before, and keeps its runner-caught label above.
 
-Task 053's one, hand-proven, pending R1 (LOG.md, task 053). It has no
+Task 053's one, hand-proven, pending R1. It has no
 `falsifiers.json` entry and is kept out of the runner-caught total:
 `tests/common/wasm_shape.rs` is not a recovery target. It is the fifth proof
 with no entry in the hand-proven sentence above (69):
@@ -3750,13 +3738,13 @@ with no entry in the hand-proven sentence above (69):
 
 Task 053 also moves `built_capsule_has_the_required_wasm_shape`'s zero-import
 check onto `wasm_capsule_audit::audit`. The canonical runner reports
-F-WC1-IMPORT and F-WC1-SIG CAUGHT (LOG.md, task 053), and F-WC1-IMPORT is now
+F-WC1-IMPORT and F-WC1-SIG CAUGHT, and F-WC1-IMPORT is now
 caught by the audit assertion, which names `env.host_entropy`. No entry
 changes (both anchors are in `capsule/src/lib.rs`), and this task changes no
 label: both stay in wc-001's hand-proven count.
 
 Task 056's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 056). The lane tests now list git's files through one lister,
+task 056). The lane tests now list git's files through one lister,
 `lane_paths` in `tests/common/build.rs` (P10): `lane_files` (the guards; it
 skips a gone file and the runner's backups) and the key scan (it reports a
 gone file) both call it. The anchor is found exactly once, and the named test
@@ -3773,10 +3761,10 @@ Task 056 also moves F-WC3-LANE-FILES-QUOTED's two edits into
 F-WC-README-OUTSIDE-COUNT to the new total, each the same bug as before. The
 canonical runner reports F-WC3-LANE-FILES-QUOTED, F-WC4-SCAN-SKIP-MISSING,
 F-WC4-SCAN-NAME-AFTER-READ, F-WC-README-COUNT and F-WC-README-OUTSIDE-COUNT
-CAUGHT (LOG.md, task 056). This task changes no other label.
+CAUGHT. This task changes no other label.
 
 Task 062's two, runner-caught (the canonical runner's summary line is in
-LOG.md, task 062). The run receipt records each engine's measured peak, the
+task 062). The run receipt records each engine's measured peak, the
 module-run process's own `ru_maxrss` from `wait4`, labelled as engine process
 RSS, not linear memory ("The peak lines", in "Run receipt (wc-005c)"). Each
 anchor is found exactly once, and each named test fails at its assertion:
@@ -3794,11 +3782,11 @@ anchor is found exactly once, and each named test fails at its assertion:
 Task 062 also re-anchors F-WC-README-COUNT and F-WC-README-OUTSIDE-COUNT to the
 new total, and F-WC10-CAP-REJECTED-RETRY (its planted uncapped retry fills the
 new `EngineRun::process_max_rss_bytes` with 0, since that retry is not reaped by
-`wait4`), each the same bug as before (LOG.md, task 062). This task changes no
+`wait4`), each the same bug as before. This task changes no
 other label.
 
 Task 064's one and task 070's nine, runner-caught (the canonical runner's
-summary lines are in LOG.md). Task 070 re-anchored the one and added the nine.
+the totals include all matching runs). Task 070 re-anchored the one and added the nine.
 Each anchor is in `tools/src/verify.rs`, a recovery target, found exactly once:
 
 - F-WC9B-BUS-LIST-WIDENED — the read appends
@@ -3824,7 +3812,7 @@ Task 070 also re-anchors F-WC-README-COUNT and F-WC-README-OUTSIDE-COUNT to the
 new total, each the same bug as before. This task changes no other label.
 
 Task 065's three, runner-caught (the canonical runner's summary line is in
-LOG.md, task 065). Rong's WC-1 and WC-2 ("Core imports retired, grants name
+task 065). WC-1 and WC-2 ("Core imports retired, grants name
 resource and actions (task 065)", in "Bus v1 import contract (wc-009b)").
 Each anchor is in `tools/src/verify.rs`, a recovery target, found exactly
 once, and each named test fails at its assertion:
@@ -3859,7 +3847,7 @@ Task 065 removed seven entries, each because its rule is gone:
   right, and `RightNotNeeded` is removed.
 
 Task 065 also re-anchors, each the same bug on the new code or text, and the
-canonical runner reports each CAUGHT (LOG.md, task 065):
+canonical runner reports each CAUGHT:
 
 - on the one `audit(module, &[])` line: F-WC4c (the call is skipped),
   F-WC4-AUDIT-REASON, F-WC4-ORDER-AUDIT-FIRST and F-WC9-LINK-ALL (now named
@@ -3887,7 +3875,7 @@ No label changes: the re-anchored F-WC4 entries stay in wc-004's hand-proven
 count, the rest keep their runner-caught label.
 
 Task 063's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 063). Its anchor in `tools/src/run.rs`, a recovery target, is
+task 063). Its anchor in `tools/src/run.rs`, a recovery target, is
 found exactly once (task 027's F-WC10-CAP-OVERFLOW plants on the same line,
 each run on its own), and its one named test fails at its assertion:
 
@@ -3899,18 +3887,18 @@ each run on its own), and its one named test fails at its assertion:
   so the plant is caught with either engine missing.
 
 Task 063 also re-anchors F-WC-README-COUNT and F-WC-README-OUTSIDE-COUNT to the
-new total, each the same bug as before (LOG.md, task 063). This task changes no
+new total, each the same bug as before. This task changes no
 other label.
 
 Task 068's one, runner-caught (the canonical runner's summary line is in
-LOG.md, task 068). Its anchor in `capsule/src/lib.rs`, a recovery target, is
+task 068). Its anchor in `capsule/src/lib.rs`, a recovery target, is
 found exactly once, and its one named test fails at an assertion:
 
 - F-WC9B-LIFECYCLE-EXPORT-REMOVED — the world's `export!(Capsule);` line is
   deleted, so the core module exports no `elastos:bus/lifecycle@1.0.0#run` and
   the Runtime's componentize refuses it (exit 1). By hand, its stderr holds the
   line ``    1: failed to find export of interface
-  `elastos:bus/lifecycle@1.0.0` function `run` `` (LOG.md, task 068).
+  `elastos:bus/lifecycle@1.0.0` function `run` ``.
   `componentized_capsule_is_a_product_capsule_v1_with_lifecycle_run` fails at
   its "componentize failed" assertion.
 
@@ -3922,7 +3910,7 @@ counted in the hand-proven total above, never in the runner-caught one):
   `rejects_wrong_lifecycle_signature` fails at its "a wrong
   `elastos:bus/lifecycle@1.0.0#run` signature must not pass the required
   shape" assertion (`tests/wasm_shape.rs:183`); the file was restored byte for
-  byte (LOG.md, task 068). `tests/common/wasm_shape.rs` is not a runner
+  byte. `tests/common/wasm_shape.rs` is not a runner
   recovery target on this base, so this proof has no entry.
 
 Task 068 also re-anchors F-WC1 (wc-001's list, above), F-WC-README-COUNT and

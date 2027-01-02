@@ -992,11 +992,12 @@ async fn community_core_real_log_rate_keeps_the_reason_without_private_text() {
 }
 
 fn run_owned_socket_test(name: &str, need_measure: bool) {
+    use elastos_common::test_process::TestCommand as _;
     let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .env(COMMUNITY_CORE_OWNED_SOCKETS, "1")
         .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
-        .output()
+        .test_output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

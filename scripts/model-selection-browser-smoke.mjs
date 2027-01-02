@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { readFile } from "node:fs/promises";
 import { resolve, extname } from "node:path";
 import { once } from "node:events";
 import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { pageFolder } from "./lib/app-page-folder.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 const root = resolve(new URL("../", import.meta.url).pathname);
 const cid = `bafybei${"a".repeat(52)}`;
@@ -37,16 +39,17 @@ const server = createServer(async (req, res) => {
         if (req.method === "PUT") {
           assert.equal(input.schema, "elastos.assistant.workspace/v2");
           if (input.if_revision !== workspace.revision) { json({ error: "revision conflict" }, 409); return; }
-          workspace = { schema: input.schema, revision: workspace.revision + 1, document: input.document };
+          workspace = { schema: input.schema, revision: workspace.revision + 1, document: savedDocument(input, workspace.document) };
         }
         json(workspace); return;
       }
       throw new Error(`Unexpected operation ${url.pathname}`);
     }
-    const match = url.pathname.match(/^\/apps\/([^/]+)\/(.*)$/);
+    const match = url.pathname.match(/^\/apps\/([a-z0-9-]+)\/(.*)$/);
     if (!match) { res.writeHead(404); res.end(); return; }
-    const path = resolve(root, "capsules", match[1], "browser", match[2] || "index.html");
-    assert.ok(path.startsWith(`${root}/capsules/`));
+    const base = resolve(root, pageFolder(match[1]));
+    const path = resolve(base, match[2] || "index.html");
+    assert.ok(path.startsWith(`${base}/`));
     const bytes = await readFile(path);
     res.writeHead(200, { ...headers, "content-type": ({ ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css" })[extname(path)] || "application/octet-stream" }); res.end(bytes);
   } catch (error) { errors.push(String(error)); json({ error: "fixture failure" }, 500); }

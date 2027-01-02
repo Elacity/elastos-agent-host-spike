@@ -138,6 +138,7 @@ fn assert_no_workspace_rebuild(stderr: &[u8], messages: &[serde_json::Value]) {
 
 #[test]
 fn linked_path_native_journeys_use_cargo_builds() {
+    use elastos_common::test_process::TestCommand as _;
     let parent = parent_cargo_args();
     if parent.is_none() {
         eprintln!("parent Cargo arguments unavailable; using package shape");
@@ -198,7 +199,7 @@ fn linked_path_native_journeys_use_cargo_builds() {
         }
         command
     };
-    let listed = journeys().arg("--list").output().unwrap();
+    let listed = journeys().arg("--list").test_output().unwrap();
     assert!(
         listed.status.success(),
         "{}",
@@ -319,9 +320,13 @@ fn parent_cargo_args() -> Option<Vec<String>> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        use elastos_common::test_process::TestCommand as _;
         let output = std::process::Command::new("ps")
             .args(["-ww", "-o", "args=", "-p", &parent.to_string()])
-            .output()
+            .test_output()
+            .inspect_err(|error| {
+                assert_ne!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+            })
             .ok()?;
         if !output.status.success() {
             return None;

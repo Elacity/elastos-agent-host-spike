@@ -8,10 +8,12 @@
 //!
 //! Copying out writes into the person's folders. Home does it only after the
 //! person confirmed it on Home's own page, and each confirmation counts once.
-//! The app names a folder by a short name from the list Home gave it, so it
-//! can name no other place.
+//! The app names a folder by a short name from the list Home gave it, or by the
+//! address of one that the person looked up in their Library; see [`large`].
 //!
-//! A record ends with the sign-in, with a Home lock and with Home itself.
+//! A record ends with the sign-in, with a Home lock and with Home itself, and so
+//! does a copy that goes on. The person reads how far it came when they open the
+//! archive again.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -26,9 +28,11 @@ use tokio::sync::watch;
 use super::gateway::HomeLaunchTokenContext;
 use super::viewer_gateway::viewer_object_request;
 
+mod large;
+
 /// The app all of this is for. Its name is reserved for the release's own.
 pub(crate) const ARCHIVE_APP: &str = "archive-manager";
-/// The button on Archive's page that Home asks the person to confirm.
+/// The dialog of Archive in which the person agrees to copy files out.
 pub(crate) const EXTRACT_ACTION: &str = "archive.extract";
 /// A file by a longer name does not open.
 const MAX_URI_BYTES: usize = 4096;
@@ -38,8 +42,6 @@ const MAX_FILES: usize = 64;
 const CONFIRMED_FOR: Duration = Duration::from_secs(120);
 /// What one list of entries may take on its way to the app.
 const MAX_LIST_BYTES: usize = 192 * 1024;
-/// More than the app's page shows of one file.
-const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 /// The archive's own folder, before the person's places.
 const OWN_FOLDER: &str = "archive-folder";
 /// A choice on an app's page has at most this many answers.
@@ -60,18 +62,33 @@ pub(crate) struct ArchiveAsk {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) enum ArchiveCall {
-    #[serde(rename = "archive_entries")]
-    Entries {},
-    #[serde(rename = "archive_preview_entry")]
-    Preview { entry: String },
-    #[serde(rename = "archive_extract_entries")]
-    Extract {
-        entries: Vec<String>,
+    /// A part of the whole list, from the item with this number on.
+    #[serde(rename = "part")]
+    Part { from: u32, revision: String },
+    /// The beginning of one file.
+    #[serde(rename = "look")]
+    Look { number: u32, revision: String },
+    /// Items by number: the first and the last of each row of them.
+    #[serde(rename = "copy_out")]
+    CopyOut {
+        items: Vec<(u32, u32)>,
+        everything: bool,
         folder: String,
+        inside: String,
         same_name: String,
-        #[serde(default)]
         revision: String,
     },
+    #[serde(rename = "copying")]
+    Copying { copying: Now },
+}
+
+/// About a copy that goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Now {
+    /// The app waits to hear how far it is.
+    Wait,
+    Stop,
 }
 
 impl ArchiveAsk {
@@ -83,7 +100,14 @@ impl ArchiveAsk {
         fields.remove("op");
         fields.remove("principal_id");
         let uri = fields.remove("uri")?.as_str()?.to_string();
-        let call = serde_json::from_value(json!({ operation: fields })).ok()?;
+        let call = match operation {
+            "archive_entries" => "part",
+            "archive_preview_entry" => "look",
+            "archive_extract_entries" if fields.contains_key("copying") => "copying",
+            "archive_extract_entries" => "copy_out",
+            _ => return None,
+        };
+        let call = serde_json::from_value(json!({ call: fields })).ok()?;
         Some(Self {
             person: person.to_string(),
             uri,
@@ -104,7 +128,13 @@ pub(crate) fn may_be_opened(uri: &str) -> bool {
 struct Opened {
     context: HomeLaunchTokenContext,
     uri: String,
+    short: Option<String>,
     work: Option<Work>,
+    list: Option<Arc<large::Listing>>,
+    copying: Option<large::Copying>,
+    /// The new folders that copies out of this archive made while it is open,
+    /// each with the mark that Library gave it.
+    made: BTreeMap<String, String>,
 }
 
 /// One question that Home is answering, or has answered and nobody took.
@@ -126,63 +156,119 @@ enum Turn {
 #[derive(Default)]
 pub(super) struct OpenedArchives {
     files: VecDeque<Opened>,
-    /// Who confirmed on Home's page that entries are copied out, and when.
-    confirmed: BTreeMap<String, Instant>,
-    /// The running Archives, by the name under which Home's page shows each.
-    running: VecDeque<String>,
+    /// Who confirmed on Home's page that entries are copied out, in which
+    /// window, and when.
+    confirmed: BTreeMap<(String, String), Instant>,
+    /// Copies that ended before the person could hear of it: how many items were
+    /// done, and of how many. It names nobody and no file, so a lock leaves it.
+    unfinished: BTreeMap<String, (usize, usize)>,
 }
 
 impl OpenedArchives {
     /// This person opened this file from Home.
-    pub(super) fn open(&mut self, context: &HomeLaunchTokenContext, uri: &str) {
+    pub(super) fn open(&mut self, context: &HomeLaunchTokenContext, uri: &str) -> Value {
         let same = |file: &Opened| file.context == *context && file.uri == uri;
         // A running question about it keeps its answer.
         if let Some(at) = self.files.iter().position(same) {
             let file = self.files.remove(at).expect("the file is on the list");
+            let start = json!({"archive": file.short.as_deref().unwrap_or(uri)});
             self.files.push_back(file);
-            return;
+            return start;
         }
         if self.files.len() >= MAX_FILES {
             self.files.pop_front();
         }
+        // A full address can fit Library but overflow the start object after
+        // JSON escaping. Keep the short name with the same sign-in and file.
+        let mut start = json!({"archive": uri});
+        let short = (!crate::app_screens::is_start_value(&start)).then(|| {
+            // Archive uses the root for Space rules and the last part for its
+            // title. An empty path segment cannot occur in a Library address.
+            let root = if crate::library::is_webspace_uri(uri) {
+                "WebSpaces"
+            } else {
+                "Users"
+            };
+            let name = uri
+                .rsplit('/')
+                .next()
+                .filter(|s| s.len() <= 255)
+                .unwrap_or("Archive");
+            let key = format!("localhost://{root}//{:032x}/{name}", rand::random::<u128>());
+            start["archive"] = json!(key);
+            key
+        });
         self.files.push_back(Opened {
             context: context.clone(),
             uri: uri.to_string(),
+            short,
             work: None,
+            list: None,
+            copying: None,
+            made: BTreeMap::new(),
         });
+        start
     }
 
-    /// Home opened Archive, and its page shows it under this name.
-    pub(super) fn runs_as(&mut self, app: &str) {
-        if self.is_archive(app) {
-            return;
+    pub(super) fn resolve(&self, ask: &mut ArchiveAsk) {
+        if let Some(file) = self.files.iter().find(|file| {
+            file.context.principal_id() == ask.person
+                && file.short.as_deref() == Some(ask.uri.as_str())
+        }) {
+            ask.uri.clone_from(&file.uri);
         }
-        if self.running.len() >= MAX_FILES {
-            self.running.pop_front();
-        }
-        self.running.push_back(app.to_string());
     }
 
-    /// Whether a press on this app's screen is one on Archive's.
-    pub(super) fn is_archive(&self, app: &str) -> bool {
-        app == ARCHIVE_APP || self.running.iter().any(|running| running == app)
-    }
-
-    pub(super) fn confirm(&mut self, person: &str) {
+    pub(super) fn confirm(&mut self, person: &str, window: &str) {
         self.confirmed
             .retain(|_, since| since.elapsed() < CONFIRMED_FOR);
-        self.confirmed.insert(person.to_string(), Instant::now());
+        let whose = (person.to_string(), window.to_string());
+        self.confirmed.insert(whose, Instant::now());
+    }
+
+    /// A confirmation counts once, in the window where the person gave it.
+    fn take_confirmation(&mut self, person: &str, window: &str) -> Result<(), Value> {
+        let whose = (person.to_string(), window.to_string());
+        let since = self.confirmed.remove(&whose);
+        if since.is_none_or(|since| since.elapsed() >= CONFIRMED_FOR) {
+            return Err(refused(
+                "not_confirmed",
+                say!("server.home_has_no_confirmation_from_you_press"),
+            ));
+        }
+        Ok(())
     }
 
     /// The app never heard of the confirmation.
-    pub(super) fn take_back(&mut self, person: &str) {
-        self.confirmed.remove(person);
+    pub(super) fn take_back(&mut self, person: &str, window: &str) {
+        let whose = (person.to_string(), window.to_string());
+        self.confirmed.remove(&whose);
     }
 
     pub(super) fn clear(&mut self) {
         self.files.clear();
         self.confirmed.clear();
-        self.running.clear();
+    }
+
+    pub(super) fn is_open(&self, context: &HomeLaunchTokenContext, uri: &str) -> bool {
+        let mut files = self.files.iter();
+        files.any(|file| file.context == *context && file.uri == uri)
+    }
+
+    /// The sign-ins under which something is open.
+    pub(super) fn sign_ins(&self) -> Vec<HomeLaunchTokenContext> {
+        let mut sign_ins: Vec<HomeLaunchTokenContext> = Vec::new();
+        for file in &self.files {
+            if !sign_ins.contains(&file.context) {
+                sign_ins.push(file.context.clone());
+            }
+        }
+        sign_ins
+    }
+
+    /// These sign-ins are over, and what was opened under them with them.
+    pub(super) fn close(&mut self, ended: &[HomeLaunchTokenContext]) {
+        self.files.retain(|file| !ended.contains(&file.context));
     }
 
     /// The sign-ins under which this person opened this file, newest first.
@@ -204,7 +290,7 @@ impl OpenedArchives {
     ) -> Result<Turn, Value> {
         let file = self
             .files
-            .iter_mut()
+            .iter()
             .find(|file| file.context == *context && file.uri == ask.uri)
             .ok_or_else(not_opened)?;
         if let Some(work) = &file.work {
@@ -217,20 +303,15 @@ impl OpenedArchives {
                 return Ok(Turn::After(work.answer.clone()));
             }
         }
-        if matches!(ask.call, ArchiveCall::Extract { .. }) {
-            let since = self.confirmed.remove(&ask.person);
-            if since.is_none_or(|since| since.elapsed() >= CONFIRMED_FOR) {
-                return Err(refused(
-                    "not_confirmed",
-                    "Home has no confirmation from you. Press Extract and confirm it.",
-                ));
+        let answer = start();
+        for file in &mut self.files {
+            if file.context == *context && file.uri == ask.uri {
+                file.work = Some(Work {
+                    asked: ask.call.clone(),
+                    answer: answer.clone(),
+                });
             }
         }
-        let answer = start();
-        file.work = Some(Work {
-            asked: ask.call.clone(),
-            answer: answer.clone(),
-        });
         Ok(Turn::Now(answer))
     }
 
@@ -251,19 +332,34 @@ pub(super) fn refused(code: &str, message: &str) -> Value {
 pub(super) fn not_opened() -> Value {
     refused(
         "not_opened",
-        "Open this archive from Library to see what is inside.",
+        say!("server.open_this_archive_from_library_to_see_what_is"),
     )
 }
 
-/// Answers one question that Home let in.
+fn said(result: Result<Value, Value>) -> Value {
+    match result {
+        Ok(data) => json!({"status": "ok", "data": data}),
+        Err(refusal) => refusal,
+    }
+}
+
+/// Answers one question that Home let in. `window` is the run of the app that
+/// asks.
 pub(super) async fn answer(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
     context: &HomeLaunchTokenContext,
+    window: &str,
     ask: &ArchiveAsk,
     over: impl Fn() -> bool,
 ) -> Value {
     use super::home_door::with_archives;
+    if matches!(
+        ask.call,
+        ArchiveCall::CopyOut { .. } | ArchiveCall::Copying { .. }
+    ) {
+        return large::copying(data_dir, registry, context, window, ask, over).await;
+    }
     let start = || {
         let (tell, answer) = watch::channel(None);
         let (data_dir, registry) = (data_dir.to_path_buf(), registry.clone());
@@ -287,7 +383,10 @@ pub(super) async fn answer(
             };
             return match answer.wait_for(Option::is_some).await {
                 Ok(told) => told.clone().expect("an answer"),
-                Err(_) => refused("unavailable", "Home could not finish this. Try again."),
+                Err(_) => refused(
+                    "unavailable",
+                    say!("server.home_could_not_finish_this_try_again"),
+                ),
             };
         }
     };
@@ -301,8 +400,8 @@ pub(super) async fn answer(
             with_archives(data_dir, |archives| archives.taken(context, ask));
             told
         }
-        () = tokio::time::sleep(WAIT) => refused("working", "Home is still working on this archive."),
-        () = ended => refused("stopped", "Archive was closed."),
+        () = tokio::time::sleep(WAIT) => refused("working", say!("server.home_is_still_working_on_this_archive")),
+        () = ended => refused("stopped", say!("server.archive_was_closed")),
     }
 }
 
@@ -333,15 +432,25 @@ async fn run(
         context,
         uri: &ask.uri,
     };
-    let result = match &ask.call {
-        ArchiveCall::Entries {} => library.entries().await,
-        ArchiveCall::Preview { entry } => library.preview(entry).await,
-        ArchiveCall::Extract { .. } => library.extract(&ask.call).await,
-    };
-    match result {
-        Ok(data) => json!({"status": "ok", "data": data}),
-        Err(refusal) => refusal,
+    said(match &ask.call {
+        ArchiveCall::Part { from, revision } => library.part(*from, revision).await,
+        ArchiveCall::Look { number, revision } => library.look(*number, revision).await,
+        // These two have an answer of their own, which says how far they are.
+        ArchiveCall::CopyOut { .. } | ArchiveCall::Copying { .. } => Err(not_opened()),
+    })
+}
+
+/// Library says this for a person's own files. For a file in a Space the
+/// reader says it.
+fn extractable(object: &Value) -> Result<(), Value> {
+    let kind = object["metadata"]["archive_support"]["status"].as_str();
+    if kind.is_some_and(|kind| kind != "extractable") {
+        return Err(refused(
+            "unsupported",
+            say!("server.archive_opens_zip_tar_tar_gz_and_tgz_files_it"),
+        ));
     }
+    Ok(())
 }
 
 /// Whether Library has this file for this person, and opens it with Archive.
@@ -362,6 +471,17 @@ pub(super) async fn is_theirs(
 
 impl Library<'_> {
     async fn ask(&self, op: &str, request: Value, otherwise: &str) -> Result<Value, Value> {
+        let told = self.ask_why(op, request, otherwise).await;
+        told.map_err(|(refusal, _)| refusal)
+    }
+
+    /// The same, and beside a refusal Library's own code for it.
+    async fn ask_why(
+        &self,
+        op: &str,
+        request: Value,
+        otherwise: &str,
+    ) -> Result<Value, (Value, String)> {
         let (data_dir, registry, context) = (self.data_dir, self.registry, self.context);
         let told = viewer_object_request(data_dir, registry, context, ARCHIVE_APP, op, request);
         match told.await {
@@ -370,19 +490,20 @@ impl Library<'_> {
             Ok(told) => {
                 let why = told["message"].as_str().unwrap_or(otherwise);
                 let why = crate::auth::printable_text(why);
-                Err(refused("refused", &why[..why.floor_char_boundary(300)]))
+                let code = told["code"].as_str().unwrap_or_default();
+                let refusal = refused("refused", &why[..why.floor_char_boundary(300)]);
+                Err((refusal, code.into()))
             }
             Err(error) => {
                 tracing::warn!(%error, op, "Archive got no answer from Library");
-                Err(refused("unavailable", otherwise))
+                Err((refused("unavailable", otherwise), String::new()))
             }
         }
     }
 
     /// The file's record in Library, when Archive is the app for it.
     async fn object(&self) -> Result<Value, Value> {
-        const MISSING: &str =
-            "This archive is not in your Library any more. It may have been moved.";
+        const MISSING: &str = say!("server.this_archive_is_not_in_your_library_any_more");
         let missing = || refused("missing", MISSING);
         let mut stat = self
             .ask("stat", json!({ "uri": self.uri }), MISSING)
@@ -396,51 +517,6 @@ impl Library<'_> {
         Ok(object)
     }
 
-    async fn entries(&self) -> Result<Value, Value> {
-        let object = self.object().await?;
-        // Library says this for a person's own files. For a file in a Space
-        // the reader below says it.
-        let kind = object["metadata"]["archive_support"]["status"].as_str();
-        if kind.is_some_and(|kind| kind != "extractable") {
-            return Err(refused(
-                "unsupported",
-                "Archive opens ZIP, TAR, TAR.GZ and TGZ files. It cannot open this kind of file.",
-            ));
-        }
-        let uri = json!({ "uri": self.uri });
-        let listed = self
-            .ask("archive_entries", uri, "Home could not read this archive.")
-            .await?;
-        let mut truncated = listed["limits"]["truncated"] == true;
-        let (mut rows, mut size) = (Vec::new(), 0);
-        for entry in listed["entries"].as_array().into_iter().flatten() {
-            let row = json!({
-                "path": entry["path"],
-                "shown": entry["display_path"],
-                "folder": entry["kind"] == "directory",
-                "size": entry["size"],
-                "blocked": entry["kind"] == "blocked" || entry["safety"]["status"] != "safe",
-            });
-            size += row.to_string().len();
-            if size > MAX_LIST_BYTES {
-                truncated = true;
-                break;
-            }
-            rows.push(row);
-        }
-        let folders = self.folders().await?.into_iter();
-        let folders: Vec<_> = folders
-            .map(|folder| json!({"id": folder.id, "label": folder.label}))
-            .collect();
-        Ok(json!({
-            "revision": listed["object"]["revision"],
-            "entries": rows,
-            "truncated": truncated,
-            "folders": folders,
-            "note": listed["note"],
-        }))
-    }
-
     /// Where this person can keep what they copy out of this archive.
     async fn folders(&self) -> Result<Vec<Folder>, Value> {
         let own = self.uri.rsplit_once('/').map_or(self.uri, |(own, _)| own);
@@ -450,7 +526,11 @@ impl Library<'_> {
             uri: own.to_string(),
         }];
         let places = self
-            .ask("roots", json!({}), "Home could not read your folders.")
+            .ask(
+                "roots",
+                json!({}),
+                say!("server.home_could_not_read_your_folders"),
+            )
             .await?;
         for place in places["roots"].as_array().into_iter().flatten() {
             let text = |name: &str| place[name].as_str().unwrap_or_default().to_string();
@@ -470,66 +550,6 @@ impl Library<'_> {
             }
         }
         Ok(folders)
-    }
-
-    async fn preview(&self, entry: &str) -> Result<Value, Value> {
-        self.object().await?;
-        let asked = json!({ "uri": self.uri, "entry": entry });
-        let read = self
-            .ask(
-                "archive_preview_entry",
-                asked,
-                "Home could not read this file.",
-            )
-            .await?;
-        let text = read["preview"]["text"].as_str();
-        let shown = text.map(|text| &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)]);
-        let cut = shown.map(str::len) != text.map(str::len);
-        Ok(json!({
-            "text": shown,
-            "truncated": cut || read["preview"]["truncated"] == true,
-        }))
-    }
-
-    async fn extract(&self, call: &ArchiveCall) -> Result<Value, Value> {
-        let ArchiveCall::Extract {
-            entries,
-            folder,
-            same_name,
-            revision,
-        } = call
-        else {
-            return Err(not_opened());
-        };
-        self.object().await?;
-        let folders = self.folders().await?;
-        let folder = folders
-            .iter()
-            .find(|known| known.id == *folder)
-            .ok_or_else(|| refused("refused", "Choose a folder from the list."))?;
-        let asked = json!({
-            "uri": self.uri,
-            "destination_uri": folder.uri,
-            "entries": entries,
-            "conflict_policy": same_name,
-            "if_revision": (!revision.is_empty()).then_some(revision),
-        });
-        let copied = self
-            .ask(
-                "archive_extract_entries",
-                asked,
-                "Home could not copy the files out of this archive.",
-            )
-            .await?;
-        let done = &copied["receipt"]["progress"];
-        let count = |name: &str| done[name].as_u64().unwrap_or_default();
-        Ok(json!({
-            "folder": folder.label,
-            "written": count("written_entries"),
-            "skipped": count("skipped_entries"),
-            "blocked": count("blocked_entries"),
-            "first_blocked": copied["blocked"][0],
-        }))
     }
 }
 

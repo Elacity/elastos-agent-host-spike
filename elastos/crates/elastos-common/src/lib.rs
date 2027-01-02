@@ -1,6 +1,10 @@
 //! Common types and utilities for ElastOS
 
+#[macro_use]
+mod words_en;
+
 pub mod access_proof;
+pub mod access_witness;
 pub mod bounded_line;
 pub mod browser_protocol;
 #[cfg(unix)]
@@ -19,6 +23,7 @@ pub mod capsule_manifest_file;
 pub mod chat_protocol;
 mod cid_form;
 pub mod collaboration_protocol;
+pub mod command_set;
 mod did_shape;
 pub mod document_model;
 pub mod durable_file;
@@ -35,6 +40,8 @@ pub mod host_memory;
 pub mod local_engine;
 pub mod localhost;
 mod manifest;
+pub mod outside_service;
+pub mod owned_copy;
 #[cfg(unix)]
 pub mod owned_removal;
 mod pinned_manifest;
@@ -42,13 +49,23 @@ mod pinned_manifest;
 pub mod process_identity;
 #[cfg(unix)]
 pub mod process_lifetime;
+pub mod program_copy;
+#[cfg(any(test, feature = "test-programs"))]
+#[path = "../tests/fixtures/program_dir.rs"]
+mod program_dir;
+#[cfg(any(test, feature = "test-programs"))]
+pub use program_dir::ProgramDir;
 pub mod public_ip;
 pub mod wit_pins;
+pub mod words;
 #[cfg(unix)]
 #[rustfmt::skip]
 pub mod resolv;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
+#[cfg(feature = "test-fixtures")]
+#[path = "../tests/fixtures/test_process.rs"]
+pub mod test_process;
 pub mod timestamp;
 mod types;
 pub mod worker_load;
@@ -59,16 +76,15 @@ pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};
 pub use free_space::{require_free_space, NotEnoughFreeSpace, FREE_SPACE_RESERVE_BYTES};
 pub use manifest::{
-    bus_v1_deprecation_notice, elastos_bus_v1_wit_sha256, elastos_bus_v2_wit_sha256,
-    enforce_bus_v1_sunset_for_today, validate_bus_v1_sunset, validate_bus_v1_sunset_for_today,
-    validate_model_content_path, AccessPolicy, AffordanceApprovalMode, AffordanceAuditMode,
-    AffordanceRisk, AgentDeclaration, AgentKind, AskAction, AuthorityBound,
-    CapsuleAffordanceDescriptor, CapsuleExecution, CapsuleInterfaceDescriptor, CapsuleManifest,
-    CapsuleProjection, CapsuleRequirement, CapsuleRole, CapsuleRuntimeAbi, CapsuleType,
-    CapsuleWindowPolicy, ManifestAsk, MicroVmConfig, ModelContentMetadata, Permissions,
-    ProviderAuthority, ProviderCapabilitySchema, RequirementKind, ResourceLimits,
-    APPROVED_RIGHT_IDS, BUS_V1_REMOVAL_DATE, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V1_WORLD,
-    ELASTOS_BUS_V2_CONTRACT, ELASTOS_BUS_V2_WORLD, MAX_MODEL_TOKENS, SCHEMA_V1,
+    bus_v1_deprecation_notice, elastos_bus_v1_wit_sha256, enforce_bus_v1_sunset_for_today,
+    validate_bus_v1_sunset, validate_bus_v1_sunset_for_today, validate_model_content_path,
+    AccessPolicy, AffordanceApprovalMode, AffordanceAuditMode, AffordanceRisk, AgentDeclaration,
+    AgentKind, AskAction, AuthorityBound, CapsuleAffordanceDescriptor, CapsuleExecution,
+    CapsuleInterfaceDescriptor, CapsuleManifest, CapsuleProjection, CapsuleRequirement,
+    CapsuleRole, CapsuleRuntimeAbi, CapsuleType, CapsuleWindowPolicy, ManifestAsk, MicroVmConfig,
+    ModelContentMetadata, Permissions, ProviderAuthority, ProviderCapabilitySchema, ProviderRight,
+    RequirementKind, ResourceLimits, APPROVED_RIGHT_IDS, BUS_V1_REMOVAL_DATE,
+    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V1_WORLD, MAX_MODEL_TOKENS, SCHEMA_V1,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use manifest::{with_system_time_override, with_utc_ymd_override};
@@ -78,8 +94,14 @@ pub use pinned_manifest::{
 use sha2::{Digest, Sha256};
 pub use timestamp::{SecureTimestamp, CLOCK_SKEW_TOLERANCE_SECS};
 pub use types::{CapsuleId, CapsuleStatus};
+#[cfg(any(test, feature = "test-hooks"))]
 pub use wit_pins::{
-    pinned_wit_package, wit_interface_sha256, PinnedWitPackage, PINNED_WIT_PACKAGES,
+    app_interfaces, earlier_interfaces, name_app_interfaces, name_app_interfaces_in,
+};
+pub use wit_pins::{
+    earlier_wit_interface_sha256, form_of, named_interfaces, pinned_wit_package,
+    wit_interface_sha256, EarlierPackage, Form, PinnedWitPackage, ACCESS_PACKAGE_WITHOUT_ITEM,
+    ACCESS_WIT_PIN, HOME_VIEW_PIN, MADE_FOR_A_TEST_VERSION, PINNED_WIT_PACKAGES,
 };
 
 /// Largest single file moved whole through memory: one ipfs-provider whole
@@ -100,6 +122,10 @@ pub const MAX_SIGNED_BROWSER_VM_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Starts every refusal of content past a whole read's limit. The IPFS
 /// provider writes it; Runtime recognises it to report a typed "too large".
 pub const WHOLE_CONTENT_TOO_LARGE: &str = "content exceeds the whole-content limit";
+
+/// The whole answer for a read of shared content that was cut off before its
+/// end. The IPFS provider writes it; Runtime reads once more where it can.
+pub const SHARED_READ_CUT_OFF: &str = say!("common.home_stopped_reading_the_shared_file");
 
 /// Convert a Runtime principal/profile label into the non-reversible Browser
 /// profile key used for profile-disk names and guest boot args.

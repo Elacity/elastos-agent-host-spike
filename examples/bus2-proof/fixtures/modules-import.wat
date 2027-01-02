@@ -1,3 +1,3 @@
-;; The modules host interface is part of product-capsule-v2.
+;; The interface for parts of an app, from its own package.
 (component
-  (import "elastos:bus/modules@2.0.0" (instance)))
+  (import "elastos:modules/modules@0.1.0" (instance)))

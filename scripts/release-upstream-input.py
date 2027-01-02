@@ -821,7 +821,7 @@ def package(recipe, cache, output):
         temporary.unlink(missing_ok=True)
         if "build" in recipe:
             payload.unlink(missing_ok=True)
-    return package_receipt(recipe, destination, capsule, index, executable_checksum)
+    return package_receipt(recipe, destination, capsule, index, executable_checksum, data)
 
 
 def package_name(recipe):
@@ -829,7 +829,7 @@ def package_name(recipe):
     return relative(f"{recipe['component']}-{label}.tar.gz")
 
 
-def package_receipt(recipe, destination, capsule, index, executable_checksum):
+def package_receipt(recipe, destination, capsule, index, executable_checksum, index_bytes):
     release_path, root = destination.name, recipe["root"]
     result = {"schema": SCHEMA, "component": recipe["component"], "platform": recipe["platform"],
               "release_path": release_path, "checksum": "sha256:" + digest(destination),
@@ -841,6 +841,10 @@ def package_receipt(recipe, destination, capsule, index, executable_checksum):
     if "binary_path" in recipe:
         result["binary_path"] = recipe["binary_path"]
         result["executable_checksum"] = executable_checksum
+        if recipe["extract_path"] == root:
+            # The list of the files is unpacked beside them. This pin signs it, so that
+            # Home can compare every file, and not the program alone.
+            result["files_checksum"] = "sha256:" + hashlib.sha256(index_bytes).hexdigest()
     result["capsule_metadata"].update(checksum=result["checksum"], size=result["size"])
     return result
 
@@ -860,7 +864,8 @@ def published_package(recipe, cache, output):
         for name in ("capsule.json", "_elastos_object.json"):
             try:
                 with archive.extractfile(recipe["root"] + "/" + name) as stream:
-                    metadata[name] = json.loads(stream.read(METADATA_BYTES + 1))
+                    index_bytes = stream.read(METADATA_BYTES + 1)
+                    metadata[name] = json.loads(index_bytes)
             except (KeyError, AttributeError) as error:
                 raise ValueError("published package has no " + name) from error
     index = metadata["_elastos_object.json"]
@@ -875,7 +880,7 @@ def published_package(recipe, cache, output):
         shutil.copyfileobj(source, target)
     if "sha256:" + digest(destination) != recipe["published"]["checksum"]:
         raise ValueError("published package changed while it was copied")
-    return package_receipt(recipe, destination, metadata["capsule.json"], index, executable_checksum)
+    return package_receipt(recipe, destination, metadata["capsule.json"], index, executable_checksum, index_bytes)
 
 
 def main():

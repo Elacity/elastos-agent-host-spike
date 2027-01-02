@@ -9,6 +9,8 @@ use super::*;
 use crate::api::gateway::submit_pending_agent_plan;
 use std::path::Path;
 
+#[path = "agent_plan_files.rs"]
+mod files;
 #[path = "agent_plan_steps.rs"]
 mod steps;
 
@@ -22,7 +24,7 @@ fn plan_registries(
     PLAN_REGISTRIES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn agent_plan_state(dir: &Path) -> GatewayState {
+pub(super) fn agent_plan_state(dir: &Path) -> GatewayState {
     GatewayState {
         provider_registry: None,
         collaboration_chat_product_port: None,
@@ -103,7 +105,7 @@ async fn routed_agent_plan_state(dir: &Path) -> GatewayState {
     agent_plan_dispatch_state(dir).await.0
 }
 
-fn dispatch_context(owner: &str) -> HomeLaunchTokenContext {
+pub(super) fn dispatch_context(owner: &str) -> HomeLaunchTokenContext {
     HomeLaunchTokenContext::for_test(
         owner.to_string(),
         "session:owner",
@@ -113,7 +115,7 @@ fn dispatch_context(owner: &str) -> HomeLaunchTokenContext {
     )
 }
 
-fn set_approved(dir: &Path, request_id: &str) {
+pub(super) fn set_approved(dir: &Path, request_id: &str) {
     let mut record = read_record(dir, request_id);
     record["status"] = json!("approved");
     write_record(dir, request_id, &record);
@@ -1029,16 +1031,35 @@ async fn a15r_cross_person_zero_provider_calls() {
     let b_file = elastos_common::localhost::rooted_localhost_fs_path(dir.path(), &b_uri).unwrap();
     std::fs::create_dir_all(b_file.parent().unwrap()).unwrap();
     std::fs::write(&b_file, b"B's original note").unwrap();
-    let (id, record) = approve_plan_for_row(
+    let step = json!({"scheme": "localhost", "operation": "write", "request": {
+        "path": b_uri,
+        "content": [99, 104, 97, 110, 103, 101]
+    }});
+    let err = submit_pending_agent_plan(
         dir.path(),
-        state,
+        &a.principal_id,
         &agent_id,
-        json!({"steps": [{"scheme": "localhost", "operation": "write", "request": {
-            "path": b_uri,
-            "content": [99, 104, 97, 110, 103, 101]
-        }}]}),
+        "capsule:agent-host",
+        "session:agent-1",
+        &json!({ "steps": [step] }),
+        crate::auth::now_ts(),
     )
-    .await;
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("an agent plan names a file as Home names it"),
+        "{err}"
+    );
+    // Were such a step sent all the same, the bridge refuses it too.
+    let created = submit(dir.path(), &a.principal_id, &agent_id, write_plan(), 190);
+    let id = created["request_id"].as_str().unwrap();
+    set_approved(dir.path(), id);
+    crate::resource_bridge::fill_in_agent_plan_step(id, step);
+    let context = dispatch_context(&a.principal_id);
+    crate::api::gateway::dispatch_approved_agent_plan(&state, &context, id)
+        .await
+        .unwrap();
+    let record = read_record(dir.path(), id);
     assert_eq!(record["status"], "refused", "{record}");
     assert_eq!(record["result"]["code"], "invalid_resource_invoke");
     assert!(calls.lock().await.is_empty());
@@ -1049,7 +1070,7 @@ async fn a15r_cross_person_zero_provider_calls() {
         .iter()
         .any(|event| {
             event.event_type == "agent_plan.dispatch.refused"
-                && event.challenge_id.as_deref() == Some(id.as_str())
+                && event.challenge_id.as_deref() == Some(id)
         }));
 }
 
@@ -1489,7 +1510,7 @@ fn real_planner_output() -> (serde_json::Value, Vec<u8>, String) {
     let submitted = temp.path().join("submitted.json");
     let journal = temp.path().join("journal.txt");
     let host_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../examples/agent-host/Cargo.toml");
+        .join("../../../capsules/agent-host/Cargo.toml");
     let host_target = host_manifest.parent().unwrap().join("target");
     let output = std::process::Command::new("cargo")
         .arg("test")
@@ -1528,7 +1549,7 @@ fn real_planner_output() -> (serde_json::Value, Vec<u8>, String) {
 
 fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Value {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
-        "../../../../../../examples/agent-host/capsule.json"
+        "../../../../../../capsules/agent-host/capsule.json"
     ))
     .unwrap();
     assert_eq!(manifest.asks.len(), 8);
@@ -1536,13 +1557,13 @@ fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Va
         serde_json::to_value(&manifest.asks).unwrap(),
         json!([
             {"resource": "localhost://UsersAI/self/.AppData/Agents/agent-host/*", "actions": ["write", "read"]},
-            {"resource": "elastos://inspect/submit_agent_plan", "actions": ["write"]},
+            {"resource": "localhost://inspect/submit_agent_plan", "actions": ["write"]},
             {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]},
             {"resource": "localhost://UsersAI/self/Documents/task.txt", "actions": ["read"]},
-            {"resource": "elastos://model/offers", "actions": ["read"]},
-            {"resource": "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs", "actions": ["execute"]},
-            {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]},
-            {"resource": "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs", "actions": ["execute"]}
+            {"resource": "localhost://model/offers", "actions": ["read"]},
+            {"resource": "localhost://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs", "actions": ["execute"]},
+            {"resource": "localhost://model/runs/sha256/*", "actions": ["read"]},
+            {"resource": "localhost://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs", "actions": ["execute"]}
         ])
     );
     assert_eq!(manifest.resources.model_tokens, Some(100352));
@@ -1571,6 +1592,7 @@ struct RealCase {
     owner: String,
     agent: String,
     token: String,
+    system: String,
     id: String,
     /// The guest's Home keeps its providers for as long as the case runs.
     _guest: Option<crate::resource_bridge::BridgeContext>,
@@ -1596,6 +1618,7 @@ impl RealCase {
             owner: owner.principal_id,
             agent,
             token,
+            system: owner.system_token,
             id: String::new(),
             _guest: None,
         }
@@ -1783,6 +1806,30 @@ async fn a15r_real_journey_one_step_one_result() {
     assert_eq!(receipt["request_binding"], record["request_binding"]);
     assert_eq!(receipt["dispatch_result"], record["result"]);
     assert!(agent_plan_cards(&case.app, &case.token).await.is_empty());
+    // The owner finds the document by its name in System, and opens it there.
+    for (path, field, holds) in [
+        ("Documents", "files", json!(["note.txt"])),
+        ("Documents/note.txt", "content", json!("three lines")),
+    ] {
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri("/api/apps/system/agents/document")
+            .header("x-elastos-home-token", &case.system)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"agent_id": case.agent, "path": path}).to_string(),
+            ))
+            .unwrap();
+        let response = case.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer[field], holds, "{answer}");
+    }
 }
 
 #[cfg(unix)]
@@ -3190,7 +3237,7 @@ async fn a_panic_in_dispatch_records_unknown() {
         "the panic left the flight holding the instance"
     );
     plant.runtime.note_plan_instance_ended(&plant.session);
-    let named = plant.runtime.take_unknown_plan_steps(&plant.agent);
+    let named = plant.runtime.take_unknown_plan_steps(&plant.agent, None);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].request_id, plant.id);
     assert!(plant.runtime.plan_book_is_empty());
@@ -3526,7 +3573,7 @@ async fn a_late_landing_after_unknown_is_not_a_new_action() {
         b"journal v2"
     );
     plant.runtime.note_plan_instance_ended(&plant.session);
-    let _ = plant.runtime.take_unknown_plan_steps(&plant.agent);
+    let _ = plant.runtime.take_unknown_plan_steps(&plant.agent, None);
     assert!(plant.runtime.plan_book_is_empty());
 }
 
@@ -4400,6 +4447,38 @@ async fn an_end_before_admit_leaves_the_one_use_grant_unused() {
     assert!(
         crate::resource_bridge::own_root_token_is_unused_for_test(&plant.id).await,
         "admit refused after the one-use grant was counted"
+    );
+}
+
+/// The same when Home is locked in between and the agent has not ended yet.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn a_lock_before_admit_leaves_the_one_use_grant_unused() {
+    let plant = plant_approved(88, false, |_, target| {
+        json!({"steps": [{"scheme": "localhost", "operation": "write", "request": {
+            "path": target, "content": [112, 108, 97, 110]
+        }}]})
+    })
+    .await;
+    crate::HomeKeyVault::unlock_for_test(plant.dir.path()).unwrap();
+    let pause = crate::resource_bridge::arm_plan_dispatch_hold(
+        &plant.id,
+        crate::resource_bridge::PlanDispatchPoint::AfterToken,
+    );
+    let locks = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), pause.entered.notified())
+            .await
+            .expect("the step did not reach the token");
+        crate::HomeKeyVault::lock(plant.dir.path());
+        pause.release.notify_one();
+    };
+    let _ = tokio::join!(dispatch_planted(&plant), locks);
+    let record = read_record(plant.dir.path(), &plant.id);
+    assert_eq!(record["status"], "refused", "{record}");
+    assert_eq!(record["result"]["code"], "home_locked", "{record}");
+    assert!(
+        crate::resource_bridge::own_root_token_is_unused_for_test(&plant.id).await,
+        "the lock refused after the one-use grant was counted"
     );
 }
 

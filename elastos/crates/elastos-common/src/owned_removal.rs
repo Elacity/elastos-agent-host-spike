@@ -126,7 +126,7 @@ pub fn remove_owned(
         };
     }
     if found.st_mode & libc::S_IFMT == libc::S_IFDIR {
-        remove_tree(&directory, &leaf, identity)
+        remove_tree(&directory, &leaf, identity, false)
     } else {
         unlink_at(&directory, &leaf, 0)
     }
@@ -273,7 +273,37 @@ pub(crate) fn unlink_at(directory: &OwnedFd, name: &CStr, flags: libc::c_int) ->
 /// Removes the folder `name` below `parent` when it is still `identity`. A
 /// read error ends the listing early; the final rmdir then fails, so nothing
 /// is reported removed that was not.
-pub(crate) fn remove_tree(parent: &OwnedFd, name: &CStr, identity: FileIdentity) -> io::Result<()> {
+pub(crate) fn remove_tree(
+    parent: &OwnedFd,
+    name: &CStr,
+    identity: FileIdentity,
+    private: bool,
+) -> io::Result<()> {
+    if private {
+        let found = lstat_at(parent, name)?;
+        if found.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || found.st_uid != unsafe { libc::geteuid() }
+            || FileIdentity::of_stat(&found) != identity
+            || found.st_dev != lstat_at(parent, c".")?.st_dev
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // A write-only directory cannot be opened for listing yet. Stay
+        // relative to its held parent and never follow a link at the leaf.
+        if found.st_mode & 0o700 != 0o700 {
+            let result = unsafe {
+                libc::fchmodat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    0o700,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
     let directory = open_directory(Some(parent), name)?;
     let mut opened: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(directory.as_raw_fd(), &mut opened) } != 0 {
@@ -287,7 +317,7 @@ pub(crate) fn remove_tree(parent: &OwnedFd, name: &CStr, identity: FileIdentity)
     for child in entries(&directory)? {
         let found = lstat_at(&directory, &child)?;
         if found.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            remove_tree(&directory, &child, FileIdentity::of_stat(&found))?;
+            remove_tree(&directory, &child, FileIdentity::of_stat(&found), private)?;
         } else {
             unlink_at(&directory, &child, 0)?;
         }

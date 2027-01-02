@@ -16,9 +16,18 @@ use tokio::sync::watch;
 /// An answer of many frames.
 const LARGE: usize = 1 << 20;
 
+/// Where the bus of an app that has just started waits for this test.
+type Slot = Arc<Mutex<Option<WorkerBus>>>;
+
 /// A running app whose worker is this test: it holds Home's end of the bus.
 async fn app() -> (ComponentProvider, CapsuleHandle, Pump) {
-    let slot = Arc::new(Mutex::new(None));
+    let (provider, slot) = home_without_workers();
+    let (app, pump) = open(&provider, &slot).await;
+    (provider, app, pump)
+}
+
+fn home_without_workers() -> (ComponentProvider, Slot) {
+    let slot = Slot::default();
     let taken = slot.clone();
     let provider = ComponentProvider::in_workers(Arc::new(move |_, _| {
         let taken = taken.clone();
@@ -40,10 +49,13 @@ async fn app() -> (ComponentProvider, CapsuleHandle, Pump) {
             "audit": "read", "result": {"status": "ok", "data": {"content": {"b64": large}}}}});
         Box::pin(async move { Ok(answer.to_string()) })
     }));
+    (provider, slot)
+}
+
+async fn open(provider: &ComponentProvider, slot: &Slot) -> (CapsuleHandle, Pump) {
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_str(&crate::runtime::tests::component_manifest_json("pressed")).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut manifest);
     let app = provider
         .load_admitted(b"app".to_vec(), manifest)
         .await
@@ -53,7 +65,7 @@ async fn app() -> (ComponentProvider, CapsuleHandle, Pump) {
         .await;
     provider.start(&app).await.unwrap();
     let bus = slot.lock().unwrap().take().unwrap();
-    (provider, app, Pump::new(bus))
+    (app, Pump::new(bus))
 }
 
 fn button(action: &str) -> Block {
@@ -353,8 +365,7 @@ async fn driven_until(reads: usize) -> Driven {
     }));
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_str(&crate::runtime::tests::component_manifest_json("ending")).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut manifest);
     let app = provider
         .load_admitted(b"app".to_vec(), manifest)
         .await
@@ -719,4 +730,169 @@ async fn a_call_refused_by_a_stop_does_not_reach_the_app_ahead_of_it() {
             assert!(matches!(ending, ActivationOutcome::Stopped), "{ending}");
         }
     }
+}
+
+/// What the worker of `pump` says.
+fn says(pump: &mut Pump, said: &FromWorker<Block>) -> Result<()> {
+    let mut frames = vec![];
+    append_frames(&mut frames, &pack(said, &[]).unwrap());
+    bodies(&frames)
+        .iter()
+        .try_for_each(|body| pump.receive(body, false))
+}
+
+/// Everything that lies ready for the worker, which reads it now.
+fn reads(pump: &mut Pump) -> Vec<String> {
+    let mut frames = vec![];
+    while let Some(bytes) = pump.writing().map(<[u8]>::to_vec) {
+        pump.written += bytes.len();
+        frames.extend(bytes);
+        pump.flushed();
+    }
+    messages(&frames)
+}
+
+/// The worker is told to rest, and does.
+async fn rests(pump: &mut Pump) {
+    tokio::time::timeout(20 * SECOND, pump.next())
+        .await
+        .expect("it is asked to rest")
+        .unwrap();
+    let told = reads(pump);
+    assert!(told.len() == 1 && told[0].contains("rest"), "{told:?}");
+    says(pump, &FromWorker::Rested { holds: 65536 }).unwrap();
+}
+
+/// Sixteen apps run, and one more is opened: the two that nobody looked at for
+/// the longest time rest for it. What comes for the first one then waits, and
+/// reaches it in its order once it has a place again. Its process stays.
+#[tokio::test]
+async fn what_comes_for_an_app_at_rest_reaches_it_when_it_goes_on() {
+    let (provider, slot) = home_without_workers();
+    let mut apps = Vec::new();
+    for _ in 0..16 {
+        apps.push(open(&provider, &slot).await);
+    }
+    let [first, second, third, ..] = &mut apps[..] else {
+        unreachable!()
+    };
+    let shown = vec![button("one"), button("two")];
+    provider.testing_store_v2_frame(&first.0.id.0, Some("person"), shown);
+    let (_seventeenth, ()) = tokio::join!(open(&provider, &slot), async {
+        rests(&mut first.1).await;
+        rests(&mut second.1).await;
+    });
+
+    let id = first.0.id.0.clone();
+    for action in ["one", "two"] {
+        let press = provider.press_v2_frame(Some("person"), &id, 1, action);
+        press.await.unwrap();
+    }
+    first.1.next().await.unwrap();
+    assert!(reads(&mut first.1).is_empty(), "it has no place yet");
+    // The press asks for a place, and the third app makes it.
+    rests(&mut third.1).await;
+    let mut told = vec![];
+    for _ in 0..2 {
+        first.1.next().await.unwrap();
+        told.extend(reads(&mut first.1));
+    }
+    assert_eq!(told.len(), 3, "{told:?}");
+    for (message, wanted) in told.iter().zip(["wake", "one", "two"]) {
+        assert!(message.contains(wanted), "{told:?}");
+    }
+
+    // A stop does not lose what waited for an app at rest.
+    let shown = vec![button("late")];
+    provider.testing_store_v2_frame(&second.0.id.0, Some("person"), shown);
+    let press = provider.press_v2_frame(Some("person"), &second.0.id.0, 1, "late");
+    press.await.unwrap();
+    second.1.next().await.unwrap();
+    let last = messages(&second.1.close());
+    assert!(last.len() == 1 && last[0].contains("late"), "{last:?}");
+}
+
+/// An app that is asked to rest while it is at work goes on, and gets at once
+/// what came in the meantime. Another app rests for it. It is asked again only
+/// after it said that its work is done.
+#[tokio::test]
+async fn an_app_at_work_goes_on_and_loses_nothing() {
+    let (provider, slot) = home_without_workers();
+    let mut apps = Vec::new();
+    for _ in 0..16 {
+        apps.push(open(&provider, &slot).await);
+    }
+    let [first, second, third, ..] = &mut apps[..] else {
+        unreachable!()
+    };
+    let shown = vec![button("one")];
+    provider.testing_store_v2_frame(&first.0.id.0, Some("person"), shown);
+    let (_seventeenth, ()) = tokio::join!(open(&provider, &slot), async {
+        first.1.next().await.unwrap();
+        assert!(reads(&mut first.1)[0].contains("rest"));
+        let press = provider.press_v2_frame(Some("person"), &first.0.id.0, 1, "one");
+        press.await.unwrap();
+        first.1.next().await.unwrap();
+        assert!(reads(&mut first.1).is_empty(), "it may rest now");
+        says(&mut first.1, &FromWorker::Works {}).unwrap();
+        let told = reads(&mut first.1);
+        assert!(told.len() == 1 && told[0].contains("one"), "{told:?}");
+        rests(&mut second.1).await;
+        rests(&mut third.1).await;
+    });
+    says(&mut first.1, &FromWorker::Idle {}).unwrap();
+}
+
+/// A process cannot claim a rest that nobody asked for, more memory than an app
+/// may hold, or a timer again and again. Each of these ends it.
+#[tokio::test]
+async fn a_worker_cannot_play_with_its_rest() {
+    let (provider, slot) = home_without_workers();
+    let mut apps = Vec::new();
+    for _ in 0..16 {
+        apps.push(open(&provider, &slot).await);
+    }
+    let rested = |holds| FromWorker::Rested { holds };
+    for (_, pump) in &mut apps {
+        assert!(says(pump, &rested(1)).is_err());
+        assert!(says(pump, &FromWorker::Stirred {}).is_err());
+        assert!(says(pump, &FromWorker::Works {}).is_err());
+        assert!(says(pump, &FromWorker::Idle {}).is_err());
+    }
+    let [first, second, ..] = &mut apps[..] else {
+        unreachable!()
+    };
+    let (_seventeenth, ()) = tokio::join!(open(&provider, &slot), async {
+        first.1.next().await.unwrap();
+        assert!(says(&mut first.1, &rested(1 << 40)).is_err());
+        assert!(says(&mut first.1, &rested(1)).is_ok());
+        assert!(says(&mut first.1, &rested(1)).is_err());
+        rests(&mut second.1).await;
+    });
+    assert!(says(&mut second.1, &FromWorker::Stirred {}).is_ok());
+    assert!(says(&mut second.1, &FromWorker::Stirred {}).is_err());
+}
+
+/// An app that calls Home without a pause is told to rest all the same, and a
+/// process that does not let it rest is ended.
+#[tokio::test]
+async fn a_worker_that_does_not_rest_is_ended() {
+    let (provider, slot) = home_without_workers();
+    let mut apps = Vec::new();
+    for _ in 0..16 {
+        apps.push(open(&provider, &slot).await);
+    }
+    let first = &mut apps[0].1;
+    let one_more = open(&provider, &slot);
+    tokio::pin!(one_more);
+    tokio::select! {
+        _ = &mut one_more => panic!("nobody made room"),
+        next = first.next() => next.unwrap(),
+    }
+    assert!(reads(first)[0].contains("rest"));
+    tokio::time::pause();
+    let told = Instant::now();
+    let ended = first.next().await;
+    assert!(ended.is_err());
+    assert!(told.elapsed() >= 29 * SECOND, "{:?}", told.elapsed());
 }

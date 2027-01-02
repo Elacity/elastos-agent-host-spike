@@ -25,7 +25,7 @@ impl ManagedStartup {
 
     fn prepare_localhost(&self, first: Option<&StartupMarker>) -> Result<StartupMarker> {
         let key = elastos_identity::load_existing_device_key(&self.root)
-            .context("Runtime cannot read the installed identity. Restore it and restart.")?;
+            .context(say!("cli.runtime_cannot_read_the_installed_identity"))?;
         ensure!(
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
@@ -48,7 +48,8 @@ impl ManagedStartup {
                     .join(name)
                     .symlink_metadata()
                     .is_ok_and(|m| m.is_dir()),
-                "{name} is unavailable. Restore the folder and restart."
+                say!("cli.name_is_unavailable_restore_the_folder_and"),
+                name = name
             );
         }
         Ok(())
@@ -56,7 +57,7 @@ impl ManagedStartup {
 
     fn create_roots(&self) -> Result<()> {
         elastos_common::localhost::ensure_file_backed_roots(&self.root)
-            .context("Runtime cannot prepare local app folders. Check permissions and restart.")?;
+            .context(say!("cli.runtime_cannot_prepare_local_app_folders"))?;
         self.require_roots()
     }
 
@@ -73,7 +74,7 @@ impl ManagedStartup {
             Checked(MarkerPlan::Keep) => MarkerPlan::Keep,
             Deferred(MarkerPlan::Mismatch) => return Ok(LocalRoots::Deferred),
             Checked(MarkerPlan::Mismatch) | Deferred(MarkerPlan::Keep) => {
-                anyhow::bail!("Local app files changed during startup. Restart Home.")
+                anyhow::bail!(say!("cli.local_app_files_changed_during_startup"))
             }
         };
         gateway_cmd::verify_ready_after_prepare(&self.root)?;

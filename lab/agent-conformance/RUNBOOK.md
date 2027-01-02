@@ -140,9 +140,7 @@ Restore each exact edit and require the same test to pass.
 A passed test removes its root. A failed test prints and retains its root for
 inspection. A failed command also retains Cargo output under `target/run-table.*`.
 Keep each failed root only until its result is reviewed, then remove that root.
-The [falsifier list](falsifiers.json) owns the exact mutations; [LOG.md](LOG.md)
-records their local runs. The provider lane owns the shared runner's `lab` arm;
-until it is available, apply and restore each mutation by hand.
+The [falsifier list](falsifiers.json) specifies the exact mutations.
 
 For 025, run F-cid-provider under the same heavy-build lease in three steps:
 run its named checksum-refusal test unchanged, apply its exact edit from
@@ -221,8 +219,7 @@ removes the selector-conflict guard; `probe_effects_are_exclusive` must fail
 because the conflicting build succeeds. F-probe-a now names the default live
 test as well as its original host test; both must fail under that mutation.
 F-probe-e follows the shared builder to `tests/common/probe.rs`. The remaining
-artifact falsifiers retain their named checks. Commands and measured outputs
-are recorded in LOG.md for the supervisor's PR and review.
+artifact falsifiers retain their named checks.
 
 
 Task 005 adds the following rows. The `process_isolation::` prefix and the
@@ -260,8 +257,7 @@ remains BLOCKED. F-parallel-result replaces task-b's fixture with task-a's;
 both named process tests must fail on their own-result check. F-parallel-capture,
 F-parallel-bound, F-parallel-operator-guard, F-parallel-coordinates,
 F-parallel-start and F-parallel-drain plant errors in the harness rules and each must fail its named harness test. Apply the exact edits from
-`falsifiers.json` by hand and restore them before the normal gate. LOG.md holds
-the commands and measured outcomes; this adds no second runner.
+`falsifiers.json` by hand and restore them before the normal gate.
 
 
 ## Version receipt for each run
@@ -351,7 +347,7 @@ isolation, which this tool does not claim.
 `staged_bundle (A14)` passes when the suite launched at least one bundle and
 the receipt names it. The bundles are the ones the suite stages from this
 checkout in a throwaway Home: the conformance probe for each effect, and with
-`--agent-host` the real agent-host capsule built from `examples/agent-host`.
+`--agent-host` the real agent-host capsule built from `capsules/agent-host`.
 The receipt records `staged_bundles` (the lab CID of each launched bundle, also
 in `probes`), `staged_bundle_status` (`recorded` or `missing`) and
 `staged_bundle_failures`. An installed bundle does not exist yet: an installed
@@ -653,7 +649,7 @@ What the receipt does not prove:
 
 Task 019 carries 015's controller onto the base that contains 005 and 018.
 The supervisor owns the fresh independent review. The earlier review covers
-only 015's candidate. LOG.md records author checks separately.
+only 015's candidate.
 
 `tests/common/probe.rs::build_probe` keeps one dependency and componentizer
 cache per selector. Before each call it runs an offline package-scoped clean
@@ -718,7 +714,7 @@ F-ac2c plants the `NotFound` arm of `Fixture::no_policy` in
 one read. The planted arm keeps that match, binds the error as `_error`, and
 returns `Ok((Self::parse(GRANT)?, true))` for the `granted.txt` read. Apply
 it with the one runner:
-`python3 -I examples/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
+`python3 -I capsules/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
 This list uses the `agent-conformance` command. An ignored test, or a test
 that exists only in `tests/agent_host.rs`, still reads `NOT RUN` from it.
 `fixtures/no-policy.json` stays absent. A build failure, unrelated error,
@@ -774,7 +770,6 @@ memory and checks them again after all grant tokens arrive. The host-file
 journey supplies its observed pass/fail result to the existing renderer, so a
 planted-grant failure has a failed report with complete version evidence.
 F-output-inventory and F-capture-inventory continue to test missing surfaces.
-LOG.md records commands, results and local receipt hashes for supervisor review.
 
 ## Cleanup census and earlier runs
 
@@ -820,8 +815,7 @@ for that row. F-cleanup-temp and F-cleanup-process run the existing
 `granted_read_succeeds` test; both must fail for their planted reason, then
 pass after restoration. Other cleanup falsifiers exercise the port check,
 pending and scope grading, capture inventory, earlier-run detection and table
-scope. Exact edits and named tests are in `falsifiers.json`; LOG.md records the
-measured commands.
+scope. Exact edits and named tests are in `falsifiers.json`.
 
 Read these rows with the VERSIONS.json path printed by the same invocation:
 “cleanup census, lab half of A10/A11/A12; cancel and kill-worker journeys not yet
@@ -870,7 +864,7 @@ session grants decide each read. Artifact identity gives zero grant credit.
 F-ac3b grants instance 2 the sibling read; F-ac3c moves its own file into
 instance 1's directory; F-ac3d starts the second client after the first exits.
 Run each entry's named tests at baseline, with its exact edits, and after byte
-restoration. LOG.md records the commands and libtest results.
+restoration.
 
 F-overlap-second-barrier inserts the stage-1 shortcut in `Overlap::ready`;
 both the synthetic wiring test and the existing live journey must fail.
@@ -971,11 +965,10 @@ sibling and must fail the sibling outcome check. F-kill-record drops the kill
 record, F-kill-monitor accepts requests from other sessions,
 F-orphan-settlement omits the shared denial, and F-kill-receipt drops the new
 row's identities. Every test named by an entry must fail while planted.
-LOG.md records the measured results.
 
 ## Real agent-host capsule (028, acceptance blocked)
 
-Sasha can select the additional real-capsule journey with:
+Select the additional real-capsule journey with the following command.
 
 ```bash
 bash lab/agent-conformance/run.sh --agent-host
@@ -1012,7 +1005,7 @@ These rows use lab client sessions on the run client's attach and provider route
 
 - `grant_refused_from_another_session`: sessions A and B each hold a session-duration grant for their own seeded file; B's presentation of A's token is HTTP 403 `Capability denied: wrong capsule`, expected A's pending-list session and got B's, then A reads again with the same token.
 - `grant_refused_from_a_new_session`: after A's read, a new client session from the same attach secret presents A's token and receives that refusal, with A expected and the new session got, then A reads again.
-- `grant_record_names_agent_identity`: BLOCKED (AC-038-GRANT-PRINCIPAL). The journey reads the Runtime `capability_grant` record and compares its principal and capsule with separate verified caller evidence for the requesting session. Runtime must supply that evidence before the row can pass. GAPS.md records Anders's change (https://github.com/Elacity/elastos-runtime/issues/464).
+- `grant_record_names_agent_identity`: BLOCKED (AC-038-GRANT-PRINCIPAL). The journey reads the Runtime `capability_grant` record and compares its principal and capsule with separate verified caller evidence for the requesting session. Runtime must supply that evidence before the row can pass. GAPS.md specifies the Runtime change (https://github.com/Elacity/elastos-runtime/issues/464).
 - `instance_writes_only_under_own_storage_root`: BLOCKED (AC-039-OWNED-ROOT), with the Runtime change in GAPS.md. Sessions A and B write under their own areas; a sibling write under the other area must be a Runtime refusal with a reason and no shell decision.
 
 Every `standin_` row is the lab stand-in in `standin-runtime/`, and a PASS there gives the Runtime no credit.

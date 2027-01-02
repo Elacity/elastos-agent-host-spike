@@ -1,7 +1,7 @@
 # Core calls proposal
 Pinned commit: 1cc3e47b9dcd965d003c504ac79d027b4f2a0d15
 
-LAB DRAFT for Sash and Anders. This file is the proposal. It stays in the lab. It is design input for M1 checks A3, A5, A7 and B2, and it leaves those checks open.
+This draft is design input for M1 checks A3, A5, A7 and B2, and it leaves those checks open.
 
 ## 0. What this proposes
 This section states each core-call proposal once; section 7 holds its evidence.
@@ -1439,7 +1439,7 @@ What unit does the Runtime reserve before each dispatch, and does a cancellation
 
 Proposal: section 0, A7, usage reservation.
 
-Open question for A7 (Rong I-1369-b): with no verifier deadline on the propose line, an uncertain hold ends only on a measured settle, so a provider that never reports would pin that budget for the grant's life. Proposal: the Runtime ends an uncertain hold at grant end or revoke and charges it in full, the same rule as session holds, which are settled at end or revoke and never refunded. The lab does not implement this. A7 stays open.
+Open question for A7: with no verifier deadline on the propose line, an uncertain hold ends only on a measured settle, so a provider that never reports would pin that budget for the grant's life. Proposal: the Runtime ends an uncertain hold at grant end or revoke and charges it in full, the same rule as session holds, which are settled at end or revoke and never refunded. The lab does not implement this. A7 stays open.
 
 `lab/grant-binding/src/ledger.rs::settle` resolves the call first, then charges the measured figure. A known SettleOutcome uses that measured figure as the charge. `lab/grant-binding/src/ledger.rs:249` contains `let charge = measured;`. `lab/grant-binding/src/ledger.rs::model_settle_known_outcome_charges_the_measured_figure` expects that charge to equal the measured figure, the charged total to gain it, and the held total to return to zero. `lab/grant-binding/src/ledger.rs::model_reported_usage_does_not_lower_the_settled_charge` sets reported_usage to 1 and still expects the charge to equal the measured figure. The unknown arm of settle returns before it changes the held total or the charged total. `lab/grant-binding/src/ledger.rs:234` contains `return Err(SettleRefuse::UnknownOutcome);`. `lab/grant-binding/src/ledger.rs::model_unknown_outcome_keeps_the_hold` expects that refusal, with `expect_err("unknown outcome")` and `unknown outcome keeps the hold`. The held total stays at the reserved amount. `lab/grant-binding/src/ledger.rs::release` resolves the call first, removes the open hold, and subtracts the stored amount from the held total. It does not change the charged total. `lab/grant-binding/src/ledger.rs:295` contains `ledger.held -= amount;`. `lab/grant-binding/src/ledger.rs::model_release_returns_the_unused_hold` expects `Ok(())`, a held total of zero, and a charged total of zero. This citation is design input for A7. These settle and release functions are the lab reference model, and the lab model is not the Runtime. An unknown outcome in this lab model keeps the hold. Release in this lab model returns the unused hold and charges nothing. This paragraph does not answer the question above. A7 stays open.
 
@@ -1487,4 +1487,4 @@ Proposal: section 0, B2, typed operation.
 
 This section asks these questions and does not answer them.
 
-A propose line is a proposal for Anders. It is not a citation. It does not close A3, A4, A5, A7, or B2.
+A propose line is a proposed operation. It is not a citation. It does not close A3, A4, A5, A7, or B2.

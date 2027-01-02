@@ -1,35 +1,12 @@
-//! Archive Manager on Bus v2: a resident read-only guest that lists one ZIP or
-//! ustar tar archive per `message` event, until its events stream closes.
-//!
-//! For each archive URI received as a `message` event, the guest:
-//! - refuses control characters, `.AppData/` URIs, and malformed object URIs
-//!   before asking for a grant;
-//! - requests a read grant on exactly that URI and streams the archive through
-//!   `providers.invoke` under `MAX_ARCHIVE_READ_BYTES`, refusing more even if
-//!   more arrives and using no byte until the trailing future says `ok`;
-//! - feeds the granted bytes through a bounded offset/length read-window
-//!   adapter into the shared `archive-viewer` ZIP/ustar core (no parser copy);
-//! - renders the listing as typed Bus v2 UI blocks (`Heading`, `Paragraph`,
-//!   `List`; no HTML), cut to `elastos-frame-rules` bounds.
-//!
-//! An authority failure (a refused grant or a denied read/present) ends the run
-//! with its `bus-error` and draws nothing. A corrupt archive or other content
-//! failure draws a frame showing the reason with no entries and continues. It
-//! clears the current listing when the surface or its events stream closes.
-
-wit_bindgen::generate!({
-    path: "../../../../../elastos/wit-bus-v2",
-    world: "product-capsule-v2",
-});
-
 use archive_viewer::{
     check_object_uri, list_archive, Bus, BusFailure, Entry, InvokeReply, Listing, Refusal, Status,
     USERS_PREFIX,
 };
 use capsule_kit_guest::v2::{self, read_bounded_with_failure, resident, ReadFailure};
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block as UiBlock, Item, Span as UiSpan};
-use elastos::bus::{capabilities, providers, ui};
+use elastos::core::types::{BusError, Event, InvokeRequest};
+use elastos::core::{capabilities, providers};
+use elastos::ui::ui;
+use elastos::ui::ui::{Block as UiBlock, Item, Span as UiSpan};
 use wit_bindgen::{StreamReader, StreamResult};
 
 pub use elastos_frame_rules::{
@@ -95,14 +72,7 @@ fn reason(error: &BusError) -> String {
 }
 
 fn refusal_to_bus_error(refusal: Refusal) -> BusError {
-    match refusal.to_bus_failure(&archive_viewer::APP) {
-        BusFailure::Denied(why) => BusError::Denied(why),
-        BusFailure::NotFound(why) => BusError::NotFound(why),
-        BusFailure::Invalid(why) => BusError::Invalid(why),
-        BusFailure::Unavailable(why) => BusError::Unavailable(why),
-        BusFailure::Timeout(why) => BusError::Timeout(why),
-        BusFailure::Internal(why) => BusError::Internal(why),
-    }
+    refusal.to_bus_failure(&archive_viewer::APP).into()
 }
 
 /// Reads the archive by grant under `MAX_ARCHIVE_READ_BYTES`. An authority
@@ -538,7 +508,7 @@ impl resident::Resident for ArchiveReader {
     }
 }
 
-impl exports::elastos::bus::lifecycle::Guest for ArchiveReader {
+impl exports::elastos::core::lifecycle::Guest for ArchiveReader {
     async fn run(events: StreamReader<Event>) -> Result<(), BusError> {
         resident::run(Events(events), &mut Self::default()).await?;
         Ok(())
@@ -564,10 +534,6 @@ struct TestGrant {
     actions: Vec<String>,
     expires_at_ms: Option<u64>,
 }
-#[cfg(test)]
-#[path = "../../../../../bus2-proof/host/src/ui/document.rs"]
-mod host_validator;
-
 #[cfg(test)]
 mod tests {
     use super::*;

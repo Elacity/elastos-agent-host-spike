@@ -55,7 +55,7 @@ pub(crate) const PEER_ROUTE_IN_TRANSIT: &str = "in_transit";
 /// The peer's provider failed or does not know the call.
 pub(super) const CARRIER_PROVIDER_ERROR: &str = "provider_error";
 
-pub(super) const CARRIER_PROVIDER_DECISION_CODES: [&str; 16] = [
+pub(super) const CARRIER_PROVIDER_DECISION_CODES: [&str; 18] = [
     "denied",
     "rate_limited",
     "offer_unavailable",
@@ -72,6 +72,8 @@ pub(super) const CARRIER_PROVIDER_DECISION_CODES: [&str; 16] = [
     super::DID_MESSAGE_INBOX_FULL,
     super::DID_MESSAGE_TOO_LARGE,
     super::DID_MESSAGE_SELF,
+    super::sealed_stream::NOT_SEALING,
+    super::sealed_stream::SEALED_ONLY,
 ];
 
 impl CarrierProviderDecision {
@@ -95,6 +97,18 @@ impl std::fmt::Display for CarrierProviderDecision {
 pub(crate) fn peer_answered_no(route_failure: &str) -> bool {
     let last = route_failure.rsplit(' ').next();
     last.is_some_and(|code| CARRIER_PROVIDER_DECISION_CODES.contains(&code))
+}
+
+/// The cause in Home's sentence about a route that ended after something was
+/// sent. The sentence is for people and its words change, so nobody else looks
+/// for them. Without a cause nothing was sent.
+pub(crate) fn route_cause(why: &str) -> Option<&str> {
+    let ticket = say!("server.carrier_provider_invocation_failed_errors");
+    let ticket = ticket.split("{errors}").next().unwrap_or(ticket);
+    [ticket, "invocation failed: ", "route failed: "]
+        .into_iter()
+        .find_map(|said| why.split_once(said))
+        .map(|(_, cause)| cause)
 }
 
 /// Marks a call whose stream never opened, so no byte of it left this Home.
@@ -123,6 +137,11 @@ impl std::fmt::Display for CarrierTransportFailure {
 /// otherwise unreadable is the peer's bad answer and stays permanent.
 pub(super) fn carrier_answer_read_error(error: std::io::Error) -> anyhow::Error {
     use std::io::ErrorKind;
+    if crate::sealed::stream::is_not_sealing(&error) {
+        return anyhow::Error::new(CarrierProviderDecision {
+            code: super::sealed_stream::NOT_SEALING,
+        });
+    }
     let broke = matches!(
         error.kind(),
         ErrorKind::ConnectionReset

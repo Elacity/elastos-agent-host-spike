@@ -1,14 +1,13 @@
 use crate::agents::{Refused, StoredAgent};
+use crate::auth::FilesKey;
 #[cfg(unix)]
 use crate::auth::{
-    decrypt_principal_root_object_envelope_bytes, encrypt_principal_root_object_bytes,
-    ensure_no_symlink_components, open_principal_root_object_file, PrincipalRootObjectExpectation,
+    encrypt_principal_root_object_bytes, ensure_no_symlink_components,
+    open_principal_root_object_file, PrincipalRootObjectExpectation,
 };
-use ed25519_dalek::SigningKey;
 use elastos_common::localhost::rooted_localhost_fs_path;
+use elastos_identity::DidSigner;
 use elastos_runtime::auth::PrincipalRootProtectionV1;
-#[cfg(unix)]
-use rand::RngCore;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -51,27 +50,70 @@ pub(crate) fn agent_signing_key_uri(localhost_root: &str) -> String {
     format!("{localhost_root}/.AppData/ElastOS/Agent/signing-key.json")
 }
 
+/// Each exchange writes a file of its own, so the key that counts stays whole
+/// until the agent's record names the next one.
+fn agent_signing_key_uri_after(localhost_root: &str, exchanges: u64) -> String {
+    match exchanges {
+        0 => agent_signing_key_uri(localhost_root),
+        number => {
+            format!("{localhost_root}/.AppData/ElastOS/Agent/signing-key-{number}.json")
+        }
+    }
+}
+
 /// Opens a signing-key envelope through the existing protected-object reader.
 #[cfg(unix)]
 pub(crate) fn open_agent_signing_key_plaintext(
-    agent_data_key: &[u8; 32],
+    agent_data_key: &dyn FilesKey,
     expected: &PrincipalRootObjectExpectation<'_>,
     encrypted: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    decrypt_principal_root_object_envelope_bytes(agent_data_key, expected, encrypted)
+    // The caller takes ownership and wraps this allocation in Zeroizing at once.
+    // Transfer it without copying its contents.
+    let mut plain = agent_data_key.open(expected, encrypted)?;
+    Ok(std::mem::take(&mut *plain))
 }
 
-fn agent_signing_key_path(data_dir: &Path, localhost_root: &str) -> anyhow::Result<PathBuf> {
-    rooted_localhost_fs_path(data_dir, &agent_signing_key_uri(localhost_root))
-        .ok_or_else(|| anyhow::anyhow!("agent signing key path is outside the data root"))
+fn agent_signing_key_path(
+    data_dir: &Path,
+    localhost_root: &str,
+    exchanges: u64,
+) -> anyhow::Result<PathBuf> {
+    rooted_localhost_fs_path(
+        data_dir,
+        &agent_signing_key_uri_after(localhost_root, exchanges),
+    )
+    .ok_or_else(|| anyhow::anyhow!("agent signing key path is outside the data root"))
 }
 
 pub(crate) fn mint_and_store_agent_signing_key(
     data_dir: &Path,
     agent_id: &str,
     localhost_root: &str,
-    agent_data_key: &[u8; 32],
+    agent_data_key: &dyn FilesKey,
     protection: &PrincipalRootProtectionV1,
+    created_at: u64,
+) -> anyhow::Result<String> {
+    mint_and_store_agent_signing_key_after(
+        data_dir,
+        agent_id,
+        localhost_root,
+        agent_data_key,
+        protection,
+        0,
+        created_at,
+    )
+}
+
+/// The key of an agent after `exchanges` exchanges. It counts once the agent's
+/// record names it.
+pub(crate) fn mint_and_store_agent_signing_key_after(
+    data_dir: &Path,
+    agent_id: &str,
+    localhost_root: &str,
+    agent_data_key: &dyn FilesKey,
+    protection: &PrincipalRootProtectionV1,
+    exchanges: u64,
     created_at: u64,
 ) -> anyhow::Result<String> {
     #[cfg(not(unix))]
@@ -82,16 +124,16 @@ pub(crate) fn mint_and_store_agent_signing_key(
             localhost_root,
             agent_data_key,
             protection,
+            exchanges,
             created_at,
         );
         Err(Refused(PLATFORM_REFUSED.to_string()).into())
     }
     #[cfg(unix)]
     {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(seed.as_mut_slice());
-        let signing_key = SigningKey::from_bytes(&seed);
-        let agent_did = crate::crypto::encode_signing_key_did(&signing_key);
+        let (seed, signing_key) =
+            crate::auth::new_signing_seed(data_dir, crate::auth::SeedOf::Agent)?;
+        let agent_did = signing_key.did().to_string();
         if crate::collaboration_profile_authority::load_existing_device_did(data_dir)
             .map_err(|_| Refused(crate::agents::DEVICE_KEY_UNREADABLE.to_string()))?
             .as_deref()
@@ -103,7 +145,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
             schema: AGENT_SIGNING_KEY_BUNDLE_SCHEMA.to_string(),
             agent_id: agent_id.to_string(),
             agent_did: agent_did.clone(),
-            signing_seed_hex: hex::encode(seed.as_slice()),
+            signing_seed_hex: seed.to_string(),
             created_at,
         };
         let plaintext = Zeroizing::new(serde_json::to_vec(&bundle)?);
@@ -111,8 +153,8 @@ pub(crate) fn mint_and_store_agent_signing_key(
         if plaintext.len() > MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES {
             return Err(Refused(BUNDLE_TOO_LARGE.to_string()).into());
         }
-        let object_uri = agent_signing_key_uri(localhost_root);
-        let path = agent_signing_key_path(data_dir, localhost_root)?;
+        let object_uri = agent_signing_key_uri_after(localhost_root, exchanges);
+        let path = agent_signing_key_path(data_dir, localhost_root, exchanges)?;
         // The one principal-root envelope writer seals the bundle, so the
         // key file and every other protected object share one format.
         // That envelope is compatible with future agent recovery, and the
@@ -278,7 +320,15 @@ pub(crate) fn install_signing_key_dir_sync_hook(
 }
 
 pub(crate) fn remove_agent_signing_key_file(data_dir: &Path, localhost_root: &str) {
-    let Ok(path) = agent_signing_key_path(data_dir, localhost_root) else {
+    remove_agent_signing_key_file_after(data_dir, localhost_root, 0);
+}
+
+pub(crate) fn remove_agent_signing_key_file_after(
+    data_dir: &Path,
+    localhost_root: &str,
+    exchanges: u64,
+) {
+    let Ok(path) = agent_signing_key_path(data_dir, localhost_root, exchanges) else {
         return;
     };
     if crate::auth::ensure_no_symlink_components(data_dir, &path).is_err() {
@@ -290,9 +340,9 @@ pub(crate) fn remove_agent_signing_key_file(data_dir: &Path, localhost_root: &st
 fn open_verified_signing_key(
     data_dir: &Path,
     stored: &StoredAgent,
-    agent_data_key: &[u8; 32],
+    agent_data_key: &dyn FilesKey,
     recorded_did: &str,
-) -> anyhow::Result<(String, SigningKey)> {
+) -> anyhow::Result<(String, DidSigner)> {
     #[cfg(not(unix))]
     {
         let _ = (data_dir, stored, agent_data_key, recorded_did);
@@ -304,8 +354,9 @@ fn open_verified_signing_key(
 
         let agent_id = stored.record.principal_id.as_str();
         let localhost_root = stored.record.localhost_root.as_str();
-        let object_uri = agent_signing_key_uri(localhost_root);
-        let path = agent_signing_key_path(data_dir, localhost_root)?;
+        let exchanges = stored.signing_key.as_ref().map_or(0, |key| key.exchanges);
+        let object_uri = agent_signing_key_uri_after(localhost_root, exchanges);
+        let path = agent_signing_key_path(data_dir, localhost_root, exchanges)?;
         ensure_no_symlink_components(data_dir, &path)
             .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
         let (file, len) = open_principal_root_object_file(&path)
@@ -361,17 +412,10 @@ fn open_verified_signing_key(
             bundle.signing_seed_hex.zeroize();
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
         }
-        // Decode straight into the zeroizing array. A plain `[u8; 32]` would
-        // be copied, and that copy would not be erased.
-        let mut seed = Zeroizing::new([0u8; 32]);
-        let decoded =
-            hex::decode_to_slice(bundle.signing_seed_hex.as_bytes(), seed.as_mut_slice()).is_ok();
+        let signing_key = crate::auth::seed_signer(&bundle.signing_seed_hex);
         bundle.signing_seed_hex.zeroize();
-        if !decoded {
-            return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
-        }
-        let signing_key = SigningKey::from_bytes(&seed);
-        let derived = crate::crypto::encode_signing_key_did(&signing_key);
+        let signing_key = signing_key.map_err(|_| Refused(BUNDLE_MISMATCH.to_string()))?;
+        let derived = signing_key.did().to_string();
         if derived != recorded_did {
             return Err(Refused(BUNDLE_MISMATCH.to_string()).into());
         }
@@ -389,23 +433,27 @@ fn open_verified_signing_key(
 fn open_verified_signing_key_for_stored(
     data_dir: &Path,
     stored: &StoredAgent,
-    agent_data_key: &[u8; 32],
-) -> anyhow::Result<(String, SigningKey)> {
-    let Some(recorded_did) = stored.agent_did.as_deref() else {
+    agent_data_key: &dyn FilesKey,
+) -> anyhow::Result<(String, DidSigner)> {
+    let Some(recorded_did) = stored.signing_did() else {
         return Err(Refused(crate::agent_admission::NO_SIGNING_KEY.to_string()).into());
     };
     open_verified_signing_key(data_dir, stored, agent_data_key, recorded_did)
 }
 
-/// Verifies the sealed signing-key bundle for a stored agent and returns its
-/// verified DID. The private `SigningKey` stays inside this module.
+/// Verifies the sealed signing-key bundle for a stored agent and returns the
+/// agent's DID. It is the name of its first key and stays when the key is
+/// exchanged. The private `SigningKey` stays inside this module.
 pub(crate) fn verify_agent_signing_key(
     data_dir: &Path,
     stored: &StoredAgent,
-    agent_data_key: &[u8; 32],
+    agent_data_key: &dyn FilesKey,
 ) -> anyhow::Result<String> {
-    open_verified_signing_key_for_stored(data_dir, stored, agent_data_key)
-        .map(|(did, _signing_key)| did)
+    open_verified_signing_key_for_stored(data_dir, stored, agent_data_key)?;
+    stored
+        .agent_did
+        .clone()
+        .ok_or_else(|| Refused(crate::agent_admission::NO_SIGNING_KEY.to_string()).into())
 }
 
 /// Domain separator for Runtime-signed pending agent plans.
@@ -432,11 +480,8 @@ pub(crate) fn sign_agent_envelope(
     }
     #[cfg(unix)]
     {
-        let key = Zeroizing::new(crate::auth::open_agent_root_data_key(
-            data_dir,
-            &stored.protection,
-        )?);
+        let key = crate::auth::open_agent_root_data_key(data_dir, &stored.protection)?;
         let (_did, signing_key) = open_verified_signing_key_for_stored(data_dir, &stored, &key)?;
-        crate::signature_envelope::sign_envelope(&signing_key, payload, domain)
+        crate::signature_envelope::sign_envelope(&signing_key.for_person(agent_id), payload, domain)
     }
 }

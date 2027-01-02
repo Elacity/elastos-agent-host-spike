@@ -326,11 +326,26 @@ fn a_payment_whose_number_was_used_takes_no_place_of_an_open_request() {
     }
     assert_eq!(provider.store.approval_requests[0], signed);
 
-    for _ in 0..2 {
-        let told = invoke_wallet(&mut provider, alice, "system", over(number_used));
+    // Home may also say that it never began to send it.
+    let not_sent = elastos_wallet_contract::TRANSACTION_NOT_SENT_REASON;
+    let refused = invoke_wallet(&mut provider, alice, "browser", over(not_sent));
+    assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+    for reason in [not_sent, number_used, number_used] {
+        let told = invoke_wallet(&mut provider, alice, "system", over(reason));
         assert!(matches!(told, Response::Ok { .. }), "{told:?}");
+        let mut kept = provider.store.approval_requests.iter();
+        let kept = kept.find(|request| request.request_id == signed.request_id);
+        let kept = kept.unwrap();
+        assert_eq!(kept.rejection_reason.as_deref(), Some(reason));
+        assert!(
+            !approval_authority_is_active(kept, now_ts()),
+            "it waits for nothing"
+        );
     }
-    let kept = provider.store.approval_requests[0].clone();
+    // The history has the latest change last, so this one moves within it.
+    let kept = provider.store.approval_requests.iter();
+    let mut kept = kept.filter(|request| request.request_id == signed.request_id);
+    let kept = kept.next().unwrap().clone();
     let mut expected = signed;
     expected.rejection_reason = Some(number_used.into());
     expected.resolved_at = kept.resolved_at;
@@ -1203,6 +1218,47 @@ fn chain_outcome_refuses_a_pending_approval() {
                 .to_string(),
         }
     );
+}
+
+/// Another wallet sent the payment after its owner had given it up here. The
+/// request stays dismissed, and it takes what the chain says of its hash. One
+/// without a hash was not sent as far as anybody knows, so it takes nothing.
+#[test]
+fn a_dismissed_payment_takes_the_chain_outcome_only_with_its_hash() {
+    use elastos_wallet_contract::{
+        OWNER_SAYS_NOT_SENT_REASON as OWNER, WALLETCONNECT_DISMISSAL_REASON as DISMISSED,
+    };
+    for reason in [OWNER, DISMISSED] {
+        for sent in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut provider = init_provider(dir.path());
+            let outcome = completed_external_transaction_approval(&mut provider);
+            let request = &mut provider.store.approval_requests[0];
+            request.status = ApprovalStatus::Rejected;
+            request.rejection_reason = Some(reason.into());
+            request.wallet_outcome = (reason == OWNER).then_some(WalletOutcome::Declined);
+            if !sent {
+                request.signed_result = None;
+            }
+            let hash = outcome.transaction_hash.clone();
+            let answer = invoke_wallet(
+                &mut provider,
+                "person:local:alice",
+                "system",
+                WalletProviderOperationV2::AttachValidatedChainOutcome { outcome },
+            );
+            let taken = matches!(answer, Response::Ok { .. });
+            assert_eq!(taken, sent, "{reason}, sent {sent}: {answer:?}");
+            let record = &provider.store.approval_requests[0];
+            assert_eq!(record.status, ApprovalStatus::Rejected);
+            let recorded = record.validated_chain_outcome.as_ref();
+            assert_eq!(
+                recorded.map(|outcome| outcome.transaction_hash.clone()),
+                sent.then_some(hash),
+                "{reason}, sent {sent}"
+            );
+        }
+    }
 }
 
 /// Catches removal of the signed-result object check at
@@ -2179,7 +2235,7 @@ fn transaction_chain_id_must_match_the_approved_chain() {
             assert_eq!(code, "invalid_transaction_intent");
             assert_eq!(
                 message,
-                "This transaction is for a different network than the one approved."
+                "This transaction is for a different chain than the one approved."
             );
         }
         other => panic!("expected the chain_id mismatch to be refused, got {other:?}"),
@@ -2206,7 +2262,7 @@ fn transaction_chain_id_must_match_the_approved_chain() {
             assert_eq!(code, "invalid_transaction_intent");
             assert_eq!(
                 message,
-                "This transaction is for a different network than the one approved."
+                "This transaction is for a different chain than the one approved."
             );
         }
         other => panic!("expected the chain_id mismatch to be refused, got {other:?}"),
@@ -2260,10 +2316,7 @@ fn managed_signing_refuses_a_request_on_a_chain_the_account_cannot_serve() {
     ) {
         Response::Error { code, message } => {
             assert_eq!(code, "signing_error");
-            assert_eq!(
-                message,
-                "This account cannot sign on the requested chain."
-            );
+            assert_eq!(message, "This account cannot sign on the requested chain.");
         }
         other => panic!("expected the incompatible chain to be refused, got {other:?}"),
     }

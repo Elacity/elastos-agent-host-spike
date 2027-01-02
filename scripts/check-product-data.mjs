@@ -6,11 +6,14 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// What Home itself answers for an app has this name everywhere (localhost.rs of elastos-common).
+const homeServices = new Set([...(readFileSync(new URL("../elastos/crates/elastos-common/src/localhost.rs", import.meta.url), "utf8")
+  .match(/HOME_SERVICE_NAMES: [^=]+= &?\[([^\]]+)\]/)?.[1] ?? "").matchAll(/"([a-z]+)"/g)].map(([, name]) => `elastos://home/${name}`));
+
 const root = fileURLToPath(new URL("../", import.meta.url));
 const roles = new Set(["shell", "app", "viewer", "provider", "content"]);
 const privilegedApps = new Set([
-  "home", "system", "wallet", "wallet-metamask", "wallet-unisat",
-  "wallet-walletconnect", "browser", "library",
+  "home", "system", "wallet", "wallet-walletconnect", "browser", "library",
 ]);
 const rawBackends = new Set([
   "elacity", "elacity-sdk", "elacity_sdk", "gateway", "chain", "wallet",
@@ -91,6 +94,11 @@ export function validateCapsule(manifest, label = manifest?.name) {
     assert(manifest.microvm === undefined && manifest.wit_world_sha256 === undefined, `${label}: incompatible projection execution metadata`);
     assert(requireList(manifest.projections, `${label}: projections`).includes("web"), `${label}: web projection is missing`);
   }
+  if (manifest.execution === "component") {
+    // Each interface by its own version and digest. One digest for a whole file is how apps of 2.0.2 name theirs.
+    assert(manifest.bus_contract === undefined && manifest.wit_world_sha256 === undefined, `${label}: names a whole interface file`);
+    assert(object(manifest.wit_interfaces) && manifest.wit_interfaces["elastos:core@0.1"], `${label}: names no elastos:core@0.1`);
+  }
   if (manifest.type === "native-provider" || manifest.execution === "native-provider" || manifest.runtime_abi === "elastos.provider-stdio/v1") {
     same(manifest.type, "native-provider", `${label}: native provider type`);
     same(manifest.execution, "native-provider", `${label}: native provider execution`);
@@ -122,30 +130,35 @@ export function validateCapsule(manifest, label = manifest?.name) {
       }
     }
   } else {
-    assert(["shell", "localhost-provider"].includes(manifest.name), `${label}: interfaces are missing`);
+    // AgentPlane launches this guest directly. It exposes no app methods.
+    const agentHost = label === "capsules/agent-host/capsule.json" && manifest.name === "agent-host"
+      && manifest.role === "app" && manifest.execution === "component" && manifest.agent?.kind === "agent";
+    assert(agentHost || ["shell", "localhost-provider"].includes(manifest.name), `${label}: interfaces are missing`);
   }
 }
 
 // Security-relevant published affordances: risk, approval, audit, resource, operation.
 const methodContracts = [
-  ["home-gui", "elastos.shell.gui", "desktop.render", "read", "runtime_policy", "summary", "localhost://home/desktop", "render"],
-  ["home-gui", "elastos.shell.gui", "capsule.open", "launch", "runtime_policy", "event", "localhost://capsules/*", "launch"],
+  ["home-desk", "elastos.shell.gui", "desktop.render", "read", "runtime_policy", "summary", "localhost://home/desktop", "render"],
+  ["home-desk", "elastos.shell.gui", "capsule.open", "launch", "runtime_policy", "event", "localhost://capsules/*", "launch"],
   ["home-cli", "elastos.shell.cli", "facts.search", "read", "runtime_policy", "summary", "localhost://home/facts", "search"],
   ["home-cli", "elastos.shell.cli", "capsule.open", "launch", "runtime_policy", "event", "localhost://capsules/*", "launch"],
   ["browser", "elastos.browser.page", "page.open", "launch", "runtime_policy", "event", "localhost://browser/page", "open"],
   ["browser", "elastos.browser.page", "exit.select", "write", "runtime_policy", "event", "localhost://browser/exit", "select"],
   ["wallet", "elastos.wallet.accounts", "approval.sign", "payment", "user", "full", "localhost://wallet/sign", "sign"],
   ["inbox", "elastos.inbox.approvals", "request.approve", "privileged", "user", "full", "localhost://inbox/request", "approve"],
-  ["services", "elastos.services.offers", "offer.change", "write", "runtime_policy", "event", "localhost://services/offers", "change"],
+  ["system", "elastos.system.home", "offers.list", "read", "runtime_policy", "summary", "localhost://services/offers", "list"],
+  ["system", "elastos.system.home", "offer.change", "write", "runtime_policy", "event", "localhost://services/offers", "change"],
   ["people", "elastos.people.contacts", "people.summary", "read", "runtime_policy", "summary", "localhost://people", "read"],
   ["system", "elastos.system.shell", "shell.switch", "privileged", "user", "event", "localhost://home/shell", "switch"],
   ["library", "elastos.library.objects", "object.choose", "read", "user", "event"],
   ["documents", "elastos.documents.editor", "document.open", "read", "runtime_policy", "event"],
   ["archive-manager", "elastos.archive.viewer", "entry.extract", "write", "user", "event"],
+  ["file-viewer", "elastos.file.viewer", "file.open", "read", "runtime_policy", "event", "localhost://file-viewer/file", "open"],
   ["chat-room", "elastos.chat.room", "guest.approve", "privileged", "user", "full"],
   ["marketplace", "elastos.marketplace.catalog", "capsules.browse", "read", "runtime_policy", "summary"],
-  ["gba-ucity", "elastos.content.asset", "asset.open", "launch", "runtime_policy", "event"],
-  ...["wallet-metamask", "wallet-unisat", "wallet-walletconnect"].map((name) => [name, "elastos.wallet.approval-method", "method.connect", "privileged", "user", "event"]),
+  ["gba-nonogram", "elastos.content.asset", "asset.open", "launch", "runtime_policy", "event"],
+  ["wallet-walletconnect", "elastos.wallet.approval-method", "method.connect", "privileged", "user", "event"],
   ["browser-engine-adapter", "elastos.provider.browser.engine", "launch", "launch", "runtime_policy", "event", "localhost://browser-engine/*", "launch"],
   ["exit-provider", "elastos.provider.exit", "open_stream", "write", "runtime_policy", "event", "localhost://exit/*", "open_stream"],
   ["net-provider", "elastos.provider.net", "stream", "write", "runtime_policy", "event", "localhost://net/*", "stream"],
@@ -156,8 +169,9 @@ const methodContracts = [
 const schemaContracts = [
   ["documents", "elastos.documents.editor", "document.open", "input_schema", "elastos.documents.document-open/v1", "library_object"],
   ["archive-manager", "elastos.archive.viewer", "archive.open", "input_schema", "elastos.archive.open/v1", "library_object"],
+  ["file-viewer", "elastos.file.viewer", "file.open", "input_schema", "elastos.file-viewer.open/v1", "library_object"],
   ["gba-emulator", "elastos.gba.emulator", "game.open", "input_schema", "elastos.gba.rom-open/v1", "content_capsule"],
-  ["gba-ucity", "elastos.content.asset", "asset.open", "output_schema", "elastos.content.asset-opened/v1"],
+  ["gba-nonogram", "elastos.content.asset", "asset.open", "output_schema", "elastos.content.asset-opened/v1"],
 ];
 const method = (manifests, name, iface, id) => {
   const value = manifests[name]?.interfaces?.find((entry) => entry.id === iface)?.methods?.find((entry) => entry.id === id);
@@ -176,21 +190,28 @@ export function validateContracts(manifests) {
     if (kind) assert(value.accepts?.some((entry) => entry.kind === kind), `${name}: ${id} accepts ${kind}`);
   }
   same(manifests.home.role, "app", "Home host role");
-  for (const name of ["home-cli", "home-gui"]) {
+  for (const name of ["home-cli", "home-desk"]) {
     const shell = manifests[name];
     same(shell.role, "shell", `${name}: shell role`);
     same(shell.permissions, { storage: [], messaging: [] }, `${name}: Runtime owns storage and messaging`);
   }
-  same(manifests["home-gui"].execution, "web-projection", "Desktop: execution");
-  // Terminal is sealed: it asks for nothing and has no page that could.
-  const terminal = manifests["home-cli"];
-  for (const [key, value] of [["runtime_abi", "elastos.component/v1"], ["bus_contract", "elastos:bus@2.0.0"],
-    ["execution", "component"], ["entrypoint", "home-cli.component.wasm"], ["requires", []]]) same(terminal[key], value, `Terminal: ${key}`);
-  for (const key of ["asks", "capabilities", "authority", "providers", "access"]) assert(terminal[key] === undefined, `Terminal: ${key} would be a right`);
+  // Terminal and the desktop are sealed: they ask for nothing and have no page that could.
+  same(Object.keys(manifests["home-cli"].wit_interfaces ?? {}).sort(), ["elastos:core@0.1", "elastos:ui@0.2"], "Terminal: interfaces");
+  same(Object.keys(manifests["home-desk"].wit_interfaces ?? {}).sort(), ["elastos:core@0.1", "elastos:home-view@0.1"], "home-desk: interfaces");
+  for (const [name, label] of [["home-cli", "Terminal"], ["home-desk", "Desktop"]]) {
+    const view = manifests[name];
+    for (const [key, value] of [["runtime_abi", "elastos.component/v1"], ["execution", "component"],
+      ["entrypoint", `${name}.component.wasm`], ["requires", []]]) same(view[key], value, `${label}: ${key}`);
+    for (const key of ["asks", "capabilities", "authority", "providers", "access"]) assert(view[key] === undefined, `${label}: ${key} would be a right`);
+  }
   const commonMethods = (shell) => shell.interfaces.flatMap((iface) => iface.methods)
     .filter((entry) => ["capsule.open", "shell.switch"].includes(entry.id))
     .map(({ description, ...entry }) => entry).sort((a, b) => a.id.localeCompare(b.id));
-  same(commonMethods(manifests["home-gui"]), commonMethods(manifests["home-cli"]), "Home shells: common authority");
+  same(commonMethods(manifests["home-desk"]), commonMethods(manifests["home-cli"]), `home-cli: common authority of Home's views`);
+  const connector = manifests["wallet-walletconnect"];
+  same(connector.execution, "component", "WalletConnect execution");
+  same(connector.runtime_abi, "elastos.component/v1", "WalletConnect ABI");
+  same(connector.entrypoint, "wallet-walletconnect.component.wasm", "WalletConnect entrypoint");
   const browser = manifests.browser;
   same(browser.execution, "web-projection", "Browser execution");
   same(browser.entrypoint, "browser/index.html", "Browser entrypoint");
@@ -208,6 +229,8 @@ export function validateContracts(manifests) {
   same(manifests["gba-nonogram"].role, "content", "Nonogram role");
   same(manifests["gba-nonogram"].type, "data", "Nonogram type");
   same(manifests["gba-nonogram"].viewer, "gba-emulator", "Nonogram viewer");
+  same(manifests["gba-nonogram"].requires, [{ name: "gba-emulator", kind: "capsule" }], "Nonogram player");
+  same(manifests["gba-nonogram"].entrypoint, "nonogram.gba", "Nonogram game file");
   // These are the published contracts. Installed manifests may still use old names.
   for (const manifest of Object.values(manifests)) {
     const { name, provides, capabilities, permissions, authority, interfaces, asks } = manifest;
@@ -220,20 +243,24 @@ export function validateContracts(manifests) {
     for (const uri of names) {
       assert(resource(uri), `${name}: invalid resource URI`);
       if (["elastos://chain/*", "elastos://availability/*", "elastos://content/asset"].includes(uri)) continue;
+      // What Home itself answers for an app keeps this name everywhere (HOME_SERVICE_NAMES in elastos-common).
+      if (homeServices.has(uri)) continue;
       assert(uri.startsWith("localhost://"), `${name}: use localhost:// for ${uri}`);
     }
   }
 }
 
+const mediaApps = ["media-viewer", "gba-emulator", "gba-nonogram"];
 const homeCore = [
-  "shell", "localhost-provider", "did-provider", "chain-provider", "net-provider", "exit-provider",
+  ...mediaApps,
+  "localhost-provider", "did-provider", "chain-provider", "net-provider", "exit-provider",
   "browser-engine-adapter", "browser-local-exit",
   "webspace-provider", "object-provider", "wallet-provider", "model-provider",
-  "home", "home-cli", "home-gui", "system", "services", "people", "browser", "documents", "library", "marketplace", "archive-manager", "inbox", "chat-room",
+  "home", "home-cli", "home-desk", "system", "assistant", "people", "browser", "documents", "library", "marketplace", "archive-manager", "file-viewer", "inbox", "chat-room",
 ];
 const protectedProviders = ["protected-content-protect-provider", "media-provider", "custody-provider", "protected-content-decrypt-provider"];
-const obsolete = ["browser-engine-supervisor", "browser-native-proxy-engine", "browser-stream-bridge", "chat", "agent", "esp-shell", "capsule-inspector", "gba-engine-provider", "ai-provider", "llama-provider", "drm-provider", "rights-provider", "key-provider", "decrypt-provider"];
-const archiveAssets = ["home", "system", "services", "people", "documents", "library", "marketplace", "archive-manager", "inbox"];
+const obsolete = ["services", "shell", "home-gui", "browser-engine-supervisor", "browser-native-proxy-engine", "browser-stream-bridge", "chat", "agent", "esp-shell", "capsule-inspector", "gba-engine-provider", "ai-provider", "llama-provider", "drm-provider", "rights-provider", "key-provider", "decrypt-provider", "wallet-metamask", "wallet-unisat"];
+const archiveAssets = [...mediaApps, "home", "system", "assistant", "people", "documents", "library", "marketplace", "archive-manager", "file-viewer", "inbox"];
 // Excluded from default Home install: they stay published for `setup --with` and updates.
 const hiddenFromHome = ["content-block-graph-provider", "custody", "media-tools"];
 
@@ -266,7 +293,7 @@ export function parsePublishData(shellSource, rustSource) {
 export function validatePublishData(components, manifests, lists) {
   const installedHome = components.profiles.home.components.filter((name) => Object.hasOwn(manifests, name)).sort();
   same([...lists.shellDefault].sort(), installedHome, "shellDefault: published capsules must match the Home profile");
-  same([...lists.rustHome].sort(), installedHome.filter((name) => name !== "shell"), "rustHome: published capsules must match Home without the legacy helper");
+  same([...lists.rustHome].sort(), installedHome, "rustHome: published capsules must match Home");
   for (const capsule of installedHome) assert(lists.shellRequired.includes(capsule), `shellRequired: missing Home capsule ${capsule}`);
   same([...lists.shellRequired].sort(), installedHome, "Default and supported publish capsules must match");
   for (const [name, values] of Object.entries(lists)) {
@@ -308,7 +335,7 @@ export function validateComponents(components, manifests) {
     // Profile entries must name known, unretired components.
     const installed = new Set(list);
     for (const entry of list) assert(known.has(entry) && !obsolete.includes(entry), `${name}: unknown component ${entry}`);
-    if (["wallet", "wallet-metamask", "wallet-unisat", "wallet-walletconnect", "browser", "inbox"].some((entry) => installed.has(entry))) {
+    if (["wallet", "wallet-walletconnect", "browser", "inbox"].some((entry) => installed.has(entry))) {
       for (const dependency of ["chain-provider", "wallet-provider"]) assert(installed.has(dependency), `${name}: missing Wallet/Browser dependency ${dependency}`);
     }
     if (["library", "marketplace", "elacity-player"].every((entry) => installed.has(entry))) {
@@ -320,8 +347,8 @@ export function validateComponents(components, manifests) {
   // browser-host is the helper set setup adds on supported hosts, not a user profile.
   same(Object.keys(components.profiles).filter((name) => name !== "browser-host"), ["home"], "Setup installs one Home: profiles");
   const home = components.profiles.home.components;
-  for (const name of homeCore) assert(home.includes(name), `home: required component ${name}`);
-  for (const name of ["availability-provider", "site-provider", "tunnel-provider", "cloudflared", "custody-provider", "gba-emulator", "gba-ucity"]) assert(!home.includes(name), `Home: ${name} is a developer --with component`);
+  for (const name of homeCore) assert.equal(home.filter(id => id === name).length, 1, `home: required component ${name} must occur once`);
+  for (const name of ["availability-provider", "site-provider", "tunnel-provider", "cloudflared", "custody-provider"]) assert(!home.includes(name), `Home: ${name} is a developer --with component`);
   for (const name of hiddenFromHome) {
     assert(!home.includes(name), `Home: ${name} is hidden from default Home and installs only with --with`);
     assert(object(components.external[name]?.platforms), `${name}: hidden component stays published for --with`);
@@ -332,7 +359,7 @@ export function validateComponents(components, manifests) {
   assert(localAi.length === 0, `Home: local AI installs on demand, found ${localAi.join(", ")}`);
   for (const [name, component] of Object.entries(components.external)) {
     // The signer of a release reads this mark, and System offers only a marked app for agents.
-    same(component.agent_app, manifests[name]?.agent === undefined ? undefined : true, `${name}: the mark of an app for agents`);
+    same(component.agent_app, manifests[name]?.agent === undefined ? undefined : true, `${name}: agent_app must be true exactly when its manifest declares an agent, the mark of an app for agents`);
     // A capsule record is keyed by (name, release_path) and names one platform,
     // so one file cannot serve two platform rows.
     const rowsByPath = new Map();
@@ -354,6 +381,9 @@ export function validateComponents(components, manifests) {
       if (metadata.release_path?.endsWith(".tar.gz") && manifests[name]?.execution === "web-projection") present(metadata.extract_path, `${name}: ${platform} archive extraction path`);
     }
   }
+  for (const [name, manifest] of Object.entries(manifests)) {
+    assert(manifest.agent === undefined || components.external[name], `${name}: an agent app is a component of the release`);
+  }
   for (const name of [...homeCore, "availability-provider"]) {
     for (const platform of ["linux-amd64", "linux-arm64"]) assert(components.external[name]?.platforms[platform] ?? components.external[name]?.platforms["*"], `${name}: release metadata for ${platform}`);
   }
@@ -374,7 +404,7 @@ export const walletViewAssets = ['wallet-connection-loading.mjs', 'wallet-connec
 export function validateWalletViewAssets(repoRoot) {
   for (const asset of walletViewAssets) {
     const source = readFileSync(resolve(repoRoot, 'capsules/_shared', asset));
-    for (const name of ['wallet-metamask', 'wallet-unisat', 'wallet-walletconnect', 'home']) {
+    for (const name of ['wallet-walletconnect', 'home']) {
       if (name === 'home' && ['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset)) continue;
       const path = resolve(repoRoot, 'capsules', name, 'browser', asset);
       assert(existsSync(path), `shared wallet view asset missing: ${name}/${asset}`);
@@ -399,11 +429,16 @@ export function validateProductWording(repoRoot = root) {
   };
   walk("docs", true);
   walk("capsules", false);
+  walk("elastos/crates", false);
   const findings = [];
   for (const path of files.sort()) {
+    // Runtime's sentences reach the page too. A comment in its source does not.
+    const runtime = path.startsWith("elastos/crates/");
+    if (runtime && !path.endsWith(".rs")) continue;
     const bytes = readFileSync(resolve(repoRoot, path));
     if (bytes.includes(0)) continue;
-    const source = bytes.toString("utf8");
+    let source = bytes.toString("utf8");
+    if (runtime) source = source.replace(/^[ \t]*\/\/.*$/gm, "");
     for (const [term, pattern] of patterns) {
       const match = pattern.exec(source);
       if (match) findings.push(`${path}:${source.slice(0, match.index).split("\n").length}: rejected term "${term}"`);
@@ -431,7 +466,7 @@ export function validateConnectionDisclosures(repoRoot = root) {
       }
     }
   }
-  for (const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect']) walk(`capsules/${name}`);
+  for (const name of ['home','system','wallet','wallet-walletconnect']) walk(`capsules/${name}`);
   assert.equal(findings.length,0,findings.join('\n'));
 }
 
@@ -451,8 +486,8 @@ export function validateLocalNames(manifests, repoRoot = root) {
       if (entry.isDirectory()) walk(path);
       else if (/\.(?:rs|[cm]?js|html)$/.test(entry.name)) {
         readFileSync(resolve(repoRoot, path), "utf8").split("\n").forEach((line, index) => {
-          for (const [, name] of line.matchAll(/["'`]elastos:\/\/([a-z-]+)/g)) {
-            if (names.has(name) && !line.includes(`localhost://${name}`)) findings.push(`${path}:${index + 1}: use localhost:// for ${name}`);
+          for (const [, whole, name] of line.matchAll(/["'`](elastos:\/\/([a-z-]+)(?:\/[a-z]+)?)/g)) {
+            if (!homeServices.has(whole) && names.has(name) && !line.includes(`localhost://${name}`)) findings.push(`${path}:${index + 1}: use localhost:// for ${name}`);
           }
         });
       }
@@ -467,40 +502,61 @@ export function validateLocalNames(manifests, repoRoot = root) {
   assert.equal(findings.length, 0, findings.join("\n"));
 }
 
+export function capsuleManifestPath(base, name) {
+  const folder = base === "capsules" && name === "chat-room" ? "chat-room/app"
+    : base === "capsules" && ["inbox", "library", "marketplace", "assistant", "wallet-walletconnect"].includes(name) ? `${name}/sealed`
+      : base === "capsules" && name === "people" ? "_next/people" : name;
+  return `${base}/${folder}/capsule.json`;
+}
+
 export function checkProductData(repoRoot = root) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
   const json = (path) => JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
+  function readCapsule(path) {
+    const manifest = json(path);
+    validateCapsule(manifest, path);
+    if (manifest.execution === "web-projection") assert(existsSync(resolve(repoRoot, dirname(path), manifest.entrypoint)), `${path}: missing entrypoint`);
+    if (manifest.icon !== undefined) {
+      present(manifest.icon, `${path}: icon path`);
+      const capsuleRoot = realpathSync(resolve(repoRoot, dirname(path)));
+      const iconRoot = resolve(capsuleRoot, manifest.icon);
+      assert(iconRoot.startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
+      for (const size of [32, 64, 128, 256]) {
+        const icon = resolve(iconRoot, `icon-${size}.png`);
+        assert(existsSync(icon), `${path}: missing ${size}px icon`);
+        assert(realpathSync(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
+        const bytes = readFileSync(icon);
+        same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
+        same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
+      }
+    }
+    return manifest;
+  }
   const manifests = {};
   const manifestPaths = [];
   for (const base of ["capsules", "elastos/capsules"]) {
-    for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
-      const path = `${base}/${name}/capsule.json`;
+    // People is packed from capsules/_next. Its folder of version 0.3 stays in the source for its tests.
+    const names = new Set([...readdirSync(resolve(repoRoot, base)), ...(base === "capsules" ? ["people"] : [])]);
+    for (const name of [...names].sort()) {
+      const path = capsuleManifestPath(base, name);
       if (!existsSync(resolve(repoRoot, path))) continue;
-      const manifest = json(path);
-      validateCapsule(manifest, path);
+      const manifest = readCapsule(path);
       assert(!manifests[manifest.name], `${path}: duplicate capsule name`);
       manifests[manifest.name] = manifest;
       manifestPaths.push(path);
-      if (manifest.execution === "web-projection") assert(existsSync(resolve(repoRoot, dirname(path), manifest.entrypoint)), `${path}: missing entrypoint`);
-      if (manifest.icon !== undefined) {
-        present(manifest.icon, `${path}: icon path`);
-        const capsuleRoot = realpathSync(resolve(repoRoot, dirname(path)));
-        const iconRoot = resolve(capsuleRoot, manifest.icon);
-        assert(iconRoot.startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
-        for (const size of [32, 64, 128, 256]) {
-          const icon = resolve(iconRoot, `icon-${size}.png`);
-          assert(existsSync(icon), `${path}: missing ${size}px icon`);
-          assert(realpathSync(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
-          const bytes = readFileSync(icon);
-          same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
-          same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
-        }
-      }
     }
   }
-  validateContracts(manifests);
-  validateLocalNames(manifests, repoRoot);
+  // The sealed screen is the default install. The earlier page stays in the source for its tests.
+  const page = readCapsule("capsules/wallet-walletconnect/capsule.json");
+  same(page.name, "wallet-walletconnect", "WalletConnect page name");
+  same(page.execution, "web-projection", "WalletConnect page execution");
+  same(page.runtime_abi, "elastos.runtime-projection/v1", "WalletConnect page ABI");
+  same(page.entrypoint, "browser/index.html", "WalletConnect page entrypoint");
+  same(page.interfaces, manifests[page.name].interfaces, "WalletConnect interfaces");
+  const packages = { ...manifests, "wallet-walletconnect/page": page };
+  validateContracts(packages);
+  validateLocalNames(packages, repoRoot);
   validateWalletViewAssets(repoRoot);
   const components = json("components.json");
   validateComponents(components, manifests);

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { roomIsFree, stopButton, turnNote, waitForNote } from "./ci-installed-home-apps.mjs";
 import { assertJourneyEqual } from "./ci-installed-home-failure.mjs";
 
 const TURN_ROUNDS = 3;
+const STOP_MS = 5000;
 const CRASHED = "model backend transport was interrupted";
+// What Home tells the person about it.
+const BROKE_OFF = "The connection to the model broke off. Ask again.";
 
 /** Repeat a check that needs a turn which still runs when the check acts.
  *
@@ -46,7 +50,7 @@ async function turnRuns(turn, runStatus) {
 export async function crashInstalledModelRun({ startTurn, runStatus, resourceAction, visibleFailure, print = console.error }) {
   return untilTurnCaught("Crash", async round => {
     const turn = await startTurn(round);
-    assertJourneyEqual("crash_create_terminal", Boolean(turn.run.terminal), false);
+    assertJourneyEqual("crash_create_terminal", turn.run.terminal_at_ms != null, false);
     const engine = await resourceAction("engine_running");
     if (!await turnRuns(turn, runStatus)) return null;
     await resourceAction("crash_engine");
@@ -58,73 +62,64 @@ export async function crashInstalledModelRun({ startTurn, runStatus, resourceAct
     }
     assertJourneyEqual("crash_terminal_status", final.status, "failed");
     assert.equal(final.error?.message, CRASHED);
-    await visibleFailure(`Model run failed: ${CRASHED}`);
+    await visibleFailure(BROKE_OFF);
     await resourceAction("engine_stopped");
     return { turn, engine, final };
   }, print);
 }
 
-/** The page of a refused question asks again by itself until the person stops it. */
-async function stopWaitingQuestion(assistant) {
-  await assistant.waitForFunction(() => document.querySelector("[data-agent-stream-status]")?.textContent
-    === "Another answer is running. Yours starts when it ends.", null, { timeout: 10000 });
-  await assistant.locator('#agent-composer-send[data-mode="stop"]').click();
-}
-
-/** Ask for a second turn while the first one runs; Home must refuse it. */
-export async function refuseBusyModelRun({ startOwner, startContender, contenderAssistant, runStatus, visibleFailure, print = console.error }) {
+/** Ask for a second turn while the first one runs. It must wait in line and say
+ * so. Stop ends the wait, and the page can ask again. */
+export async function waitBehindModelRun({ startOwner, startContender, contenderAssistant, runStatus, print = console.error }) {
   return untilTurnCaught("Busy", async round => {
     const owner = await startOwner(round);
     if (!await turnRuns(owner, runStatus)) return null;
     const contender = await startContender();
-    // Home decides while it accepts the second turn. A first turn that still
-    // runs now ran then too, and nothing excuses a second one beside it.
-    const held = await runStatus(owner);
-    const final = await contender.terminal;
-    if (final.status === "completed" && held === "completed") return null;
-    assertJourneyEqual("busy_terminal_status", final.status, "failed");
-    assert.equal(final.error?.code, "model_busy");
-    await stopWaitingQuestion(contenderAssistant);
-    await visibleFailure("Model is busy.");
+    const says = waitForNote(contenderAssistant, "Another answer is running. Yours starts when it ends.");
+    says.catch(() => {});
+    // Without a running turn before it the second one is answered at once.
+    let final = await Promise.race([contender.terminal, says.then(() => null)]);
+    if (!final) {
+      await stopButton(contenderAssistant).click();
+      final = await contender.terminal;
+    }
+    // While the first turn runs, the second one has no answer of its own.
+    if (final.status === "completed" && await runStatus(owner) === "completed") return null;
+    assertJourneyEqual("busy_terminal_status", final.status, "cancelled");
+    assert.equal(final.error?.code, "cancelled");
+    await roomIsFree(contenderAssistant, 10000);
     return { owner, contender, final };
   }, print);
 }
 
 /** Press Stop on a running turn. Null if the model ended the answer first. */
-async function pressStop(assistant, turn, runStatus) {
-  const cancelled = assistant.page().waitForResponse(response => response.url().endsWith("/api/provider/model/runs_cancel") &&
-    response.request().frame() === assistant && response.request().postDataJSON()?.run_id === turn.run.run_id, { timeout: 30000 });
-  cancelled.catch(() => {});
-  try { await assistant.locator('#agent-composer-send[data-mode="stop"]').click(); }
+async function pressStop(assistant, turn) {
+  try { await stopButton(assistant).click({ timeout: 10000 }); }
   catch (error) {
-    // The page takes Stop away once the answer has ended.
+    // The room takes Stop away once the answer has ended.
     if ((await turn.terminal.catch(() => null))?.status !== "completed") throw error;
     return null;
   }
-  // After the end of an answer the page may still show Stop, but sends no
-  // cancel. While the turn runs it must send one.
-  const held = await runStatus(turn);
-  const answer = await cancelled.catch(error => {
-    if (held !== "completed") throw error;
-    return null;
-  });
-  // Home's answer says whether the turn had ended before Stop reached it. If it
-  // had not, Stop was accepted, and then "completed" is a fault.
-  if (answer) assertJourneyEqual("stop_cancel_http_ok", answer.ok(), true);
-  const reached = Boolean(answer) && (await answer.json()).data?.status !== "completed";
+  const pressed = Date.now();
   const final = await turn.terminal;
-  assertJourneyEqual("stop_terminal_status", final.status, reached ? "cancelled" : "completed");
-  return reached ? final : null;
+  await roomIsFree(assistant);
+  // The room says that it stopped when it stopped, and only then. An answer that ended before Stop reached it stands
+  // there whole.
+  assertJourneyEqual("stop_is_said", await turnNote(assistant) === "Stopped.", final.status === "cancelled");
+  // Somebody who pressed Stop waits a moment, not the whole answer.
+  if (final.status === "completed" && final.terminal_at_ms - pressed < STOP_MS) return null;
+  assertJourneyEqual("stop_terminal_status", final.status, "cancelled");
+  return final;
 }
 
 /** Stop a running turn. `bindEngine` runs once the turn was accepted. */
 export async function stopRunningModelTurn({ assistant, startTurn, runStatus, bindEngine = async () => {}, print = console.error }) {
   return untilTurnCaught("Stop", async round => {
     const turn = await startTurn(round);
-    assertJourneyEqual("stop_create_terminal", Boolean(turn.run.terminal), false);
+    assertJourneyEqual("stop_create_terminal", turn.run.terminal_at_ms != null, false);
     await bindEngine();
     if (!await turnRuns(turn, runStatus)) return null;
-    const final = await pressStop(assistant, turn, runStatus);
+    const final = await pressStop(assistant, turn);
     return final && { turn, final };
   }, print);
 }
@@ -138,7 +133,7 @@ export async function stopInstalledModelRun({ assistant, startTurn, runStatus, r
   const closed = await resourceAction("engine_stopped");
   assertJourneyEqual("stop_whole_engine_exit", closed.whole_engine_exit, true);
   assertJourneyEqual("stop_runtime_unchanged", closed.runtime_unchanged, true);
-  await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
+  await roomIsFree(assistant, 10000);
   return turn;
 }
 

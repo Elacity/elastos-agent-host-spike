@@ -268,8 +268,7 @@ mod component {
             "../../../../../tests/fixtures/components/bus-v1/capsule.json"
         ))
         .unwrap();
-        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let provider = ComponentProvider::new();
         let ctx = ctx.clone();
         let auth = auth.to_owned();
@@ -873,6 +872,73 @@ async fn assistant_v2_a_save_answers_with_the_revision_alone_when_asked() {
     assert_bounded_eq!(late, StatusCode::CONFLICT);
     let saved = send(V2, save(1, &document)).await;
     assert_bounded_eq!(saved, (StatusCode::OK, answer(2, document)));
+}
+
+/// A save that names what stays keeps exactly the record of a whole save. One
+/// that names something this Home does not have changes nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn assistant_v2_a_save_that_names_what_stays_equals_a_whole_one() {
+    let fixture = Fixture::new();
+    let send = async |body: Option<Value>| {
+        let request = request(V2, &fixture.assistant, body);
+        let response = fixture.app().oneshot(request).await.unwrap();
+        (response.status(), json_body(response).await)
+    };
+    let save = |revision: u64, kept: Option<Value>, document: Value| {
+        let schema = "elastos.assistant.workspace/v2";
+        let mut body = json!({"schema": schema, "if_revision": revision, "document": document});
+        if let Some(kept) = kept {
+            body["kept"] = kept;
+        }
+        Some(body)
+    };
+    let chat = |id: &str, text: &str| json!({"id": id, "messages": [{"content": text}]});
+    let chats = |ids: &[&str]| ids.iter().map(|id| chat(id, "old")).collect::<Vec<_>>();
+    let (_, first) = send(None).await;
+    // Nothing is saved yet, so nothing can stay.
+    let mut early = adopt(&first, json!({"v": 1}));
+    early["kept"] = json!([]);
+    assert_bounded_eq!(send(Some(early)).await.0, StatusCode::CONFLICT);
+    let before = json!({"v": 1, "projects": ["p"], "sessions": chats(&["a", "b", "c", "d"])});
+    assert_bounded_eq!(
+        send(Some(adopt(&first, before.clone()))).await.0,
+        StatusCode::OK
+    );
+
+    for (kept, document) in [
+        (json!(["unknown"]), json!({"v": 1})),
+        (json!(["v"]), json!({"v": 1})),
+        (json!([]), json!({"v": 1, "sessions": [["a", "x"]]})),
+        (json!([]), json!({"v": 1, "sessions": [["b", "a"]]})),
+        (json!([]), json!({"v": 1, "sessions": [["a"]]})),
+        (json!([]), json!({"v": 1, "sessions": [[0, 3]]})),
+        (
+            json!([]),
+            json!({"v": 1, "sessions": [["a", "c"], ["b", "d"]]}),
+        ),
+        (
+            json!([]),
+            json!({"v": 1, "sessions": [chat("a", "new"), ["a", "d"]]}),
+        ),
+    ] {
+        let (status, _) = send(save(1, Some(kept), document.clone())).await;
+        assert_bounded_eq!(status, StatusCode::CONFLICT);
+        assert_bounded_eq!(send(None).await.1["document"], before);
+    }
+
+    // One chat is new, one changed, one is gone, and two stay.
+    let after = json!({"v": 2, "projects": ["p"], "sessions":
+        [chat("n", "new"), chat("a", "old"), chat("b", "old"), chat("d", "changed")]});
+    let short = json!({"v": 2, "sessions": [chat("n", "new"), ["a", "b"], chat("d", "changed")]});
+    let kept = Some(json!(["projects"]));
+    let (status, saved) = send(save(1, kept.clone(), short.clone())).await;
+    assert_bounded_eq!((status, &saved["document"]), (StatusCode::OK, &after));
+    assert_bounded_eq!(fixture.read(NEW_OBJECT)["document"], after);
+    // The names belong to one revision only.
+    assert_bounded_eq!(send(save(1, kept, short)).await.0, StatusCode::CONFLICT);
+    let (status, saved) = send(save(2, None, after.clone())).await;
+    assert_bounded_eq!((status, &saved["document"]), (StatusCode::OK, &after));
 }
 
 #[cfg(unix)]

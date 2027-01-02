@@ -1,26 +1,28 @@
+/* words: english */
+import "./words.js";
 export const walletConnectPeerName = value => typeof value === 'string' ? Array.from(value.replace(/[\u0000-\u001f\u007f\ud800-\udfff]/gu,'')).slice(0,80).join('') : undefined;
-const networks = new Map([[1,'Ethereum'],[20,'Elastos Smart Chain'],[8453,'Base'],[11155111,'Sepolia test network']]);
-const noSupportedNetwork = 'Your wallet did not approve a chain that this Home supports. Select Connect wallet and choose Ethereum, Elastos Smart Chain, Base or Sepolia in your wallet.';
-const unavailableNetwork = id => `WalletConnect in this Home does not offer chain ${id}.`;
+const networks = new Map([[1,'Ethereum'],[20,'Elastos Smart Chain'],[8453,'Base'],[11155111,say.english("wallet-walletconnect.sepolia_test_network")]]);
+const noSupportedNetwork = say.english("wallet-walletconnect.your_wallet_did_not_approve_a_chain_that_this");
+const unavailableNetwork = id => say.english("wallet-walletconnect.walletconnect_in_this_home_does_not_offer_3", { id });
 // Shared with capsule and SDK journey tests so copy has one source.
 export const walletConnectMessages = {
-  proposalDeclined: 'Your wallet declined the connection request. Select Connect wallet to try again.',
-  ownershipDeclined: 'Your wallet declined the ownership signature. Select Connect wallet to try again.',
-  linkTimeout: 'Your wallet did not answer in time. Select Connect wallet to try again.',
-  linkError: 'Home could not connect your wallet. Select Connect wallet to try again.',
-  signatureDeclined: 'Your wallet declined this signature request. Ask the app to send a new request.',
-  signatureTimeout: 'Your wallet did not answer in time. Ask the app to send a new signature request.',
-  signatureError: 'Home could not finish this signature request. Ask the app to send a new request.',
-  transactionDeclined: 'Your wallet declined this transaction. Check your wallet and Activity in Wallet before you send again.',
-  transactionTimeout: 'Your wallet did not answer in time. Check your wallet and Activity in Wallet before you send again.',
-  transactionError: 'Home could not confirm this transaction. Check your wallet and Activity in Wallet before you send again.',
-  consumed: 'This request is no longer available for review here. Check your wallet and Activity in Wallet before you ask the app for a new request.',
-  transactionRecovery: 'Check your wallet and Activity in Wallet before you send again.',
-  unsupportedNetwork: id => `${unavailableNetwork(id)} Open Wallet to check your requests and activity.`,
-  pendingUnsupportedNetwork: id => `${unavailableNetwork(id)} Reject this request in Wallet.`,
-  unapprovedNetwork: name => `This wallet connection has no approved account on ${name}. Select Connect wallet for a new QR code and choose the requested account and chain.`,
-  cancelled: 'Wallet connection cancelled.',
-  updateFinishing: 'WalletConnect continues when the update finishes.',
+  proposalDeclined: say.english("wallet-walletconnect.your_wallet_declined_the_connection_request"),
+  ownershipDeclined: say.english("wallet-walletconnect.your_wallet_declined_the_ownership_signature"),
+  linkTimeout: say.english("wallet-walletconnect.your_wallet_did_not_answer_in_time_select"),
+  linkError: say.english("wallet-walletconnect.home_could_not_connect_your_wallet_select"),
+  signatureDeclined: say.english("wallet-walletconnect.your_wallet_declined_this_signature_request"),
+  signatureTimeout: say.english("wallet-walletconnect.your_wallet_did_not_answer_in_time_ask_the"),
+  signatureError: say.english("wallet-walletconnect.home_could_not_finish_this_signature_request"),
+  transactionDeclined: say.english("wallet-walletconnect.your_wallet_declined_this_transaction_check"),
+  transactionTimeout: say.english("wallet-walletconnect.your_wallet_did_not_answer_in_time_check_your"),
+  transactionError: say.english("wallet-walletconnect.home_could_not_confirm_this_transaction_check"),
+  consumed: say.english("wallet-walletconnect.this_request_is_no_longer_available_for"),
+  transactionRecovery: say.english("wallet-walletconnect.check_your_wallet_and_activity_in_wallet"),
+  unsupportedNetwork: id => say.english("wallet-walletconnect.unavailable_network_open_wallet_to_check_your", { unavailableNetwork: unavailableNetwork(id) }),
+  pendingUnsupportedNetwork: id => say.english("wallet-walletconnect.unavailable_network_reject_this_request_in", { unavailableNetwork: unavailableNetwork(id) }),
+  unapprovedNetwork: name => say.english("wallet-walletconnect.this_wallet_connection_has_no_approved_2", { name }),
+  cancelled: say.english("wallet-walletconnect.wallet_connection_cancelled"),
+  updateFinishing: say.english("wallet-walletconnect.walletconnect_continues_when_the_update"),
 };
 export const isWalletConnectNetwork = namespace => networks.has(Number(String(namespace).split(':')[1]));
 const approvedNetworks = provider => {
@@ -30,8 +32,8 @@ const approvedNetworks = provider => {
 // This module runs only in the connector's opaque frame. Runtime owns approval authority.
 export function createWalletConnectClient({ api, origin, copyLink, pairingView, onPhase = () => {}, loadAdapter = () => import(`./vendor/reown-appkit.js?instance=${crypto.randomUUID()}`), clearMemory = () => {} }) {
   let provider, adapter, activeRevision, sessionApi, projectId, pairing, operation, restoring, restoreAttempt, retiring, cleanupPromise, latestPermission, cleanupRequired = false, removed = false, hadSession = false, sessionExpiry = 0, generation = 0, operationContext, operationDispatched = false, observedAccounts;
-  const stopped = 'Home stopped waiting for your wallet. Select Connect wallet for a new QR code.';
-  const removedMessage = 'Your wallet removed this connection. Select Connect wallet for a new QR code.';
+  const stopped = say.english("wallet-walletconnect.home_stopped_waiting_for_your_wallet_select");
+  const removedMessage = say.english("wallet-walletconnect.your_wallet_removed_this_connection_select");
   const muted = message => Object.assign(new Error(message), {tone:'muted'});
   const waitFor = async (promise, signal) => {
     if (!signal) return promise;
@@ -49,7 +51,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
       walletConnectMessages[`${context}Declined`]), {tone:'muted',code:Number(error.code)});
     // The pinned SDK creates an Error for its deadline; wallet replies are JSON objects.
     if (error instanceof Error && error.code === 6 && error.message === 'Request expired. Please try again.') return Object.assign(new Error(walletConnectMessages[`${prefix}Timeout`]), {tone:'muted'});
-    const message = localError && [walletConnectMessages.cancelled,'The QR code expired. Select Connect wallet for a new one.','Internet access for WalletConnect was turned off. Select Connect wallet to ask again.'].includes(error?.message) ? error.message : walletConnectMessages[`${prefix}Error`];
+    const message = localError && [walletConnectMessages.cancelled,say.english("wallet-walletconnect.the_qr_code_expired_select_connect_wallet_for"),say.english("wallet-walletconnect.internet_access_for_walletconnect_was_turned")].includes(error?.message) ? error.message : walletConnectMessages[`${prefix}Error`];
     return Object.assign(new Error(message), {tone:'muted'});
   };
   const requireNetwork = namespace => {
@@ -73,8 +75,8 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     // A fresh action must match the account this window can currently display.
     const shownAccounts=observedAccounts ?? provider.accounts;
     if (Array.isArray(shownAccounts) && (!shownAccounts[0] || String(shownAccounts[0]).toLowerCase() !== String(value).toLowerCase()))
-      throw muted('Select an account in your wallet.');
-    if (!/^0x[0-9a-fA-F]{40}$/.test(value || '')) throw new Error('Select an account in your wallet.');
+      throw muted(say.english("wallet-walletconnect.select_an_account_in_your_wallet"));
+    if (!/^0x[0-9a-fA-F]{40}$/.test(value || '')) throw new Error(say.english("wallet-walletconnect.select_an_account_in_your_wallet"));
     return value;
   };
   const chain = async signal => {
@@ -82,7 +84,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     // The pinned WalletConnect provider returns a number; EIP-1193 wallets use hex.
     const id = typeof value === 'number' ? value
       : typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value) ? Number(value) : NaN;
-    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Wallet returned an invalid chain.');
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Error(say.english("wallet-walletconnect.wallet_returned_an_invalid_chain"));
     return `eip155:${id}`;
   };
   const same = (a,b) => String(a).toLowerCase() === String(b).toLowerCase();
@@ -108,8 +110,8 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     const task = (async()=>{
       try { await api('storage',{method:'DELETE'}); }
       catch (error) {
-        if (error.message === 'This wallet window expired. Close it and open WalletConnect again.') throw error;
-        throw muted('Home could not clear this connection. Select Connect wallet to try again.');
+        if (error.message === say.english("wallet-walletconnect.this_wallet_window_expired_close_it_and_open")) throw error;
+        throw muted(say.english("wallet-walletconnect.home_could_not_clear_this_connection_select"));
       }
       provider = undefined; observedAccounts = undefined; adapter = undefined; activeRevision = undefined; sessionApi = undefined;
       cleanupRequired = false; hadSession = false; sessionExpiry = 0; clearMemory();
@@ -133,7 +135,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     const config = await waitFor(api('wallet/config'),signal);
     const permission = await waitFor(api('internet'),signal);
     latestPermission = permission;
-    if (permission.status !== 'granted') throw Object.assign(muted('WalletConnect needs internet access. An admin of this Home can allow it in Inbox. Then select Connect wallet.'),{code:'permission'});
+    if (permission.status !== 'granted') throw Object.assign(muted(say.english("wallet-walletconnect.walletconnect_needs_internet_access_an_admin_2")),{code:'permission'});
     if (permission.update_finishing) throw Object.assign(muted(walletConnectMessages.updateFinishing),{code:'walletconnect_update_finishing'});
     if (activeRevision !== undefined && activeRevision !== config.walletconnect.storage_revision) {
       provider = undefined;
@@ -149,7 +151,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     return {
       signal, contextKey:'wallet-walletconnect', projectId, chains:[1,20,8453,11155111], api:sessionApi,
       runtimeUrl:`${origin}/api/apps/wallet-walletconnect`, relayUrl:`${origin.replace(/^http/,'ws')}/api/apps/wallet-walletconnect/relay`,
-      metadata:{name:'ElastOS Home',description:'Approve requests from your ElastOS Home',url:origin,icons:[]},
+      metadata:{name:say.english("wallet-walletconnect.elastos_home"),description:say.english("wallet-walletconnect.approve_requests_from_your_elastos_home"),url:origin,icons:[]},
       copyLink,onPhase,
     };
   };
@@ -182,7 +184,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     const activeChain = provider?.chainId ? `eip155:${provider.chainId}` : selected?.split(':').slice(0,2).join(':');
     return {status:session ? 'connected':'disconnected',revision:generation,removed,
       expired:hadSession && sessionExpiry <= Date.now()/1000,cleanupRequired,relayConnected:provider?.signer?.client?.core?.relayer?.connected ?? null,
-      session:session ? {name:String(session.peer?.metadata?.name || 'your wallet').replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80),
+      session:session ? {name:String(session.peer?.metadata?.name || say.english("wallet-walletconnect.your_wallet")).replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80),
         chain:activeChain,address:typeof activeAddress === 'string' && /^0x[0-9a-fA-F]{40}$/.test(activeAddress) ? activeAddress : undefined} : undefined};
   };
   const changed = detail => onPhase('changed',{...detail,connection:connectionFacts()});
@@ -205,7 +207,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
         const authorityChanged=proofAllowed !== permitsProof();proofAllowed=permitsProof();
         if (selectionChanged || authorityChanged) generation++;
         if ((selectionChanged || authorityChanged) && operationDispatched && operationContext !== 'transaction_intent') operation?.abort(muted(operationContext === 'link'
-          ? 'Wallet changed or the challenge expired. Select Connect wallet to try again.' : walletConnectMessages.consumed));
+          ? say.english("wallet-walletconnect.wallet_changed_or_the_challenge_expired") : walletConnectMessages.consumed));
         changed({event:name,selectionChanged});
       });
       const relayer = current.signer?.client?.core?.relayer;
@@ -221,7 +223,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
       current.on('disconnect',()=>{
         if (provider !== current) return;
         generation++; removed = sessionExpiry > Date.now()/1000;
-        operation?.abort(Object.assign(muted(removed ? removedMessage : 'This phone connection expired. Select Connect wallet for a new QR code.'),{walletRemoved:removed}));
+        operation?.abort(Object.assign(muted(removed ? removedMessage : say.english("wallet-walletconnect.this_phone_connection_expired_select_connect")),{walletRemoved:removed}));
         changed();
       });
     }
@@ -253,7 +255,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     const permission = observedGeneration !== generation && latestPermission ? latestPermission : read;
     latestPermission = permission;
     if (permission.status !== 'granted' && (provider || pairing || operation || adapter)) {
-      const clearing = reset(Object.assign(muted('Internet access for WalletConnect was turned off. Select Connect wallet to ask again.'),{code:'permission'}));
+      const clearing = reset(Object.assign(muted(say.english("wallet-walletconnect.internet_access_for_walletconnect_was_turned")),{code:'permission'}));
       // Home's permission reply is a display fact; SDK retirement can take longer.
       onPhase('permission',permission);
       await clearing;
@@ -284,10 +286,10 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     return {...connectionFacts(),permission,permissionFresh};
   };
   return { async effect(action) {
-    if (action.kind === 'stop-signin') {if(['signin','signin-select','wallet-apps'].includes(operationContext))operation?.abort(muted('Sign-in request ended.'));return;}
+    if (action.kind === 'stop-signin') {if(['signin','signin-select','wallet-apps'].includes(operationContext))operation?.abort(muted(say.english("wallet-walletconnect.sign_in_request_ended")));return;}
     if (action.kind === 'disconnect' || action.kind === 'cancel') return reset();
     if (action.kind === 'status') return status();
-    if (operation && !operation.signal.aborted) throw new Error('A wallet request is already active.');
+    if (operation && !operation.signal.aborted) throw new Error(say.english("wallet-walletconnect.a_wallet_request_is_already_active"));
     const attempt = new AbortController();
     generation++;
     operation = attempt;
@@ -308,15 +310,15 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     const signer = await address(signal), namespace = await chain(signal);
     if(action.kind==='signin-select'){const name=walletConnectPeerName(provider.session?.peer?.metadata?.name);return {connector:'walletconnect',address:signer,chain_id:Number(namespace.split(':')[1]),network:'',...(name?{name}:{})};}
     if(action.kind==='signin') {
-      if(typeof action.message!=='string'||!action.message||action.message.length>32768||!same(action.address,signer)||`eip155:${action.chain_id}`!==namespace)throw Object.assign(new Error('Wallet changed.'),{code:'changed'});
-      const check=async()=>{signal.throwIfAborted();if(generation!==revision||!same(await address(signal),signer)||await chain(signal)!==namespace)throw Object.assign(new Error('Wallet changed.'),{code:'changed'});};
+      if(typeof action.message!=='string'||!action.message||action.message.length>32768||!same(action.address,signer)||`eip155:${action.chain_id}`!==namespace)throw Object.assign(new Error(say.english("wallet-walletconnect.wallet_changed_2")),{code:'changed'});
+      const check=async()=>{signal.throwIfAborted();if(generation!==revision||!same(await address(signal),signer)||await chain(signal)!==namespace)throw Object.assign(new Error(say.english("wallet-walletconnect.wallet_changed_2")),{code:'changed'});};
       await check();operationDispatched=true;onPhase('signature',{address:signer,chain:namespace});
       const signature=await request({method:'personal_sign',params:[signData(action.message),signer]},300,'signature',signal);
-      await check();if(typeof signature!=='string'||!signature||signature.length>16384)throw new Error('Invalid wallet signature');
+      await check();if(typeof signature!=='string'||!signature||signature.length>16384)throw new Error(say.english("wallet-walletconnect.invalid_wallet_signature"));
       return {signature,signature_type:'personal_sign',public_key:''};
     }
     if (action.kind === 'link') {
-      if (action.expectedAddress && (!same(action.expectedAddress,signer) || action.expectedChain !== namespace)) throw Object.assign(new Error('Select this wallet address and chain, then try again.'), {code:'changed'});
+      if (action.expectedAddress && (!same(action.expectedAddress,signer) || action.expectedChain !== namespace)) throw Object.assign(new Error(say.english("wallet-walletconnect.select_this_wallet_address_and_chain_then_try")), {code:'changed'});
       if (action.addAccount) {
         const saved=await waitFor(api('wallet/accounts'),signal);
         signal.throwIfAborted();
@@ -326,36 +328,36 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
       const check = async () => {
         signal.throwIfAborted();
         if (generation !== revision || !same(await address(signal),signer) || await chain(signal) !== namespace
-          || !Number.isSafeInteger(challenge.expires_at) || challenge.expires_at <= Date.now()/1000) throw new Error('Wallet changed or the challenge expired. Select Connect wallet to try again.');
+          || !Number.isSafeInteger(challenge.expires_at) || challenge.expires_at <= Date.now()/1000) throw new Error(say.english("wallet-walletconnect.wallet_changed_or_the_challenge_expired"));
       };
       await check();
       operationDispatched = true;
       const reportedName = provider.session?.peer?.metadata?.name;
       const walletPeerName = walletConnectPeerName(reportedName);
-      onPhase('ownership',{expiresAt:challenge.expires_at,address:signer,chain:namespace,name:walletPeerName || 'your wallet'});
+      onPhase('ownership',{expiresAt:challenge.expires_at,address:signer,chain:namespace,name:walletPeerName || say.english("wallet-walletconnect.your_wallet")});
       const signature = await request({method:'personal_sign',params:[signData(challenge.message),signer]}, 300, 'ownership',signal);
       await check();
       await api('/api/auth/evm/verify',{method:'POST',body:JSON.stringify({message:challenge.message,signature,...(walletPeerName ? {wallet_peer_name:walletPeerName} : {})})});
       return {status:'linked'};
     }
-    if (action.kind !== 'approve') throw new Error('Unsupported wallet request.');
+    if (action.kind !== 'approve') throw new Error(say.english("wallet-walletconnect.unsupported_wallet_request"));
     const path = `wallet/approvals/${encodeURIComponent(action.approvalRequestId)}`;
     const requests = (await api('wallet/approvals')).approval_requests || [];
     const review = requests.find(r=>r.request_id === action.approvalRequestId);
     operationContext = review?.intent;
     if (!review || review.status !== 'pending') throw Object.assign(new Error(walletConnectMessages.consumed), {tone:'muted'});
     requireNetwork(review.chain_namespace);
-    if (!same(review.address,signer) || review.chain_namespace !== namespace) throw new Error('Select the requested account and chain in your wallet, then review again.');
+    if (!same(review.address,signer) || review.chain_namespace !== namespace) throw new Error(say.english("wallet-walletconnect.select_the_requested_account_and_chain_in"));
     const ttl = review.expires_at - Math.ceil(Date.now()/1000);
-    if (!Number.isSafeInteger(review.expires_at) || ttl <= 0 || review.intent === 'transaction_intent' && ttl < 300) throw new Error('Wallet request expires soon. Request a fresh review.');
+    if (!Number.isSafeInteger(review.expires_at) || ttl <= 0 || review.intent === 'transaction_intent' && ttl < 300) throw new Error(say.english("wallet-walletconnect.wallet_request_expires_soon_request_a_fresh"));
     const supported = ['auth_challenge','browser_personal_sign','browser_typed_data_sign','capability_grant','credential','publish_envelope','protected_content_rights_signature','transaction_intent','revocation'];
-    if (!supported.includes(review.intent)) throw new Error('This request type is unavailable in WalletConnect. Reject it in Wallet.');
+    if (!supported.includes(review.intent)) throw new Error(say.english("wallet-walletconnect.this_request_type_is_unavailable_in"));
     if (review.intent === 'browser_typed_data_sign')
-      throw new Error('Typed data signing is unavailable in this connector. Reject this request in Wallet or use another account in Wallet.');
+      throw new Error(say.english("wallet-walletconnect.typed_data_signing_is_unavailable_in_this"));
     const {handoff,binding} = await api(`${path}/approve`,{method:'POST',body:'{}'});
     if (!handoff || !binding || handoff.request_id !== action.approvalRequestId
       || handoff.payload_hash !== binding.payload_hash || !same(handoff.signer,signer)
-      || binding.chain_namespace !== namespace || !/^0x[0-9a-fA-F]{64}$/.test(handoff.payload_hash || '')) throw new Error('Runtime returned an invalid wallet binding.');
+      || binding.chain_namespace !== namespace || !/^0x[0-9a-fA-F]{64}$/.test(handoff.payload_hash || '')) throw new Error(say.english("wallet-walletconnect.runtime_returned_an_invalid_wallet_binding"));
     const check = async () => {
       signal.throwIfAborted();
       if (generation !== revision || !same(await address(signal),signer) || await chain(signal) !== namespace
@@ -377,7 +379,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
       expiry = await check();
       if (handoff.intent === 'transaction_intent') {
         if (transaction) requireNetwork(`eip155:${Number.parseInt(transaction.chainId,16)}`);
-        if (!transaction || !same(transaction.from,signer) || `eip155:${Number.parseInt(transaction.chainId,16)}` !== namespace) throw new Error('Runtime returned an invalid transaction.');
+        if (!transaction || !same(transaction.from,signer) || `eip155:${Number.parseInt(transaction.chainId,16)}` !== namespace) throw new Error(say.english("wallet-walletconnect.runtime_returned_an_invalid_transaction"));
       }
     } catch (error) {
       // The phone was not asked, so surely nothing was signed. Told so, Home can ask for the same again at once.
@@ -387,23 +389,23 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     }
     if (handoff.intent === 'transaction_intent') {
       operationDispatched = true;
-      onPhase('transaction',{expiresAt:Math.floor(Date.now()/1000)+expiry,name:String(provider.session?.peer?.metadata?.name || 'your wallet').replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80)});
+      onPhase('transaction',{expiresAt:Math.floor(Date.now()/1000)+expiry,name:String(provider.session?.peer?.metadata?.name || say.english("wallet-walletconnect.your_wallet")).replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80)});
       const hash = await walletRequest({method:'eth_sendTransaction',params:[transaction]},expiry,'transaction');
-      if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error('Wallet returned an invalid transaction hash. The wallet may have sent it. Check your wallet before sending again.');
+      if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error(say.english("wallet-walletconnect.wallet_returned_an_invalid_transaction_hash"));
       // A returned hash is retained even if the account, network or expiry changed while sending.
       let receipt;
       try { receipt = await api(`${path}/complete`,{method:'POST',body:JSON.stringify({payload_hash:handoff.payload_hash,signer,transaction_hash:hash})}); }
-      catch { throw Object.assign(new Error(`Wallet returned transaction hash ${hash}. Runtime could not confirm it. Keep this hash and check it before sending again.`),{transactionHash:hash}); }
-      return {status:receipt.receipt_status || 'completed',effect:'transaction',message:receipt.receipt_status === 'sent_after_dismissal' ? 'Request dismissed. Your wallet reported this transaction as sent.' : 'Transaction sent.'};
+      catch { throw Object.assign(new Error(say.english("wallet-walletconnect.wallet_returned_transaction_hash_hash_runtime", { hash })),{transactionHash:hash}); }
+      return {status:receipt.receipt_status || 'completed',effect:'transaction',message:receipt.receipt_status === 'sent_after_dismissal' ? say.english("wallet-walletconnect.request_dismissed_your_wallet_reported_this") : say.english("wallet-walletconnect.transaction_sent")};
     }
-    if (handoff.signature_type !== 'personal_sign' || typeof handoff.message !== 'string') throw new Error('Runtime returned an invalid signature request.');
+    if (handoff.signature_type !== 'personal_sign' || typeof handoff.message !== 'string') throw new Error(say.english("wallet-walletconnect.runtime_returned_an_invalid_signature_request"));
     operationDispatched = true;
-    onPhase('signature',{expiresAt:Math.floor(Date.now()/1000)+expiry,name:String(provider.session?.peer?.metadata?.name || 'your wallet').replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80)});
+    onPhase('signature',{expiresAt:Math.floor(Date.now()/1000)+expiry,name:String(provider.session?.peer?.metadata?.name || say.english("wallet-walletconnect.your_wallet")).replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80)});
     const method = 'personal_sign';
     const signature = await walletRequest({method,params:[signData(handoff.message),signer]},expiry,'signature');
     await check();
     try { await api(`${path}/complete`,{method:'POST',body:JSON.stringify({payload_hash:handoff.payload_hash,signer,signature,signature_type:'personal_sign'})}); }
-    catch (error) { if (error.message === 'This wallet window expired. Close it and open WalletConnect again.') throw error; throw Object.assign(new Error(walletConnectMessages.signatureError), {tone:'muted'}); }
+    catch (error) { if (error.message === say.english("wallet-walletconnect.this_wallet_window_expired_close_it_and_open")) throw error; throw Object.assign(new Error(walletConnectMessages.signatureError), {tone:'muted'}); }
     return {status:'completed',effect:'signature'};
     } finally { if (operation === attempt) operation = undefined; }
   }};

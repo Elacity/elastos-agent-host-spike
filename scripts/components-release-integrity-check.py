@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
@@ -340,12 +341,30 @@ def is_audited_source_capsule(manifest):
     return manifest.get("role") == "content" and manifest.get("type") == "data"
 
 
+# Where the sealed form of an app lies that takes the place of its page in a release.
+SEALED_APPS = {"assistant": "assistant/sealed", "browser": "browser/sealed", "chat-room": "chat-room/app",
+               "inbox": "inbox/sealed", "wallet-walletconnect": "wallet-walletconnect/sealed",
+               "library": "library/sealed", "marketplace": "marketplace/sealed", "wallet": "_next/wallet",
+               "people": "_next/people"}
+COMPONENT_ONLY = {"chat-room", "inbox", "library", "marketplace", "assistant", "wallet-walletconnect", "people"}
+
+
+def sealed_source(root, name, entry):
+    """The folder that this record of an app was made from. A record of a page names the page."""
+    if name in COMPONENT_ONLY or (
+        name in SEALED_APPS and isinstance(entry, dict) and entry.get("execution") == "component"
+    ):
+        return root / "capsules" / SEALED_APPS[name]
+    return root / "capsules" / name
+
+
 def audit_capsule_artifact_metadata(
     data,
     source_root,
     selected_components=None,
     installed_data_dir=None,
     require_selected=False,
+    app_sources=None,
 ):
     if source_root is None:
         return []
@@ -354,17 +373,33 @@ def audit_capsule_artifact_metadata(
     source_root = Path(source_root)
     installed_data_dir = Path(installed_data_dir) if installed_data_dir else None
     capsules = data.get("capsules") or {}
-    names = sorted(selected_components) if require_selected and selected_components else sorted(capsules)
-    for name in names:
+    names = set(selected_components if require_selected and selected_components else capsules)
+    # A missing record cannot remove a component-only app from the audit.
+    if selected_components is None:
+        names.update(name for name in COMPONENT_ONLY if (source_root / "capsules" / name).is_dir())
+    else:
+        names.update(COMPONENT_ONLY.intersection(selected_components))
+    for name in sorted(names):
         entry = capsules.get(name)
-        capsule_root = source_root / "capsules" / name
+        base = source_root / "capsules" / name
+        capsule_root = (app_sources or {}).get(name) or sealed_source(source_root, name, entry)
         manifest_path = capsule_root / "capsule.json"
+        if capsule_root != base and capsule_root not in (
+            base / "sealed", base / "app", source_root / "capsules/_next" / name
+        ):
+            errors.append(f"{name}: unexpected app source")
+            continue
         if not manifest_path.is_file():
+            if capsule_root != base:
+                errors.append(f"{name}: missing app source manifest")
             continue
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception as exc:
             errors.append(f"{name}: failed to read source manifest: {exc}")
+            continue
+        if capsule_root != base and (manifest.get("name") != name or not is_audited_source_capsule(manifest)):
+            errors.append(f"{name}: unexpected app source manifest")
             continue
         if not is_audited_source_capsule(manifest):
             continue
@@ -397,6 +432,7 @@ def audit_capsule_artifact_metadata(
             "execution": manifest.get("execution"),
             "bus_contract": manifest.get("bus_contract"),
             "wit_world_sha256": manifest.get("wit_world_sha256"),
+            "wit_interfaces": manifest.get("wit_interfaces"),
             "projections": manifest.get("projections") or [],
         }
         if manifest.get("role") == "content" and manifest.get("type") == "data":
@@ -778,6 +814,37 @@ def run_self_test():
         if audit_capsule_artifact_metadata(projection_good, root):
             raise AssertionError("matching projection metadata should pass")
 
+        entries = {}
+        for name in ("library", "marketplace", "assistant", "wallet-walletconnect", "chat-room"):
+            app = root / "capsules" / name
+            sealed = app / ("app" if name == "chat-room" else "sealed")
+            sealed.mkdir(parents=True)
+            (app / "capsule.json").write_text(json.dumps({**projection_manifest, "name": name}))
+            entrypoint = f"{name}.component.wasm"
+            (sealed / "capsule.json").write_text(json.dumps({**manifest, "name": name, "entrypoint": entrypoint}))
+            (sealed / entrypoint).write_bytes(b"component")
+            entry = {
+                **good["capsules"]["component-demo"],
+                "install_path": f"capsules/{name}",
+                "entrypoint": entrypoint,
+                "browser_assets": [],
+            }
+            # The record of an app that lies in the source and has no page may not be missing.
+            errors = audit_capsule_artifact_metadata({"capsules": entries}, root)
+            if errors != [f"{name}: installed components manifest missing capsule metadata"] * (name in COMPONENT_ONLY):
+                raise AssertionError(errors)
+            entries[name] = entry
+            errors = audit_capsule_artifact_metadata({"capsules": entries}, root)
+            if errors:
+                raise AssertionError(errors)
+            (sealed / entrypoint).write_bytes(b"incorrect")
+            errors = audit_capsule_artifact_metadata({"capsules": entries}, root)
+            if errors != [f"{name}: entrypoint_sha256 mismatch"]:
+                raise AssertionError(errors)
+            (sealed / entrypoint).write_bytes(b"component")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
         content_root = root / "capsules" / "gba-demo"
         content_root.mkdir(parents=True)
         content_manifest = {
@@ -851,6 +918,7 @@ def parse_args(argv):
         "--source-home-data-dir",
         help="Installed source-home data dir used to verify stamped capsule parity.",
     )
+    parser.add_argument("--app-source", nargs=2, action="append", default=[])
     parser.add_argument("--self-test", action="store_true", help="run built-in checker tests")
     return parser.parse_args(argv)
 
@@ -902,6 +970,7 @@ def main(argv):
             selected_components=selected_components,
             installed_data_dir=args.source_home_data_dir,
             require_selected=bool(args.source_home_data_dir and selected_components),
+            app_sources={name: Path(directory) for name, directory in args.app_source},
         )
     )
     if errors:

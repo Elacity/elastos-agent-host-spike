@@ -37,11 +37,11 @@ const HOME_BROWSER_EXIT_LOCAL_OFFER_ID: &str = "local:provider:browser-exit";
 const HOME_BROWSER_EXIT_PEER_SERVICE_URI: &str = "elastos://peer/browser-exit";
 const HOME_REMOTE_EXIT_SERVICE_KIND: &str = "remote_exit";
 pub(super) const PROFILE_REQUIRED_DISCOVERY_MESSAGE: &str =
-    "Save your Profile before turning on Public";
-const PROFILE_REQUIRED_PEOPLE_CONTACTS_MESSAGE: &str =
-    "Save your Profile before using People contacts";
+    say!("server.save_your_profile_before_turning_on_public");
+pub(super) const PROFILE_REQUIRED_PEOPLE_CONTACTS_MESSAGE: &str =
+    say!("server.save_your_profile_before_using_people");
 const PROFILE_REQUIRED_SERVICES_MESSAGE: &str =
-    "Save your Profile before sharing with other people";
+    say!("server.save_your_profile_before_sharing_with_other");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProfileRequiredError(&'static str);
@@ -127,14 +127,22 @@ struct HomeRealtimeSnapshot {
     prompts_signature: Vec<String>,
     principal_id: String,
     runtime_signature: String,
+    /// The person's appearance and Home view. An app may have changed them, or
+    /// another device of theirs, so an open Home looks for itself.
+    look_signature: String,
     recovery_readiness: RecoveryReadinessSummary,
     profile_readiness: ProfileReadinessSummary,
     notification_signature: Vec<String>,
     wallet_request_signature: Vec<String>,
+    web_access_signature: String,
     desktop_signature: Vec<String>,
     room_signature: String,
     people_signature: Vec<String>,
+    online_signature: Vec<String>,
     services_signature: Vec<String>,
+    /// Another text once something changed in this person's Library.
+    library_signature: String,
+    assistant_signature: String,
     browser_sessions: serde_json::Value,
 }
 
@@ -174,15 +182,6 @@ pub(super) struct PeopleDiscoveryRequestCreate {
     advertisement_id: String,
 }
 
-/// `POST /api/apps/people/contacts/request`, and `/look` before it: add
-/// someone by the DID they shared. Response `{status, message}`; see
-/// `contact_request_answer`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PeopleContactRequestCreate {
-    profile_id: String,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct HomePeopleDiscoverySummary {
     schema: &'static str,
@@ -209,8 +208,8 @@ pub(super) struct HomePeopleDiscoveryPeerSummary {
     pub(super) advertisement_id: String,
     pub(super) display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    handle: Option<String>,
-    last_seen_at: u64,
+    pub(super) handle: Option<String>,
+    pub(super) last_seen_at: u64,
     /// `visible` (no relationship yet), `contact`, `requested` or `pending`.
     pub(super) status: &'static str,
 }
@@ -273,6 +272,9 @@ struct HomeServicesRemoteOfferRequestRecord {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installed_remote_exit_id: Option<String>,
+    /// When the yes to that Exit ends, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_exit_expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_engine_grant: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,7 +387,10 @@ pub(super) async fn home_summary(
     headers: HeaderMap,
 ) -> Response {
     match requested_home_summary(&state, &headers).await {
-        Ok(summary) => Json(summary).into_response(),
+        Ok(mut summary) => {
+            super::gateway_home_page::for_an_older_page(&headers, &mut summary.active_shell);
+            Json(summary).into_response()
+        }
         Err(err) => home_error_response(err),
     }
 }
@@ -422,7 +427,7 @@ pub(super) async fn home_view(
     #[cfg(unix)]
     if crate::home_key_custody::apps_locked(&state.data_dir) {
         let body = serde_json::json!({
-            "code":"home_locked", "error":"Unlock Home to open this view."
+            "code":"home_locked", "error":say!("server.unlock_home_to_open_this_view")
         });
         return Err((StatusCode::LOCKED, Json(body)));
     }
@@ -430,7 +435,7 @@ pub(super) async fn home_view(
         .await
         .map_err(gateway_internal_error)?;
     if !summary.authority.signed_in {
-        let body = serde_json::json!({ "error": "Sign in to open this view." });
+        let body = serde_json::json!({ "error": say!("server.sign_in_to_open_this_view") });
         return Err((StatusCode::FORBIDDEN, Json(body)));
     }
     let name = summary.identity.profile.map(|profile| profile.display_name);
@@ -471,11 +476,18 @@ async fn build_home_summary(
         if let Some(context) = context {
             let identity = load_gateway_identity_summary_for_context(&state.data_dir, context)?;
             let data_dir = state.data_dir.clone();
+            let engine_running = local_browser_engine_running(
+                &crate::setup::detect_platform(),
+                state.provider_registry.as_deref(),
+            )
+            .await;
             let (mut runtime, mut home_state) =
                 tokio::join!(home_runtime_summary(&state.data_dir), async move {
-                    tokio::task::spawn_blocking(move || home_state(&data_dir))
-                        .await
-                        .unwrap_or_default()
+                    tokio::task::spawn_blocking(move || {
+                        home_state_with_engine(&data_dir, engine_running)
+                    })
+                    .await
+                    .unwrap_or_default()
                 });
             // Everybody's page says so, not only that of the person who started it.
             runtime.restart_is_coming =
@@ -544,7 +556,7 @@ async fn build_home_summary(
         };
 
     let mut notifications = home_state.notifications;
-    let capsule_catalog = capsule_catalog_summary_async(&state.data_dir).await;
+    let capsule_catalog = launch_catalog(state).await;
     let active_shell =
         home_active_shell_summary_from_catalog(&state.data_dir, context, &capsule_catalog)?;
     let desktop_objects = if let Some(context) = context {
@@ -554,19 +566,23 @@ async fn build_home_summary(
     };
     if let (Some(context), Some(authority)) = (context, wallet_authority) {
         let wallet_approvals = system_wallet_approvals_summary(state, authority, false).await;
-        append_inbox_requests(
+        let all_known = append_inbox_requests(
             state,
             context,
             wallet_approvals.approval_requests,
             &mut notifications,
         )
         .await;
+        if !all_known {
+            super::gateway_inbox::look_again(&state.data_dir);
+        }
         #[cfg(unix)]
         if let Ok(routes) = owner_hosted_routes(&state.data_dir, context) {
             append_hosted_route_notifications(&mut notifications, &routes);
         }
     }
-    let targets = home_targets_from_catalog(&capsule_catalog);
+    let mut targets = home_targets_from_catalog(&capsule_catalog);
+    super::gateway_home_page::put_system_in(&state.data_dir, &mut targets);
     let capsule_interfaces = capsule_interface_registry_summary_with_bindings_from_catalog(
         &capsule_catalog,
         state.provider_registry.as_deref(),
@@ -631,6 +647,41 @@ pub(super) struct PeopleFound {
     pub(super) profile_id: Option<String>,
     pub(super) people: HomePeopleSummary,
     pub(super) discovery: HomePeopleDiscoverySummary,
+    /// Who waits for an answer in Inbox, by the name Inbox shows.
+    pub(super) asking: Vec<PeopleAsking>,
+    /// The ID to hand on for each person who has exchanged their key.
+    pub(super) shared_ids: std::collections::HashMap<String, String>,
+}
+
+/// Somebody who wants to be a contact.
+pub(super) struct PeopleAsking {
+    pub(super) request_hash: String,
+    pub(super) name: String,
+    pub(super) handle: Option<String>,
+    pub(super) created_at: u64,
+}
+
+fn people_asking(
+    read: &crate::collaboration_contact_store::CollaborationContactReadSnapshot<'_>,
+    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+) -> anyhow::Result<Vec<PeopleAsking>> {
+    let asking = read
+        .pending_incoming_requests(now_ts())?
+        .into_iter()
+        .map(|request| {
+            let frozen = frozen_removed_presentation(removed, request.requester_profile_did());
+            let (name, handle) = frozen.unwrap_or_else(|| {
+                let handle = request.handle().map(str::to_string);
+                (request.display_name().to_string(), handle)
+            });
+            PeopleAsking {
+                request_hash: request.request_hash().to_string(),
+                name,
+                handle,
+                created_at: request.created_at(),
+            }
+        });
+    Ok(asking.collect())
 }
 
 pub(super) async fn people_for(
@@ -658,6 +709,7 @@ pub(super) async fn people_for(
         if let Some(snapshot) = presence_snapshot.as_ref() {
             stamp_contact_reachability(&mut people, snapshot, now);
         }
+        let mut asking = Vec::new();
         let discovery = if let (Some(service), Some(authority)) =
             (discovery_service.as_ref(), contact_authority.as_ref())
         {
@@ -669,6 +721,7 @@ pub(super) async fn people_for(
             }
             stamp_community_names(&mut people, &snapshot, &names, now)?;
             let contact_snapshot = snapshot.snapshot()?;
+            asking = people_asking(&snapshot, contact_snapshot.removed())?;
             configured_people_discovery_summary(
                 &service.read_only_status_from_snapshot(&snapshot, &authority.profile, now)?,
                 &contact_relationships(&snapshot, now),
@@ -680,22 +733,25 @@ pub(super) async fn people_for(
         };
         // It is there without a community service, which contacts need.
         let profile_id = match contact_authority.as_ref() {
-            Some(authority) => Some(authority.profile.document().profile_did.clone()),
-            None => profile_to_open_home(&data_dir, &context)
-                .map(|profile| profile.document().profile_did.clone()),
+            Some(authority) => Some(own_shared_id(&authority.profile)),
+            None => {
+                profile_to_open_home(&data_dir, &context).map(|profile| own_shared_id(&profile))
+            }
         };
         Ok(PeopleFound {
             identity: identity.without_device_identity(),
             profile_id,
             people,
             discovery,
+            asking,
+            shared_ids: crate::known_identity_keys::shared_ids(&data_dir)?,
         })
     })
     .await?
 }
 
 /// The person whose People page sent this request.
-fn people_page_context(
+pub(super) fn people_page_context(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
@@ -784,7 +840,11 @@ pub(super) async fn people_discovery_request_create(
 ) -> Response {
     let advertisement_id = body.advertisement_id.trim();
     if advertisement_id.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Choose someone on Public to add.").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            say!("server.choose_someone_on_public_to_add"),
+        )
+            .into_response();
     }
     match people_page_context(&state, &headers) {
         Ok(context) => people_discovery_request_for(&state, &context, advertisement_id).await,
@@ -874,7 +934,8 @@ pub(super) async fn people_contact_remove_for(
     };
     let remote_did = match authority.store.snapshot().map(|snapshot| {
         // Whom another window has removed before is found, and stays removed.
-        let known = snapshot.contacts().iter().map(|it| it.remote_profile_did());
+        let known = snapshot.contacts().iter().chain(snapshot.on_hold());
+        let known = known.map(|it| it.remote_profile_did());
         let known = known.chain(snapshot.removed().iter().map(|it| it.remote_profile_did()));
         let mut same = known.filter(|did| home_people_contact_id(did) == contact_id);
         same.next().map(str::to_string)
@@ -894,6 +955,7 @@ pub(super) async fn people_contact_remove_for(
     {
         return room_service_error_response(err);
     }
+    super::gateway_model_service::end_open_runs(&state.data_dir).await;
     if let Err(err) =
         register_configured_contact_sync_for_context(&service, &context, &authority, now_ts())
     {
@@ -908,272 +970,7 @@ pub(super) async fn people_contact_remove_for(
         "schema": "elastos.people.contact-remove/v1",
         "contact_id": contact_id,
         "scope": "profile_contact",
-        "message": "Removed contact from People."
-    }))
-    .into_response()
-}
-
-pub(super) async fn people_contact_request_create(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<PeopleContactRequestCreate>,
-) -> Response {
-    match people_page_context(&state, &headers) {
-        Ok(context) => people_contact_request_for(&state, context, &body.profile_id).await,
-        Err(err) => home_error_response(err),
-    }
-}
-
-pub(super) async fn people_contact_request_for(
-    state: &GatewayState,
-    context: HomeLaunchTokenContext,
-    profile_id: &str,
-) -> Response {
-    let (service, authority) = match people_contact_authority(state, &context).await {
-        Ok(ready) => ready,
-        Err(response) => return response,
-    };
-    let recipient = profile_id.trim().to_string();
-    let community_names = community_member_names_or_none(state).await;
-    send_profile_contact_request_response(
-        &service,
-        state,
-        &community_names,
-        &context,
-        &authority,
-        &recipient,
-    )
-    .await
-}
-
-pub(super) async fn people_contact_look(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<PeopleContactRequestCreate>,
-) -> Response {
-    match people_page_context(&state, &headers) {
-        Ok(context) => people_contact_look_for(&state, &context, &body.profile_id).await,
-        Err(err) => home_error_response(err),
-    }
-}
-
-/// Who a DID belongs to, as far as this Home knows, before a request is sent:
-/// `{status, message}`. It meets the checks and refusals of a request by DID,
-/// writes nothing about that DID and tells nobody of it. `status` is `new`
-/// when a request may go out, else as in `contact_request_answer`. The end of
-/// the DID is there to compare, because anyone can call themselves by any name.
-pub(super) async fn people_contact_look_for(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-    profile_id: &str,
-) -> Response {
-    let (service, authority) = match people_contact_authority(state, context).await {
-        Ok(ready) => ready,
-        Err(response) => return response,
-    };
-    let did = profile_id.trim();
-    let community_names = community_member_names_or_none(state).await;
-    let now = now_ts();
-    let found = service
-        .look_up_profile_contact(
-            authority.store.as_ref(),
-            did,
-            &seen_device_dids(state, now),
-            &authority.profile,
-            now,
-        )
-        .await;
-    let name = authority
-        .store
-        .read_only_snapshot()
-        .and_then(|read| read.display_name_for(did, now));
-    let (found, name) = match found.and_then(|found| Ok((found, name?))) {
-        Ok(known) => known,
-        Err(err) => return room_service_error_response(err),
-    };
-    let name = name.or_else(|| community_names.get(did).cloned());
-    use crate::collaboration_discovery_runtime::ProfileContactRequestOutcome as Outcome;
-    let message = match (&found, name) {
-        (Some(Outcome::AlreadyRequested), Some(name)) => {
-            format!("You already sent {name} a request.")
-        }
-        (Some(Outcome::AlreadyRequested), None) => "You already sent them a request.".to_string(),
-        (Some(outcome), name) => return contact_request_answer(outcome, name.as_deref()),
-        (None, name) => {
-            let end = &did[did.len() - 6..];
-            let who = match name {
-                Some(name) => format!("This is {name}."),
-                None => "Your Home does not know this person yet.".to_string(),
-            };
-            format!("{who} Their ID ends in {end}. If that is right, send the request.")
-        }
-    };
-    let status = found.map_or("new", |outcome| outcome.status());
-    Json(serde_json::json!({ "status": status, "message": message })).into_response()
-}
-
-/// What contacts by DID need on this Home, for the person who asks from People.
-async fn people_contact_authority(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-) -> Result<
-    (
-        crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
-        ConfiguredContactAuthority,
-    ),
-    Response,
-> {
-    let Some(service) = state.collaboration_discovery_service.clone() else {
-        return Err((
-            StatusCode::CONFLICT,
-            "Contacts are unavailable on this Home.",
-        )
-            .into_response());
-    };
-    let data_dir = state.data_dir.clone();
-    let authority = match tokio::task::spawn_blocking({
-        let context = context.clone();
-        let service = service.clone();
-        move || load_configured_contact_authority_for_context(&data_dir, &context, Some(&service))
-    })
-    .await
-    {
-        Ok(Ok(Some(authority))) => authority,
-        Ok(Ok(None)) => {
-            return Err(room_service_error_response(profile_required_error(
-                PROFILE_REQUIRED_PEOPLE_CONTACTS_MESSAGE,
-            )))
-        }
-        Ok(Err(err)) => return Err(room_service_error_response(err)),
-        Err(err) => return Err(room_service_join_error_response(err)),
-    };
-    Ok((service, authority))
-}
-
-/// Community names for presentation only: an unreadable source leaves the
-/// name unknown and never blocks the action.
-pub(super) async fn community_member_names_or_none(
-    state: &GatewayState,
-) -> std::collections::HashMap<String, String> {
-    match super::gateway_room::community_member_names(state, now_ts()).await {
-        Ok(names) => names,
-        Err(err) => {
-            tracing::warn!(error = %format!("{err:#}"), "Community names are unavailable");
-            std::collections::HashMap::new()
-        }
-    }
-}
-
-/// The device DIDs this Home knows from Community. The device check only adds a
-/// refusal; an unreadable Community store must not block a request by DID.
-fn seen_device_dids(state: &GatewayState, now: u64) -> Vec<String> {
-    let mut seen = Vec::new();
-    if let Some(port) = state.collaboration_presence_product_port.as_ref() {
-        match port.seen_device_dids(now) {
-            Ok(dids) => seen.extend(dids),
-            Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "contact request could not read Community presence")
-            }
-        }
-    }
-    if let Some(port) = state.collaboration_chat_product_port.as_ref() {
-        match port.community_device_dids(now) {
-            Ok(dids) => seen.extend(dids),
-            Err(err) => {
-                tracing::warn!(error = %format!("{err:#}"), "contact request could not read Community posts")
-            }
-        }
-    }
-    seen
-}
-
-/// Queues a request by Profile DID and answers with `contact_request_answer`.
-/// A refusal is a 400 or 409 whose body is the refusal's text, and never
-/// echoes the DID. The device DIDs this Home knows from Community, presence
-/// and signed posts, are refused like a contact's device DID.
-pub(super) async fn send_profile_contact_request_response(
-    service: &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
-    state: &GatewayState,
-    community_names: &std::collections::HashMap<String, String>,
-    context: &HomeLaunchTokenContext,
-    authority: &ConfiguredContactAuthority,
-    recipient_profile_did: &str,
-) -> Response {
-    let now = now_ts();
-    let seen_device_dids = seen_device_dids(state, now);
-    // A Community node that refuses requests by DID is known before anything
-    // is queued, so the first request is refused like the later ones.
-    service
-        .check_profile_relay_support(authority.store.as_ref(), &authority.profile, now)
-        .await;
-    let outcome = match service
-        .send_profile_contact_request(
-            authority.store.as_ref(),
-            recipient_profile_did,
-            &seen_device_dids,
-            &authority.profile,
-            now,
-        )
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => return room_service_error_response(err),
-    };
-    if let Err(err) = register_configured_contact_sync_for_context(service, context, authority, now)
-        .and_then(|()| {
-            service.wake_registered_sync(authority.store.as_ref(), &authority.profile, now)
-        })
-    {
-        return room_service_error_response(err);
-    }
-    // The signed name this Home holds: its contact store first, then the
-    // Community names Chat shows.
-    let display_name = if outcome
-        == crate::collaboration_discovery_runtime::ProfileContactRequestOutcome::OwnProfile
-    {
-        Ok(None)
-    } else {
-        authority
-            .store
-            .read_only_snapshot()
-            .and_then(|read| read.display_name_for(recipient_profile_did, now))
-    };
-    match display_name {
-        Ok(name) => contact_request_answer(
-            &outcome,
-            name.or_else(|| community_names.get(recipient_profile_did).cloned())
-                .as_deref(),
-        ),
-        Err(err) => room_service_error_response(err),
-    }
-}
-
-/// The answer to a contact request from People or a Chat card:
-/// `{status, message}`. `status` is `requested`, `already_requested`,
-/// `already_contact`, `pending_from_them` or `own_profile`; `message` is the
-/// text a person sees, naming them by the signed name this Home holds, if any.
-pub(super) fn contact_request_answer(
-    outcome: &crate::collaboration_discovery_runtime::ProfileContactRequestOutcome,
-    display_name: Option<&str>,
-) -> Response {
-    use crate::collaboration_discovery_runtime::ProfileContactRequestOutcome as Outcome;
-    let message = match (outcome, display_name) {
-        // A pending request is one fact; who sees it when is not something
-        // to act on.
-        (Outcome::Requested | Outcome::AlreadyRequested, _) => "Request sent.".to_string(),
-        (Outcome::AlreadyContact { .. }, Some(name)) => format!("{name} is already a contact."),
-        (Outcome::AlreadyContact { .. }, None) => "They're already a contact.".to_string(),
-        (Outcome::PendingFromThem { .. }, Some(name)) => {
-            format!("{name} already asked to connect. Open Inbox to answer.")
-        }
-        (Outcome::PendingFromThem { .. }, None) => {
-            "They already asked to connect. Open Inbox to answer.".to_string()
-        }
-        (Outcome::OwnProfile, _) => "That's your own ID.".to_string(),
-    };
-    Json(serde_json::json!({
-        "status": outcome.status(),
-        "message": message,
+        "message": say!("server.removed_contact_from_people")
     }))
     .into_response()
 }
@@ -1209,14 +1006,65 @@ fn configured_people_summary_from_snapshot(
         })
         .collect::<Vec<_>>();
     // The complete People states, each projected from signed truth. Precedence
-    // per remote profile: connected, then requested (a fresh chain toward
-    // re-adding), then removed, then declined. History stays readable for a
-    // removed pair, so its conversation id rides along; nothing else does.
+    // per remote profile: connected, then blocked, then requested (a fresh
+    // chain toward re-adding), then removed, then declined. History stays
+    // readable for a removed pair and a blocked contact, so its conversation id
+    // rides along; nothing else does.
+    // A contact on hold stands before all of these: it waits for this person.
+    contacts.extend(
+        snapshot
+            .on_hold()
+            .iter()
+            .map(|contact| HomePeopleContactSummary {
+                contact_id: home_people_contact_id(contact.remote_profile_did()),
+                remote_profile_did: Some(contact.remote_profile_did().to_string()),
+                added_at: contact.added_at(),
+                conversation_id: Some(contact.conversation_id().to_string()),
+                display_name: contact.remote_display_name().to_string(),
+                handle: contact.remote_handle().map(str::to_string),
+                relationship: "on_hold".to_string(),
+                can_message: false,
+                device_label: None,
+                profile_card: None,
+                last_seen_at: None,
+                reachable: None,
+                delivery_detail: None,
+            }),
+    );
     let mut seen: std::collections::HashSet<String> = snapshot
         .contacts()
         .iter()
+        .chain(snapshot.on_hold())
         .map(|contact| contact.remote_profile_did().to_string())
         .collect();
+    let mut blocked = Vec::new();
+    for person in read.blocked_people() {
+        seen.insert(person.profile_did.clone());
+        let known = snapshot
+            .removed()
+            .iter()
+            .find(|removed| removed.remote_profile_did() == person.profile_did);
+        blocked.push(HomePeopleContactSummary {
+            contact_id: home_people_contact_id(&person.profile_did),
+            remote_profile_did: Some(person.profile_did.clone()),
+            added_at: person.blocked_at,
+            conversation_id: known.map(|known| known.conversation_id().to_string()),
+            display_name: known
+                .map_or(person.display_name.as_str(), |known| known.display_name())
+                .to_string(),
+            handle: match known {
+                Some(known) => known.handle().map(str::to_string),
+                None => person.handle.clone(),
+            },
+            relationship: "blocked".to_string(),
+            can_message: false,
+            device_label: None,
+            profile_card: None,
+            last_seen_at: None,
+            reachable: None,
+            delivery_detail: None,
+        });
+    }
     for requested in read.outgoing_pending_requests(now)? {
         if !seen.insert(requested.recipient_profile_did.clone()) {
             continue;
@@ -1295,6 +1143,7 @@ fn configured_people_summary_from_snapshot(
         schema: "elastos.people.contacts/v1".to_string(),
         contact_count: contacts.len(),
         contacts,
+        blocked,
         service_offer_count: 0,
         service_offers: Vec::new(),
     })
@@ -1306,7 +1155,8 @@ pub(super) struct ConfiguredContactAuthority {
     pub(super) store: std::sync::Arc<crate::collaboration_contact_store::CollaborationContactStore>,
 }
 
-/// Profile DID to (`contact` | `requested` | `pending`, direct conversation)
+/// Profile DID to (`contact` | `on_hold` | `requested` | `pending` | `blocked`, direct
+/// conversation)
 /// from this principal's signed contact store, over both request kinds. A
 /// removed or declined pair is absent like a stranger, because a new request
 /// may be sent to it; a store that cannot be read yields none.
@@ -1325,8 +1175,11 @@ pub(super) fn contact_relationships(
         .into_iter()
         .filter_map(|(profile_did, relationship)| {
             let conversation_id = match &relationship {
-                Relationship::Contact { conversation_id } => Some(conversation_id.clone()),
-                Relationship::PendingFromThem { .. } | Relationship::Requested => None,
+                Relationship::Contact { conversation_id }
+                | Relationship::OnHold { conversation_id } => Some(conversation_id.clone()),
+                Relationship::PendingFromThem { .. }
+                | Relationship::Requested
+                | Relationship::Blocked => None,
                 Relationship::None
                 | Relationship::OwnProfile
                 | Relationship::Removed { .. }
@@ -1431,7 +1284,13 @@ fn apply_contact_request_notification_projection_from_snapshot(
         Default::default()
     });
     crate::notifications::project_contact_request_notifications(&mut summary, &pending);
+    let a_friend_wrote = (summary.entries.iter())
+        .any(|entry| crate::notifications::is_direct_message_notification_id(&entry.id));
     *notifications = home_notifications_summary(summary);
+    if let Some(store) = contact_store.filter(|_| a_friend_wrote) {
+        notifications.quiet_hours =
+            crate::collaboration_direct_messages::notes::quiet_hours_of(store);
+    }
     Ok(())
 }
 
@@ -1568,7 +1427,11 @@ where
     let presentation = match authenticated_presence_presentation_for_context(state, context) {
         Ok(presentation) => presentation,
         Err(HomePresenceAuthenticationError::Denied) => {
-            return Err((StatusCode::FORBIDDEN, "Public isn’t allowed here.").into_response());
+            return Err((
+                StatusCode::FORBIDDEN,
+                say!("server.public_isnt_allowed_here"),
+            )
+                .into_response());
         }
         Err(HomePresenceAuthenticationError::ProfileRequired) => {
             return Err((StatusCode::CONFLICT, PROFILE_REQUIRED_DISCOVERY_MESSAGE).into_response());
@@ -1576,7 +1439,7 @@ where
         Err(HomePresenceAuthenticationError::Internal) => {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Public isn’t available right now.",
+                say!("server.public_isnt_available_right_now"),
             )
                 .into_response());
         }
@@ -1586,7 +1449,7 @@ where
         if require_configured {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "Public isn’t available on this Home.",
+                say!("server.public_isnt_available_on_this_home"),
             )
                 .into_response());
         }
@@ -1657,6 +1520,12 @@ fn configured_people_discovery_summary(
     let discovered_peers = status
         .visible_people()
         .iter()
+        .filter(|person| {
+            // Whoever is blocked stands under Blocked, and nowhere else.
+            relationships
+                .get(person.profile_did())
+                .is_none_or(|(relationship, _)| *relationship != "blocked")
+        })
         .map(|person| {
             let frozen = frozen_removed_presentation(removed, person.profile_did());
             HomePeopleDiscoveryPeerSummary {
@@ -1694,20 +1563,20 @@ fn configured_people_discovery_summary(
         // since the person cannot act on the seconds.
         (
             "off_pending_expiry",
-            "Public is off. You may stay listed for a few minutes.".to_string(),
+            say!("server.public_is_off_you_may_stay_listed_for_a_few").to_string(),
         )
     } else if !status.enabled() {
-        ("off", "Public is off.".to_string())
+        ("off", say!("server.public_is_off").to_string())
     } else if status.connecting() {
-        ("connecting", "Public is on.".to_string())
+        ("connecting", say!("server.public_is_on").to_string())
     } else if status.available() {
         // The listing lasts ten minutes and renews while a signed-in session
         // keeps this Profile's sync registered, so it reads as plain on.
-        ("visible", "Public is on.".to_string())
+        ("visible", say!("server.public_is_on").to_string())
     } else {
         (
             "relay_unavailable",
-            "Public isn’t working right now. Your Home will try again.".to_string(),
+            say!("server.public_isnt_working_right_now_your_home_will").to_string(),
         )
     };
     HomePeopleDiscoverySummary {
@@ -1726,7 +1595,7 @@ fn configured_people_discovery_summary(
     }
 }
 
-fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
+pub(super) fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
     HomePeopleDiscoverySummary {
         schema: HOME_PEOPLE_DISCOVERY_SCHEMA,
         configured: false,
@@ -1736,17 +1605,23 @@ fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
         remote_visibility_may_remain_until: None,
         remote_visibility_remaining_seconds: None,
         status: "unconfigured".to_string(),
-        status_message: "Public isn’t available on this Home.".to_string(),
+        status_message: say!("server.public_isnt_available_on_this_home").to_string(),
         discovered_count: 0,
         discovered_peers: Vec::new(),
         request_count: 0,
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct HomeFrameQuery {
     app: Option<String>,
     after: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    watch_run: bool,
+    /// The page says that the person has this screen in front of them.
+    #[cfg(unix)]
+    #[serde(default)]
+    in_front: bool,
 }
 
 pub(super) async fn home_v2_frame(
@@ -1769,28 +1644,66 @@ pub(super) async fn home_v2_frame(
         Ok(reader) => reader,
         Err(refusal) => return *refusal,
     };
-    let app = query.app.unwrap_or_default();
+    let app = query.app.as_deref().unwrap_or_default();
     #[cfg(unix)]
-    super::super::home_door::looked_at(&state.data_dir, context.principal_id(), &app);
+    super::super::home_door::looked_at(
+        &state.data_dir,
+        context.principal_id(),
+        app,
+        query.in_front,
+    );
     let frame = if app.is_empty() || app.len() > 128 {
-        HomeFrame::default()
+        Some(HomeFrame::default())
     } else {
-        managed_frame(&state.data_dir, &context, &token, &app, query.after).await
+        crate::speed::asked(&state.data_dir, app);
+        managed_frame(&state.data_dir, &context, &token, &query).await
     };
-    if !frame.nodes.is_empty() {
-        super::gateway_home_runtime::picture_ready(&state.data_dir, &app);
-    }
     // A read can wait for the app and does not hear of a sign-out meanwhile, so
     // the same gate is asked again. Whoever signed out or was removed gets none,
     // not even the empty answer of a wait that ran out.
     if let Err(refusal) = reader() {
         return *refusal;
     }
-    (
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(frame),
-    )
-        .into_response()
+    let cache = [(axum::http::header::CACHE_CONTROL, "no-store")];
+    let Some(frame) = frame else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            cache,
+            say!("server.app_temporarily_unavailable"),
+        )
+            .into_response();
+    };
+    if !frame.nodes.is_empty() {
+        super::gateway_home_runtime::picture_ready(&state.data_dir, app);
+        crate::speed::shown(&state.data_dir, app);
+    }
+    (cache, Json(frame)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HomeFrameShown {
+    app: String,
+}
+
+pub(super) async fn home_v2_frame_shown(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<HomeFrameShown>,
+) -> Response {
+    match gateway_home_token::require_frame_launch(&state.data_dir, &headers) {
+        Ok((context, _)) => {
+            if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+                return (StatusCode::FORBIDDEN, reason).into_response();
+            }
+        }
+        Err(err) => return home_error_response(err),
+    }
+    let app = body.app.trim();
+    if !app.is_empty() && app.len() <= 128 {
+        crate::speed::painted(&state.data_dir, app);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub(super) async fn home_v2_frame_press(
@@ -1868,23 +1781,6 @@ async fn forward_frame_input<T: serde::Serialize, E: IntoResponse>(
         Ok(input) => input,
         Err(refusal) => return refusal.into_response(),
     };
-    let named = serde_json::to_value(&input).unwrap_or_default();
-    let sent = send_frame_input(state, &context, &token, &input, kind);
-    match (kind, named["app"].as_str(), named["action"].as_str()) {
-        ("press", Some(app), Some(action)) => {
-            noting_extraction(&state.data_dir, &context, app, action, sent).await
-        }
-        _ => sent.await,
-    }
-}
-
-async fn send_frame_input(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-    token: &str,
-    input: &impl serde::Serialize,
-    kind: &str,
-) -> Response {
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1896,7 +1792,7 @@ async fn send_frame_input(
         return unavailable();
     };
     let Some((client, shell)) =
-        frame_shell(&coords.api_url, &coords.attach_secret, context, token).await
+        frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
     else {
         return unavailable();
     };
@@ -1911,7 +1807,7 @@ async fn send_frame_input(
             crate::api::routes::PICKER_SESSION_HEADER,
             context.session_id(),
         )
-        .json(input)
+        .json(&input)
         .send()
         .await
     else {
@@ -1920,7 +1816,9 @@ async fn send_frame_input(
     let status = response.status();
     if status == StatusCode::OK {
         if kind == "picker" {
-            let bytes = frame_bytes(response).await;
+            let Ok(bytes) = frame_bytes(response).await else {
+                return unavailable();
+            };
             return match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(value) => Json(value).into_response(),
                 Err(_) => unavailable(),
@@ -1941,7 +1839,10 @@ async fn send_frame_input(
         )
         .await;
     }
-    (status, frame_bytes(response).await).into_response()
+    match frame_bytes(response).await {
+        Ok(bytes) => (status, bytes).into_response(),
+        Err(_) => unavailable(),
+    }
 }
 
 /// Home submits a press as its verified principal through an attach shell.
@@ -1969,54 +1870,22 @@ pub(super) async fn home_v2_press(
     if request.app.is_empty() || request.app.len() > 128 {
         return (StatusCode::BAD_REQUEST, "invalid app").into_response();
     }
-    let pressed = forward_press(&state, &context, &token, &request);
-    let (app, action) = (&request.app, &request.action);
-    noting_extraction(&state.data_dir, &context, app, action, pressed).await
-}
-
-/// A press that confirms on Home's page that Archive may copy files out. Home
-/// notes it before the app hears of it, and forgets it when the app did not.
-pub(in crate::api) async fn noting_extraction(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
-    app: &str,
-    action: &str,
-    pressed: impl Future<Output = Response>,
-) -> Response {
-    #[cfg(unix)]
-    {
-        use super::super::home_door::with_archives;
-        use super::super::opened_archives::EXTRACT_ACTION;
-        let archives = with_archives(data_dir, |archives| archives.is_archive(app));
-        if action == EXTRACT_ACTION && archives == Some(true) {
-            let person = context.principal_id();
-            with_archives(data_dir, |archives| archives.confirm(person));
-            let response = pressed.await;
-            if !response.status().is_success() {
-                with_archives(data_dir, |archives| archives.take_back(person));
-            }
-            return response;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (data_dir, context, app, action);
-    pressed.await
-}
-
-async fn forward_press(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-    token: &str,
-    request: &crate::api::routes::ResidentPressRequest,
-) -> Response {
     let Some(coords) = frame_coords(&state.data_dir) else {
-        return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            say!("server.runtime_is_unavailable"),
+        )
+            .into_response();
     };
     for attempt in 0..2 {
         let Some((client, shell)) =
-            frame_shell(&coords.api_url, &coords.attach_secret, context, token).await
+            frame_shell(&coords.api_url, &coords.attach_secret, &context, &token).await
         else {
-            return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+            return (
+                StatusCode::BAD_GATEWAY,
+                say!("server.runtime_is_unavailable"),
+            )
+                .into_response();
         };
         let Ok(response) = client
             .post(format!(
@@ -2024,11 +1893,15 @@ async fn forward_press(
                 coords.api_url.trim_end_matches('/')
             ))
             .header(AUTHORIZATION, format!("Bearer {shell}"))
-            .json(request)
+            .json(&request)
             .send()
             .await
         else {
-            return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+            return (
+                StatusCode::BAD_GATEWAY,
+                say!("server.runtime_is_unavailable"),
+            )
+                .into_response();
         };
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
@@ -2042,9 +1915,13 @@ async fn forward_press(
                 continue;
             }
         }
-        return (status, frame_bytes(response).await).into_response();
+        return (status, frame_bytes(response).await.unwrap_or_default()).into_response();
     }
-    (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response()
+    (
+        StatusCode::BAD_GATEWAY,
+        say!("server.runtime_is_unavailable"),
+    )
+        .into_response()
 }
 
 /// A token with no proof binding is the device owner. Every other verified
@@ -2231,7 +2108,7 @@ fn frame_lookup(prefix: &str, key: &str, session: &str) -> FrameLookup {
     FrameLookup::Mint(client, FlightGuard { flight })
 }
 
-async fn frame_shell(
+pub(super) async fn frame_shell(
     api_url: &str,
     secret: &str,
     context: &HomeLaunchTokenContext,
@@ -2291,7 +2168,7 @@ async fn frame_shell(
     token.map(|token| (client, token))
 }
 
-async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
+pub(super) async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
     let key = frame_key(api_url, secret, principal);
     let mut slot = frame_slot().lock().expect("frame shells");
     slot.shells.retain(|(saved, _)| saved != &key);
@@ -2422,11 +2299,11 @@ pub(super) async fn testing_frame_shell_for_session(
         .map(|(_, token)| token)
 }
 
-async fn frame_bytes(mut response: reqwest::Response) -> Vec<u8> {
+async fn frame_bytes(mut response: reqwest::Response) -> reqwest::Result<Vec<u8>> {
     let cap = crate::component::V2_FRAME_ANSWER_MAX + 1;
     let mut bytes = Vec::new();
     while bytes.len() < cap {
-        let Ok(Some(chunk)) = response.chunk().await else {
+        let Some(chunk) = response.chunk().await? else {
             break;
         };
         let room = cap - bytes.len();
@@ -2435,13 +2312,15 @@ async fn frame_bytes(mut response: reqwest::Response) -> Vec<u8> {
             break;
         }
     }
-    bytes
+    Ok(bytes)
 }
 
 /// Coords for a frame poll. The bytes are `read_private_runtime_coord_bytes`
 /// and the pid is `pid_is_alive`, the checks the other readers use. A dead
 /// pid or a file that fails the private read sends nothing.
-fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::RuntimeCoords> {
+pub(super) fn frame_coords(
+    data_dir: &std::path::Path,
+) -> Option<crate::runtime_control::RuntimeCoords> {
     let path = crate::runtime_control::home_runtime_coord_path(data_dir);
     let data = crate::runtime_control::read_private_runtime_coord_bytes(&path)?;
     let coords: crate::runtime_control::RuntimeCoords = serde_json::from_slice(&data).ok()?;
@@ -2473,8 +2352,7 @@ async fn ask_resident_frame(
     api_url: &str,
     shell: &str,
     principal: &str,
-    app: &str,
-    after: Option<u64>,
+    query: &HomeFrameQuery,
 ) -> FrameAnswer {
     let request = client
         .get(format!(
@@ -2482,63 +2360,55 @@ async fn ask_resident_frame(
             api_url.trim_end_matches('/')
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .query(&[("app", app), ("principal", principal)]);
-    let request = if let Some(after) = after {
-        request.query(&[("after", after)])
-    } else {
-        request
-    };
+        .query(query)
+        .query(&[("principal", principal)]);
     let Ok(response) = request.send().await else {
         return FrameAnswer::Other;
     };
     if response.status() == StatusCode::UNAUTHORIZED {
         return FrameAnswer::Unauthorized;
     }
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return FrameAnswer::Frame(HomeFrame::default());
+    }
     if !response.status().is_success() {
         return FrameAnswer::Other;
     }
-    FrameAnswer::Frame(accepted_home_frame(&frame_bytes(response).await))
+    match frame_bytes(response).await {
+        Ok(bytes) => FrameAnswer::Frame(accepted_home_frame(&bytes)),
+        Err(_) => FrameAnswer::Other,
+    }
 }
 
-/// The managed Runtime's stored revision and nodes for this session's
-/// principal. A down Runtime, an ended app, or a bad answer is revision 0
-/// with an empty node list. A poll reuses the shell it already holds. A 401
-/// attaches once more. A connection error does not attach. A dead pid or a
-/// coords file that fails the private read sends nothing.
+/// Only a completed read can tell Home that a screen is empty. A failed
+/// poll leaves the current screen and its drafts available for recovery.
 async fn managed_frame(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     home_token: &str,
-    app: &str,
-    after: Option<u64>,
-) -> HomeFrame {
-    let Some(coords) = frame_coords(data_dir) else {
-        return HomeFrame::default();
-    };
+    query: &HomeFrameQuery,
+) -> Option<HomeFrame> {
+    let coords = frame_coords(data_dir)?;
     let principal = context.principal_id();
-    let Some((client, shell)) =
-        frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
-    else {
-        return HomeFrame::default();
-    };
-    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await {
-        FrameAnswer::Frame(frame) => frame,
-        FrameAnswer::Other => HomeFrame::default(),
+    let (client, shell) =
+        frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await?;
+    match ask_resident_frame(&client, &coords.api_url, &shell, principal, query).await {
+        FrameAnswer::Frame(frame) => Some(frame),
+        FrameAnswer::Other => None,
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-            let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await
-            else {
-                return HomeFrame::default();
-            };
+            let (client, shell) =
+                frame_shell(&coords.api_url, &coords.attach_secret, context, home_token).await?;
             // The first try may have used up the wait, so this one answers at once.
-            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, None).await {
-                FrameAnswer::Frame(frame) => frame,
+            let mut now = query.clone();
+            now.after = None;
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, &now).await {
+                FrameAnswer::Frame(frame) => Some(frame),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-                    HomeFrame::default()
+                    None
                 }
-                FrameAnswer::Other => HomeFrame::default(),
+                FrameAnswer::Other => None,
             }
         }
     }
@@ -3638,8 +3508,55 @@ mod discovery_summary_tests {
             b"{}",
         )
         .unwrap();
-        assert!(removed_contacts_for_presence(Some(&authority)).is_err());
+        assert!(never_online(Some(&authority)).is_err());
         assert!(fixture.store.read_only_snapshot().is_err());
+    }
+
+    /// Somebody can be blocked who was never a contact. Neither People nor Chat
+    /// shows them as online until the block ends.
+    #[test]
+    fn who_is_blocked_is_not_online_in_people_or_chat() {
+        let fixture = configured_people_fixture();
+        let now = now_ts();
+        let [stranger, other] =
+            [(); 2].map(|()| crate::crypto::encode_signing_key_did(&generate_keypair().0));
+        let here = [&stranger, &other].map(|did| {
+            crate::collaboration_presence::CollaborationPresenceSnapshotRecord::for_test_named(
+                did,
+                "Somebody",
+                None,
+                now,
+                now + 60 * 60,
+            )
+        });
+        let presence =
+            crate::collaboration_presence::CollaborationPresenceSnapshot::for_test(here.into());
+        let authority = ConfiguredContactAuthority {
+            profile: fixture.local_profile.clone(),
+            store: fixture.store.clone(),
+        };
+        let own = fixture.local_profile.document().profile_did.as_str();
+        let online = || {
+            let unseen = never_online(Some(&authority)).unwrap();
+            let people = people_presence_online_records(&presence, own, &unseen);
+            let mut people: Vec<_> = people.into_iter().map(|it| it.profile_did).collect();
+            let read = fixture.store.read_only_snapshot().unwrap();
+            let cards =
+                gateway_room::participant_card_directory(Some(&read), Some(&presence), Some(own));
+            let mut chat: Vec<_> = cards.unwrap().present.into_keys().collect();
+            people.sort();
+            chat.sort();
+            assert_eq!(people, chat, "People and Chat say the same");
+            people
+        };
+        let mut both = vec![stranger.clone(), other.clone()];
+        both.sort();
+        assert_eq!(online(), both);
+        let blocked = fixture.store.block_person(&stranger, "Somebody", None, now);
+        blocked.unwrap();
+        assert_eq!(online(), [other]);
+        fixture.store.unblock_person(&stranger).unwrap();
+        assert_eq!(online(), both);
     }
 
     #[test]
@@ -3905,6 +3822,7 @@ mod discovery_summary_tests {
                 reachable: None,
                 delivery_detail: None,
             }],
+            blocked: Vec::new(),
             service_offer_count: 0,
             service_offers: Vec::new(),
         };
@@ -4228,8 +4146,10 @@ pub(super) async fn sharing_summary(
     discovery_service: Option<
         crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
     >,
+    platform: &str,
     provider_registry: Option<Arc<ProviderRegistry>>,
 ) -> anyhow::Result<HomeServicesSummary> {
+    let engine_running = local_browser_engine_running(platform, provider_registry.as_deref()).await;
     tokio::task::spawn_blocking(move || {
         if let Err(err) = home_services_sync_access_decisions(
             &data_dir,
@@ -4245,7 +4165,7 @@ pub(super) async fn sharing_summary(
                 "could not sync Services access decisions"
             );
         }
-        let mut home_state = home_state(&data_dir);
+        let mut home_state = home_state_with_engine(&data_dir, engine_running);
         apply_services_peer_authority(
             &data_dir,
             &context,
@@ -4265,9 +4185,11 @@ pub(super) async fn change_sharing(
     discovery_service: Option<
         crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
     >,
+    platform: &str,
+    provider_registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
     req: ServicesOfferUpdateRequest,
 ) -> anyhow::Result<HomeServicesSummary> {
-    let _model_share_guard = if req.section.trim() == "mine" {
+    let model_share_guard = if req.section.trim() == "mine" {
         Some(
             super::gateway_model_service::model_share_gate()
                 .write()
@@ -4276,12 +4198,14 @@ pub(super) async fn change_sharing(
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || {
+    let engine_running = local_browser_engine_running(platform, provider_registry.as_deref()).await;
+    let home = data_dir.clone();
+    let changed = tokio::task::spawn_blocking(move || {
         let mutation_lock = home_services_mutation_lock(&data_dir)?;
         let _guard = mutation_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("Services state is unavailable"))?;
-        let mut home_state = home_state(&data_dir);
+        let mut home_state = home_state_with_engine(&data_dir, engine_running);
         apply_services_peer_authority(
             &data_dir,
             &context,
@@ -4293,6 +4217,8 @@ pub(super) async fn change_sharing(
             anyhow::bail!("service offer id is required");
         }
         let mut services_state = home_services_selection_state(&data_dir, &context)?;
+        // What the person does not want from a contact any more.
+        let mut gone = None;
         match req.section.trim() {
             "catalog" => {
                 anyhow::ensure!(
@@ -4337,11 +4263,15 @@ pub(super) async fn change_sharing(
                 }
             }
             "mine" => {
-                if !home_state
-                    .services
-                    .local_offers
-                    .iter()
-                    .any(|offer| offer.offer_id == offer_id)
+                let stopping_saved_engine = !req.selected
+                    && offer_id == crate::carrier::ENGINE_LOCAL_OFFER
+                    && services_state.local_offer_ids.contains(offer_id);
+                if !stopping_saved_engine
+                    && !home_state
+                        .services
+                        .local_offers
+                        .iter()
+                        .any(|offer| offer.offer_id == offer_id)
                 {
                     anyhow::bail!("service offer is not available in Mine");
                 }
@@ -4463,6 +4393,7 @@ pub(super) async fn change_sharing(
                                 updated_at: sent.created_at,
                                 status: "requested".to_string(),
                                 installed_remote_exit_id: None,
+                                remote_exit_expires_at: None,
                                 remote_engine_grant: None,
                                 remote_model_grant: None,
                                 pending_access_decision: None,
@@ -4473,17 +4404,29 @@ pub(super) async fn change_sharing(
                     services_state.remote_offer_ids.insert(offer_id.to_string());
                 } else {
                     services_state.remote_offer_ids.remove(offer_id);
-                    services_state.remote_offer_requests.remove(offer_id);
+                    gone = services_state.remote_offer_requests.remove(offer_id);
                 }
             }
             _ => anyhow::bail!("service section is invalid"),
         }
         services_state.updated_at = now_ts();
-        home_save_services_selection_state(&data_dir, &context, &services_state)?;
+        let save = || home_save_services_selection_state(&data_dir, &context, &services_state);
+        match gone.filter(|request| request.installed_remote_exit_id.is_some()) {
+            Some(request) => {
+                let registry = provider_registry.as_deref();
+                home_services_uninstall_exit(&data_dir, registry, &request, save)?
+            }
+            None => save()?,
+        }
         apply_home_services_selection(&data_dir, &context, &mut home_state.services)?;
         Ok(home_state.services)
     })
-    .await?
+    .await;
+    if let Some(guard) = model_share_guard {
+        drop(guard);
+        super::gateway_model_service::end_open_runs(&home).await;
+    }
+    changed?
 }
 
 fn home_services_selection_state_uri(context: &HomeLaunchTokenContext) -> String {
@@ -4686,13 +4629,58 @@ fn home_services_requests_state(
     Ok(state)
 }
 
+const HOME_SERVICES_REQUESTS_MAX: usize = 64;
+
+/// Lets go of requests until the rest has room. First goes what is over and can
+/// not come a second time, then the oldest question of whoever has asked most. A
+/// yes that still lasts goes last. Says whether anything went.
+fn make_room_for_requests(state: &mut HomeServicesRequestsState, now: u64) -> anyhow::Result<bool> {
+    let mut went = false;
+    while state.requests.len() > HOME_SERVICES_REQUESTS_MAX
+        || serde_json::to_vec_pretty(state)?.len() > HOME_SERVICES_REQUESTS_MAX_BYTES
+    {
+        let waits = |request: &HomeServiceAccessRequestRecord| request.status == "pending";
+        let mut asked = BTreeMap::<&str, usize>::new();
+        for request in state.requests.values().filter(|request| waits(request)) {
+            *asked.entry(&request.requester_peer_id).or_default() += 1;
+        }
+        let goes_before = |request: &HomeServiceAccessRequestRecord| {
+            let lasts = request.status == "approved"
+                && request.grant_expires_at.is_none_or(|ends| ends > now);
+            // Within this time the same request can arrive once more.
+            let again = request.created_at + crate::carrier::EXIT_GRANT_TTL_SECS >= now;
+            let rank = match (lasts, waits(request), again) {
+                (true, ..) => 3,
+                (_, true, _) => 1,
+                (_, _, true) => 2,
+                _ => 0,
+            };
+            let many = match waits(request) {
+                true => asked.get(request.requester_peer_id.as_str()).copied(),
+                false => None,
+            };
+            (rank, std::cmp::Reverse(many), request.created_at)
+        };
+        let first = state.requests.iter();
+        let first = first.min_by_key(|(_, request)| goes_before(request));
+        let Some(first) = first.map(|(request_id, _)| request_id.clone()) else {
+            break;
+        };
+        state.requests.remove(&first);
+        went = true;
+    }
+    Ok(went)
+}
+
 fn home_save_services_requests_state(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     state: &HomeServicesRequestsState,
 ) -> anyhow::Result<()> {
     let path = home_services_requests_state_path(data_dir, context)?;
-    let raw = serde_json::to_vec_pretty(state)?;
+    let mut state = state.clone();
+    make_room_for_requests(&mut state, now_ts())?;
+    let raw = serde_json::to_vec_pretty(&state)?;
     if raw.len() > HOME_SERVICES_REQUESTS_MAX_BYTES {
         anyhow::bail!("Services requests state is too large");
     }
@@ -4839,7 +4827,8 @@ fn home_services_local_model_shared(
         .contains(super::MODEL_LOCAL_OFFER))
 }
 
-pub(super) const SHARED_MODELS_UNREADABLE: &str = "Home cannot read which models are shared.";
+pub(super) const SHARED_MODELS_UNREADABLE: &str =
+    say!("server.home_cannot_read_which_models_are_shared");
 
 /// A share state file as System reports it. Only a file that is not there
 /// means nothing was saved; any other file must be whole and this account's.
@@ -5032,7 +5021,7 @@ pub(super) fn system_shared_models(
     if local_shared {
         lines.push(SystemSharedModelLine {
             id: super::MODEL_LOCAL_OFFER.to_string(),
-            name: "AI model".to_string(),
+            name: say!("server.ai_model").to_string(),
             people: collect_shared_model_people(data_dir, &contexts, &listed, None)?,
             can_stop: can_stop_hosted,
         });
@@ -5932,6 +5921,10 @@ fn home_services_activate_pending_decision(
         .as_ref()
         .and_then(|exit| exit["id"].as_str())
         .map(str::to_string);
+    next_record.remote_exit_expires_at = pending
+        .remote_exit
+        .as_ref()
+        .and_then(|exit| exit["expires_at"].as_u64());
     next_record.remote_engine_grant = pending.remote_engine.clone();
     next_record.remote_model_grant = pending.remote_model.clone();
     next_record.pending_access_decision = None;
@@ -5949,8 +5942,13 @@ fn home_services_activate_pending_decision(
             .ok_or_else(|| anyhow::anyhow!("Exit config grants must be an array"))?;
         let id = home_services_remote_exit_id(&record.service_display_name, &record.request_id);
         let grant_id = home_services_remote_exit_grant_id(&record.request_id);
+        let now = now_ts();
+        let ended =
+            |exit: &serde_json::Value| exit["expires_at"].as_u64().is_some_and(|at| at <= now);
         exits.retain(|exit| {
-            exit["id"].as_str() != Some(&id) && exit["grant_id"].as_str() != Some(&grant_id)
+            exit["id"].as_str() != Some(&id)
+                && exit["grant_id"].as_str() != Some(&grant_id)
+                && !(ended(exit) && of_a_service_request(exit))
         });
         if let Some(exit) = pending.remote_exit {
             exits.push(exit);
@@ -5965,6 +5963,36 @@ fn home_services_activate_pending_decision(
     }
     *state = next;
     Ok(())
+}
+
+/// Takes the Exit of a contact out of Browser again, before Sharing forgets that
+/// they gave it. When Browser cannot be told, nothing changes.
+fn home_services_uninstall_exit(
+    data_dir: &std::path::Path,
+    provider_registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+    request: &HomeServicesRemoteOfferRequestRecord,
+    save_selection: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let (previous_bytes, mut config) = home_services_read_exit_config(data_dir)?;
+    let grant_id = home_services_remote_exit_grant_id(&request.request_id);
+    let is_theirs = |exit: &serde_json::Value| {
+        exit["id"].as_str() == request.installed_remote_exit_id.as_deref()
+            || exit["grant_id"].as_str() == Some(&grant_id)
+    };
+    let exits = config
+        .get_mut("remote_carrier_exits")
+        .and_then(serde_json::Value::as_array_mut);
+    match exits {
+        Some(exits) if exits.iter().any(is_theirs) => exits.retain(|exit| !is_theirs(exit)),
+        _ => return save_selection(),
+    }
+    home_services_commit_exit_config(
+        data_dir,
+        provider_registry,
+        previous_bytes.as_deref(),
+        &config,
+        save_selection,
+    )
 }
 
 fn home_services_read_exit_config(
@@ -6146,20 +6174,8 @@ fn accepted_contact_for_carrier_source(
     local_did: &str,
     source: &iroh::PublicKey,
 ) -> anyhow::Result<Option<String>> {
-    accepted_contact_for_carrier_match(data_dir, network, context, local_did, |did| {
-        crate::carrier::did_to_public_key(did) == Some(*source)
-    })
-}
-
-fn accepted_contact_for_carrier_did(
-    data_dir: &std::path::Path,
-    network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
-    context: &HomeLaunchTokenContext,
-    local_did: &str,
-    source_did: &str,
-) -> anyhow::Result<Option<String>> {
-    accepted_contact_for_carrier_match(data_dir, network, context, local_did, |did| {
-        did == source_did
+    accepted_contact_for_carrier_match(data_dir, network, context, local_did, |contact| {
+        crate::carrier::did_to_public_key(contact.remote_presence_device_did()) == Some(*source)
     })
 }
 
@@ -6168,7 +6184,7 @@ fn accepted_contact_for_carrier_match(
     network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
     context: &HomeLaunchTokenContext,
     local_did: &str,
-    matches_sender: impl Fn(&str) -> bool,
+    matches_sender: impl Fn(&crate::collaboration_contact_store::CollaborationAcceptedContact) -> bool,
 ) -> anyhow::Result<Option<String>> {
     let Some(profile) = load_profile_authority_for_context(data_dir, context)? else {
         return Ok(None);
@@ -6185,60 +6201,15 @@ fn accepted_contact_for_carrier_match(
         .snapshot()?
         .contacts()
         .iter()
-        .find(|contact| matches_sender(contact.remote_presence_device_did()))
+        .find(|contact| matches_sender(contact))
         .map(|contact| contact.remote_presence_device_did().to_string()))
 }
 
-/// Whether the observed sending Runtime is an accepted contact of any of
-/// `principals` on this Home: the people a published file is for. A store
-/// that cannot be read counts as no contact.
-pub(crate) fn carrier_sender_did_is_contact_of(
-    data_dir: &std::path::Path,
-    network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
-    principals: &std::collections::BTreeSet<String>,
-    sender_runtime_did: &str,
-) -> bool {
-    let Ok(Some(local_did)) =
-        crate::collaboration_profile_authority::load_existing_device_did(data_dir)
-    else {
-        return false;
-    };
-    let Ok(records) = crate::auth::active_passkey_principals(data_dir) else {
-        return false;
-    };
-    passkey_principals_once(records)
-        .into_iter()
-        .filter(|(principal, _)| principals.contains(&principal.principal_id))
-        .any(|(principal, _)| {
-            let Some(context) =
-                ctx_or_warn(data_dir, &principal, "carrier_sender_did_is_contact_of")
-            else {
-                return false;
-            };
-            accepted_contact_for_carrier_did(
-                data_dir,
-                network,
-                &context,
-                &local_did,
-                sender_runtime_did,
-            )
-            .is_ok_and(|contact| contact.is_some())
-        })
-}
-
-/// The same for any person of this Home.
-pub(crate) fn carrier_sender_did_is_contact(
-    data_dir: &std::path::Path,
-    network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
-    sender_runtime_did: &str,
-) -> bool {
-    let people = crate::auth::active_passkey_principals(data_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|person| person.principal_id)
-        .collect();
-    carrier_sender_did_is_contact_of(data_dir, network, &people, sender_runtime_did)
-}
+#[path = "gateway_home_known_homes.rs"]
+mod known_homes;
+pub(crate) use known_homes::{
+    carrier_contacts, carrier_sender_did_is_contact, carrier_sender_may_read,
+};
 
 /// One entry per principal from the active passkey records. A principal with
 /// several passkeys has one record per passkey but owns one set of service
@@ -6495,6 +6466,13 @@ fn home_services_remote_exit_grant_id(request_id: &str) -> String {
     format!("services-remote-exit-grant-{}", hex::encode(&digest[..8]))
 }
 
+/// Whether Sharing put this Exit into the settings of Browser, and not whoever
+/// set up this computer.
+fn of_a_service_request(exit: &serde_json::Value) -> bool {
+    let grant = exit["grant_id"].as_str().unwrap_or_default();
+    grant.starts_with("services-remote-exit-grant-")
+}
+
 /// A service decision names the peer. It does not carry a Carrier ticket.
 /// `operator-control.json` still seeds the Carrier address book when an
 /// operator runs `elastos node peer add`. The installed grant does not copy
@@ -6716,18 +6694,17 @@ pub(in crate::api::gateway) fn home_services_remote_model_grants(
     Ok(grants)
 }
 
-/// Destination authority for a remote model operation. The grant must have
-/// been issued by this Runtime, stay approved and shared, and the requester
-/// must still be an accepted contact whose device key matches the Carrier
-/// source endpoint.
-pub(crate) fn authorize_home_service_model(
+/// The authority of [`authorize_home_service_model`], when `shared` says what the
+/// owner has to share for it.
+fn model_grant_while_shared(
     data_dir: &std::path::Path,
     network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
-    source: &iroh::PublicKey,
+    (source, requester_principal_id): (&iroh::PublicKey, &str),
     grant_id: &str,
-    requester_principal_id: &str,
     now: u64,
+    shared: &dyn Fn(&HomeLaunchTokenContext) -> anyhow::Result<bool>,
 ) -> anyhow::Result<super::ModelServiceGrant> {
+    let refused = |why: &str| super::gateway_model_service::ModelAccessRefused(why.to_string());
     let principals = crate::auth::active_passkey_principals(data_dir)?;
     anyhow::ensure!(
         principals.len() <= 64,
@@ -6736,9 +6713,12 @@ pub(crate) fn authorize_home_service_model(
     let local_did = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?
         .ok_or_else(|| anyhow::anyhow!("model signing identity unavailable"))?;
     let mut authorized = None;
+    let mut read = Vec::new();
+    let mut all_read = true;
     for (principal, provider_is_admin) in passkey_principals_once(principals) {
         let Some(context) = ctx_or_warn(data_dir, &principal, "authorize_home_service_model")
         else {
+            all_read = false;
             continue;
         };
         let state = home_services_requests_state(data_dir, &context)?;
@@ -6757,17 +6737,16 @@ pub(crate) fn authorize_home_service_model(
                         || !record
                             .approved_offer_ids
                             .iter()
-                            .any(|id| crate::api::model_provider_config::is_hosted_offer_id(id)))
-                    && (home_services_local_model_shared(data_dir, &context)?
-                        || crate::api::any_hosted_model_shared(data_dir)),
-                "model grant is not active"
+                            .any(|id| crate::api::model_provider_config::is_hosted_offer_id(id))),
+                refused("model grant is not active")
             );
+            anyhow::ensure!(shared(&context)?, refused("model grant is not active"));
             let contact = accepted_contact_for_carrier_source(
                 data_dir, network, &context, &local_did, source,
             )?;
             anyhow::ensure!(
                 contact.is_some() && record.requester_did == contact,
-                "model requester is no longer an accepted contact"
+                refused("model requester is no longer an accepted contact")
             );
             let grant = super::ModelServiceGrant {
                 provider_principal_id: context.principal_id().to_string(),
@@ -6789,13 +6768,36 @@ pub(crate) fn authorize_home_service_model(
                 approved_offer_revision: record.approved_offer_revision.clone(),
                 provider_may_share_hosted: provider_is_admin,
             };
-            grant.validate(source, requester_principal_id, now)?;
-            anyhow::ensure!(authorized.is_none(), "model grant ownership is ambiguous");
+            // A clock that was set back does not take a grant away.
+            let ahead = grant.revision > now.saturating_add(30);
+            grant
+                .validate(source, requester_principal_id, now)
+                .map_err(|err| match ahead {
+                    true => err,
+                    false => refused(&err.to_string()).into(),
+                })?;
+            anyhow::ensure!(
+                authorized.is_none(),
+                refused("model grant ownership is ambiguous")
+            );
             authorized = Some(grant);
         }
+        read.push(context);
     }
-    authorized.ok_or_else(|| anyhow::anyhow!("model grant was not issued by this Runtime"))
+    if authorized.is_none() {
+        // Only who has read every account knows that none of them gave it.
+        anyhow::ensure!(all_read, "an account on this Home cannot be read");
+        for context in &read {
+            strict_services_requests_state(data_dir, context)?;
+        }
+    }
+    authorized.ok_or_else(|| refused("model grant was not issued by this Runtime").into())
 }
+
+#[path = "gateway_home_model_run_right.rs"]
+mod model_run_right;
+pub(crate) use model_run_right::authorize_home_service_model;
+pub(in crate::api::gateway) use model_run_right::model_run_may_go_on;
 
 pub(in crate::api::gateway) fn home_services_remote_engine_grants(
     data_dir: &std::path::Path,
@@ -6829,6 +6831,18 @@ pub(in crate::api::gateway) fn home_services_remote_engine_grants(
             }
         }
     }
+    live_engine_grants(grants, now_ts())
+}
+
+fn live_engine_grants(
+    mut grants: Vec<serde_json::Value>,
+    now: u64,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    grants.retain(|grant| {
+        grant["expires_at"]
+            .as_u64()
+            .is_some_and(|expiry| expiry > now)
+    });
     anyhow::ensure!(
         grants.len() <= 4,
         "Too many approved Engine services for a bounded observation"
@@ -7010,19 +7024,8 @@ pub(super) fn home_services_sync_access_requests(
             &runtime.peer_id,
         );
     }
-    while state.requests.len() > 64 {
-        let Some(oldest) = state
-            .requests
-            .iter()
-            .min_by_key(|(_, request)| request.created_at)
-            .map(|(request_id, _)| request_id.clone())
-        else {
-            break;
-        };
-        state.requests.remove(&oldest);
-        changed = true;
-    }
     let now = now_ts();
+    changed |= make_room_for_requests(&mut state, now)?;
     let mut catalog_requests = state
         .pending_model_catalogs
         .iter()
@@ -7168,7 +7171,7 @@ fn home_services_merge_access_request(
         service_uri,
         service_kind,
         service_display_name: home_services_payload_text(payload, "service_display_name", 256)
-            .unwrap_or_else(|| "Browser Exit Node".to_string()),
+            .unwrap_or_else(|| say!("server.browser_exit").to_string()),
         requester_peer_id,
         requester_did: home_services_payload_text(payload, "requester_did", 256),
         requester_principal_id: home_services_payload_text(payload, "requester_principal_id", 256),
@@ -7215,26 +7218,24 @@ fn home_services_merge_access_request(
 fn home_services_request_notification_copy(kind: &str, uri: &str) -> (&'static str, &'static str) {
     if kind == crate::carrier::ENGINE_SERVICE_KIND && uri == crate::carrier::ENGINE_SERVICE_URI {
         (
-            "Browser Engine",
-            "Approval allows the requested Browser Engine operations through your Runtime.",
+            say!("server.browser_engine"),
+            say!("server.if_you_say_yes_their_browser_pages_run"),
         )
     } else if kind == super::MODEL_SERVICE_KIND && uri == super::MODEL_SERVICE_URI {
         (
-            "AI model",
-            "Approval is for one named model offer through your Runtime. A generic request needs a new exact-offer request before approval.",
+            say!("server.ai_model"),
+            say!("server.if_you_say_yes_they_can_use_this_one_model"),
         )
     } else {
         (
-            "Browser Exit Node",
-            "Approval records your intent; Browser access still requires an installed remote Exit grant.",
+            say!("server.browser_exit"),
+            say!("server.if_you_say_yes_they_can_open_websites"),
         )
     }
 }
 
-const PRIVATE_ENGINE_APPROVAL_COPY: &str =
-    "Your Browser Engine is not shared, so this request cannot be approved.";
-const HOSTED_MODEL_APPROVAL_COPY: &str =
-    "Only an admin can approve use of this Home's hosted AI connection.";
+const PRIVATE_ENGINE_APPROVAL_COPY: &str = say!("server.your_browser_engine_is_not_shared_so_this");
+const HOSTED_MODEL_APPROVAL_COPY: &str = say!("server.only_an_admin_can_approve_use_of_this_homes");
 
 pub(super) fn append_home_service_access_notifications(
     data_dir: &std::path::Path,
@@ -7296,7 +7297,11 @@ pub(super) fn append_home_service_access_notifications(
                         .as_deref()
                         .unwrap_or("revision unavailable");
                     format!(
-                        "{approval_effect} Requested offer: {detail} ({id}), revision {revision}."
+                        say!("server.approval_effect_requested_offer_detail_id"),
+                        approval_effect = approval_effect,
+                        detail = detail,
+                        id = id,
+                        revision = revision
                     )
                 }
                 None => approval_effect.to_string(),
@@ -7307,9 +7312,7 @@ pub(super) fn append_home_service_access_notifications(
             match home_services_local_engine_shared(data_dir, context) {
                 Ok(false) => PRIVATE_ENGINE_APPROVAL_COPY.to_string(),
                 Ok(true) => approval_effect.to_string(),
-                Err(_) => {
-                    "This Home could not check whether your Browser Engine is shared.".to_string()
-                }
+                Err(_) => say!("server.this_home_could_not_check_whether_your").to_string(),
             }
         } else {
             approval_effect.to_string()
@@ -7354,8 +7357,9 @@ pub(super) fn append_home_service_access_notifications(
                 request.requester_display_name
             ),
             body: format!(
-                "{} may use {}. Revoke access to stop new runs and cancel open runs.",
-                request.requester_display_name, request.service_display_name
+                say!("server.requester_display_name_may_use_service"),
+                requester_display_name = request.requester_display_name,
+                service_display_name = request.service_display_name
             ),
             action_ref: Some(HomeNotificationActionSummary {
                 app: INBOX_CAPSULE_ID.to_string(),
@@ -7367,6 +7371,44 @@ pub(super) fn append_home_service_access_notifications(
             ..Default::default()
         });
     }
+}
+
+/// Something of this Home that a contact may use now.
+pub(super) struct PersonUses {
+    pub(super) request_id: String,
+    pub(super) name: String,
+    pub(super) service: String,
+    pub(super) ends_at: Option<u64>,
+}
+
+/// What this person's contacts may use, by their yes in Inbox. The oldest yes
+/// comes first.
+pub(super) fn services_people_use(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Vec<PersonUses>> {
+    let now = now_ts();
+    // A damaged record is an error here: it is no Home without shares.
+    let state = strict_services_requests_state(data_dir, context)?;
+    let mut granted: Vec<_> = state
+        .requests
+        .into_values()
+        .filter(|request| {
+            request.status == "approved" && request.grant_expires_at.is_none_or(|at| at > now)
+        })
+        .collect();
+    granted.sort_by_key(|request| request.updated_at);
+    let uses = granted.into_iter().map(|request| {
+        let service =
+            home_services_request_notification_copy(&request.service_kind, &request.service_uri).0;
+        PersonUses {
+            service: service.to_string(),
+            request_id: request.request_id,
+            name: request.requester_display_name,
+            ends_at: request.grant_expires_at,
+        }
+    });
+    Ok(uses.collect())
 }
 
 pub(super) fn approve_home_service_access_request(
@@ -7482,7 +7524,15 @@ fn home_services_record_access_decision(
     if !matches!(status, "approved" | "denied") || !request.authenticated_request {
         anyhow::bail!("service request requires an authenticated requester");
     }
+    let stands = request
+        .grant_expires_at
+        .filter(|ends| request.status == "approved" && *ends > now_ts());
     if status == "approved" {
+        // An older card, in a second window, brings no right back that was
+        // refused or ended. One that still stands goes out again, with the end
+        // that it had: the first time it may not have reached the contact.
+        let open = request.status == "pending" || stands.is_some();
+        anyhow::ensure!(open, super::QUESTION_OVER);
         if request.service_kind == super::MODEL_SERVICE_KIND
             && request.service_uri == super::MODEL_SERVICE_URI
             && request
@@ -7556,7 +7606,8 @@ fn home_services_record_access_decision(
     } else {
         crate::carrier::EXIT_GRANT_TTL_SECS
     };
-    request.grant_expires_at = (status == "approved").then(|| revision.saturating_add(grant_ttl));
+    request.grant_expires_at = (status == "approved")
+        .then(|| stands.unwrap_or_else(|| revision.saturating_add(grant_ttl)));
     if request.service_uri == HOME_BROWSER_EXIT_PEER_SERVICE_URI {
         let limit = (status == "approved").then_some(crate::carrier::EXIT_GRANT_MAX_STREAMS);
         request.exit_max_active_streams = limit;
@@ -7587,10 +7638,14 @@ fn home_services_record_access_decision(
     Ok(HomeServiceAccessDecisionRecorded {
         message: match status {
             "approved" => format!(
-                "Approved service request from {requester}. A private scoped grant was sent to the requester."
+                say!("server.approved_service_request_from_requester_a"),
+                requester = requester
             ),
-            "denied" => format!("Denied service request from {requester}."),
-            _ => "Updated service request.".to_string(),
+            "denied" => format!(
+                say!("server.denied_service_request_from_requester"),
+                requester = requester
+            ),
+            _ => say!("server.updated_service_request").to_string(),
         },
         delivery,
     })
@@ -7605,7 +7660,7 @@ pub(super) fn require_admin_principal(
 
 /// What an owner reads whose session came from a wallet, where Home takes only
 /// a session from a passkey.
-pub(super) const SIGN_IN_WITH_PASSKEY: &str = "Sign in with your passkey to do this.";
+pub(super) const SIGN_IN_WITH_PASSKEY: &str = say!("server.sign_in_with_your_passkey_to_do_this");
 
 /// `require_admin_principal` for what a person does on a page. It refuses the
 /// same people, and tells an owner with a wallet session what to do.
@@ -7688,13 +7743,19 @@ fn apply_home_services_selection(
     apply_hosted_share_selection(data_dir, &mut local_selected);
     let (local_offers, available_local_offers) =
         partition_service_offers(local_offers, &local_selected);
+    services.unavailable_engine_shared = local_selected
+        .contains(crate::carrier::ENGINE_LOCAL_OFFER)
+        && !local_offers
+            .iter()
+            .any(|offer| offer.offer_id == crate::carrier::ENGINE_LOCAL_OFFER);
     let (mut remote_offers, available_remote_offers) =
         partition_service_offers(remote_offers, &state.remote_offer_ids);
     let now = now_ts();
     for offer in &mut remote_offers {
         if let Some(request) = state.remote_offer_requests.get(&offer.offer_id) {
-            let installed =
-                request.status == "approved" && request.installed_remote_exit_id.is_some();
+            let installed = request.status == "approved"
+                && request.installed_remote_exit_id.is_some()
+                && !remote_offer_request_expired(request, now);
             offer.status = match request.status.as_str() {
                 "approved" if installed => "active",
                 "approved" if remote_offer_request_expired(request, now) => "expired",
@@ -7707,7 +7768,7 @@ fn apply_home_services_selection(
             if installed {
                 offer.grant_required = false;
                 offer.grant_scope = "installed_remote_carrier_exit_grant".to_string();
-                offer.route = Some("/apps/browser/".to_string());
+                offer.capsule_hint = Some(BROWSER_CAPSULE_ID.to_string());
             }
         }
     }
@@ -7720,6 +7781,21 @@ fn apply_home_services_selection(
     services.remote_offers = remote_offers;
     services.available_local_offers = available_local_offers;
     services.available_remote_offers = available_remote_offers;
+    // Resolve the address once, here on the Home that will open Browser.
+    let browser = std::cell::LazyCell::new(|| {
+        home_launch_target(data_dir, BROWSER_CAPSULE_ID).map(|target| target.route)
+    });
+    for offer in services
+        .local_offers
+        .iter_mut()
+        .chain(&mut services.remote_offers)
+        .chain(&mut services.available_local_offers)
+        .chain(&mut services.available_remote_offers)
+    {
+        if offer.enabled && offer.capsule_hint.as_deref() == Some(BROWSER_CAPSULE_ID) {
+            offer.route = (*browser).clone();
+        }
+    }
     services.model_catalogs = services
         .remote_offers
         .iter()
@@ -7741,6 +7817,13 @@ fn apply_home_services_selection(
 fn remote_offer_request_expired(request: &HomeServicesRemoteOfferRequestRecord, now: u64) -> bool {
     if request.status != "approved" {
         return false;
+    }
+    if request.installed_remote_exit_id.is_some() {
+        // An earlier version noted only when the yes came.
+        let ends = request.remote_exit_expires_at.unwrap_or_else(|| {
+            (request.updated_at).saturating_add(crate::carrier::EXIT_GRANT_TTL_SECS)
+        });
+        return ends <= now;
     }
     [&request.remote_model_grant, &request.remote_engine_grant]
         .into_iter()
@@ -7826,6 +7909,7 @@ pub(super) async fn home_events(
 
 pub(super) async fn home_events_stream(
     State(state): State<GatewayState>,
+    last_word: Option<Extension<gateway_home_sleep::LastWord>>,
     headers: HeaderMap,
 ) -> Response {
     let authority = match require_home_runtime_wallet_authority(&state.data_dir, &headers) {
@@ -7833,29 +7917,45 @@ pub(super) async fn home_events_stream(
         Err(err) => return home_error_response(err),
     };
     let context = authority.home_launch_context();
+    // The page looks at Home as soon as this stream is open, and from then on it
+    // relies on the stream. So the first look comes before that: whatever changes
+    // after it is told, also when it changes before anybody has read a word here.
+    let first = home_realtime_snapshot(&state, &context, &authority).await;
     let stream_state = HomeEventsStreamState {
+        cursor: home_realtime_cursor(&first),
         state,
         context,
         authority,
-        cursor: String::new(),
     };
-    let stream = futures_lite::stream::unfold(stream_state, |mut stream_state| async move {
-        let HomeEventsStreamState {
-            state,
-            context,
-            authority,
-            cursor,
-        } = &mut stream_state;
-        let response = next_home_events_stream_response(
-            cursor,
-            || home_realtime_snapshot(state, context, authority),
-            || ensure_live_stream_session(&state.data_dir, context).is_ok(),
-        )
-        .await?;
-        Some((
-            Ok::<SseEvent, Infallible>(home_events_sse_event(response)),
-            stream_state,
-        ))
+    let stream = futures_lite::stream::unfold(Some(stream_state), move |stream_state| {
+        let last_word = last_word.clone();
+        async move {
+            let mut stream_state = stream_state?;
+            let HomeEventsStreamState {
+                state,
+                context,
+                authority,
+                cursor,
+            } = &mut stream_state;
+            let last_word = last_word.as_ref().map(|Extension(word)| word);
+            let response = tokio::select! {
+                biased;
+                // Home stops. The page hears why, and the stream is over.
+                word = gateway_home_sleep::LastWord::heard(last_word) => {
+                    let session = ensure_live_stream_session(&state.data_dir, context);
+                    return session.is_ok().then_some((Ok(word), None));
+                }
+                response = next_home_events_stream_response(
+                    cursor,
+                    || home_realtime_snapshot(state, context, authority),
+                    || ensure_live_stream_session(&state.data_dir, context).is_ok(),
+                ) => response?,
+            };
+            Some((
+                Ok::<SseEvent, Infallible>(home_events_sse_event(response)),
+                Some(stream_state),
+            ))
+        }
     });
 
     let mut response = Sse::new(stream)
@@ -7934,15 +8034,31 @@ fn home_events_sse_event(response: HomeEventsResponse) -> SseEvent {
     SseEvent::default().event("runtime-events").data(data)
 }
 
+/// Both callers check the session again before they use what this saw.
 async fn home_realtime_snapshot(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     authority: &RuntimeWalletAuthority,
 ) -> HomeRealtimeSnapshot {
+    let look = look_at_home(state, context, authority);
+    crate::auth::reads::in_one_look(look).await
+}
+
+async fn look_at_home(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    authority: &RuntimeWalletAuthority,
+) -> HomeRealtimeSnapshot {
     let data_dir = state.data_dir.clone();
-    let mut home_state = tokio::task::spawn_blocking(move || home_state(&data_dir))
-        .await
-        .unwrap_or_default();
+    let engine_running = local_browser_engine_running(
+        &crate::setup::detect_platform(),
+        state.provider_registry.as_deref(),
+    )
+    .await;
+    let mut home_state =
+        tokio::task::spawn_blocking(move || home_state_for_news(&data_dir, engine_running))
+            .await
+            .unwrap_or_default();
     // Read once for the whole snapshot: each check reads the sign-in records.
     let admin = ensure_admin_context(&state.data_dir, context).is_ok();
     let contact_authority = contact_authority_to_open_home(
@@ -8029,7 +8145,7 @@ async fn home_realtime_snapshot(
         })
         .collect::<Vec<_>>();
     wallet_request_signature.sort();
-    append_inbox_requests(
+    let (all_known, questions) = super::gateway_inbox::append_inbox_for_news(
         state,
         context,
         wallet_approvals.approval_requests,
@@ -8060,6 +8176,18 @@ async fn home_realtime_snapshot(
     if contact_authority_unavailable {
         notification_signature.push("contact-authority-unavailable".to_string());
     }
+    // While nobody knows what waits, another look would end the same way. The
+    // news about it come once, and again when there is an answer.
+    if !all_known {
+        notification_signature.push("questions-unavailable".to_string());
+    } else {
+        #[cfg(unix)]
+        notification_signature.push(format!(
+            "look:{}",
+            super::super::home_door::looks_to_repeat(&state.data_dir)
+        ));
+    }
+    notification_signature.extend(questions);
     // Hosted access decisions are owner Inbox items (gateway_inbox::owner_hosted_routes);
     // a request, decision, End or expiry reaches Inbox and System as `inbox.changed`.
     // The public metadata card changes detail without changing kind; its own
@@ -8097,6 +8225,11 @@ async fn home_realtime_snapshot(
             "profile:{}:{}",
             document.revision, document.display_name
         ));
+        #[cfg(unix)]
+        {
+            let number = super::people_app::number_signature(state, &document.profile_did).await;
+            people_signature.extend(number);
+        }
     }
     if let (Some(service), Ok(Some(authority))) = (
         state.collaboration_discovery_service.as_ref(),
@@ -8112,6 +8245,7 @@ async fn home_realtime_snapshot(
             people_signature.push("profile-contact-undeliverable".to_string());
         }
     }
+    let online_signature = people_online_signature(state, context, &home_state.people).await;
     let services_signature = home_services_realtime_signature(&home_state.services);
     // Only an admin is asked. Home's page reads the questions themselves.
     let prompts_signature = match admin {
@@ -8122,6 +8256,7 @@ async fn home_realtime_snapshot(
         prompts_signature,
         principal_id: context.principal_id().to_string(),
         runtime_signature: home_runtime_realtime_signature(&state.data_dir),
+        look_signature: home_look_realtime_signature(&state.data_dir, context),
         recovery_readiness,
         profile_readiness: profile_readiness_for_principal(
             &state.data_dir,
@@ -8131,12 +8266,45 @@ async fn home_realtime_snapshot(
         .readiness,
         notification_signature,
         wallet_request_signature,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        web_access_signature: {
+            // Guests see the cursor. Only this process knows the salt.
+            static SALT: OnceLock<[u8; 32]> = OnceLock::new();
+            stable_cursor_hash(&(
+                SALT.get_or_init(rand::random),
+                crate::carrier_www::get_policy(&state.data_dir).ok(),
+            ))
+        },
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        web_access_signature: "unchanged".into(),
         desktop_signature,
         room_signature,
         people_signature,
+        online_signature,
         services_signature,
+        assistant_signature: gateway_assistant_workspace_v2::event_stamp(
+            &state.data_dir,
+            context.root(),
+        ),
+        library_signature: crate::library::library_event_stamp(
+            &state.data_dir,
+            &home_browser_localhost_root(context),
+        ),
         browser_sessions,
     }
+}
+
+pub(super) fn home_look_realtime_signature(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> String {
+    stable_cursor_hash(&(
+        home_appearance_summary(data_dir, context).ok(),
+        home_active_shell_state(data_dir, context)
+            .ok()
+            .flatten()
+            .map(|state| (state.active, state.choice)),
+    ))
 }
 
 /// The questions of terminals and publishers that wait for an answer now.
@@ -8166,7 +8334,7 @@ fn home_runtime_realtime_signature(data_dir: &std::path::Path) -> String {
 fn home_realtime_cursor(snapshot: &HomeRealtimeSnapshot) -> String {
     let parts = home_realtime_cursor_parts(snapshot);
     format!(
-        "v1:home={};inbox={};wallet={};browser={};desktop={};chat-room={};people={};services={};prompts={}",
+        "v1:home={};inbox={};wallet={};browser={};desktop={};chat-room={};people={};people-online={};services={};library={};assistant={};prompts={};web-access={}",
         parts.home,
         parts.inbox,
         parts.wallet,
@@ -8174,8 +8342,12 @@ fn home_realtime_cursor(snapshot: &HomeRealtimeSnapshot) -> String {
         parts.desktop,
         parts.chat_room,
         parts.people,
+        parts.online,
         parts.services,
-        parts.prompts
+        parts.library,
+        parts.assistant,
+        parts.prompts,
+        snapshot.web_access_signature
     )
 }
 
@@ -8187,7 +8359,10 @@ struct HomeRealtimeCursorParts {
     desktop: String,
     chat_room: String,
     people: String,
+    online: String,
     services: String,
+    library: String,
+    assistant: String,
     prompts: String,
 }
 
@@ -8196,6 +8371,7 @@ fn home_realtime_cursor_parts(snapshot: &HomeRealtimeSnapshot) -> HomeRealtimeCu
         home: stable_cursor_hash(&(
             &snapshot.principal_id,
             &snapshot.runtime_signature,
+            &snapshot.look_signature,
             &snapshot.recovery_readiness,
             &snapshot.profile_readiness,
         )),
@@ -8208,7 +8384,10 @@ fn home_realtime_cursor_parts(snapshot: &HomeRealtimeSnapshot) -> HomeRealtimeCu
         desktop: stable_cursor_hash(&snapshot.desktop_signature),
         chat_room: stable_cursor_hash(&snapshot.room_signature),
         people: stable_cursor_hash(&snapshot.people_signature),
+        online: stable_cursor_hash(&snapshot.online_signature),
         services: stable_cursor_hash(&snapshot.services_signature),
+        library: stable_cursor_hash(&snapshot.library_signature),
+        assistant: stable_cursor_hash(&snapshot.assistant_signature),
         prompts: stable_cursor_hash(&snapshot.prompts_signature),
     }
 }
@@ -8302,6 +8481,47 @@ fn home_discovery_realtime_signature(
         status.incoming_requests().len(),
         visible.join(",")
     )
+}
+
+/// Which contacts are online now, while this person has People open. Nobody
+/// else shows it, and each look checks every presence record.
+async fn people_online_signature(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    people: &HomePeopleSummary,
+) -> Vec<String> {
+    #[cfg(unix)]
+    let open = super::super::home_door::open_apps(&state.data_dir, context)
+        .iter()
+        .any(|app| app == PEOPLE_CAPSULE_ID);
+    #[cfg(not(unix))]
+    let open = false;
+    let port = state.collaboration_presence_product_port.as_ref();
+    let Some(port) = port.filter(|_| open) else {
+        return Vec::new();
+    };
+    match port.authorized_snapshot(now_ts()).await {
+        Ok(presence) => contacts_online(people, &presence, now_ts()),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn contacts_online(
+    people: &HomePeopleSummary,
+    presence: &crate::collaboration_presence::CollaborationPresenceSnapshot,
+    now: u64,
+) -> Vec<String> {
+    let here: BTreeSet<&str> = presence
+        .records()
+        .iter()
+        .filter(|record| record.expires_at() > now)
+        .map(|record| record.sender_profile_did())
+        .collect();
+    let online = people.contacts.iter().filter(|contact| {
+        let did = contact.remote_profile_did.as_deref();
+        contact.relationship == "connected" && did.is_some_and(|did| here.contains(did))
+    });
+    online.map(|contact| contact.contact_id.clone()).collect()
 }
 
 fn home_people_realtime_signature(people: &HomePeopleSummary) -> Vec<String> {
@@ -8411,11 +8631,24 @@ fn home_realtime_events(
     let changed = [
         ("inbox", "inbox.changed", current.inbox),
         ("wallet", "wallet.requests.changed", current.wallet),
+        (
+            "web-access",
+            "web-access.changed",
+            snapshot.web_access_signature.clone(),
+        ),
         ("browser", "browser.sessions.changed", current.browser),
         ("desktop", "home.desktop.changed", current.desktop),
         ("chat-room", "chat-room.changed", current.chat_room),
         ("people", "people.changed", current.people),
+        // Its own word: Home's own pages have no reason to load again.
+        ("people-online", "people.online.changed", current.online),
         ("services", "services.changed", current.services),
+        ("library", "library.changed", current.library),
+        (
+            "assistant",
+            "assistant.workspace.changed",
+            current.assistant,
+        ),
         ("prompts", "home.prompts.changed", current.prompts),
     ]
     .into_iter()
@@ -8598,7 +8831,7 @@ pub(super) fn require_home_active_shell_wallet_authority(
     require_internal_shell_runtime_wallet_authority(data_dir, headers, &[HOME_CLI_SHELL_ID])
 }
 
-fn require_home_shell_state_token_context(
+pub(super) fn require_home_shell_state_token_context(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
@@ -8794,38 +9027,12 @@ fn home_active_shell_summary_from_catalog(
         Some(context) => home_active_shell_state(data_dir, context)?.map(|state| state.active),
         None => None,
     };
-    let saved_canonical = saved
-        .as_deref()
-        .map(home_active_shell_saved_state_name)
-        .filter(|candidate| !candidate.is_empty());
-    let saved_is_valid = saved_canonical.as_ref().is_some_and(|candidate| {
-        candidates
-            .iter()
-            .any(|shell| shell.name.as_str() == candidate.as_str())
-    });
-    let active = saved_canonical
-        .clone()
-        .filter(|_| saved_is_valid)
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|shell| shell.name == HOME_GUI_SHELL_ID)
-                .map(|shell| shell.name.clone())
-        })
-        .or_else(|| candidates.first().map(|shell| shell.name.clone()))
-        .unwrap_or_default();
-    let needs_repair = saved.as_deref().is_some_and(|saved| saved.trim() != active);
-    if needs_repair && !active.is_empty() {
-        if let Some(context) = context {
-            if let Err(err) = home_save_active_shell(data_dir, context, &active) {
-                tracing::warn!(
-                    active_shell = %active,
-                    error = %err,
-                    "failed to repair obsolete Home active shell state"
-                );
-            }
-        }
-    }
+    // The Desktop also where its view is missing: Home's page says so then, and
+    // offers Terminal. Nobody finds themselves in a view that they did not choose.
+    let active = saved
+        .map(|saved| home_active_shell_name(&saved))
+        .filter(|saved| candidates.iter().any(|shell| shell.name == *saved))
+        .unwrap_or_else(|| HOME_DESK_SHELL_ID.to_string());
     Ok(HomeActiveShellSummary {
         schema: HOME_ACTIVE_SHELL_SCHEMA.to_string(),
         active,
@@ -8860,36 +9067,45 @@ fn home_active_shell_candidates_from_catalog(
             continue;
         };
         let capsule_name = capsule.name.clone();
-        let is_home_gui = capsule_name == HOME_GUI_SHELL_ID;
-        let name = capsule_name.clone();
         let candidate = HomeActiveShellCandidate {
-            name: name.clone(),
-            title: if is_home_gui {
-                "Home GUI".to_string()
-            } else {
-                capsule.title.clone()
-            },
+            name: capsule_name.clone(),
+            title: capsule.title.clone(),
             description: capsule.description.clone(),
-            route: if is_home_gui {
-                HOME_ROUTE.to_string()
-            } else {
-                catalog_route
-            },
+            route: catalog_route,
             role: capsule.role.clone(),
             launchable: capsule.launchable,
             trust_state: capsule.trust_state.clone(),
         };
-        candidates.insert(name, candidate);
+        candidates.insert(capsule_name, candidate);
     }
+    // There is one Desktop: its view decides, and Home's page draws it.
+    candidates.remove(HOME_GUI_SHELL_ID);
     candidates.into_values().collect()
 }
 
-fn home_active_shell_saved_state_name(active: &str) -> String {
-    let trimmed = active.trim();
-    if trimmed == HOME_CAPSULE_ID {
-        HOME_GUI_SHELL_ID.to_string()
-    } else {
-        trimmed.to_string()
+/// The view that a name stands for. The Desktop had other names before, and
+/// somebody chose it by one of them.
+fn home_active_shell_name(name: &str) -> String {
+    match name.trim() {
+        HOME_CAPSULE_ID | HOME_GUI_SHELL_ID => HOME_DESK_SHELL_ID.to_string(),
+        name => name.to_string(),
+    }
+}
+
+/// The Desktop has started, so who chose it by an older name, or a view that
+/// no Home has any more, has it by its own.
+pub(super) fn remember_desktop(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) {
+    let _turn = view_turn(data_dir);
+    let older = home_active_shell_state(data_dir, context).map(|state| {
+        state.is_some_and(|it| ![HOME_DESK_SHELL_ID, HOME_CLI_SHELL_ID].contains(&it.active.trim()))
+    });
+    let written = match older {
+        Ok(true) => write_active_shell_in_turn(data_dir, context, HOME_DESK_SHELL_ID),
+        Ok(false) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = written {
+        tracing::warn!(%error, "the choice of the Desktop keeps its older name");
     }
 }
 
@@ -8966,15 +9182,50 @@ fn home_save_active_shell(
     active: &str,
 ) -> anyhow::Result<HomeActiveShellSummary> {
     let candidates = home_active_shell_candidates(data_dir);
-    let active = active.trim();
-    let Some(candidate) = candidates.iter().find(|candidate| candidate.name == active) else {
+    let host = active.trim() == HOME_CAPSULE_ID;
+    let active = home_active_shell_name(active);
+    if host || !candidates.iter().any(|candidate| candidate.name == active) {
         anyhow::bail!("active shell is not a launchable shell");
-    };
+    }
+    write_active_shell(data_dir, context, &active)?;
+    Ok(HomeActiveShellSummary {
+        schema: HOME_ACTIVE_SHELL_SCHEMA.to_string(),
+        active,
+        candidates,
+    })
+}
+
+/// Two choices of a view in one Home, from two windows or a window and the
+/// Desktop that starts, go one after the other: each counts from the one before.
+fn view_turn(data_dir: &std::path::Path) -> std::sync::MutexGuard<'static, ()> {
+    static TURNS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
+    crate::auth_state_files::home_mutex(&TURNS, data_dir)
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+}
+
+fn write_active_shell(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    active: &str,
+) -> anyhow::Result<()> {
+    let _turn = view_turn(data_dir);
+    write_active_shell_in_turn(data_dir, context, active)
+}
+
+/// Whoever calls this holds [`view_turn`].
+fn write_active_shell_in_turn(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    active: &str,
+) -> anyhow::Result<()> {
+    let before = home_active_shell_state(data_dir, context).ok().flatten();
     let state = HomeActiveShellState {
+        choice: before.map_or(0, |state| state.choice).wrapping_add(1),
         schema: HOME_ACTIVE_SHELL_SCHEMA.to_string(),
         principal_id: home_browser_principal_id(context),
         localhost_root: home_browser_localhost_root(context),
-        active: candidate.name.clone(),
+        active: active.to_string(),
     };
     let bytes = serde_json::to_vec_pretty(&state)?;
     if bytes.len() > HOME_ACTIVE_SHELL_MAX_BYTES {
@@ -8987,12 +9238,7 @@ fn home_save_active_shell(
         &home_active_shell_state_uri(context),
         &path,
         &bytes,
-    )?;
-    Ok(HomeActiveShellSummary {
-        schema: HOME_ACTIVE_SHELL_SCHEMA.to_string(),
-        active: candidate.name.clone(),
-        candidates,
-    })
+    )
 }
 
 pub(super) fn home_browser_principal_id(context: &HomeLaunchTokenContext) -> String {
@@ -9003,232 +9249,14 @@ pub(super) fn home_browser_localhost_root(context: &HomeLaunchTokenContext) -> S
     context.root().localhost_root().to_string()
 }
 
-fn home_desktop_uri(context: &HomeLaunchTokenContext) -> String {
-    format!("{}/Desktop", home_browser_localhost_root(context))
-}
-
-fn standard_home_desktop_objects_summary() -> HomeDesktopObjectsSummary {
-    HomeDesktopObjectsSummary {
-        schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
-        uri: String::new(),
-        objects: Vec::new(),
-        stale: false,
-        error: None,
-    }
-}
-
-async fn home_desktop_objects_summary(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-) -> HomeDesktopObjectsSummary {
-    let uri = home_desktop_uri(context);
-    let Some(registry) = state.provider_registry.as_ref() else {
-        return HomeDesktopObjectsSummary {
-            schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
-            uri,
-            objects: Vec::new(),
-            stale: true,
-            error: Some("object provider registry unavailable".to_string()),
-        };
-    };
-    let request = serde_json::json!({
-        "op": "list",
-        "principal_id": context.principal_id(),
-        "uri": uri,
-    });
-    let answer = crate::library::ask_for_home(registry, &state.data_dir, &request).await;
-    let response = match answer {
-        Some(Ok(response)) => response,
-        // Stale without an error: the page keeps what it shows and asks again.
-        None => {
-            return HomeDesktopObjectsSummary {
-                schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
-                uri,
-                objects: Vec::new(),
-                stale: true,
-                error: None,
-            }
-        }
-        Some(Err(err)) => {
-            return HomeDesktopObjectsSummary {
-                schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
-                uri,
-                objects: Vec::new(),
-                stale: true,
-                error: Some(format!("object provider failed to list Desktop: {err}")),
-            }
-        }
-    };
-    if response.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
-        return HomeDesktopObjectsSummary {
-            schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
-            uri: request
-                .get("uri")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            objects: Vec::new(),
-            stale: true,
-            error: Some(
-                response
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("object provider failed to list Desktop")
-                    .to_string(),
-            ),
-        };
-    }
-    let data = response.get("data").and_then(serde_json::Value::as_object);
-    let mut objects = data
-        .and_then(|data| data.get("objects"))
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let trash = home_trash_desktop_object(state, context).await;
-    let stale = trash.is_none();
-    objects.extend(trash.flatten());
-    let uri = data
-        .and_then(|data| data.get("uri"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_else(|| {
-            request
-                .get("uri")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-        })
-        .to_string();
-    HomeDesktopObjectsSummary {
-        schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
-        uri,
-        objects,
-        stale,
-        error: None,
-    }
-}
-
-/// `None` when the file helper is at work on something longer.
-async fn home_trash_desktop_object(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-) -> Option<Option<serde_json::Value>> {
-    let Some(registry) = state.provider_registry.as_ref() else {
-        return Some(None);
-    };
-    let request = serde_json::json!({
-        "op": "roots",
-        "principal_id": context.principal_id(),
-    });
-    let answer = crate::library::ask_for_home(registry, &state.data_dir, &request).await?;
-    Some(answer.ok().as_ref().and_then(trash_desktop_object))
-}
-
-fn trash_desktop_object(response: &serde_json::Value) -> Option<serde_json::Value> {
-    if response.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
-        return None;
-    }
-    let roots = response
-        .get("data")
-        .and_then(|data| data.get("roots"))
-        .and_then(serde_json::Value::as_array)?;
-    let trash = roots
-        .iter()
-        .find(|root| root.get("id").and_then(serde_json::Value::as_str) == Some("trash"))?;
-    let uri = trash
-        .get("uri")
-        .and_then(serde_json::Value::as_str)
-        .filter(|uri| !uri.trim().is_empty())?;
-    let metadata = trash.get("metadata").and_then(serde_json::Value::as_object);
-    let empty = metadata
-        .and_then(|metadata| metadata.get("empty"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let item_count = metadata
-        .and_then(|metadata| metadata.get("item_count"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    Some(serde_json::json!({
-        "uri": uri,
-        "name": "Trash",
-        "kind": "directory",
-        "mime": "inode/directory",
-        "capabilities": trash
-            .get("capabilities")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!(["open", "list", "properties"])),
-        "metadata": {
-            "schema": HOME_SYSTEM_DESKTOP_OBJECT_SCHEMA,
-            "system_kind": "trash",
-            "empty": empty,
-            "item_count": item_count,
-            "provider_root": trash,
-        },
-    }))
-}
-
-/// What the Desktop was when the file helper last answered, by Home and person.
-/// A helper that is at work is no change of the Desktop.
-static DESKTOP_LAST_SEEN: std::sync::Mutex<BTreeMap<(PathBuf, String), Vec<String>>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
-async fn home_desktop_events_signature(
-    state: &GatewayState,
-    context: &HomeLaunchTokenContext,
-) -> Vec<String> {
-    let last_seen = || {
-        DESKTOP_LAST_SEEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    let who = (state.data_dir.clone(), context.principal_id().to_string());
-    let Some(registry) = state.provider_registry.as_ref() else {
-        return Vec::new();
-    };
-    let mut signature = Vec::new();
-    for uri in [
-        home_desktop_uri(context),
-        format!("{}/.Trash", home_browser_localhost_root(context)),
-    ] {
-        let request = serde_json::json!({
-            "op": "events",
-            "principal_id": context.principal_id(),
-            "uri": uri,
-            "limit": 32,
-        });
-        let answer = crate::library::ask_for_home(registry, &state.data_dir, &request).await;
-        let response = match answer {
-            Some(Ok(response)) => response,
-            Some(Err(_)) => continue,
-            None => return last_seen().get(&who).cloned().unwrap_or_default(),
-        };
-        let Some(events) = response
-            .get("data")
-            .and_then(|data| data.get("events"))
-            .and_then(serde_json::Value::as_array)
-        else {
-            continue;
-        };
-        signature.extend(events.iter().map(|event| {
-            format!(
-                "{}:{}:{}",
-                event
-                    .get("event_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                event
-                    .get("op")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                event
-                    .get("at")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default()
-            )
-        }));
-    }
-    signature.sort();
-    last_seen().insert(who, signature.clone());
-    signature
-}
+#[path = "gateway_home_desktop_objects.rs"]
+mod desktop_objects;
+#[cfg(all(test, unix))]
+pub(super) use desktop_objects::age_desktop_seen;
+use desktop_objects::{
+    home_desktop_events_signature, home_desktop_objects_summary,
+    standard_home_desktop_objects_summary,
+};
 
 fn default_home_browser_state(context: &HomeLaunchTokenContext) -> HomeBrowserStateSummary {
     HomeBrowserStateSummary {
@@ -9684,7 +9712,7 @@ fn clean_services_peer_payload_display_name(
 }
 
 fn home_services_local_device_did(data_dir: &std::path::Path) -> anyhow::Result<String> {
-    let (_, did) = elastos_identity::load_or_create_did(data_dir)?;
+    let did = elastos_identity::runtime_did(data_dir)?;
     let did = did.trim();
     if did.is_empty() {
         anyhow::bail!("local ElastOS DID is empty");
@@ -9917,176 +9945,9 @@ fn services_peer_provider_request_blocking(
     Ok(body)
 }
 
-fn sanitize_recent_targets(targets: Vec<String>) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for target in targets {
-        let value = target.trim();
-        if value.is_empty()
-            || value.len() > 64
-            || !value
-                .chars()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-            || !seen.insert(value.to_string())
-        {
-            continue;
-        }
-        out.push(value.to_string());
-        if out.len() >= 10 {
-            break;
-        }
-    }
-    out
-}
-
-fn sanitize_home_browser_state_targets(
-    data_dir: &std::path::Path,
-    state: &mut HomeBrowserStateSummary,
-) {
-    let known_targets = home_targets(data_dir)
-        .into_iter()
-        .map(|target| target.target)
-        .collect::<BTreeSet<_>>();
-    state
-        .recent_targets
-        .retain(|target| known_targets.contains(target));
-    let localhost_root = state.localhost_root.clone();
-    state.layout = state
-        .layout
-        .take()
-        .and_then(|layout| sanitize_home_layout_targets(layout, &known_targets, &localhost_root));
-    state.session = state
-        .session
-        .take()
-        .and_then(|session| sanitize_home_session_targets(session, &known_targets));
-    state.other_sessions = std::mem::take(&mut state.other_sessions)
-        .into_iter()
-        .filter_map(|session| sanitize_home_session_targets(session, &known_targets))
-        .collect();
-}
-
-fn sanitize_home_layout_targets(
-    mut layout: serde_json::Value,
-    known_targets: &BTreeSet<String>,
-    localhost_root: &str,
-) -> Option<serde_json::Value> {
-    let layout_object = layout.as_object_mut()?;
-    if let Some(desktop) = layout_object
-        .get_mut("desktop")
-        .and_then(|value| value.as_object_mut())
-    {
-        desktop.retain(|entry, _position| {
-            known_targets.contains(entry)
-                || is_home_desktop_object_layout_entry(localhost_root, entry)
-        });
-    }
-    if let Some(labels) = layout_object
-        .get_mut("desktopLabels")
-        .and_then(|value| value.as_object_mut())
-    {
-        labels.retain(|target, _label| known_targets.contains(target));
-    }
-    if let Some(hidden) = layout_object.get_mut("desktopHidden") {
-        *hidden = sanitize_home_target_array(hidden.take(), known_targets);
-    }
-    if let Some(taskbar) = layout_object.get_mut("taskbar") {
-        *taskbar = sanitize_home_target_array(taskbar.take(), known_targets);
-    }
-    // The phone Home's own arrangement: its Dock row and its pages of apps.
-    if let Some(dock) = layout_object.get_mut("homeDock") {
-        *dock = sanitize_home_target_array(dock.take(), known_targets);
-    }
-    if let Some(pages) = layout_object.get_mut("homePages") {
-        *pages = sanitize_home_target_pages(pages.take(), known_targets);
-    }
-    Some(layout)
-}
-
-/// Pages of targets: each id once across all pages, empty pages dropped.
-fn sanitize_home_target_pages(
-    value: serde_json::Value,
-    known_targets: &BTreeSet<String>,
-) -> serde_json::Value {
-    let mut seen = BTreeSet::new();
-    let pages = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|page| page.as_array())
-        .map(|page| {
-            page.iter()
-                .filter_map(|target| target.as_str())
-                .filter(|target| {
-                    known_targets.contains(*target) && seen.insert((*target).to_string())
-                })
-                .map(|target| serde_json::Value::String(target.to_string()))
-                .collect::<Vec<_>>()
-        })
-        .filter(|page| !page.is_empty())
-        .map(serde_json::Value::Array)
-        .collect::<Vec<_>>();
-    serde_json::Value::Array(pages)
-}
-
-fn is_home_desktop_object_layout_entry(localhost_root: &str, entry: &str) -> bool {
-    let Some(uri) = entry.strip_prefix("object:") else {
-        return false;
-    };
-    if uri.len() > 2048 || uri.contains('\0') {
-        return false;
-    }
-    let root = localhost_root.trim_end_matches('/');
-    if root.is_empty() {
-        return false;
-    }
-    uri == format!("{root}/.Trash") || uri.starts_with(&format!("{root}/Desktop/"))
-}
-
-fn sanitize_home_session_targets(
-    mut session: serde_json::Value,
-    known_targets: &BTreeSet<String>,
-) -> Option<serde_json::Value> {
-    let session_object = session.as_object_mut()?;
-    let retains_agent = session_object.contains_key("agent");
-    let Some(windows) = session_object
-        .get_mut("windows")
-        .and_then(|value| value.as_array_mut())
-    else {
-        return retains_agent.then_some(session);
-    };
-    windows.retain(|window| {
-        window
-            .get("target")
-            .and_then(|target| target.as_str())
-            .is_some_and(|target| known_targets.contains(target))
-    });
-    if windows.is_empty() && !retains_agent {
-        // The change that closed the last window is still the later one.
-        let mut closed = serde_json::json!({ "windows": [], "saved": session.get("saved")? });
-        // It stays this browser's list when another one saves.
-        if let Some(browser) = session.get("browser_context_id") {
-            closed["browser_context_id"] = browser.clone();
-        }
-        return Some(closed);
-    }
-    Some(session)
-}
-
-fn sanitize_home_target_array(
-    value: serde_json::Value,
-    known_targets: &BTreeSet<String>,
-) -> serde_json::Value {
-    let mut seen = BTreeSet::new();
-    let targets = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|target| target.as_str())
-        .filter(|target| known_targets.contains(*target) && seen.insert((*target).to_string()))
-        .map(|target| serde_json::Value::String(target.to_string()))
-        .collect::<Vec<_>>();
-    serde_json::Value::Array(targets)
-}
+#[path = "gateway_home_layout_targets.rs"]
+mod layout_targets;
+use layout_targets::{sanitize_home_browser_state_targets, sanitize_recent_targets};
 
 pub(super) async fn home_runtime_ensure(
     State(state): State<GatewayState>,
@@ -10117,7 +9978,7 @@ pub(super) async fn system_summary(
     // reload must not meet Home's second start. system.js knows this sentence.
     #[cfg(unix)]
     if crate::update_controller::home_update_unsettled(&state.data_dir) {
-        let finishing = "Home is finishing the update.";
+        let finishing = say!("server.home_is_finishing_the_update");
         return (StatusCode::SERVICE_UNAVAILABLE, finishing).into_response();
     }
     match build_system_summary(&state, &authority).await {
@@ -10138,17 +9999,20 @@ async fn build_system_summary(
         system_wallet_approvals_summary(state, authority, false),
         async {
             if host_log_allowed {
-                return system_runtime_log(&state.data_dir).await;
+                let own =
+                    crate::principal_did::folder_of(Some(&state.data_dir), context.principal_id());
+                return system_runtime_log(&state.data_dir, own.as_deref()).await;
             }
             SystemRuntimeLogSummary {
-                note: Some("Only an admin can see Home activity.".to_string()),
+                note: Some(say!("server.only_an_admin_can_see_home_activity").to_string()),
                 ..SystemRuntimeLogSummary::default()
             }
         },
-        system_runtime_update_summary(&state.data_dir, &context),
+        system_runtime_update_summary(&state.data_dir, &context, authority),
         super::gateway_public_ipfs::system_public_ipfs_summary(state)
     );
     Ok(SystemSummaryResponse {
+        storage: gateway_storage::space(&state.data_dir),
         identity: load_gateway_identity_summary_for_context(&state.data_dir, &context)?,
         authority: home_authority_summary(&context),
         access: system_access_summary(&state.data_dir, &context),
@@ -10170,6 +10034,32 @@ async fn build_system_summary(
         public_ipfs,
         left_out: crate::release_left_out::left_out(&state.data_dir),
     })
+}
+
+/// How this Home stands beside its limits. The programs and apps of the whole
+/// computer's Home are the admin's business.
+pub(super) async fn system_speed(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    let authority =
+        match require_runtime_wallet_authority(&state.data_dir, &headers, &[SYSTEM_CAPSULE_ID]) {
+            Ok(authority) => authority,
+            Err(err) => return system_error_response(err),
+        };
+    let context = authority.home_launch_context();
+    if !acts_for_host(&state.data_dir, context.proof_binding_id()) {
+        return (
+            StatusCode::FORBIDDEN,
+            say!("server.only_an_admin_can_see_how_home_runs"),
+        )
+            .into_response();
+    }
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::speed::report(&data_dir)).await {
+        Ok(report) => Json(report).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 fn system_source_summary(
@@ -10207,8 +10097,7 @@ fn system_source_summary(
             runtime_version,
             mode: "development".to_string(),
             update_checks_allowed: false,
-            update_policy: "No trusted source configured. Add one before checking updates."
-                .to_string(),
+            update_policy: say!("server.no_trusted_source_configured_add_one_before").to_string(),
             transport: "Carrier trusted source unavailable".to_string(),
             source_peer: None,
         };
@@ -10231,12 +10120,15 @@ fn system_source_summary(
         .any(|publisher| !publisher.trim().is_empty());
     let update_checks_allowed = mode != "development" && has_publisher;
     let update_policy = if !has_publisher {
-        "Disabled because the trusted source has no publisher DID.".to_string()
+        say!("server.disabled_because_the_trusted_source_has_no").to_string()
     } else if mode == "development" {
-        "Disabled in dev builds; use explicit source/update commands in an operator session."
-            .to_string()
+        say!("server.disabled_in_dev_builds_use_explicit_source").to_string()
     } else {
-        format!("Allowed for {mode} mode on the {channel} channel.")
+        format!(
+            say!("server.allowed_for_mode_mode_on_the_channel_channel"),
+            mode = mode,
+            channel = channel
+        )
     };
     let source_peer = if source.publisher_node_id.trim().is_empty() {
         None
@@ -10244,11 +10136,9 @@ fn system_source_summary(
         Some(source.publisher_node_id.trim().to_string())
     };
     let transport = if source_peer.is_some() || !source.connect_ticket.trim().is_empty() {
-        "Carrier-first trusted source; web gateways require an explicit operator override."
-            .to_string()
+        say!("server.carrier_first_trusted_source_web_gateways").to_string()
     } else {
-        "Carrier discovery by publisher DID; web gateways require an explicit operator override."
-            .to_string()
+        say!("server.carrier_discovery_by_publisher_did_web").to_string()
     };
 
     SystemSourceSummary {
@@ -10324,7 +10214,7 @@ mod source_summary_tests {
         );
         assert_eq!(summary.mode, "release");
         assert!(!summary.update_checks_allowed);
-        assert!(summary.update_policy.contains("no publisher DID"));
+        assert!(summary.update_policy.contains("no publisher ID"));
     }
 }
 
@@ -10415,7 +10305,7 @@ fn system_community_membership_summary(state: &GatewayState) -> serde_json::Valu
         "configured": membership.is_some(),
         "joined": joined,
         "detail": if membership.is_none() {
-            "Community is unavailable on this Home.".to_string()
+            say!("server.community_is_unavailable_on_this_home").to_string()
         } else if joined {
             state.collaboration_chat_product_port.as_ref().and_then(|port| port.conversation_transport_view().status).unwrap_or_default()
         } else {
@@ -10450,7 +10340,7 @@ pub(super) async fn system_community_membership_update(
     let Some(port) = state.collaboration_chat_product_port.as_ref() else {
         return (
             StatusCode::CONFLICT,
-            "Community is unavailable on this Home.",
+            say!("server.community_is_unavailable_on_this_home"),
         )
             .into_response();
     };
@@ -10471,6 +10361,10 @@ struct HomeBackgroundImageEntry {
 const HOME_APPEARANCE_SCHEMA: &str = "elastos.home.appearance/v1";
 const HOME_APPEARANCE_PREFERENCES_SCHEMA: &str = "elastos.home.appearance.preferences/v1";
 const HOME_APPEARANCE_PREFERENCES_FILE: &str = "preferences.json";
+// The language stands in a file of its own: an earlier Home refuses a field that
+// it does not know, and its person keeps every other choice.
+const HOME_LANGUAGE_FILE: &str = "language.json";
+const HOME_LANGUAGE_DEFAULT: &str = "auto";
 const HOME_APPEARANCE_PREFERENCES_MAX_BYTES: usize = 4 * 1024;
 const HOME_APPEARANCE_MAX_REVISION: u64 = 9_007_199_254_740_991;
 static HOME_APPEARANCE_PREFERENCES_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
@@ -10546,6 +10440,16 @@ fn is_valid_home_appearance_theme(value: &str) -> bool {
     matches!(value, "auto" | "light" | "dark")
 }
 
+/// The languages that Home speaks, and "auto" for the one of the browser.
+/// `ar-XB` is the right-to-left test.
+fn is_valid_home_language(value: &str) -> bool {
+    matches!(value, "auto" | "en" | "de" | "ar-XB")
+}
+
+pub(super) fn home_language_is_automatic(language: &str) -> bool {
+    language == HOME_LANGUAGE_DEFAULT
+}
+
 fn is_valid_home_appearance_accent(value: &str) -> bool {
     matches!(
         value,
@@ -10563,6 +10467,7 @@ fn validate_home_appearance_preferences_update(
         update.dock_auto_hide.is_some(),
         update.sounds.is_some(),
         update.focus_mode.is_some(),
+        update.language.is_some(),
     ]
     .into_iter()
     .filter(|present| *present)
@@ -10576,6 +10481,13 @@ fn validate_home_appearance_preferences_update(
         if !is_valid_home_appearance_theme(theme.trim()) {
             return Err(home_appearance_preference_request_error(
                 "invalid appearance preference request theme",
+            ));
+        }
+    }
+    if let Some(language) = &update.language {
+        if !is_valid_home_language(language.trim()) {
+            return Err(home_appearance_preference_request_error(
+                "invalid appearance preference request language",
             ));
         }
     }
@@ -10633,8 +10545,39 @@ fn home_appearance_preferences(
     Ok(preferences)
 }
 
+/// The language that this person chose. A file that Home cannot use never
+/// stands in the way of the rest: the language is then the one of the browser.
+pub(super) fn home_language(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    let path = home_appearance_path(data_dir, context, HOME_LANGUAGE_FILE)?;
+    if !path.is_file() {
+        return Ok(HOME_LANGUAGE_DEFAULT.to_string());
+    }
+    let bytes = match crate::auth::read_principal_root_object_resolved(
+        data_dir,
+        context.root(),
+        &home_appearance_object_uri(context, HOME_LANGUAGE_FILE),
+        &path,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if is_damaged_home_state(&err) => {
+            warn_damaged_home_state(&path, &err);
+            return Ok(HOME_LANGUAGE_DEFAULT.to_string());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|saved| saved["language"].as_str().map(str::to_string))
+        .filter(|language| is_valid_home_language(language))
+        .unwrap_or_else(|| HOME_LANGUAGE_DEFAULT.to_string()))
+}
+
 fn home_appearance_summary_from_preferences(
     preferences: HomeAppearancePreferences,
+    language: String,
     image_url: Option<String>,
     overlay_enabled: bool,
     overlay_opacity: f64,
@@ -10648,6 +10591,7 @@ fn home_appearance_summary_from_preferences(
         dock_auto_hide: preferences.dock_auto_hide,
         sounds: preferences.sounds,
         focus_mode: preferences.focus_mode,
+        language,
         background_image_url: image_url,
         background_overlay_enabled: overlay_enabled,
         background_overlay_opacity: overlay_opacity,
@@ -10669,6 +10613,7 @@ fn home_appearance_summary(
     });
     Ok(home_appearance_summary_from_preferences(
         preferences,
+        home_language(data_dir, context)?,
         image_url,
         overlay_enabled,
         overlay_opacity,
@@ -10683,13 +10628,14 @@ fn home_appearance_cache_scope(context: &HomeLaunchTokenContext) -> String {
 fn standard_home_appearance_summary() -> HomeAppearanceSummary {
     home_appearance_summary_from_preferences(
         HomeAppearancePreferences::default(),
+        HOME_LANGUAGE_DEFAULT.to_string(),
         None,
         HOME_BACKGROUND_OVERLAY_DEFAULT,
         HOME_BACKGROUND_OVERLAY_OPACITY_DEFAULT,
     )
 }
 
-fn home_save_appearance_preferences(
+pub(super) fn home_save_appearance_preferences(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     update: HomeAppearancePreferencesUpdate,
@@ -10725,19 +10671,68 @@ fn home_save_appearance_preferences(
         if let Some(focus_mode) = update.focus_mode {
             preferences.focus_mode = focus_mode;
         }
+        let previous_language = if update.language.is_some() {
+            let prefs_path =
+                home_appearance_path(data_dir, context, HOME_APPEARANCE_PREFERENCES_FILE)?;
+            if prefs_path.is_file() {
+                match crate::auth::read_principal_root_object_resolved(
+                    data_dir,
+                    context.root(),
+                    &home_appearance_object_uri(context, HOME_APPEARANCE_PREFERENCES_FILE),
+                    &prefs_path,
+                ) {
+                    Ok(_) => {}
+                    Err(err) if is_damaged_home_state(&err) => {
+                        anyhow::bail!("appearance preferences are damaged");
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Some(home_language(data_dir, context)?)
+        } else {
+            None
+        };
+        if let Some(language) = update.language {
+            // First the language, then the new revision that tells of it.
+            let path = home_appearance_path(data_dir, context, HOME_LANGUAGE_FILE)?;
+            write_home_state_object_resolved(
+                data_dir,
+                context.root(),
+                &home_appearance_object_uri(context, HOME_LANGUAGE_FILE),
+                &path,
+                &serde_json::to_vec(&serde_json::json!({ "language": language.trim() }))?,
+            )?;
+        }
         validate_home_appearance_preferences(&preferences)?;
         let bytes = serde_json::to_vec_pretty(&preferences)?;
         if bytes.len() > HOME_APPEARANCE_PREFERENCES_MAX_BYTES {
             anyhow::bail!("appearance preferences are too large");
         }
         let path = home_appearance_path(data_dir, context, HOME_APPEARANCE_PREFERENCES_FILE)?;
-        write_home_state_object_resolved(
+        if let Err(err) = write_home_state_object_resolved(
             data_dir,
             context.root(),
             &home_appearance_object_uri(context, HOME_APPEARANCE_PREFERENCES_FILE),
             &path,
             &bytes,
-        )?;
+        ) {
+            if let Some(previous) = previous_language {
+                let language_path = home_appearance_path(data_dir, context, HOME_LANGUAGE_FILE)?;
+                if let Err(rollback) = write_home_state_object_resolved(
+                    data_dir,
+                    context.root(),
+                    &home_appearance_object_uri(context, HOME_LANGUAGE_FILE),
+                    &language_path,
+                    &serde_json::to_vec(&serde_json::json!({ "language": previous }))?,
+                ) {
+                    tracing::warn!(error = %rollback, "could not restore the previous Home language");
+                    return Err(err.context(
+                        "preferences save failed and Home could not restore the previous language",
+                    ));
+                }
+            }
+            return Err(err);
+        }
         preferences
     };
     let (overlay_enabled, overlay_opacity) = home_background_overlay_settings(data_dir, context)?;
@@ -10750,6 +10745,7 @@ fn home_save_appearance_preferences(
     });
     Ok(home_appearance_summary_from_preferences(
         preferences,
+        home_language(data_dir, context)?,
         image_url,
         overlay_enabled,
         overlay_opacity,
@@ -11062,6 +11058,9 @@ fn background_image_route_error(
         || err
             .downcast_ref::<HomeBackgroundImageReadFailure>()
             .is_some()
+        || err
+            .downcast_ref::<BackgroundImageCleanupFailure>()
+            .is_some()
     {
         return respond(err);
     }
@@ -11137,15 +11136,31 @@ fn home_remove_background_image_files(
         }
     }
     if let Some(failure) = first_failure {
-        if replaced {
-            anyhow::bail!("the new background image is in place, but an older image could not be removed ({failure})");
-        }
-        anyhow::bail!(
-            "the background image reset is incomplete; an image could not be removed ({failure})"
-        );
+        let message = if replaced {
+            format!("the new background image is in place, but an older image could not be removed ({failure})")
+        } else {
+            format!(
+                "the background image reset is incomplete; an image could not be removed ({failure})"
+            )
+        };
+        return Err(BackgroundImageCleanupFailure { message }.into());
     }
     Ok(())
 }
+
+/// Cleanup left a named file. The route keeps this sentence.
+#[derive(Debug)]
+struct BackgroundImageCleanupFailure {
+    message: String,
+}
+
+impl std::fmt::Display for BackgroundImageCleanupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BackgroundImageCleanupFailure {}
 
 fn parse_background_image_upload(
     headers: &HeaderMap,
@@ -11394,6 +11409,17 @@ pub(super) async fn home_background_image(
     }
 }
 
+/// The person's own picture behind the desktop, for a screen that shows it.
+pub(super) fn background_picture(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let _guard = home_background_image_lock()?;
+    home_background_image_entry(data_dir, context)?
+        .map(|entry| home_background_image_bytes(data_dir, context, &entry))
+        .transpose()
+}
+
 fn home_background_image_bytes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -11410,6 +11436,37 @@ fn home_background_image_bytes(
 #[cfg(test)]
 mod home_realtime_tests {
     use super::*;
+
+    #[test]
+    fn the_state_for_news_leaves_out_what_no_news_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        use elastos_common::localhost::{publisher_site_releases_dir, MY_WEBSITE_URI};
+        let releases = publisher_site_releases_dir(data, MY_WEBSITE_URI);
+        std::fs::create_dir_all(&releases).unwrap();
+        std::fs::write(releases.join("one.json"), "{}").unwrap();
+        crate::browser_app_hosts::record_ephemeral_browser_app_url(
+            data,
+            crate::room_service::room_slug(),
+            Some("https://guests.example"),
+        )
+        .unwrap();
+        let whole = home_state_with_engine(data, false);
+        let news = home_state_for_news(data, false);
+        assert_eq!(whole.site.release_count, 1);
+        assert!(whole.room.ephemeral_hosted_guest_url.is_some());
+        assert_eq!(news.site.release_count, 0);
+        assert!(news.room.ephemeral_hosted_guest_url.is_none());
+        let carried = |state: &HomeState| {
+            (
+                home_room_realtime_signature(&state.room),
+                serde_json::to_value(&state.people).unwrap(),
+                serde_json::to_value(&state.services).unwrap(),
+                serde_json::to_value(&state.notifications).unwrap(),
+            )
+        };
+        assert_eq!(carried(&whole), carried(&news));
+    }
 
     #[test]
     fn room_realtime_signature_changes_when_a_message_arrives() {
@@ -11485,8 +11542,14 @@ mod home_realtime_tests {
         assert_eq!(people.contacts[1].reachable, Some(false));
         // No delivery device on record: no basis, and no invented answer.
         assert_eq!(people.contacts[2].reachable, None);
+        // An open People hears when somebody comes or goes, not of each beat.
+        let online = |people: &HomePeopleSummary, now| contacts_online(people, &snapshot, now);
+        assert_eq!(online(&people, now), ["contact:alice"]);
+        assert_eq!(online(&people, now + 29), online(&people, now));
+        assert!(online(&people, now + 30).is_empty());
 
         people.contacts[0].relationship = "removed".to_string();
+        assert!(online(&people, now).is_empty());
         stamp_contact_reachability(&mut people, &snapshot, now);
         assert_eq!(
             people.contacts[0].reachable,
@@ -11607,19 +11670,59 @@ mod home_realtime_tests {
     }
 
     #[test]
+    fn a_change_in_library_is_told_and_brings_no_new_summary() {
+        let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
+            principal_id: "person:local:test".to_string(),
+            runtime_signature: String::new(),
+            look_signature: String::new(),
+            recovery_readiness: RecoveryReadinessSummary::unavailable(),
+            profile_readiness: ProfileReadinessSummary::setup_required(),
+            notification_signature: Vec::new(),
+            wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
+            desktop_signature: Vec::new(),
+            room_signature: String::new(),
+            people_signature: Vec::new(),
+            online_signature: Vec::new(),
+            services_signature: Vec::new(),
+            library_signature: "before".to_string(),
+            assistant_signature: String::new(),
+            browser_sessions: serde_json::json!({}),
+        };
+        let cursor = home_realtime_cursor(&snapshot);
+        assert!(home_realtime_events(&cursor, &snapshot).is_empty());
+        let changed = HomeRealtimeSnapshot {
+            library_signature: "after".to_string(),
+            ..snapshot
+        };
+        let events = home_realtime_events(&cursor, &changed);
+        let told: Vec<_> = events
+            .iter()
+            .map(|event| (event.scope.as_str(), event.kind.as_str()))
+            .collect();
+        assert_eq!(told, [("library", "library.changed")]);
+    }
+
+    #[test]
     fn scoped_realtime_change_does_not_emit_home_summary_event() {
         let snapshot = HomeRealtimeSnapshot {
             prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
+            look_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::unavailable(),
             profile_readiness: ProfileReadinessSummary::setup_required(),
             notification_signature: Vec::new(),
             wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
             desktop_signature: Vec::new(),
             room_signature: String::new(),
             people_signature: Vec::new(),
+            online_signature: Vec::new(),
             services_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
             browser_sessions: serde_json::json!({
                 "schema": "elastos.browser.session-capacity/v1",
                 "total_sessions": 0
@@ -11651,6 +11754,10 @@ mod home_realtime_tests {
     #[test]
     fn a_waiting_question_is_told_once_and_so_is_its_end() {
         let snapshot = HomeRealtimeSnapshot {
+            look_signature: String::new(),
+            online_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
             prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
@@ -11658,6 +11765,7 @@ mod home_realtime_tests {
             profile_readiness: ProfileReadinessSummary::ready(),
             notification_signature: Vec::new(),
             wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
             desktop_signature: Vec::new(),
             room_signature: String::new(),
             people_signature: Vec::new(),
@@ -11683,14 +11791,19 @@ mod home_realtime_tests {
             prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
+            look_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::unavailable(),
             profile_readiness: ProfileReadinessSummary::setup_required(),
             notification_signature: Vec::new(),
             wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
             desktop_signature: Vec::new(),
             room_signature: String::new(),
             people_signature: vec!["contact:alice:Alice".to_string()],
+            online_signature: Vec::new(),
             services_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
             browser_sessions: serde_json::json!({
                 "schema": "elastos.browser.session-capacity/v1",
                 "total_sessions": 0
@@ -11719,6 +11832,16 @@ mod home_realtime_tests {
                 .any(|event| event.kind == "home.summary.changed"),
             "People changes must not force a generic Home summary event"
         );
+
+        // Somebody comes online: People looks again, and nothing else does.
+        let cursor = home_realtime_cursor(&changed);
+        let came = HomeRealtimeSnapshot {
+            online_signature: vec!["contact:alice".to_string()],
+            ..changed
+        };
+        let events = home_realtime_events(&cursor, &came);
+        let scopes: Vec<_> = events.iter().map(|event| event.scope.as_str()).collect();
+        assert_eq!(scopes, ["people-online"]);
     }
 
     #[test]
@@ -11727,14 +11850,19 @@ mod home_realtime_tests {
             prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: "version-previous:ready".to_string(),
+            look_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::ready(),
             profile_readiness: ProfileReadinessSummary::ready(),
             notification_signature: Vec::new(),
             wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
             desktop_signature: Vec::new(),
             room_signature: String::new(),
             people_signature: Vec::new(),
+            online_signature: Vec::new(),
             services_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
             browser_sessions: serde_json::json!({}),
         };
         let cursor = home_realtime_cursor(&snapshot);
@@ -11751,21 +11879,59 @@ mod home_realtime_tests {
     }
 
     #[test]
+    fn a_look_or_view_changed_elsewhere_emits_home_summary_event_only() {
+        let snapshot = HomeRealtimeSnapshot {
+            prompts_signature: Vec::new(),
+            principal_id: "person:local:test".to_string(),
+            runtime_signature: String::new(),
+            look_signature: "dark".to_string(),
+            recovery_readiness: RecoveryReadinessSummary::ready(),
+            profile_readiness: ProfileReadinessSummary::ready(),
+            notification_signature: Vec::new(),
+            wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
+            desktop_signature: Vec::new(),
+            room_signature: String::new(),
+            people_signature: Vec::new(),
+            online_signature: Vec::new(),
+            services_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
+            browser_sessions: serde_json::json!({}),
+        };
+        let cursor = home_realtime_cursor(&snapshot);
+        assert!(home_realtime_events(&cursor, &snapshot).is_empty());
+        let changed = HomeRealtimeSnapshot {
+            look_signature: "light".to_string(),
+            ..snapshot
+        };
+        let events = home_realtime_events(&cursor, &changed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "home.summary.changed");
+        assert_eq!(events[0].scope, "home");
+    }
+
+    #[test]
     fn recovery_readiness_change_emits_home_summary_event_only() {
         let snapshot = HomeRealtimeSnapshot {
             prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
+            look_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::setup_required(
                 RECOVERY_READINESS_REASON_KIT_MISSING,
             ),
             profile_readiness: ProfileReadinessSummary::setup_required(),
             notification_signature: Vec::new(),
             wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
             desktop_signature: Vec::new(),
             room_signature: String::new(),
             people_signature: Vec::new(),
+            online_signature: Vec::new(),
             services_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
             browser_sessions: serde_json::json!({
                 "schema": "elastos.browser.session-capacity/v1",
                 "total_sessions": 0
@@ -11840,15 +12006,43 @@ mod services_kind_tests {
             super::super::MODEL_SERVICE_URI,
         );
         assert_eq!(noun, "AI model");
-        assert!(effect.contains("one named model offer"));
-        assert!(effect.contains("new exact-offer request"));
+        assert!(effect.contains("this one model"));
+        assert!(effect.contains("on your Home, or at the service that you pay"));
         let (noun, _) = home_services_request_notification_copy(
             crate::carrier::ENGINE_SERVICE_KIND,
             crate::carrier::ENGINE_SERVICE_URI,
         );
         assert_eq!(noun, "Browser Engine");
-        let (noun, _) = home_services_request_notification_copy("remote_exit", "elastos://x");
-        assert_eq!(noun, "Browser Exit Node");
+        let (noun, effect) = home_services_request_notification_copy("remote_exit", "elastos://x");
+        assert_eq!(noun, "Browser Exit");
+        assert!(effect.contains("Websites see its address"));
+    }
+
+    /// Browser refuses an Exit whose hour is over, so Sharing offers to ask again.
+    #[test]
+    fn an_exit_whose_time_is_over_is_expired() {
+        let exit = |ends: Option<u64>| HomeServicesRemoteOfferRequestRecord {
+            status: "approved".into(),
+            installed_remote_exit_id: Some("carrier:friend".into()),
+            remote_exit_expires_at: ends,
+            updated_at: 100,
+            ..Default::default()
+        };
+        assert!(remote_offer_request_expired(&exit(Some(150)), 150));
+        assert!(!remote_offer_request_expired(&exit(Some(150)), 149));
+        let hour = 100 + crate::carrier::EXIT_GRANT_TTL_SECS;
+        assert!(remote_offer_request_expired(&exit(None), hour));
+        assert!(!remote_offer_request_expired(&exit(None), hour - 1));
+    }
+
+    #[test]
+    fn expired_engines_free_slots_but_five_live_engines_still_exceed_the_limit() {
+        let grant = |id, expiry| serde_json::json!({"id": id, "expires_at": expiry});
+        let live: Vec<_> = (1..=4).map(|id| grant(id, 101)).collect();
+        let mut selected = live.clone();
+        selected.insert(0, grant(0, 100));
+        assert_eq!(live_engine_grants(selected.clone(), 100).unwrap(), live);
+        assert!(live_engine_grants(selected, 99).is_err());
     }
 
     #[test]
@@ -11876,6 +12070,16 @@ mod services_kind_tests {
     }
 }
 
+/// The view of the Desktop as an installed package, without its program.
+#[cfg(test)]
+fn install_home_desk(data_dir: &std::path::Path) {
+    let dir = data_dir.join("capsules").join(HOME_DESK_SHELL_ID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = include_str!("../../../../../capsules/home-desk/capsule.json");
+    std::fs::write(dir.join("capsule.json"), manifest).unwrap();
+    std::fs::write(dir.join("home-desk.component.wasm"), b"\0asm").unwrap();
+}
+
 #[cfg(test)]
 mod home_catalogue_snapshot_tests {
     use super::*;
@@ -11883,19 +12087,19 @@ mod home_catalogue_snapshot_tests {
     #[tokio::test]
     async fn home_catalogue_projections_share_one_snapshot_and_next_read_sees_changes() {
         let root = tempfile::tempdir().unwrap();
-        let original: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../capsules/home-gui/capsule.json"
-        ))
-        .unwrap();
-        for name in ["home-gui", "fixture-app"] {
+        let original: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../capsules/custody/capsule.json"))
+                .unwrap();
+        for name in ["home-desk", "fixture-app"] {
             let dir = root.path().join("capsules").join(name);
             std::fs::create_dir_all(dir.join("browser")).unwrap();
+            if name == "home-desk" {
+                install_home_desk(root.path());
+                continue;
+            }
             let mut manifest = original.clone();
             manifest["name"] = name.into();
-            if name == "fixture-app" {
-                manifest["role"] = "app".into();
-                manifest["description"] = "Before".into();
-            }
+            manifest["description"] = "Before".into();
             std::fs::write(
                 dir.join("capsule.json"),
                 serde_json::to_vec(&manifest).unwrap(),
@@ -11905,13 +12109,13 @@ mod home_catalogue_snapshot_tests {
         }
         let registry = root.path().join("components.json");
         let mut components = serde_json::json!({"external": {
-            "home-gui": {"install_path": "capsules/home-gui", "platforms": {}},
+            "home-desk": {"install_path": "capsules/home-desk", "platforms": {}},
             "fixture-app": {"install_path": "capsules/fixture-app", "platforms": {}}
         }, "capsules": {}, "profiles": {}});
         std::fs::write(&registry, serde_json::to_vec(&components).unwrap()).unwrap();
         let catalog = capsule_catalog_summary(root.path());
         let shells = home_active_shell_summary_from_catalog(root.path(), None, &catalog).unwrap();
-        assert_eq!(shells.active, HOME_GUI_SHELL_ID);
+        assert_eq!(shells.active, HOME_DESK_SHELL_ID);
         assert_eq!(shells.candidates.len(), 1);
         let targets = serde_json::to_value(home_targets_from_catalog(&catalog)).unwrap();
         let interfaces = serde_json::to_value(
@@ -11927,7 +12131,7 @@ mod home_catalogue_snapshot_tests {
         components["external"]
             .as_object_mut()
             .unwrap()
-            .remove("home-gui");
+            .remove("home-desk");
         std::fs::write(&registry, serde_json::to_vec(&components).unwrap()).unwrap();
         let path = root.path().join("capsules/fixture-app/capsule.json");
         let mut updated: serde_json::Value =
@@ -11939,7 +12143,7 @@ mod home_catalogue_snapshot_tests {
             home_active_shell_summary_from_catalog(root.path(), None, &catalog)
                 .unwrap()
                 .active,
-            HOME_GUI_SHELL_ID
+            HOME_DESK_SHELL_ID
         );
         assert_eq!(
             serde_json::to_value(home_targets_from_catalog(&catalog)).unwrap(),
@@ -11957,7 +12161,7 @@ mod home_catalogue_snapshot_tests {
         assert!(
             home_active_shell_summary_from_catalog(root.path(), None, &next)
                 .unwrap()
-                .active
+                .candidates
                 .is_empty()
         );
         assert_eq!(
@@ -11976,7 +12180,7 @@ mod home_catalogue_snapshot_tests {
         );
         assert!(home_active_shell_summary(root.path(), None)
             .unwrap()
-            .active
+            .candidates
             .is_empty());
     }
 }
@@ -11986,19 +12190,88 @@ mod home_events_pacing_tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_conversation_reaches_both_windows_once() {
+        let (dir, context) = super::super::r3_stored_root_tests::fixture(false);
+        let workspace = |put| {
+            GatewayState::bus_assistant_workspace(
+                Some(dir.path()),
+                Some(context.principal_id()),
+                put,
+            )
+        };
+        let snapshot = || HomeRealtimeSnapshot {
+            assistant_signature: gateway_assistant_workspace_v2::event_stamp(
+                dir.path(),
+                context.root(),
+            ),
+            ..snapshot_with_browser_session(serde_json::json!({}))
+        };
+        let initial = workspace(None).unwrap();
+        let first = home_realtime_cursor(&snapshot());
+        let second = home_realtime_cursor(&snapshot());
+        let change = serde_json::json!({
+            "schema": initial["schema"], "if_revision": initial["revision"],
+            "migration_revision": initial["migration_revision"],
+            "document": {"v": 1, "sessions": [{"id": "a", "title": "Paint"}]}
+        });
+        // Give both replacements the same timestamp, even on a fine-grained filesystem.
+        let uri = format!(
+            "{}/.AppData/ElastOS/Assistant/workspace-v2.json",
+            context.root().localhost_root()
+        );
+        let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+        let same_tick = || {
+            let file = std::fs::File::open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let metadata = file.metadata().unwrap();
+            (metadata.len(), metadata.modified().unwrap())
+        };
+        assert_eq!(workspace(Some(change.clone())).unwrap()["revision"], 1);
+        let first_stamp = same_tick();
+        let saved = snapshot();
+        for cursor in [first, second] {
+            let events = home_realtime_events(&cursor, &saved);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].scope, "assistant");
+            assert_eq!(events[0].kind, "assistant.workspace.changed");
+        }
+        let cursor = home_realtime_cursor(&saved);
+        assert!(workspace(Some(change.clone())).is_err());
+        assert!(home_realtime_events(&cursor, &snapshot()).is_empty());
+
+        let mut next = change;
+        next["if_revision"] = 1.into();
+        next["document"]["sessions"][0]["title"] = "Write".into();
+        assert_eq!(workspace(Some(next)).unwrap()["revision"], 2);
+        assert_eq!(same_tick(), first_stamp);
+        let updated = snapshot();
+        let events = home_realtime_events(&cursor, &updated);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].scope, "assistant");
+        assert_eq!(events[0].kind, "assistant.workspace.changed");
+        assert!(home_realtime_events(&home_realtime_cursor(&updated), &snapshot()).is_empty());
+    }
+
     fn snapshot_with_browser_session(session: serde_json::Value) -> HomeRealtimeSnapshot {
         HomeRealtimeSnapshot {
             prompts_signature: Vec::new(),
             principal_id: "person:local:test".to_string(),
             runtime_signature: String::new(),
+            look_signature: String::new(),
             recovery_readiness: RecoveryReadinessSummary::unavailable(),
             profile_readiness: ProfileReadinessSummary::setup_required(),
             notification_signature: Vec::new(),
             wallet_request_signature: Vec::new(),
+            web_access_signature: "unchanged".into(),
             desktop_signature: Vec::new(),
             room_signature: String::new(),
             people_signature: Vec::new(),
+            online_signature: Vec::new(),
             services_signature: Vec::new(),
+            library_signature: String::new(),
+            assistant_signature: String::new(),
             browser_sessions: serde_json::json!({
                 "schema": "elastos.browser.session-capacity/v1",
                 "total_sessions": 1,
@@ -12292,33 +12565,194 @@ mod stored_root_tests {
     }
 
     #[test]
+    fn there_is_one_desktop_whatever_name_it_was_chosen_by() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _) = verified_parent_device_context(&data_dir, HOME_CAPSULE_ID);
+        let install = |name: &str, manifest: &str, entrypoint: &str| {
+            let dir = data_dir.join("capsules").join(name);
+            fs::create_dir_all(dir.join("browser")).unwrap();
+            fs::write(dir.join("capsule.json"), manifest).unwrap();
+            fs::write(dir.join(entrypoint), b"\0asm").unwrap();
+        };
+        let ship = |names: &[&str]| {
+            let rows = names.iter().map(|name| {
+                let path = format!("capsules/{name}");
+                let row = serde_json::json!({"install_path": path, "platforms": {}});
+                (name.to_string(), row)
+            });
+            let external = serde_json::Value::Object(rows.collect());
+            let parts = serde_json::json!({"external": external, "capsules": {}, "profiles": {}});
+            fs::write(data_dir.join("components.json"), parts.to_string()).unwrap();
+        };
+        let [gui, desk, cli] = [HOME_GUI_SHELL_ID, HOME_DESK_SHELL_ID, HOME_CLI_SHELL_ID];
+        // The older desktop as an earlier version left it: a page of its own.
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1", "name": gui, "version": "0.2.0",
+            "description": "Desktop Home view for ElastOS", "author": "elastos",
+            "role": "shell", "type": "wasm", "execution": "web-projection",
+            "runtime_abi": "elastos.runtime-projection/v1",
+            "bus_contract": "elastos.runtime-projection/v1",
+            "projections": ["web"], "entrypoint": "browser/index.html",
+        });
+        install(gui, &manifest.to_string(), "browser/index.html");
+        let manifest = include_str!("../../../../../capsules/home-desk/capsule.json");
+        install(desk, manifest, "home-desk.component.wasm");
+        let manifest = include_str!("../../../../../capsules/home-cli/capsule.json");
+        install(cli, manifest, "home-cli.component.wasm");
+        ship(&[gui, desk, cli]);
+        let summary = || home_active_shell_summary(&data_dir, Some(&context)).unwrap();
+        let written = || {
+            let state = home_active_shell_state(&data_dir, &context).unwrap();
+            state.map(|state| state.active)
+        };
+
+        // A new person: one Desktop and Terminal, and nothing is written yet.
+        let views = summary().candidates;
+        let views: Vec<_> = views.iter().map(|it| (&*it.name, &*it.title)).collect();
+        assert_eq!(views, [(cli, "Home CLI"), (desk, "Desktop")]);
+        assert_eq!((summary().active, written()), (desk.to_string(), None));
+        remember_desktop(&data_dir, &context);
+        assert_eq!(written(), None, "nobody chose it");
+
+        // Both older names stand for it, and are kept until it has started.
+        for older in [HOME_CAPSULE_ID, gui] {
+            write_active_shell(&data_dir, &context, older).unwrap();
+            assert_eq!(summary().active, desk, "{older}");
+            assert_eq!(written().as_deref(), Some(older), "it has not started yet");
+            remember_desktop(&data_dir, &context);
+            assert_eq!(written().as_deref(), Some(desk));
+        }
+        // An older page of Home may still ask by one of them, and not by the host's own.
+        assert!(home_save_active_shell(&data_dir, &context, HOME_CAPSULE_ID).is_err());
+        let taken = home_save_active_shell(&data_dir, &context, gui).unwrap();
+        assert_eq!((&*taken.active, written().as_deref()), (desk, Some(desk)));
+
+        // Who works in Terminal stays there, also when the Desktop starts once.
+        home_save_active_shell(&data_dir, &context, cli).unwrap();
+        remember_desktop(&data_dir, &context);
+        assert_eq!((&*summary().active, written().as_deref()), (cli, Some(cli)));
+
+        // A Home that lacks the view still means the Desktop, which its page says
+        // is not there. Nobody lands in Terminal for it, and nothing can choose it.
+        home_save_active_shell(&data_dir, &context, desk).unwrap();
+        fs::remove_dir_all(data_dir.join("capsules/home-desk")).unwrap();
+        ship(&[gui, cli]);
+        let views = summary();
+        assert_eq!(views.active, desk);
+        assert!(views.candidates.iter().all(|it| it.name == cli));
+        for name in [gui, desk] {
+            assert!(home_save_active_shell(&data_dir, &context, name).is_err());
+        }
+        assert_eq!(written().as_deref(), Some(desk));
+        // A view that no Home has any more is the Desktop too.
+        write_active_shell(&data_dir, &context, "older-view").unwrap();
+        assert_eq!(summary().active, desk);
+        remember_desktop(&data_dir, &context);
+        assert_eq!(written().as_deref(), Some(desk));
+    }
+
+    /// Terminal, the Desktop and Terminal again, all between two looks of a page:
+    /// it stood on the Desktop and never heard that Terminal was chosen.
+    #[test]
+    fn each_choice_of_a_view_is_news_for_an_open_page() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _) = verified_parent_device_context(&data_dir, HOME_CAPSULE_ID);
+        let look = || home_look_realtime_signature(&data_dir, &context);
+        let choose = |view| write_active_shell(&data_dir, &context, view).unwrap();
+        let nothing = look();
+        choose(HOME_CLI_SHELL_ID);
+        let terminal = look();
+        assert_ne!(nothing, terminal);
+        assert_eq!(look(), terminal, "nobody chose anything");
+        choose(HOME_DESK_SHELL_ID);
+        choose(HOME_CLI_SHELL_ID);
+        let again = look();
+        assert_ne!(again, terminal, "left and taken again");
+        choose(HOME_CLI_SHELL_ID);
+        assert_ne!(look(), again, "the same press once more");
+
+        // A record of an earlier Home has no count, and its view stands.
+        let mut record = serde_json::to_value(
+            home_active_shell_state(&data_dir, &context)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        record.as_object_mut().unwrap().remove("choice").unwrap();
+        let older: HomeActiveShellState = serde_json::from_value(record).unwrap();
+        assert_eq!(
+            (older.active.as_str(), older.choice),
+            (HOME_CLI_SHELL_ID, 0)
+        );
+    }
+
+    /// Several windows choose at the same moment. Each choice has a count of its
+    /// own, so an open page hears of every one.
+    #[test]
+    fn choices_of_a_view_at_the_same_moment_are_each_counted() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _) = verified_parent_device_context(&data_dir, HOME_CAPSULE_ID);
+        std::thread::scope(|scope| {
+            for view in [HOME_CLI_SHELL_ID, HOME_DESK_SHELL_ID].repeat(3) {
+                let (data_dir, context) = (&data_dir, &context);
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        write_active_shell(data_dir, context, view).unwrap();
+                    }
+                });
+            }
+        });
+        let state = home_active_shell_state(&data_dir, &context).unwrap();
+        assert_eq!(state.unwrap().choice, 60);
+    }
+
+    /// The Desktop starts and gives an older choice its own name. Who chooses
+    /// Terminal at that moment stays in Terminal.
+    #[test]
+    fn a_desktop_that_starts_takes_no_newer_choice_away() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _) = verified_parent_device_context(&data_dir, HOME_CAPSULE_ID);
+        write_active_shell(&data_dir, &context, "older-view").unwrap();
+        let turn = view_turn(&data_dir);
+        std::thread::scope(|scope| {
+            let (sent, done) = std::sync::mpsc::channel();
+            let (starts, whose) = (&data_dir, &context);
+            scope.spawn(move || {
+                remember_desktop(starts, whose);
+                let _ = sent.send(());
+            });
+            let early = done.recv_timeout(std::time::Duration::from_millis(500));
+            let chosen = write_active_shell_in_turn(&data_dir, &context, HOME_CLI_SHELL_ID);
+            // Given back before anything can fail, or the other thread never ends.
+            drop(turn);
+            chosen.unwrap();
+            assert!(early.is_err(), "the Desktop did not wait for its turn");
+        });
+        let state = home_active_shell_state(&data_dir, &context).unwrap();
+        assert_eq!(state.unwrap().active, HOME_CLI_SHELL_ID);
+    }
+
+    #[test]
     fn parent_signed_active_shell_stays_under_parent_device_root() {
         let (_temp, data_dir) = state_dir();
         let (_, child_did) = elastos_identity::load_or_create_did(&data_dir).unwrap();
         let (context, parent_did) = verified_parent_device_context(&data_dir, HOME_CAPSULE_ID);
-        let capsule_dir = data_dir.join("capsules/home-gui");
-        fs::create_dir_all(capsule_dir.join("browser")).unwrap();
-        fs::write(
-            capsule_dir.join("capsule.json"),
-            include_str!("../../../../../capsules/home-gui/capsule.json"),
-        )
-        .unwrap();
-        fs::write(capsule_dir.join("browser/index.html"), "Home fixture").unwrap();
+        install_home_desk(&data_dir);
         fs::write(
             data_dir.join("components.json"),
             serde_json::to_vec(&serde_json::json!({"external": {
-                "home-gui": {"install_path": "capsules/home-gui", "platforms": {}}
+                "home-desk": {"install_path": "capsules/home-desk", "platforms": {}}
             }, "capsules": {}, "profiles": {}}))
             .unwrap(),
         )
         .unwrap();
-        home_save_active_shell(&data_dir, &context, HOME_GUI_SHELL_ID).unwrap();
+        home_save_active_shell(&data_dir, &context, HOME_DESK_SHELL_ID).unwrap();
         assert_eq!(
             home_active_shell_state(&data_dir, &context)
                 .unwrap()
                 .unwrap()
                 .active,
-            HOME_GUI_SHELL_ID
+            HOME_DESK_SHELL_ID
         );
         let parent_path = home_active_shell_state_path(&data_dir, &context).unwrap();
         assert!(parent_path.is_file());
@@ -12698,6 +13132,59 @@ mod stored_root_tests {
             .contains("invalid Services state root"));
         assert!(home_services_requests_state_path(&data_dir, &context).is_err());
         assert!(home_active_shell_state_path(&data_dir, &context).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_browser_engine_can_only_be_unshared() {
+        use super::super::{answer_sharing, SharingCall};
+        use crate::carrier::ENGINE_LOCAL_OFFER;
+
+        let (_temp, data) = state_dir();
+        fs::create_dir_all(data.join("config")).unwrap();
+        fs::write(data.join("config/browser-engine-adapter.json"), "{}").unwrap();
+        let id = "person:local:engine-owner";
+        let record = crate::auth::store_test_human_principal(&data, id);
+        let _protection = crate::auth::store_test_principal_root_protection(&data, id);
+        let context = stored_passkey_principal_context(&data, &record).unwrap();
+        let mut saved = home_services_default_selection_state(&context);
+        saved.local_offer_ids.insert(ENGINE_LOCAL_OFFER.into());
+        home_save_services_selection_state(&data, &context, &saved).unwrap();
+        assert!(home_services_answer_on_the_line(&data, &context).unwrap());
+
+        let registry = Arc::new(ProviderRegistry::new());
+        let call = async |operation: &str, request: serde_json::Value| {
+            let ask = SharingCall::read(operation, &request).unwrap();
+            answer_sharing(&data, &context, None, registry.clone(), &ask).await
+        };
+        let change = async |selected: bool| {
+            call(
+                "change",
+                serde_json::json!({
+                    "section": "mine", "offer_id": ENGINE_LOCAL_OFFER, "selected": selected
+                }),
+            )
+            .await
+        };
+        let listed = call("list", serde_json::json!({})).await;
+        assert!(
+            listed["data"]["mine"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["offer_id"] == ENGINE_LOCAL_OFFER && row["shared"] == true),
+            "{listed}"
+        );
+        assert_eq!(change(true).await["status"], "error");
+        assert_eq!(change(false).await["status"], "ok");
+        assert!(!home_services_local_engine_shared(&data, &context).unwrap());
+        assert!(!home_services_answer_on_the_line(&data, &context).unwrap());
+        let listed = call("list", serde_json::json!({})).await;
+        assert!(listed["data"]["mine"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["offer_id"] != ENGINE_LOCAL_OFFER));
+        assert_eq!(change(false).await["status"], "error");
     }
 
     #[test]
@@ -13095,6 +13582,158 @@ mod stored_root_tests {
         );
         assert!(jpg.is_file(), "the older sibling stays");
     }
+
+    /// A language save that cannot write preferences leaves the old language.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_preferences_write_restores_the_language() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _parent_did) = verified_parent_device_context(&data_dir, SYSTEM_CAPSULE_ID);
+        home_save_appearance_preferences(
+            &data_dir,
+            &context,
+            HomeAppearancePreferencesUpdate {
+                language: Some("en".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prefs =
+            home_appearance_path(&data_dir, &context, HOME_APPEARANCE_PREFERENCES_FILE).unwrap();
+        // A folder stands in the place of the file once the language is written, so
+        // the second write fails for every user, the owner of the machine too.
+        let place = prefs.clone();
+        crate::auth::before_the_next_object_commit(move |path| {
+            assert!(path.ends_with(HOME_LANGUAGE_FILE));
+            fs::remove_file(&place).unwrap();
+            fs::create_dir(&place).unwrap();
+        });
+        let error = home_save_appearance_preferences(
+            &data_dir,
+            &context,
+            HomeAppearancePreferencesUpdate {
+                language: Some("de".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(prefs.is_dir(), "the language was written first");
+        error.expect_err("preferences that cannot be written refuse the language save");
+        assert_eq!(home_language(&data_dir, &context).unwrap(), "en");
+    }
+
+    #[test]
+    fn a_failed_preferences_write_reports_a_failed_language_rollback() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _) = verified_parent_device_context(&data_dir, SYSTEM_CAPSULE_ID);
+        let language = home_appearance_path(&data_dir, &context, HOME_LANGUAGE_FILE).unwrap();
+        let prefs =
+            home_appearance_path(&data_dir, &context, HOME_APPEARANCE_PREFERENCES_FILE).unwrap();
+        // The first write holds the open folder. Block its old path for both
+        // the preferences write and the attempt to restore the language.
+        crate::auth::before_the_next_object_commit(|path| {
+            assert!(path.ends_with(HOME_LANGUAGE_FILE));
+            let folder = path.parent().unwrap();
+            fs::rename(folder, folder.with_file_name("moved")).unwrap();
+            fs::write(folder, b"blocked").unwrap();
+        });
+        let error = home_save_appearance_preferences(
+            &data_dir,
+            &context,
+            HomeAppearancePreferencesUpdate {
+                language: Some("de".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("both writes are blocked");
+        let moved = language.parent().unwrap().with_file_name("moved");
+        assert!(moved.join(HOME_LANGUAGE_FILE).is_file());
+        let writes = crate::auth::principal_object_io::writes(&data_dir);
+        assert!(writes.ends_with(&[language.clone(), prefs, language]));
+        assert_eq!(
+            error.to_string(),
+            "preferences save failed and Home could not restore the previous language"
+        );
+    }
+
+    /// Damaged preferences refuse a language save and leave the old language.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_preferences_file_refuses_the_language_save() {
+        let (_temp, data_dir) = state_dir();
+        let (context, _parent_did) = verified_parent_device_context(&data_dir, SYSTEM_CAPSULE_ID);
+        crate::auth::store_test_principal_root_protection_for(
+            &data_dir,
+            context.principal_id(),
+            context.root().localhost_root(),
+        );
+        home_save_appearance_preferences(
+            &data_dir,
+            &context,
+            HomeAppearancePreferencesUpdate {
+                language: Some("en".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prefs =
+            home_appearance_path(&data_dir, &context, HOME_APPEARANCE_PREFERENCES_FILE).unwrap();
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+        let cipher = envelope["ciphertext"].as_str().unwrap().to_string();
+        let flipped = if cipher.starts_with('A') { "B" } else { "A" };
+        envelope["ciphertext"] = serde_json::Value::String(format!("{flipped}{}", &cipher[1..]));
+        fs::write(&prefs, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let error = home_save_appearance_preferences(
+            &data_dir,
+            &context,
+            HomeAppearancePreferencesUpdate {
+                language: Some("de".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("damaged preferences refuse the language save");
+        assert!(
+            error.to_string().contains("damaged")
+                || error
+                    .to_string()
+                    .contains(crate::auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_DAMAGED),
+            "{error}"
+        );
+        assert_eq!(home_language(&data_dir, &context).unwrap(), "en");
+    }
+
+    /// The HTTP routes keep the cleanup sentence that names the remaining file.
+    #[tokio::test]
+    async fn a_failed_background_cleanup_keeps_its_sentence_on_the_route() {
+        fn keep_sentence(err: anyhow::Error) -> axum::response::Response {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+            )
+                .into_response()
+        }
+        let save = "the new background image is in place, but an older image could not be removed (background-image.jpg: denied)";
+        let reset = "the background image reset is incomplete; an image could not be removed (background-image.jpg: denied)";
+        for (message, generic) in [
+            (save, BACKGROUND_IMAGE_SAVE_FAILED),
+            (reset, BACKGROUND_IMAGE_RESET_FAILED),
+        ] {
+            let response = background_image_route_error(
+                BackgroundImageCleanupFailure {
+                    message: message.to_string(),
+                }
+                .into(),
+                generic,
+                keep_sentence,
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("background-image.jpg"), "{text}");
+            assert!(!text.contains(generic), "{text}");
+        }
+    }
 }
 
 /// R8c evidence rows for Profile update. `people_profile_update` (line 2521)
@@ -13404,24 +14043,17 @@ mod r8d_passkey_rows {
     async fn r8d_child_active_shell_save_is_refused_for_the_passkey_person() {
         let person = passkey_person(HOME_GUI_SHELL_ID);
         let child = person.child.path();
-        let capsule_dir = child.join("capsules/home-gui");
-        std::fs::create_dir_all(capsule_dir.join("browser")).unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            include_str!("../../../../../capsules/home-gui/capsule.json"),
-        )
-        .unwrap();
-        std::fs::write(capsule_dir.join("browser/index.html"), "Home fixture").unwrap();
+        install_home_desk(child);
         std::fs::write(
             child.join("components.json"),
             serde_json::to_vec(&serde_json::json!({"external": {
-                "home-gui": {"install_path": "capsules/home-gui", "platforms": {}}
+                "home-desk": {"install_path": "capsules/home-desk", "platforms": {}}
             }, "capsules": {}, "profiles": {}}))
             .unwrap(),
         )
         .unwrap();
         let request: HomeActiveShellUpdate =
-            serde_json::from_value(serde_json::json!({"active": HOME_GUI_SHELL_ID})).unwrap();
+            serde_json::from_value(serde_json::json!({"active": HOME_DESK_SHELL_ID})).unwrap();
         let answer = home_active_shell_update(
             State(person.child_state()),
             person.route_headers(HOME_GUI_SHELL_ID),
@@ -13434,8 +14066,8 @@ mod r8d_passkey_rows {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&body), KEPT_ELSEWHERE);
         person.assert_child_holds_only(&[
-            "capsules/home-gui/browser/index.html",
-            "capsules/home-gui/capsule.json",
+            "capsules/home-desk/capsule.json",
+            "capsules/home-desk/home-desk.component.wasm",
             "components.json",
         ]);
     }
@@ -13811,6 +14443,58 @@ mod service_decision_ticket_tests {
         assert!(model.get("connect_ticket").is_none(), "{model}");
     }
 
+    /// Somebody who asks again and again takes no room from a yes that lasts, nor
+    /// from the question of somebody else.
+    #[test]
+    fn requests_make_room_without_ending_a_yes() {
+        let now = 10 * crate::carrier::EXIT_GRANT_TTL_SECS;
+        let asked = |peer: &str, at: u64, status: &str, ends: Option<u64>| {
+            let id = format!("{peer}-{at}-{status}");
+            let record = HomeServiceAccessRequestRecord {
+                request_id: id.clone(),
+                requester_peer_id: peer.into(),
+                service_display_name: "a".repeat(600),
+                status: status.into(),
+                created_at: at,
+                grant_expires_at: ends,
+                ..Default::default()
+            };
+            (id, record)
+        };
+        let mut state = HomeServicesRequestsState::default();
+        state.requests.extend([
+            asked("friend", 1, "approved", Some(now + 5)),
+            asked("friend", 2, "approved", Some(now - 5)),
+            asked("friend", 3, "denied", None),
+            asked("friend", 4, "pending", None),
+            asked("friend", now - 9, "denied", None),
+        ]);
+        let few = state.clone();
+        assert!(!make_room_for_requests(&mut state, now).unwrap());
+        assert_eq!(state.requests.len(), few.requests.len());
+        (0..200).for_each(|second| {
+            let more = asked("eager", now - 1000 + second, "pending", None);
+            state.requests.extend([more]);
+        });
+        assert!(make_room_for_requests(&mut state, now).unwrap());
+        let size = serde_json::to_vec_pretty(&state).unwrap().len();
+        assert!(size <= HOME_SERVICES_REQUESTS_MAX_BYTES, "{size}");
+        let of_friend = state.requests.values();
+        let of_friend = of_friend.filter(|it| it.requester_peer_id == "friend");
+        let mut left: Vec<_> = of_friend
+            .map(|it| (it.status.as_str(), it.created_at))
+            .collect();
+        left.sort();
+        assert_eq!(left, [("approved", 1), ("denied", now - 9), ("pending", 4)]);
+        assert!(
+            state.requests.len() > 20,
+            "it lets go of no more than it must"
+        );
+        assert!(state
+            .requests
+            .contains_key(&format!("eager-{}-pending", now - 801)));
+    }
+
     #[test]
     fn an_unbound_exit_service_is_refused() {
         let peer = iroh::SecretKey::from_bytes(&[0x44; 32])
@@ -14017,3 +14701,23 @@ mod home_frame_binding_tests {
 #[cfg(test)]
 #[path = "gateway_tests/cs_child_saves/home_rows.rs"]
 mod cs_rows;
+
+#[cfg(test)]
+#[test]
+fn method_examples_settings() {
+    crate::api::method_examples::check("system", "settings.update", |v| {
+        serde_json::from_value::<HomeAppearancePreferencesUpdate>(v)
+            .is_ok_and(|update| validate_home_appearance_preferences_update(&update).is_ok())
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn method_examples_shell_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = home_active_shell_summary(dir.path(), None).unwrap();
+    let replies = [serde_json::to_value(summary).unwrap()];
+    for app in ["home", "home-cli", "home-desk"] {
+        crate::api::method_examples::check_output(&format!("{app}/shell.switch"), &replies);
+    }
+}

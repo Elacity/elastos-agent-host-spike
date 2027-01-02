@@ -798,7 +798,7 @@ async fn client_maps_wire_refusals_to_codes() {
     }
     assert_eq!(pool_refusal_from_code("invalid_request"), None);
     assert_eq!(pool_refusal_from_code("teapot"), None);
-    // Rev 14 (user 2026-11-13 04:45): no renewal, so the total-bytes bound
+    // Rev 14: no renewal, so the total-bytes bound
     // is a bound like the others and has no code of its own.
     assert_eq!(pool_refusal_from_code("session_budget_exhausted"), None);
 

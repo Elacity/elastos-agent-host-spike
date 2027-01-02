@@ -10,6 +10,10 @@ use url::Url;
 mod public_ip;
 
 pub const DEFAULT_REMOTE_CARRIER_EXIT_SERVICE: &str = "elastos://exit/open_stream";
+pub const REMOTE_EXIT_QUOTA_MESSAGE: &str = "Remote Carrier Exit active stream quota is exhausted";
+pub const REMOTE_EXIT_DENIED_MESSAGE: &str =
+    "Remote Carrier Exit is not permitted for this principal";
+pub const REMOTE_EXIT_EXPIRED_MESSAGE: &str = "Remote Carrier Exit grant is expired";
 const MAX_CARRIER_CONNECT_TICKET_BYTES: usize = 8192;
 
 #[derive(Debug, Deserialize)]

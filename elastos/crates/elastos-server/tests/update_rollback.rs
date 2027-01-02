@@ -9,6 +9,7 @@
 
 #![cfg(unix)]
 
+use elastos_common::test_process::TestCommand as _;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -25,6 +26,9 @@ use elastos_server::update_controller::{queue_update, status, UpdateRequest, Upd
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncBufReadExt;
+
+#[path = "fixtures/persons_port.rs"]
+mod persons_port;
 
 const HOME_ARCHIVE: &str = "home.tar.gz";
 const NEXT_VERSION: &str = "99.0.0";
@@ -268,7 +272,11 @@ async fn the_installer_keeps_a_home_whose_release_source_does_not_answer() {
             .env("ELASTOS_CARRIER_NETWORK", "direct")
             .env("ELASTOS_CARRIER_MDNS", "0")
             .kill_on_drop(true);
-        command.output()
+        async move {
+            tokio::time::timeout(elastos_common::test_process::LIMIT, command.output())
+                .await
+                .unwrap_or_else(|_| panic!("install-release --check timed out"))
+        }
     };
 
     let answered = check().await.unwrap();
@@ -421,13 +429,16 @@ fn files_in(folder: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
 /// a copy of the whole data folder to another place and opens it there, first
 /// while the journal of that update is still beside the program.
 async fn update_to(start: &str, interrupt: bool, copy: bool) -> Duration {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = elastos_common::ProgramDir::new().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let data = data_in(&root);
     let binary = root.join(".local/bin/elastos");
     let runtime = fs::read(env!("CARGO_BIN_EXE_elastos")).unwrap();
     private(&binary, &runtime, 0o755);
-    let reported = Command::new(&binary).arg("--version").output().unwrap();
+    let reported = Command::new(&binary)
+        .arg("--version")
+        .test_output()
+        .unwrap();
     let version = String::from_utf8(reported.stdout).unwrap();
     let version = version.trim().strip_prefix("elastos ").unwrap().to_owned();
 
@@ -544,6 +555,7 @@ async fn update_to(start: &str, interrupt: bool, copy: bool) -> Duration {
             data: data_in(account),
         }
     };
+    let _turn = persons_port::persons_port(); // until this Home has ended
     let mut home = open_home(&root, "controller.log");
     let before = home.wait("ready", Duration::from_secs(300));
     assert_eq!(before.current_version, version);
@@ -673,7 +685,7 @@ async fn update_to(start: &str, interrupt: bool, copy: bool) -> Duration {
         fs::create_dir_all(brought.parent().unwrap()).unwrap();
         let mut copied = Command::new("cp");
         copied.arg("-Rp").args([&data, &brought]);
-        assert!(copied.status().unwrap().success());
+        assert!(copied.test_status().unwrap().success());
         let files = |folder: &Path| {
             let mut found = BTreeMap::new();
             files_in(folder, &mut found);
@@ -738,7 +750,7 @@ fn the_built_program_tells_its_version_inside_the_updaters_box() {
         .and_then(|plan| plan.command(&program))
         .unwrap()
         .arg("--version")
-        .output()
+        .test_output()
         .unwrap();
     let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     assert_eq!(

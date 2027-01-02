@@ -1,0 +1,11 @@
+[package]
+name = "cameras-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What the example parts share: the interface, the words of the abilities, and PNG"
+
+[dependencies]
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "realloc"] }

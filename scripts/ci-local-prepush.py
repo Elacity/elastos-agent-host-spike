@@ -64,7 +64,7 @@ def run(args, cwd, capture=False, lease=None):
                 try:
                     try:
                         os.killpg(process.pid, signal.SIGTERM)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):  # macOS: only ended programs are left in the group
                         pass
                     try:
                         process.wait(timeout=5)
@@ -74,7 +74,7 @@ def run(args, cwd, capture=False, lease=None):
                     # Cargo can exit before a rustc/helper descendant.
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         pass
                     process.wait()
                     if process.stdout:
@@ -778,7 +778,7 @@ def main():
         raise GateError("source or HEAD changed while fetching develop")
     print("source={} tree={} develop={}".format(candidate[1], candidate[2], develop), flush=True)
     print("Operator gate: reproduce an unclear failed Mac install/update/Home step locally; "
-          "review a large diff with Opus before long Mac CI.", flush=True)
+          "have a large diff reviewed before long Mac CI.", flush=True)
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     shared = (common.parent / "target-build").resolve()
     os.environ.setdefault("CARGO_BUILD_BUILD_DIR", str(shared))

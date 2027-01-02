@@ -181,8 +181,12 @@ impl WebSpaceBridge {
             }))
             .await
             .map_err(|e| anyhow::anyhow!("webspace-provider adapters error: {}", e))?;
-        serde_json::from_value(parse_webspace_value_response(resp, "adapters")?)
-            .map_err(|e| anyhow::anyhow!("Invalid webspace-provider adapters response: {}", e))
+        serde_json::from_value(parse_webspace_value_response(resp, "adapters")?).map_err(|e| {
+            anyhow::anyhow!(
+                say!("cli.invalid_webspace_provider_adapters_response"),
+                value = e
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -356,8 +360,12 @@ impl WebSpaceBridge {
             }))
             .await
             .map_err(|e| anyhow::anyhow!("webspace-provider head error: {}", e))?;
-        serde_json::from_value(parse_webspace_value_response(resp, "head")?)
-            .map_err(|e| anyhow::anyhow!("Invalid webspace-provider head response: {}", e))
+        serde_json::from_value(parse_webspace_value_response(resp, "head")?).map_err(|e| {
+            anyhow::anyhow!(
+                say!("cli.invalid_webspace_provider_head_response_value"),
+                value = e
+            )
+        })
     }
 
     async fn cache(&self, target: &str) -> anyhow::Result<serde_json::Value> {
@@ -456,26 +464,34 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
     let bridge = spawn_webspace_bridge().await?;
 
     let result = match cmd {
+        // The program starts this family without the bridge.
+        WebspaceCommand::Built(cmd) => crate::webspace_built_cmd::run(cmd).await,
         WebspaceCommand::Mounts { json } => {
             let mounts = bridge.mounts().await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&mounts)?);
             } else {
-                println!("WebSpace mounts:");
+                tell!("cli.webspace_mounts");
                 for handle in mounts.mounts {
-                    println!(
-                        "  - {} -> {} [{}; cache {}; sync {}]",
-                        handle.moniker,
-                        handle.target_uri.as_deref().unwrap_or("(resolver-owned)"),
-                        handle.resolver,
-                        handle.cache_policy,
-                        handle.sync_policy
+                    tell!(
+                        "cli.moniker_target_uri_resolver_cache_cache",
+                        moniker = handle.moniker,
+                        target_uri = handle
+                            .target_uri
+                            .as_deref()
+                            .unwrap_or(told!("cli.resolver_owned")),
+                        resolver = handle.resolver,
+                        cache_policy = handle.cache_policy,
+                        sync_policy = handle.sync_policy
                     );
                 }
                 if mounts.user_mounts.is_empty() {
-                    println!("Persistent custom mounts: none");
+                    tell!("cli.persistent_custom_mounts_none");
                 } else {
-                    println!("Persistent custom mounts: {}", mounts.user_mounts.len());
+                    tell!(
+                        "cli.persistent_custom_mounts_user_mounts",
+                        user_mounts = mounts.user_mounts.len()
+                    );
                 }
             }
             Ok(())
@@ -485,14 +501,14 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&adapters)?);
             } else {
-                println!("WebSpace adapters:");
-                println!(
-                    "  - builtin [{}]",
-                    adapters
+                tell!("cli.webspace_adapters");
+                tell!(
+                    "cli.builtin_state",
+                    state = adapters
                         .builtin
                         .get("state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("connected")
+                        .unwrap_or(told!("cli.connected"))
                 );
                 for adapter in &adapters.adapters {
                     println!(
@@ -500,11 +516,11 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                         adapter
                             .get("resolver")
                             .and_then(|value| value.as_str())
-                            .unwrap_or("(unknown)"),
+                            .unwrap_or(told!("cli.unknown_2")),
                         adapter
                             .get("state")
                             .and_then(|value| value.as_str())
-                            .unwrap_or("unknown"),
+                            .unwrap_or(told!("cli.unknown")),
                         adapter
                             .get("health")
                             .and_then(|value| value.get("status"))
@@ -523,16 +539,17 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                             .unwrap_or_default()
                     );
                 }
-                println!(
-                    "Configured external adapters: {} (connected: {})",
-                    adapters.configured_adapter_count, adapters.connected_adapter_count
+                tell!(
+                    "cli.configured_external_adapters_configured",
+                    configured_adapter_count = adapters.configured_adapter_count,
+                    connected_adapter_count = adapters.connected_adapter_count
                 );
-                println!(
-                    "Checked external adapters: {}",
-                    adapters.checked_adapter_count
+                tell!(
+                    "cli.checked_external_adapters_checked_adapter",
+                    checked_adapter_count = adapters.checked_adapter_count
                 );
                 if let Some(note) = adapters.note.as_deref() {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -564,20 +581,20 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
                 let adapter = receipt.get("adapter").unwrap_or(&serde_json::Value::Null);
-                println!(
-                    "Registered adapter {} [{}]",
-                    adapter
+                tell!(
+                    "cli.registered_adapter_resolver_state",
+                    resolver = adapter
                         .get("resolver")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)"),
-                    adapter
+                        .unwrap_or(told!("cli.unknown_2")),
+                    state = adapter
                         .get("state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown")
+                        .unwrap_or(told!("cli.unknown"))
                 );
                 if let Some(endpoint) = adapter.get("endpoint_uri").and_then(|value| value.as_str())
                 {
-                    println!("Endpoint: {endpoint}");
+                    tell!("cli.endpoint_endpoint", endpoint = endpoint);
                 }
             }
             Ok(())
@@ -588,12 +605,12 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
                 let adapter = receipt.get("adapter").unwrap_or(&serde_json::Value::Null);
-                println!(
-                    "Unregistered adapter {}",
-                    adapter
+                tell!(
+                    "cli.unregistered_adapter_resolver",
+                    resolver = adapter
                         .get("resolver")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)")
+                        .unwrap_or(told!("cli.unknown_2"))
                 );
             }
             Ok(())
@@ -614,26 +631,26 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             } else {
                 let adapter = receipt.get("adapter").unwrap_or(&serde_json::Value::Null);
                 let health = adapter.get("health").unwrap_or(&serde_json::Value::Null);
-                println!(
-                    "Checked adapter {} [{}; health {}]",
-                    adapter
+                tell!(
+                    "cli.checked_adapter_resolver_state_health_status",
+                    resolver = adapter
                         .get("resolver")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)"),
-                    adapter
+                        .unwrap_or(told!("cli.unknown_2")),
+                    state = adapter
                         .get("state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown"),
-                    health
+                        .unwrap_or(told!("cli.unknown")),
+                    status = health
                         .get("status")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown")
+                        .unwrap_or(told!("cli.unknown"))
                 );
                 if let Some(next) = health.get("next").and_then(|value| value.as_str()) {
-                    println!("Next: {next}");
+                    tell!("cli.next_next", next = next);
                 }
                 if let Some(note) = receipt.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -643,24 +660,24 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
-                    "WebSpace health: {}",
-                    report
+                tell!(
+                    "cli.webspace_health_state",
+                    state = report
                         .get("state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown")
+                        .unwrap_or(told!("cli.unknown"))
                 );
-                println!(
-                    "Mounts: {} (dirty heads: {}, live adapters: {})",
-                    report
+                tell!(
+                    "cli.mounts_mount_count_dirty_heads_dirty_head",
+                    mount_count = report
                         .get("mount_count")
                         .and_then(|value| value.as_u64())
                         .unwrap_or(0),
-                    report
+                    dirty_head_count = report
                         .get("dirty_head_count")
                         .and_then(|value| value.as_u64())
                         .unwrap_or(0),
-                    report
+                    live_adapter_count = report
                         .get("live_adapter_count")
                         .and_then(|value| value.as_u64())
                         .unwrap_or(0)
@@ -671,28 +688,28 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                     .into_iter()
                     .flatten()
                 {
-                    println!(
-                        "  - {} [{}; resolver {}; adapter {}]",
-                        mount
+                    tell!(
+                        "cli.moniker_state_resolver_resolver_adapter",
+                        moniker = mount
                             .get("moniker")
                             .and_then(|value| value.as_str())
-                            .unwrap_or("(unknown)"),
-                        mount
+                            .unwrap_or(told!("cli.unknown_2")),
+                        state = mount
                             .get("state")
                             .and_then(|value| value.as_str())
-                            .unwrap_or("unknown"),
-                        mount
+                            .unwrap_or(told!("cli.unknown")),
+                        resolver = mount
                             .get("resolver")
                             .and_then(|value| value.as_str())
-                            .unwrap_or("unknown"),
-                        mount
+                            .unwrap_or(told!("cli.unknown")),
+                        adapter_state = mount
                             .get("adapter_state")
                             .and_then(|value| value.as_str())
-                            .unwrap_or("unknown")
+                            .unwrap_or(told!("cli.unknown"))
                     );
                 }
                 if let Some(note) = report.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -708,6 +725,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             sync_policy,
             json,
         }) => {
+            crate::webspace_built_cmd::check_name_is_free(&moniker)?;
             let receipt = bridge
                 .mount(
                     moniker,
@@ -724,16 +742,16 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
                 let mount = receipt.get("mount").unwrap_or(&serde_json::Value::Null);
-                println!(
-                    "Mounted {} -> {}",
-                    mount
+                tell!(
+                    "cli.mounted_moniker_target_uri",
+                    moniker = mount
                         .get("moniker")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)"),
-                    mount
+                        .unwrap_or(told!("cli.unknown_2")),
+                    target_uri = mount
                         .get("target_uri")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)")
+                        .unwrap_or(told!("cli.unknown_2"))
                 );
             }
             Ok(())
@@ -744,12 +762,12 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
                 let mount = receipt.get("mount").unwrap_or(&serde_json::Value::Null);
-                println!(
-                    "Unmounted {}",
-                    mount
+                tell!(
+                    "cli.unmounted_moniker",
+                    moniker = mount
                         .get("moniker")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)")
+                        .unwrap_or(told!("cli.unknown_2"))
                 );
             }
             Ok(())
@@ -778,16 +796,16 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
-                println!(
-                    "Indexed {} entries for {}",
-                    receipt
+                tell!(
+                    "cli.indexed_entry_count_entries_for_moniker",
+                    entry_count = receipt
                         .get("entry_count")
                         .and_then(|value| value.as_u64())
                         .unwrap_or(0),
-                    receipt
+                    moniker = receipt
                         .get("moniker")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown)")
+                        .unwrap_or(told!("cli.unknown_2"))
                 );
             }
             Ok(())
@@ -821,21 +839,21 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
-                println!(
-                    "Refreshed {}",
-                    receipt
+                tell!(
+                    "cli.refreshed_handle_uri",
+                    handle_uri = receipt
                         .get("handle_uri")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown handle)")
+                        .unwrap_or(told!("cli.unknown_handle"))
                 );
                 if let Some(count) = receipt
                     .get("index_entry_count")
                     .and_then(|value| value.as_u64())
                 {
-                    println!("Index entries: {count}");
+                    tell!("cli.index_entries_count", count = count);
                 }
                 if let Some(note) = receipt.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -845,42 +863,65 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&handle)?);
             } else {
-                println!("WebSpace:  {}", handle.moniker);
-                println!("Handle:    {}", handle.handle_uri);
-                println!("Meta:      {}", meta_uri(&handle));
-                println!(
-                    "Namespace: {}",
-                    handle.namespace_uri.as_deref().unwrap_or("(not mapped)")
+                tell!("cli.webspace_moniker", moniker = handle.moniker);
+                tell!("cli.handle_handle_uri", handle_uri = handle.handle_uri);
+                tell!("cli.meta_handle", handle = meta_uri(&handle));
+                tell!(
+                    "cli.namespace_namespace_uri",
+                    namespace_uri = handle
+                        .namespace_uri
+                        .as_deref()
+                        .unwrap_or(told!("cli.not_mapped"))
                 );
-                println!("State:     {}", handle.resolver_state);
-                println!("Resolver:  {}", handle.resolver);
-                println!("Cache:     {}", handle.cache_policy);
-                println!("CacheState: {}", handle.cache_state);
-                println!("Sync:      {}", handle.sync_policy);
-                println!("SyncState: {}", handle.sync_state);
-                println!("Object:    {}", handle.object_id);
-                println!("Head:      {}", handle.head_id);
-                println!("Kind:      {}", handle.kind);
-                println!(
-                    "Contract:  {}",
-                    if handle.traversable {
-                        "resolver-owned folder handle"
+                tell!(
+                    "cli.state_resolver_state",
+                    resolver_state = handle.resolver_state
+                );
+                tell!("cli.resolver_resolver", resolver = handle.resolver);
+                tell!("cli.cache_cache_policy", cache_policy = handle.cache_policy);
+                tell!(
+                    "cli.cachestate_cache_state",
+                    cache_state = handle.cache_state
+                );
+                tell!("cli.sync_sync_policy", sync_policy = handle.sync_policy);
+                tell!("cli.syncstate_sync_state", sync_state = handle.sync_state);
+                tell!("cli.object_object_id", object_id = handle.object_id);
+                tell!("cli.head_head_id", head_id = handle.head_id);
+                tell!("cli.kind_kind", kind = handle.kind);
+                tell!(
+                    "cli.contract_traversable",
+                    traversable = if handle.traversable {
+                        told!("cli.resolver_owned_folder_handle")
                     } else {
-                        "typed file endpoint"
+                        told!("cli.typed_file_endpoint")
                     }
                 );
-                println!(
-                    "Target:    {}",
-                    handle.target_uri.as_deref().unwrap_or("(resolver-owned)")
+                tell!(
+                    "cli.target_target_uri",
+                    target_uri = handle
+                        .target_uri
+                        .as_deref()
+                        .unwrap_or(told!("cli.resolver_owned"))
                 );
-                println!("Readonly:  {}", if handle.readonly { "yes" } else { "no" });
-                println!(
-                    "Traverse:  {}",
-                    if handle.traversable { "yes" } else { "no" }
+                tell!(
+                    "cli.readonly_readonly",
+                    readonly = if handle.readonly {
+                        told!("cli.yes")
+                    } else {
+                        told!("cli.no")
+                    }
                 );
-                println!("About:     {}", handle.description);
+                tell!(
+                    "cli.traverse_traversable",
+                    traversable = if handle.traversable {
+                        told!("cli.yes")
+                    } else {
+                        told!("cli.no")
+                    }
+                );
+                tell!("cli.about_description", description = handle.description);
                 if let Some(next_step) = handle.next_step.as_deref() {
-                    println!("Next:      {}", next_step);
+                    tell!("cli.next_next_step", next_step = next_step);
                 }
             }
             Ok(())
@@ -890,17 +931,32 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&head)?);
             } else {
-                println!("Handle:    {}", head.handle_uri);
-                println!("Object:    {}", head.object_id);
-                println!("Head:      {}", head.head_id);
-                println!("Revision:  {}", head.revision);
-                println!("Resolver:  {}", head.resolver);
-                println!("Cache:     {} ({})", head.cache_policy, head.cache_state);
-                println!("Sync:      {} ({})", head.sync_policy, head.sync_state);
-                println!("Dirty:     {}", if head.dirty { "yes" } else { "no" });
-                println!("Status:    {}", head.status);
+                tell!("cli.handle_handle_uri", handle_uri = head.handle_uri);
+                tell!("cli.object_object_id", object_id = head.object_id);
+                tell!("cli.head_head_id", head_id = head.head_id);
+                tell!("cli.revision_revision", revision = head.revision);
+                tell!("cli.resolver_resolver", resolver = head.resolver);
+                tell!(
+                    "cli.cache_cache_policy_cache_state",
+                    cache_policy = head.cache_policy,
+                    cache_state = head.cache_state
+                );
+                tell!(
+                    "cli.sync_sync_policy_sync_state",
+                    sync_policy = head.sync_policy,
+                    sync_state = head.sync_state
+                );
+                tell!(
+                    "cli.dirty_dirty",
+                    dirty = if head.dirty {
+                        told!("cli.yes")
+                    } else {
+                        told!("cli.no")
+                    }
+                );
+                tell!("cli.status_status_2", status = head.status);
                 if let Some(target_uri) = head.target_uri.as_deref() {
-                    println!("Target:    {target_uri}");
+                    tell!("cli.target_target_uri", target_uri = target_uri);
                 }
                 if let Some(forked_from) = head.forked_from.as_deref() {
                     println!("ForkedFrom:{forked_from}");
@@ -913,15 +969,15 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
-                println!(
-                    "Cached metadata for {}",
-                    receipt
+                tell!(
+                    "cli.cached_metadata_for_handle_uri",
+                    handle_uri = receipt
                         .get("handle_uri")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown handle)")
+                        .unwrap_or(told!("cli.unknown_handle"))
                 );
                 if let Some(note) = receipt.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -931,26 +987,26 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                println!(
-                    "Cache: {} ({})",
-                    status
+                tell!(
+                    "cli.cache_policy_state",
+                    policy = status
                         .get("policy")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown"),
-                    status
+                        .unwrap_or(told!("cli.unknown")),
+                    state = status
                         .get("state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown")
+                        .unwrap_or(told!("cli.unknown"))
                 );
-                println!(
-                    "Content cached: {}",
-                    status
+                tell!(
+                    "cli.content_cached_the_false",
+                    the_false = status
                         .get("content_cached")
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false)
                 );
                 if let Some(note) = status.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -960,15 +1016,15 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
             } else {
-                println!(
-                    "Synced metadata for {}",
-                    receipt
+                tell!(
+                    "cli.synced_metadata_for_handle_uri",
+                    handle_uri = receipt
                         .get("handle_uri")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown handle)")
+                        .unwrap_or(told!("cli.unknown_handle"))
                 );
                 if let Some(note) = receipt.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -978,26 +1034,26 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                println!(
-                    "Sync: {} ({})",
-                    status
+                tell!(
+                    "cli.sync_policy_state",
+                    policy = status
                         .get("policy")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown"),
-                    status
+                        .unwrap_or(told!("cli.unknown")),
+                    state = status
                         .get("state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown")
+                        .unwrap_or(told!("cli.unknown"))
                 );
-                println!(
-                    "Dirty: {}",
-                    status
+                tell!(
+                    "cli.dirty_the_false",
+                    the_false = status
                         .get("dirty")
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false)
                 );
                 if let Some(note) = status.get("note").and_then(|value| value.as_str()) {
-                    println!("Note: {note}");
+                    tell!("cli.note_note_3", note = note);
                 }
             }
             Ok(())
@@ -1030,28 +1086,30 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             } else {
                 let mount = receipt.get("mount").unwrap_or(&serde_json::Value::Null);
                 let head = receipt.get("head").unwrap_or(&serde_json::Value::Null);
-                println!(
-                    "Forked {} -> {}",
-                    mount
+                tell!(
+                    "cli.forked_forked_from_moniker",
+                    forked_from = mount
                         .get("forked_from")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown source)"),
-                    mount
+                        .unwrap_or(told!("cli.unknown_source")),
+                    moniker = mount
                         .get("moniker")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown mount)")
+                        .unwrap_or(told!("cli.unknown_mount"))
                 );
-                println!(
-                    "Head: {} [{}]",
-                    head.get("head_id")
+                tell!(
+                    "cli.head_head_id_sync_state",
+                    head_id = head
+                        .get("head_id")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("(unknown head)"),
-                    head.get("sync_state")
+                        .unwrap_or(told!("cli.unknown_head")),
+                    sync_state = head
+                        .get("sync_state")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("unknown")
+                        .unwrap_or(told!("cli.unknown"))
                 );
                 if let Some(next_step) = receipt.get("next_step").and_then(|value| value.as_str()) {
-                    println!("Next: {next_step}");
+                    tell!("cli.next_next_step_2", next_step = next_step);
                 }
             }
             Ok(())
@@ -1061,7 +1119,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else if entries.is_empty() {
-                println!("No entries.");
+                tell!("cli.no_entries");
             } else {
                 println!(
                     "{}:",
@@ -1111,15 +1169,19 @@ async fn spawn_webspace_bridge() -> anyhow::Result<WebSpaceBridge> {
     };
     let bridge = ProviderBridge::spawn_webspace(&binary, config)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to spawn webspace-provider: {}", e))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                say!("cli.failed_to_spawn_webspace_provider_value"),
+                value = e
+            )
+        })?;
     Ok(WebSpaceBridge { bridge })
 }
 
 fn resolve_webspace_provider_binary() -> anyhow::Result<elastos_runtime::provider::CheckedExecutable>
 {
-    crate::resolve_verified_native_provider_binary("webspace-provider")?.ok_or_else(|| {
-        anyhow::anyhow!("webspace-provider not installed.\n\nRun first:\n\n  elastos setup")
-    })
+    crate::resolve_verified_native_provider_binary("webspace-provider")?
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.webspace_provider_not_installed_run_first")))
 }
 
 fn parse_webspace_handle_response(
@@ -1143,7 +1205,13 @@ fn parse_webspace_handle_response(
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("webspace-provider {} response missing data", op))?,
     )
-    .map_err(|e| anyhow::anyhow!("Invalid webspace-provider {} response: {}", op, e))
+    .map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_webspace_provider_op_response_value"),
+            op = op,
+            value = e
+        )
+    })
 }
 
 fn parse_webspace_list_response(
@@ -1167,15 +1235,26 @@ fn parse_webspace_list_response(
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("webspace-provider {} response missing data", op))?,
     )
-    .map_err(|e| anyhow::anyhow!("Invalid webspace-provider {} response: {}", op, e))
+    .map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_webspace_provider_op_response_value"),
+            op = op,
+            value = e
+        )
+    })
 }
 
 fn parse_webspace_mounts_response(
     resp: serde_json::Value,
     op: &str,
 ) -> anyhow::Result<WebSpaceMounts> {
-    serde_json::from_value(parse_webspace_value_response(resp, op)?)
-        .map_err(|e| anyhow::anyhow!("Invalid webspace-provider {} response: {}", op, e))
+    serde_json::from_value(parse_webspace_value_response(resp, op)?).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_webspace_provider_op_response_value"),
+            op = op,
+            value = e
+        )
+    })
 }
 
 fn parse_webspace_value_response(

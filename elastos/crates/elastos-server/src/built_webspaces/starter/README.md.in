@@ -1,0 +1,21 @@
+# @NAME@
+
+A WebSpace for ElastOS.
+
+1. Change `about.json` (what it is) and `src/lib.rs` (its rules), then run `cargo test`.
+2. Build it: `cargo build --release --target wasm32-unknown-unknown`
+3. Seal it with your own key:
+   `elastos webspace built seal target/wasm32-unknown-unknown/release/@CRATE@.wasm --about about.json --out @NAME@.wasm`
+4. See a whole stay in a folder of its own, without your Home:
+   `elastos webspace built try target/wasm32-unknown-unknown/release/@CRATE@.wasm --about about.json`
+5. Give a member a key. They tell you their public identity, which begins with `did:key:`:
+   `elastos webspace built give-key @NAME@.wasm --to did:key:... --name Ana --may read,add --out ana.json`
+
+6. Offer it to everybody: `elastos webspace built publish @NAME@.wasm --version 1.0.0`. Other people find it in their
+   Marketplace while your Home runs. Give the next one a higher version.
+
+The owner of a Home lets it in from Marketplace, or a file of yours with `elastos webspace built let-in @NAME@.wasm`,
+and takes each member's key with `elastos webspace built add-key ana.json`. It is then in Library, under Spaces.
+
+With `"everybody": ["read", "add"]` in `about.json`, all people of a Home that let it in may come without a key. With
+`["read"]` they only read. The owner sees that before they let it in.

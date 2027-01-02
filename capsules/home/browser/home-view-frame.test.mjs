@@ -64,17 +64,49 @@ test("only Home's own names ask Home's page for something", () => {
     `home.open.${"a".repeat(55)}`]) assert.equal(homeViewWish(own), null, own);
 });
 
+test("current and older Terminal Desktop buttons ask Home for the same desktop", async () => {
+  for (const action of ["home.view.home-desk", "home.view.home-gui"]) {
+    const desktop = { ...button(action), spans: [{ text: "Desktop" }] };
+    const { view, seen, settle, button: find } = mounted([{ revision: 1, nodes: [desktop] }]);
+    view.show(start);
+    await settle();
+    const control = find(action);
+    assert.equal(control.children[0].textContent, "Desktop");
+    assert.deepEqual(seen.acts, []);
+    await control.click();
+    assert.deepEqual(seen.presses, [action]);
+    assert.deepEqual(seen.acts, [{ kind: "desktop" }], action);
+  }
+});
+
 test("what a view shows changes the facts, and nothing else does", () => {
   const summary = () => ({
     authority: { principal_id: "p" }, runtime: { version: "3.0.0", pid: 4 },
-    targets: [{ target: "library", title: "Library" }],
-    notifications: { entries: [{ id: "a", read: false }] }, people: { contacts: [] },
+    identity: { profile: null, profile_setup_display_name: "An" },
+    targets: [{ target: "library", title: "Library", description: "Files" }],
+    notifications: { unread_count: 1, entries: [{ id: "a", read: false, created_at: 5, title: "Bo asks", body: "To join" }] },
+    people: { contacts: [{ contact_id: "c", display_name: "Bo" }] },
   });
   const before = homeViewFacts(summary());
   assert.equal(homeViewFacts({ ...summary(), runtime: { version: "3.0.0", pid: 9 }, browser_state: { x: 1 } }), before);
-  const read = summary();
-  read.notifications.entries[0].read = true;
-  assert.notEqual(homeViewFacts(read), before);
+  // Each word that Terminal shows, also when it changes under the same id.
+  for (const [what, change] of Object.entries({
+    "the version": (now) => { now.runtime.version = "3.0.1"; },
+    "the person": (now) => { now.identity.profile = { display_name: "Ann" }; },
+    "the person before the Profile": (now) => { now.identity.profile_setup_display_name = "Ann"; },
+    "the name of an app": (now) => { now.targets[0].title = "Files"; },
+    "what an app is about": (now) => { now.targets[0].description = "All files"; },
+    "how many are new": (now) => { now.notifications.unread_count = 2; },
+    "whether it was read": (now) => { now.notifications.entries[0].read = true; },
+    "the order in Inbox": (now) => { now.notifications.entries[0].created_at = 6; },
+    "the title in Inbox": (now) => { now.notifications.entries[0].title = "Bea asks"; },
+    "the text in Inbox": (now) => { now.notifications.entries[0].body = "To join Garden"; },
+    "the name of a contact": (now) => { now.people.contacts[0].display_name = "Bea"; },
+  })) {
+    const now = summary();
+    change(now);
+    assert.notEqual(homeViewFacts(now), before, what);
+  }
   assert.doesNotThrow(() => homeViewFacts(null));
 });
 
@@ -141,6 +173,21 @@ test("a view that ended is started once more, and then the person hears it", asy
   view.show(start);
   await settle();
   for (let turn = 0; turn < 3; turn += 1) await poll();
+  assert.deepEqual([seen.again, seen.failed, view.facts], [1, [], ""]);
+  for (let turn = 0; turn < 3; turn += 1) await poll();
+  assert.deepEqual([seen.again, seen.failed], [1, ["home-cli"]]);
+});
+
+test("Terminal retries once and offers recovery after repeated 503 responses", async () => {
+  const down = Object.assign(new Error("unavailable"), { status: 503 });
+  const { view, seen, poll, settle, button } = mounted([screen(1, "a"), down, down, screen(2, "b"), down]);
+  view.show(start);
+  await settle();
+  await poll();
+  assert.ok(button("a"), "one missed poll keeps the current screen");
+  for (let turn = 0; turn < 4; turn += 1) await poll();
+  assert.equal(seen.again, 0);
+  await poll();
   assert.deepEqual([seen.again, seen.failed, view.facts], [1, [], ""]);
   for (let turn = 0; turn < 3; turn += 1) await poll();
   assert.deepEqual([seen.again, seen.failed], [1, ["home-cli"]]);

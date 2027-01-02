@@ -172,6 +172,7 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let specific: &[&str] = match op {
         "load" => &["index", "chunk", "admitted", "large"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
+        "answer" => &["digest", "part"],
         "compile" => &["digest", "bus"],
         "run" => &["digest", "bus", "calls", "app", "engine"],
         "ended" => &["digest", "outcome"],
@@ -257,6 +258,12 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
                     let bus = number(fields, "bus")?;
                     if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) {
                         return Err(WireError::Field("compile"));
+                    }
+                }
+                "answer" => {
+                    let part = matches!(fields.get("part"), None | Some(Value::Bool(true)));
+                    if !(2..=total + 1).contains(&seq) || !part {
+                        return Err(WireError::Field("answer"));
                     }
                 }
                 "stop" if !(3..=total + 2).contains(&seq) => return Err(WireError::Field("stop")),
@@ -388,6 +395,11 @@ pub enum Order {
     Compile { bus: u64 },
     /// Run what was loaded. With calls it is a compiled program, made for this.
     Run { bus: u64, app: Option<MadeFor> },
+    /// Compile the loaded program and answer questions with it until Home closes
+    /// the pipe. It is the program of a WebSpace, which imports nothing, or with
+    /// `part` one that describes itself and may ask Home back. See
+    /// [`app::FromAnswerer`].
+    Answer { part: bool },
 }
 
 impl Loaded {
@@ -435,7 +447,7 @@ impl Loaded {
     pub fn order(&self, body: &[u8], chunks: u64) -> Result<Order, WireError> {
         let order = self.read_order(body, chunks)?;
         // What runs uncompiled is one app and nothing beside it.
-        let bare = matches!(order, Order::Run { app: None, .. });
+        let bare = matches!(order, Order::Run { app: None, .. } | Order::Answer { .. });
         if self.total > MAX_TOTAL_BYTES && bare {
             return Err(WireError::Field("total"));
         }
@@ -447,6 +459,11 @@ impl Loaded {
             self.check(&fields, chunks.saturating_add(1))?;
             let bus = number(&fields, "bus")?;
             return Ok(Order::Compile { bus });
+        }
+        if let Ok(fields) = record(body, "answer") {
+            self.check(&fields, chunks.saturating_add(1))?;
+            let part = fields.contains_key("part");
+            return Ok(Order::Answer { part });
         }
         let (bus, calls) = self.run_mode(body, chunks)?;
         let fields = record(body, "run")?;
@@ -494,8 +511,27 @@ impl Loaded {
         manifest: &crate::CapsuleManifest,
     ) -> Result<(), WireError> {
         let mut order = self.control("compile", chunks + 1);
-        order["bus"] = run_bus_of(manifest, true)?.into();
+        order["bus"] = run_bus_of(manifest)?.into();
         write_frame(output, &serde_json::to_vec(&order)?)
+    }
+
+    /// Home's order to answer questions with the program it loaded.
+    pub fn write_answer(
+        &self,
+        output: &mut impl Write,
+        chunks: u64,
+        part: bool,
+    ) -> Result<(), WireError> {
+        let mut order = self.control("answer", chunks + 1);
+        if part {
+            order["part"] = true.into();
+        }
+        write_frame(output, &serde_json::to_vec(&order)?)
+    }
+
+    /// The worker's word that it answers questions with this program now.
+    pub fn check_answers(&self, body: &[u8]) -> Result<(), WireError> {
+        self.check(&record(body, "guest_ready")?, 2)
     }
 
     /// Runs the compiled program that was loaded, for the app it was made for.
@@ -532,7 +568,7 @@ impl Loaded {
             return Err(WireError::Field("chunks"));
         }
         let mut run = self.control("run", chunks + 1);
-        run["bus"] = run_bus_of(manifest, calls)?.into();
+        run["bus"] = run_bus_of(manifest)?.into();
         if calls {
             run["calls"] = true.into();
         }
@@ -563,13 +599,12 @@ impl Loaded {
     }
 }
 
-fn run_bus_of(manifest: &crate::CapsuleManifest, calls: bool) -> Result<u64, WireError> {
+/// 1 is Bus v1, for apps of ElastOS 2.0.2. 2 is an app that names its
+/// interface packages.
+fn run_bus_of(manifest: &crate::CapsuleManifest) -> Result<u64, WireError> {
     match manifest.bus_contract.as_deref() {
         Some(crate::ELASTOS_BUS_V1_CONTRACT) => Ok(1),
-        Some(crate::ELASTOS_BUS_V2_CONTRACT) => Ok(2),
-        // An app that pins its interfaces. Home's first message names them,
-        // so it can only run with calls.
-        None if calls && manifest.is_modular_bus() => Ok(2),
+        None if manifest.uses_bounded_bus() => Ok(2),
         _ => Err(WireError::Field("bus")),
     }
 }
@@ -706,6 +741,7 @@ mod tests {
         for (op, extra, first, last) in [
             ("run", json!({"bus": 1}), 2, 3),
             ("run", json!({"bus": 2}), 2, 3),
+            ("answer", json!({}), 2, 3),
             ("stop", json!({}), 3, 4),
             ("guest_ready", json!({}), 2, 2),
             ("ended", json!({"outcome": "trapped"}), 2, 3),
@@ -749,6 +785,48 @@ mod tests {
         }
     }
 
+    /// The order names the load it is for, and only a bare program answers.
+    #[test]
+    fn an_order_to_answer_is_for_this_load_only() {
+        let order = |loaded: &Loaded, chunks| {
+            let mut frame = Vec::new();
+            loaded.write_answer(&mut frame, chunks, false).unwrap();
+            frame.split_off(4)
+        };
+        let space = Order::Answer { part: false };
+        assert_eq!(ack().order(&order(&ack(), 1), 1).unwrap(), space);
+        let mut part = Vec::new();
+        ack().write_answer(&mut part, 1, true).unwrap();
+        let asked = ack().order(&part[4..], 1).unwrap();
+        assert_eq!(asked, Order::Answer { part: true });
+        let mut odd: Value = serde_json::from_slice(&part[4..]).unwrap();
+        odd["part"] = json!(false);
+        assert!(screen(&odd).is_err(), "a part is said in one way");
+        assert!(ack().order(&order(&ack(), 1), 2).is_err(), "another number");
+        let other = Loaded {
+            digest: [2; 32],
+            ..ack()
+        };
+        assert!(
+            ack().order(&order(&other, 1), 1).is_err(),
+            "another program"
+        );
+        let large = Loaded {
+            total: MAX_TOTAL_BYTES + 1,
+            ..ack()
+        };
+        assert!(large.order(&order(&large, 1), 1).is_err(), "too large");
+
+        let mut said = Vec::new();
+        ack().write_event(&mut said, 2, Event::GuestReady).unwrap();
+        ack().check_answers(&said[4..]).unwrap();
+        assert!(other.check_answers(&said[4..]).is_err());
+        let mut ended = Vec::new();
+        let end = Event::Ended(Outcome::Trapped);
+        ack().write_event(&mut ended, 2, end).unwrap();
+        assert!(ack().check_answers(&ended[4..]).is_err());
+    }
+
     #[test]
     fn screen_enforces_wire_and_metadata_limits() {
         assert!(matches!(screen_body(&[]), Err(WireError::Empty)));
@@ -784,11 +862,8 @@ mod tests {
     #[test]
     fn write_run_selects_only_the_manifest_bus() {
         let mut manifest = v1_manifest();
-        for (contract, bus) in [
-            (crate::ELASTOS_BUS_V1_CONTRACT, 1),
-            (crate::ELASTOS_BUS_V2_CONTRACT, 2),
-        ] {
-            manifest.bus_contract = Some(contract.into());
+        for (each, bus) in [(manifest.clone(), 1), (v2_manifest_for_orders(), 2)] {
+            manifest = each;
             let mut frames = Vec::new();
             ack().write_run(&mut frames, 1, &manifest).unwrap();
             let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
@@ -802,6 +877,7 @@ mod tests {
             ));
             assert!(frames.is_empty());
         }
+        manifest.wit_interfaces.clear();
         for contract in [None, Some("unknown".into())] {
             manifest.bus_contract = contract;
             let mut frames = Vec::new();
@@ -881,26 +957,18 @@ mod tests {
 
     #[test]
     fn write_run_selects_bus_v2_and_refuses_unknown_contracts_before_writing() {
-        let mut manifest = v1_manifest();
-        manifest.bus_contract = Some(crate::ELASTOS_BUS_V2_CONTRACT.into());
+        let mut manifest = v2_manifest_for_orders();
         let mut frames = Vec::new();
-        ack().write_run(&mut frames, 1, &manifest).unwrap();
-        let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
-        assert_eq!(ack().run_mode(&run, 1).unwrap().0, 2);
-
-        let mut pinned = manifest.clone();
-        pinned.bus_contract = None;
-        pinned
-            .wit_interfaces
-            .insert("elastos:core@0.1".into(), "d".into());
-        for (calls, bus) in [(true, Some(2)), (false, None)] {
+        for calls in [true, false] {
             frames.clear();
-            let written = ack().write_run_mode(&mut frames, 1, &pinned, calls);
-            assert_eq!(written.is_ok(), bus.is_some());
-            let run = read_frame(&mut frames.as_slice()).unwrap();
-            assert_eq!(run.map(|run| ack().run_mode(&run, 1).unwrap().0), bus);
+            ack()
+                .write_run_mode(&mut frames, 1, &manifest, calls)
+                .unwrap();
+            let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
+            assert_eq!(ack().run_mode(&run, 1).unwrap().0, 2);
         }
 
+        manifest.wit_interfaces.clear();
         for contract in [Some("unknown".into()), None] {
             manifest.bus_contract = contract;
             frames.clear();
@@ -1305,7 +1373,7 @@ mod tests {
 
     fn v2_manifest_for_orders() -> crate::CapsuleManifest {
         let mut manifest = v1_manifest();
-        manifest.bus_contract = Some(crate::ELASTOS_BUS_V2_CONTRACT.into());
+        crate::name_app_interfaces(&mut manifest);
         manifest
     }
 }

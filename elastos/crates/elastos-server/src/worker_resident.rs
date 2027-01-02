@@ -145,6 +145,9 @@ struct Pump {
     inbox: Assembly,
     /// Each with the time by which the worker must have read it.
     out: VecDeque<(Outgoing, Instant)>,
+    /// What came for an app at rest, in its order. It goes out once the app has
+    /// a place again, and its time to be read begins only then.
+    kept: VecDeque<Outgoing>,
     /// How much of the first message in `out` is framed, and how much of it
     /// the worker has once `frame` is dropped unwritten.
     framed: usize,
@@ -161,6 +164,7 @@ impl Pump {
             jobs: FuturesUnordered::new(),
             inbox: Assembly::default(),
             out: VecDeque::new(),
+            kept: VecDeque::new(),
             framed: 0,
             sent: 0,
             frame: Vec::new(),
@@ -185,11 +189,14 @@ impl Pump {
             }
             return Ok(());
         }
-        if let Some(job) = self.bus.receive(message)? {
+        let job = self.bus.receive(message)?;
+        // It did not rest after all, so it gets what came meanwhile.
+        self.go_on();
+        if let Some(job) = job {
             // Answers the worker has not read count as open calls, so it can
             // never pile them up here. Beside its own calls there may be one
             // event, and one answer it has read before this side marked it sent.
-            let open = self.jobs.len() + self.out.len();
+            let open = self.jobs.len() + self.out.len() + self.kept.len();
             ensure!(open < MAX_CALLS + 2, "too many app calls");
             let job: HomeJob = job;
             self.jobs.push(AssertUnwindSafe(job).catch_unwind().boxed());
@@ -198,18 +205,46 @@ impl Pump {
     }
 
     /// Queue the next answer or event. Only one event waits here, so the rest
-    /// stay in the app's own queue.
+    /// stay in the app's own queue. An app that is to rest or to go on hears of
+    /// that first: an app that never pauses must not keep its place by that.
     async fn next(&mut self) -> Result<()> {
+        let free = self.out.is_empty();
+        let (turns, events) = self.bus.starts();
         let next = tokio::select! {
             biased;
+            turn = turns.next(), if free => {
+                self.put(Outgoing::Message(turn?));
+                self.go_on();
+                return Ok(());
+            }
             Some(done) = self.jobs.next(), if !self.jobs.is_empty() => {
                 Outgoing::Reply(done.map_err(|_| anyhow::anyhow!("app call panicked"))?)
             }
-            event = self.bus.next_event(), if self.out.is_empty() => Outgoing::Message(event),
+            event = events.next(), if free && self.kept.is_empty() => {
+                Outgoing::Message(event)
+            }
             else => std::future::pending().await,
         };
-        self.out.push_back((next, Instant::now() + UNREAD));
+        if self.bus.at_rest() {
+            self.kept.push_back(next);
+            self.bus.wants_a_turn();
+        } else {
+            self.put(next);
+        }
         Ok(())
+    }
+
+    /// What was kept for an app at rest goes out once it runs.
+    fn go_on(&mut self) {
+        if !self.bus.at_rest() {
+            for kept in std::mem::take(&mut self.kept) {
+                self.put(kept);
+            }
+        }
+    }
+
+    fn put(&mut self, next: Outgoing) {
+        self.out.push_back((next, Instant::now() + UNREAD));
     }
 
     /// The bytes to write now. An empty slice asks for a flush.
@@ -240,21 +275,22 @@ impl Pump {
     fn close(&mut self) -> Vec<u8> {
         let mut last = Vec::new();
         let begun = self.written > 0 || self.sent > 0;
-        if let Some((first, _)) = self
-            .out
-            .front()
-            .filter(|(first, _)| begun || matches!(first, Outgoing::Message(_)))
-        {
+        let input = |next: &Outgoing| matches!(next, Outgoing::Message(_));
+        if let Some((first, _)) = self.out.front().filter(|(first, _)| begun || input(first)) {
             last.extend_from_slice(&self.frame[self.written..]);
             while self.framed < first.bytes().len() {
                 last.extend(next_frame(first.bytes(), &mut self.framed));
             }
         }
+        // Behind the first there is more after a rest: what came during it.
+        let behind = self.out.drain(..).skip(1).map(|(next, _)| next);
+        for next in behind.chain(self.kept.drain(..)).filter(input) {
+            append_frames(&mut last, next.bytes());
+        }
         for event in self.bus.queued_events() {
             append_frames(&mut last, &event);
         }
         self.jobs = FuturesUnordered::new();
-        self.out.clear();
         self.frame.clear();
         self.written = 0;
         self.until = None;

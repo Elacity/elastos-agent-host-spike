@@ -17,7 +17,7 @@ name: Example gates (nightly)
 # The last job is no example: it runs the static release build of `elastos`.
 on:
   schedule:
-    # 03:43 Bangkok, after the main workflow's nightly run.
+    # After the main workflow's nightly run.
     - cron: "43 20 * * *"
   workflow_dispatch:
   pull_request:
@@ -63,7 +63,8 @@ jobs:
           - { name: bus2-proof, run: "bash examples/bus2-proof/verify.sh" }
           # fmt, the host tests, clippy, and the component build. Omitted here,
           # a red agent-host gate stayed unseen until the next hand check.
-          - { name: agent-host, run: "bash examples/agent-host/verify.sh" }
+          - { name: agent-host, run: "bash capsules/agent-host/verify.sh" }
+          - { name: two-shelves, run: "bash examples/two-shelves/verify.sh" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -152,16 +153,36 @@ jobs:
         run: bash scripts/ci-apt-prerequisites.sh
       - name: build the static program
         run: |
+          source scripts/publish-release.sh
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          build_preview_worker --target x86_64-unknown-linux-musl
           cd elastos
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release \
+          cargo build --locked --release \
             --target x86_64-unknown-linux-musl -p elastos-server --bin elastos \
-            -p elastos-component-worker --bin elastos-component-worker \
             -p elastos-bundle-identity --bin bundle-cid
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
       - name: create, build, sign and preview new apps with it
         timeout-minutes: 15
         shell: bash
         run: |
+          # The kit's Home gets the apps of a release, and they are packed with node. run.py names it for the paths.
+          V3_NODE="$(command -v node)"
+          export V3_NODE
           program="$RUNNER_TEMP/target/x86_64-unknown-linux-musl/release/elastos"
           file "$program" | grep -E 'static(ally|-pie) linked'
           python3 scripts/v3-acceptance/app_journey.py "$program"
           python3 scripts/v3-acceptance/kit_journey.py "$program"
+      # The page "Your first app in ten minutes", word for word, on a machine without Rust, packages, a checkout or a Home.
+      # The page's own command brings Rust, and the clock starts before the first file is there.
+      - name: the ten minutes of the developer pages on a clean machine
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          (cd elastos && CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release \
+            --target x86_64-unknown-linux-musl -p elastos-bundle-identity --bin bundle-cid)
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          python3 scripts/developer-site/ten_minutes.py "$RUNNER_TEMP/target/x86_64-unknown-linux-musl/release" \
+            --receipt "$RUNNER_TEMP/ten-minutes.json"

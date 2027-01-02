@@ -1,5 +1,5 @@
 //! Runtime settle for one ending instance (M1-R N2). Its caller is
-//! `runtime.rs`'s `ActivationContextHeld::end_instance`.
+//! `runtime_activation_end.rs`'s `ActivationContextHeld::end_instance`.
 //!
 //! Home's runtime passes its data folder. An end writes the token ids of its
 //! grants to that Home's pending revocation list before it asks the capability
@@ -24,7 +24,7 @@ const PENDING_REVOCATIONS: &str = "pending_revocations";
 /// refused the list: its grants are still refused in this process, and the
 /// end is reported as not settled. This also bounds the store saves that a
 /// start makes to apply the list.
-const PENDING_CAP: usize = 256;
+pub(crate) const PENDING_CAP: usize = 256;
 
 /// Room for a list of [`PENDING_CAP`] ids several times over.
 const PENDING_BYTES: u64 = 64 * 1024;

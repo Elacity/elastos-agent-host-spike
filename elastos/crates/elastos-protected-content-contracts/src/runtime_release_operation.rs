@@ -1,3 +1,9 @@
+mod local_direct;
+pub use local_direct::{
+    RuntimeReleaseOperationStatementV2Direct, RuntimeReleaseOperationV2DirectFields,
+    SignedRuntimeReleaseOperationV2Any, SignedRuntimeReleaseOperationV2Direct,
+};
+
 use std::collections::HashSet;
 
 use ed25519_dalek::Signature;
@@ -800,7 +806,7 @@ impl RuntimeReleaseOperationStatementV2 {
         self.expires_at
     }
 
-    /// Plan B S4 session lifetime (user 2026-11-13 04:45): when a session
+    /// Plan B S4 session lifetime: when a session
     /// opened under this release ends. It is the signed rights expiry,
     /// capped by the earliest recipient attestation expiry, so it is never
     /// later than `MAX_RIGHTS_REQUEST_LIFETIME_SECS` after the rights were
@@ -1007,7 +1013,9 @@ impl SignedRuntimeReleaseOperationV2 {
             .map_err(|_| RuntimeReleaseOperationError::InvalidRuntimeSignature)?;
         let verified = verify_release_operation_statement_v2(&self.statement, now)?;
         Ok(AuthenticatedRuntimeReleaseOperationV2 {
-            statement: self.statement.clone(),
+            kind: local_direct::AuthenticatedStatementV2Kind::Pool(Box::new(
+                self.statement.clone(),
+            )),
             operation_hash: self.statement.canonical_hash()?,
             rights_request_hash: verified.rights_request_hash,
             rights_request_replay_claim_key: self
@@ -1019,7 +1027,7 @@ impl SignedRuntimeReleaseOperationV2 {
             pool: *verified.descriptor.pool(),
             descriptor_sequence: verified.descriptor.sequence(),
             epoch_bundle: verified.bundle,
-            delivery_key: verified.delivery_key,
+            delivery_key: Some(verified.delivery_key),
         })
     }
 }
@@ -1120,16 +1128,17 @@ fn verify_release_operation_statement_v2(
     })
 }
 
-/// Signature-checked V2 operation. Like V1 it is replay-pending: it exposes
-/// the claim key and claims nothing.
+/// Signature-checked V2 operation (either `PoolServedV2` or `LocalProviderV1`
+/// direct mode). Like V1 it is replay-pending: it exposes the claim key and
+/// claims nothing.
 ///
-/// L1 (user ruling): for V2, every `release_request_hash` slot (decision,
+/// L1: for V2, every `release_request_hash` slot (decision,
 /// contribution, `ReleasedShareAadV1`, evidence, terminal receipt) holds
 /// [`Self::operation_hash`], and `rights_request_hash` holds the V2 rights
 /// hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedRuntimeReleaseOperationV2 {
-    statement: RuntimeReleaseOperationStatementV2,
+    kind: local_direct::AuthenticatedStatementV2Kind,
     operation_hash: Digest32,
     rights_request_hash: Digest32,
     rights_request_replay_claim_key: ReplayClaimKeyV1,
@@ -1137,15 +1146,11 @@ pub struct AuthenticatedRuntimeReleaseOperationV2 {
     epoch_bundle: PoolEpochBundleV1,
     pool: PoolDidV1,
     descriptor_sequence: u64,
-    /// The delivery key the wallet signed (the pool form always has one).
-    delivery_key: DeliveryKeyIdentityV1,
+    /// The delivery key the wallet signed (`None` in `LocalProviderV1` direct mode).
+    delivery_key: Option<DeliveryKeyIdentityV1>,
 }
 
 impl AuthenticatedRuntimeReleaseOperationV2 {
-    pub fn statement(&self) -> &RuntimeReleaseOperationStatementV2 {
-        &self.statement
-    }
-
     pub const fn operation_hash(&self) -> Digest32 {
         self.operation_hash
     }
@@ -1167,17 +1172,8 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         &self.epoch_bundle
     }
 
-    pub fn recipients(&self) -> &[PoolSessionRecipientV1] {
-        &self.statement.recipients
-    }
-
-    pub fn delivery_key(&self) -> DeliveryKeyIdentityV1 {
+    pub const fn delivery_key(&self) -> Option<DeliveryKeyIdentityV1> {
         self.delivery_key
-    }
-
-    /// See [`RuntimeReleaseOperationStatementV2::session_expires_at`].
-    pub fn session_expires_at(&self) -> u64 {
-        self.statement.session_expires_at()
     }
 
     pub const fn pool(&self) -> &PoolDidV1 {
@@ -1188,16 +1184,12 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         self.descriptor_sequence
     }
 
-    pub const fn runtime_operation_issuer(&self) -> RuntimeOperationIssuerKeyV1 {
-        self.statement.runtime_operation_issuer
-    }
-
     pub fn binding(&self) -> &ProtectedContentBindingV1 {
-        self.statement.rights_request.request().binding()
+        self.rights_request().request().binding()
     }
 
     pub fn action(&self) -> RightsActionV1 {
-        self.statement.rights_request.request().action()
+        self.rights_request().request().action()
     }
 
     /// The release context the V1 node checks read (L1): the operation hash
@@ -1209,7 +1201,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
             self.rights_request_hash,
             self.action(),
             recipient,
-            (self.statement.issued_at, self.statement.expires_at),
+            (self.issued_at(), self.expires_at()),
         )
     }
 
@@ -1218,8 +1210,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         recipient: &RecipientKeyIdentityV1,
     ) -> Result<RecipientKeyIdentityV1, KeyReleaseError> {
         if !self
-            .statement
-            .rights_request
+            .rights_request()
             .request()
             .recipients()
             .contains(recipient)
@@ -1231,33 +1222,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
 
     fn first_recipient(&self) -> RecipientKeyIdentityV1 {
         // A V2 rights request names at least one recipient.
-        self.statement.rights_request.request().recipients()[0].clone()
-    }
-
-    pub fn validate_node_release_claim_context(
-        &self,
-        envelope: &CustodyEnvelopeV1,
-        node_public_key: NodePublicKey,
-        now: u64,
-    ) -> Result<(), RuntimeReleaseOperationError> {
-        map_active(self.statement.issued_at, self.statement.expires_at, now)?;
-        let verified = verify_release_operation_statement_v2(&self.statement, now)?;
-        if !envelope.matches_key_envelope_identity(self.binding().key_envelope())? {
-            return Err(RuntimeReleaseOperationError::BindingMismatch(
-                "key_envelope",
-            ));
-        }
-        if envelope.manifest().custody_epoch() != verified.epoch.epoch_identity() {
-            return Err(RuntimeReleaseOperationError::BindingMismatch(
-                "custody_epoch",
-            ));
-        }
-        if envelope.manifest().node(node_public_key).is_none() {
-            return Err(RuntimeReleaseOperationError::BindingMismatch(
-                "custody_node",
-            ));
-        }
-        Ok(())
+        self.rights_request().request().recipients()[0].clone()
     }
 
     pub fn verify_node_rights_decision(
@@ -1266,7 +1231,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         node_set: &NodeSetV1,
         now: u64,
     ) -> Result<VerifiedNodeRightsDecisionV1, KeyReleaseError> {
-        verify_release_operation_statement_v2(&self.statement, now)
+        local_direct::verify_statement_kind(&self.kind, now)
             .map_err(map_runtime_release_key_release_error)?;
         decision.verify(&self.release_context(self.first_recipient()), node_set, now)
     }
@@ -1278,7 +1243,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         decision: &VerifiedNodeRightsDecisionV1,
         now: u64,
     ) -> Result<(), KeyReleaseError> {
-        verify_release_operation_statement_v2(&self.statement, now)
+        local_direct::verify_statement_kind(&self.kind, now)
             .map_err(map_runtime_release_key_release_error)?;
         crate::validate_node_contribution_active_window(
             issued_at,
@@ -1298,7 +1263,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         recipient: &RecipientKeyIdentityV1,
         now: u64,
     ) -> Result<VerifiedNodeContributionV1, KeyReleaseError> {
-        verify_release_operation_statement_v2(&self.statement, now)
+        local_direct::verify_statement_kind(&self.kind, now)
             .map_err(map_runtime_release_key_release_error)?;
         let recipient = self.signed_recipient(recipient)?;
         contribution.verify(&self.release_context(recipient), node_set, now)
@@ -1314,7 +1279,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
         expected_issuer: TerminalReceiptIssuerKey,
         now: u64,
     ) -> Result<(), KeyReleaseError> {
-        verify_release_operation_statement_v2(&self.statement, now)
+        local_direct::verify_statement_kind(&self.kind, now)
             .map_err(map_runtime_release_key_release_error)?;
         let recipient = match contributions.first() {
             Some(contribution) => self.signed_recipient(contribution.recipient())?,
@@ -1329,7 +1294,7 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
     }
 }
 
-/// A signed V1 or V2 operation, picked by its canonical domain (E7).
+/// A signed V1, V2, or V2Direct operation, picked by its canonical domain (E7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
@@ -1338,13 +1303,20 @@ impl AuthenticatedRuntimeReleaseOperationV2 {
 pub enum RuntimeReleaseOperationAnyV1 {
     V1(SignedRuntimeReleaseOperationV1),
     V2(SignedRuntimeReleaseOperationV2),
+    V2Direct(SignedRuntimeReleaseOperationV2Direct),
 }
 
 impl RuntimeReleaseOperationAnyV1 {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ContractError> {
         match SignedRuntimeReleaseOperationV1::from_canonical_bytes(bytes) {
             Err(ContractError::WrongDomain) => {
-                SignedRuntimeReleaseOperationV2::from_canonical_bytes(bytes).map(Self::V2)
+                match SignedRuntimeReleaseOperationV2::from_canonical_bytes(bytes) {
+                    Err(ContractError::WrongDomain) => {
+                        SignedRuntimeReleaseOperationV2Direct::from_canonical_bytes(bytes)
+                            .map(Self::V2Direct)
+                    }
+                    other => other.map(Self::V2),
+                }
             }
             other => other.map(Self::V1),
         }
@@ -1354,10 +1326,11 @@ impl RuntimeReleaseOperationAnyV1 {
         match self {
             Self::V1(operation) => operation.canonical_bytes(),
             Self::V2(operation) => operation.canonical_bytes(),
+            Self::V2Direct(operation) => operation.canonical_bytes(),
         }
     }
 
-    /// The hash of the signed operation, for both versions: the Runtime
+    /// The hash of the signed operation, for all versions: the Runtime
     /// release journal's key and the `resume_exact` key (S4-Q4). It is not
     /// the statement hash (`operation_hash()` on the authenticated forms),
     /// which fills the release slots (L1).
@@ -1365,6 +1338,7 @@ impl RuntimeReleaseOperationAnyV1 {
         match self {
             Self::V1(operation) => operation.canonical_hash(),
             Self::V2(operation) => operation.canonical_hash(),
+            Self::V2Direct(operation) => operation.canonical_hash(),
         }
     }
 
@@ -1373,6 +1347,7 @@ impl RuntimeReleaseOperationAnyV1 {
         match self {
             Self::V1(operation) => operation.statement().expires_at(),
             Self::V2(operation) => operation.statement().expires_at(),
+            Self::V2Direct(operation) => operation.statement().expires_at(),
         }
     }
 
@@ -1380,6 +1355,7 @@ impl RuntimeReleaseOperationAnyV1 {
         match self {
             Self::V1(operation) => operation.statement().audit_request_id(),
             Self::V2(operation) => operation.statement().audit_request_id(),
+            Self::V2Direct(operation) => operation.statement().audit_request_id(),
         }
     }
 
@@ -1387,12 +1363,13 @@ impl RuntimeReleaseOperationAnyV1 {
         match self {
             Self::V1(operation) => operation.statement().runtime_operation_issuer(),
             Self::V2(operation) => operation.statement().runtime_operation_issuer(),
+            Self::V2Direct(operation) => operation.statement().runtime_operation_issuer(),
         }
     }
 
     /// The custody node set by decode only, before verification: V1 from
-    /// the operation's custody epoch, V2 from the descriptor bundle the
-    /// item's key envelope names (S4 R3).
+    /// the operation's custody epoch, V2/V2Direct from the descriptor bundle
+    /// the item's key envelope names (S4 R3).
     pub fn unverified_node_set(&self) -> Option<NodeSetV1> {
         match self {
             Self::V1(operation) => operation
@@ -1402,6 +1379,12 @@ impl RuntimeReleaseOperationAnyV1 {
                 .node_set()
                 .ok(),
             Self::V2(operation) => operation
+                .unverified_epoch_bundle()?
+                .signed_epoch()
+                .statement()
+                .node_set()
+                .ok(),
+            Self::V2Direct(operation) => operation
                 .unverified_epoch_bundle()?
                 .signed_epoch()
                 .statement()
@@ -1430,6 +1413,9 @@ impl RuntimeReleaseOperationAnyV1 {
                     .map(AuthenticatedRuntimeReleaseOperationAnyV1::V1)
             }
             Self::V2(operation) => operation
+                .verify(issuer_policy, now)
+                .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
+            Self::V2Direct(operation) => operation
                 .verify(issuer_policy, now)
                 .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
         }
@@ -1514,7 +1500,7 @@ impl AuthenticatedRuntimeReleaseOperationAnyV1 {
     pub fn audit_request_id(&self) -> RuntimeReleaseAuditIdV1 {
         match self {
             Self::V1(operation) => operation.statement().audit_request_id(),
-            Self::V2(operation) => operation.statement().audit_request_id(),
+            Self::V2(operation) => operation.audit_request_id(),
         }
     }
 
@@ -1522,7 +1508,7 @@ impl AuthenticatedRuntimeReleaseOperationAnyV1 {
     pub fn expires_at(&self) -> u64 {
         match self {
             Self::V1(operation) => operation.statement().expires_at(),
-            Self::V2(operation) => operation.statement().expires_at(),
+            Self::V2(operation) => operation.expires_at(),
         }
     }
 
@@ -1530,11 +1516,7 @@ impl AuthenticatedRuntimeReleaseOperationAnyV1 {
     pub fn rights_expires_at(&self) -> u64 {
         match self {
             Self::V1(operation) => operation.statement().release_request().expires_at(),
-            Self::V2(operation) => operation
-                .statement()
-                .rights_request()
-                .request()
-                .expires_at(),
+            Self::V2(operation) => operation.rights_request().request().expires_at(),
         }
     }
 
@@ -2585,7 +2567,9 @@ mod tests {
                 assert_eq!(decoded, operation);
                 assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
             }
-            RuntimeReleaseOperationAnyV1::V2(_) => panic!("V1 bytes decoded as V2"),
+            RuntimeReleaseOperationAnyV1::V2(_) | RuntimeReleaseOperationAnyV1::V2Direct(_) => {
+                panic!("V1 bytes decoded as V2")
+            }
         }
     }
 

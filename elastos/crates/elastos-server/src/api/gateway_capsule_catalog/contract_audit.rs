@@ -28,11 +28,10 @@ pub(super) async fn capsule_contract_audit_summary(
             BTreeSet::new()
         }
     };
-    let source_root = crate::api::capsule_inventory::development_capsules_root();
     let installed_external_components =
         crate::api::capsule_inventory::installed_external_component_names(data_dir)
             .unwrap_or_default();
-    let source_names = manifest_names(&source_root);
+    let source_names = crate::api::capsule_inventory::development_capsule_names();
     let installed_root = crate::api::capsule_inventory::installed_capsules_root(data_dir);
     let installed_names = manifest_names(&installed_root);
     let expected_first_party_names = source_names
@@ -75,7 +74,8 @@ pub(super) async fn capsule_contract_audit_summary(
             ));
             None
         };
-        let source_path = source_root.join(name).join("capsule.json");
+        let source_path =
+            crate::api::capsule_inventory::development_capsule_dir(name).join("capsule.json");
         let source_manifest = if source_path.is_file() {
             load_manifest(&source_path, name, &mut issues).await
         } else {
@@ -853,12 +853,8 @@ mod tests {
         }
     }
 
-    fn repo_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-    }
-
     fn source_manifest(name: &str) -> PathBuf {
-        repo_root().join("capsules").join(name).join("capsule.json")
+        crate::api::capsule_inventory::development_capsule_dir(name).join("capsule.json")
     }
 
     fn install_manifest(data_dir: &Path, name: &str) {
@@ -888,6 +884,9 @@ mod tests {
                 &source.join(&manifest.entrypoint),
                 &target.join(&manifest.entrypoint),
             );
+        } else if manifest.role == CapsuleRole::Viewer && manifest.is_component_capsule() {
+            // A release builds this program. Nothing runs it here.
+            std::fs::write(target.join(&manifest.entrypoint), b"\0asm").unwrap();
         }
     }
 
@@ -1053,10 +1052,13 @@ mod tests {
     #[tokio::test]
     async fn audit_covers_the_derived_active_first_party_set() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_components(data_dir.path(), &["home-cli", "gba-emulator", "gba-ucity"]);
+        write_components(
+            data_dir.path(),
+            &["home-cli", "gba-emulator", "gba-nonogram"],
+        );
         let first_party = BTreeSet::from([
             "gba-emulator".to_string(),
-            "gba-ucity".to_string(),
+            "gba-nonogram".to_string(),
             "home-cli".to_string(),
         ]);
         for name in &first_party {
@@ -1101,24 +1103,24 @@ mod tests {
             .iter()
             .find(|capsule| capsule.name == "gba-emulator")
             .unwrap();
-        assert_eq!(gba.accepted_content, vec!["gba-ucity"]);
+        assert_eq!(gba.accepted_content, vec!["gba-nonogram"]);
         assert!(gba
             .accepted_inputs
             .iter()
             .any(|accepted| { accepted.get("extensions") == Some(&serde_json::json!([".gba"])) }));
         assert!(!report.issues.iter().any(|issue| {
             issue.code == "viewer_does_not_accept_content"
-                && issue.capsule.as_deref() == Some("gba-ucity")
+                && issue.capsule.as_deref() == Some("gba-nonogram")
         }));
-        let ucity = report
+        let nonogram = report
             .capsules
             .iter()
-            .find(|capsule| capsule.name == "gba-ucity")
+            .find(|capsule| capsule.name == "gba-nonogram")
             .unwrap();
-        assert_eq!(ucity.launch_state, "viewer-launchable");
+        assert_eq!(nonogram.launch_state, "viewer-launchable");
         assert!(!report.issues.iter().any(|issue| {
             issue.code == "contradictory_launch_role"
-                && issue.capsule.as_deref() == Some("gba-ucity")
+                && issue.capsule.as_deref() == Some("gba-nonogram")
         }));
     }
 
@@ -1127,7 +1129,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         write_components(data_dir.path(), &["home-cli"]);
         install_manifest(data_dir.path(), "home-cli");
-        install_manifest(data_dir.path(), "wallet-metamask");
+        install_manifest(data_dir.path(), "creator");
 
         let report = capsule_contract_audit_summary(&gateway_state(
             data_dir.path(),
@@ -1144,38 +1146,44 @@ mod tests {
         assert!(report
             .development
             .inactive_installed_capsules
-            .contains(&"wallet-metamask".to_string()));
+            .contains(&"creator".to_string()));
     }
 
     #[tokio::test]
     async fn audit_keeps_an_active_missing_install_in_the_report() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_components(data_dir.path(), &["home-cli"]);
+        let names = ["home-cli", "library", "marketplace", "assistant"];
+        write_components(data_dir.path(), &names);
 
         let report = capsule_contract_audit_summary(&gateway_state(
             data_dir.path(),
             Arc::new(ProviderRegistry::new()),
         ))
         .await;
-        let home_cli = report
-            .capsules
-            .iter()
-            .find(|capsule| capsule.name == "home-cli")
-            .expect("active source capsule must remain visible in the report");
-
         assert!(!report.ok);
-        assert!(!home_cli.installed);
-        assert_eq!(home_cli.launch_state, "not-installed");
-        assert!(issue_codes(&report).contains("active_capsule_not_installed"));
-        assert_eq!(report.counts.active_capsules, 1);
-        assert_eq!(report.counts.audited_capsules, 1);
+        assert_eq!(report.counts.active_capsules, names.len());
+        assert_eq!(report.counts.audited_capsules, names.len());
+        for name in names {
+            let row = report.capsules.iter().find(|row| row.name == name).unwrap();
+            assert!(!row.installed, "{name}");
+            assert_eq!(row.launch_state, "not-installed", "{name}");
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.code == "active_capsule_not_installed"
+                        && issue.capsule.as_deref() == Some(name)
+                }),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn audit_fails_unresolved_capsule_requirements() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_components(data_dir.path(), &["library"]);
-        install_manifest(data_dir.path(), "library");
+        // File Viewer still requires object-provider. Library now opens files through Home.
+        let viewer = crate::file_viewer::FILE_VIEWER_APP;
+        write_components(data_dir.path(), &[viewer]);
+        install_manifest(data_dir.path(), viewer);
 
         let report = capsule_contract_audit_summary(&gateway_state(
             data_dir.path(),
@@ -1183,7 +1191,19 @@ mod tests {
         ))
         .await;
 
-        assert!(issue_codes(&report).contains("unresolved_requirement"));
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|issue| {
+            issue.code == "unresolved_requirement" && issue.capsule.as_deref() == Some(viewer)
+        }));
+        let row = report
+            .capsules
+            .iter()
+            .find(|row| row.name == viewer)
+            .unwrap();
+        assert!(row.installed);
+        assert!(row.requires.iter().any(|item| {
+            item.name == "object-provider" && item.kind == "capsule" && !item.resolved
+        }));
     }
 
     #[tokio::test]

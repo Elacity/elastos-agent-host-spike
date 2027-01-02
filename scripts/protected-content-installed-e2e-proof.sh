@@ -264,14 +264,13 @@ on_exit() {
 }
 
 # Forward declaration, overwritten by the real definition further down
-# (Important 4's restore stack, next to docker_stop_service/
+# (the restore stack, next to docker_stop_service/
 # docker_start_service). on_exit (just above) unconditionally calls
 # run_restore_stack, but the EXIT trap can fire before the script ever
 # reaches that later definition -- a bare --help, a missing --phase, or a
 # validate_positive_int failure all `exit` long before dispatch, and would
 # otherwise hit "run_restore_stack: command not found" (exit 127) instead
-# of their real exit code (fix round 2, same bug class as Critical 1: a
-# name the EXIT trap can reach before it exists). A true no-op is always
+# of their real exit code. The EXIT trap needs the function before dispatch. A true no-op is always
 # correct here: nothing can have been pushed onto the restore stack before
 # any phase has actually run.
 run_restore_stack() { :; }
@@ -320,8 +319,7 @@ CONTAINER_READY_PATH=/home/custody/.local/share/elastos/run/provider-host.ready.
 # "replicas>=3" message that names the symptom rather than the cause.
 CUSTODY_HOST_ROLE="${CUSTODY_HOST_ROLE:-storage}"
 
-# Restore stack for the drill/negative phases (Important 4 in the fix
-# round): every docker_stop_service call and every negative_tamper
+# Restore stack for the drill/negative phases: every docker_stop_service call and every negative_tamper
 # byte-flip pushes its own inverse action here (parallel arrays -- bash 3.2
 # has no associative arrays); on_exit's run_restore_stack (see above) runs
 # every pending entry, most-recent-first, so a failed run never leaves a
@@ -670,8 +668,7 @@ fi
 
 # Poll-interval/timeout flags must be positive integers -- a 0 (or
 # non-numeric) value makes poll_funding's `waited=$((waited + N))` loop
-# spin forever, since it can never reach the timeout (minor 14 in the fix
-# round). Checked here, once, right after every flag has its final value,
+# spin forever, since it can never reach the timeout. Checked here, once, right after every flag has its final value,
 # rather than deep inside the polling loop itself.
 validate_positive_int() {
     local value="$1" flag="$2"
@@ -828,7 +825,7 @@ gateway_host() {
 # Redacts recovery_key/step_up_token/home_token values, and any
 # "home_token=..." fragment embedded in a route/URL string, exactly the way
 # the terminal log already redacts a home-token header (redact_token()'s
-# "<redacted:N-chars>" shape) -- Important 5 in the fix round. Applied to
+# "<redacted:N-chars>" shape). Applied to
 # BOTH the request and response before the JSONL line is ever written, so
 # the evidence artifact itself never carries raw secret material even
 # though every other field (shape, ids, error messages) survives intact.
@@ -1051,7 +1048,7 @@ docker_start_service() {
     remove_restore_docker_start "$svc"
 }
 
-# --- restore stack (Important 4 in the fix round) -----------------------
+# --- restore stack -----------------------
 #
 # Parallel arrays, not an array-of-structs or associative array (bash 3.2
 # has neither). Every docker_stop_service call pushes a "docker_start" entry
@@ -1080,12 +1077,12 @@ remove_restore_docker_start() {
         idx=$((idx - 1))
         if [ "${RESTORE_KINDS[$idx]}" = "docker_start" ] && [ "${RESTORE_ARG1[$idx]}" = "$svc" ]; then
             unset "RESTORE_KINDS[$idx]" "RESTORE_ARG1[$idx]" "RESTORE_ARG2[$idx]" "RESTORE_ARG3[$idx]"
-            # Guarded expansion, not a bare "${arr[@]}" (Critical 1's own
+            # Guarded expansion, not a bare "${arr[@]}" (the same
             # class of bug): if this was the LAST remaining entry, the
             # array is now empty, and an unguarded "${RESTORE_KINDS[@]}"
             # here would itself be an unbound-variable error under bash
             # 3.2's `set -u` -- caught by dry-running this exact re-pack
-            # down to zero elements during the fix round.
+            # down to zero elements.
             RESTORE_KINDS=(${RESTORE_KINDS[@]+"${RESTORE_KINDS[@]}"})
             RESTORE_ARG1=(${RESTORE_ARG1[@]+"${RESTORE_ARG1[@]}"})
             RESTORE_ARG2=(${RESTORE_ARG2[@]+"${RESTORE_ARG2[@]}"})
@@ -1109,12 +1106,12 @@ remove_restore_tamper() {
         idx=$((idx - 1))
         if [ "${RESTORE_KINDS[$idx]}" = "tamper" ] && [ "${RESTORE_ARG1[$idx]}" = "$svc" ] && [ "${RESTORE_ARG2[$idx]}" = "$target" ]; then
             unset "RESTORE_KINDS[$idx]" "RESTORE_ARG1[$idx]" "RESTORE_ARG2[$idx]" "RESTORE_ARG3[$idx]"
-            # Guarded expansion, not a bare "${arr[@]}" (Critical 1's own
+            # Guarded expansion, not a bare "${arr[@]}" (the same
             # class of bug): if this was the LAST remaining entry, the
             # array is now empty, and an unguarded "${RESTORE_KINDS[@]}"
             # here would itself be an unbound-variable error under bash
             # 3.2's `set -u` -- caught by dry-running this exact re-pack
-            # down to zero elements during the fix round.
+            # down to zero elements.
             RESTORE_KINDS=(${RESTORE_KINDS[@]+"${RESTORE_KINDS[@]}"})
             RESTORE_ARG1=(${RESTORE_ARG1[@]+"${RESTORE_ARG1[@]}"})
             RESTORE_ARG2=(${RESTORE_ARG2[@]+"${RESTORE_ARG2[@]}"})
@@ -1213,8 +1210,7 @@ except Exception:
 # uses -- confirmed against content.rs's own test assertions at
 # response["data"]["availability"]["replicas"] /
 # response["data"]["availability"]["peer_selection"]["live_multi_peer_proof"],
-# e.g. :9230-9237/:9556). No longer a tolerant whole-document walk (Important
-# 8 in the fix round): missing/non-numeric/non-boolean here is a genuine
+# e.g. :9230-9237/:9556). No longer a tolerant whole-document walk: missing/non-numeric/non-boolean here is a genuine
 # schema-drift or degraded-availability signal, never something to paper
 # over, so this only ever emits an integer or the literal "null" (never a
 # generic error status masked by `2>/dev/null` truthiness) -- callers MUST
@@ -2121,8 +2117,7 @@ phase_wallet_setup() {
     setup_wallet_account "buyer" "$buyer_wallet_token" "$BUYER_RECOVERY_KEY" "$BUYER_STEP_UP_TOKEN"
     local buyer_account_id="$WALLET_SETUP_ACCOUNT_ID" buyer_address="$WALLET_SETUP_ADDRESS"
     CURRENT_STEP="setup_wallet_account:denial"
-    # The denial principal needs its own funded managed account too
-    # (Important 3 in the fix round): drill-replica's degraded-buy
+    # The denial principal needs its own funded managed account too: drill-replica's degraded-buy
     # assertion runs `buy` from the denial principal while custody-a is
     # stopped, and that assertion is only a real proof of
     # verify_fresh_runtime_custody_availability's fail-closed behavior
@@ -3136,8 +3131,7 @@ negative_below_quorum() {
     if [ "$status" = "ok" ]; then
         fail "open_viewer unexpectedly succeeded below quorum (custody-a and custody-b both stopped): $body"
     fi
-    # Specific fail-closed message, not a bare non-"ok" check (Important 7
-    # in the fix round): 2-of-3 custody nodes down is unambiguously below
+    # Specific fail-closed message, not a bare non-"ok" check: 2-of-3 custody nodes down is unambiguously below
     # any viable quorum, so open_runtime_custody_viewer's fresh-availability
     # re-check (verify_fresh_runtime_custody_availability,
     # protected_content_runtime.rs:5559/5677) is the path that fails here,
@@ -3167,7 +3161,7 @@ negative_denial() {
     DENIAL_RESULT_JSON="$CURL_BODY"
 }
 
-# negative_foreign -- FOREIGN sub-case (Critical 2 ruling): principal B
+# negative_foreign -- FOREIGN sub-case: principal B
 # (the denial principal, who never purchased) attempts read_viewer against
 # a viewer session/open that principal A (the buyer) created, using A's own
 # real captured viewer_session_handle. gateway_provider_proxy.rs:1653
@@ -3216,7 +3210,7 @@ negative_foreign() {
     FOREIGN_RESULT_JSON="$foreign_json"
 }
 
-# negative_stale -- STALE sub-case (Critical 2 ruling): the buyer replays
+# negative_stale -- STALE sub-case: the buyer replays
 # their own captured read_viewer op -- SAME token, SAME handle -- after
 # close_viewer already settled the session. Deliberately reuses the
 # original token (not a freshly launched one) so runtime_session_binding
@@ -3295,7 +3289,7 @@ with open(sys.argv[2], "wb") as handle:
     docker compose -f "$COMPOSE_FILE" exec -T "$svc" sh -c "cat > '$TAMPER_TARGET'" <"$flipped_file" \
         || { rm -f "$backup_file" "$flipped_file"; fail "tamper: failed to write the flipped copy back to $svc:$TAMPER_TARGET"; }
     # Corruption is now live on $svc -- register the inverse on the restore
-    # stack (Important 4 in the fix round) BEFORE doing anything else, so
+    # stack BEFORE doing anything else, so
     # ANY failure from here on (gateway_launch, a transport error, etc.)
     # still gets the byte restored by on_exit's run_restore_stack, not just
     # the designed success path below.
@@ -3502,8 +3496,7 @@ except Exception:
     CURRENT_STEP="restart_installed_client"
     restart_installed_client
 
-    # Re-launch a FRESH capsule token after the restart (Important 6 in the
-    # fix round) -- do not assume the pre-kill token still validates
+    # Re-launch a FRESH capsule token after the restart -- do not assume the pre-kill token still validates
     # against the restarted gateway. Reusing it would risk attributing a
     # token-lifetime detail (an unrelated 401) to a purchase-durability
     # regression, exactly the failure mode phase_cleanup's own post-restart
@@ -3698,8 +3691,7 @@ print(json.dumps({
 #
 # Reads the receipt every prior phase already wrote to (never re-runs a
 # phase), so it can run any time after at least one other phase has -- but
-# is only a meaningful "overall_ok" once run last. Brief Step 6 / Important
-# 9 in the fix round.
+# is only a meaningful "overall_ok" once run last.
 
 CUSTODY_ELASTOS_CONTAINER_PATH=/home/custody/.local/share/elastos/bin/elastos
 CUSTODY_PROVIDER_CONTAINER_PATH=/home/custody/.local/share/elastos/bin/custody-provider
@@ -3744,7 +3736,7 @@ phase_finalize() {
 
     CURRENT_STEP="aggregate_phase_verdicts"
     # overall_ok is the top-level verdict, so it must never pass on
-    # ABSENCE (fix round 2, minor B): a receipt with only e.g.
+    # ABSENCE: a receipt with only e.g.
     # provision:ok present would otherwise vacuously read as overall_ok:
     # true. required_phases is phase_all's own step list minus
     # chain-config-real, which phase_all itself already documents as

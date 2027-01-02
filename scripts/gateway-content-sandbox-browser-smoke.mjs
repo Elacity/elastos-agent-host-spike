@@ -243,24 +243,23 @@ async function checkFrontdoor(browser, context, page) {
     page.off('popup', countPopup);
   }
 
-  // Home -> sandboxed Home GUI shell -> app, as the installed Home mounts windows.
+  // Home's own page takes no frame (capsule-script-browser-smoke.mjs). In a page of this address
+  // that has no rules of its own, the document of an app is still nobody of Home.
   await page.goto(`${origin}/healthz`);
-  await page.evaluate(() => {
-    const shell = document.createElement('iframe');
-    shell.id = 'shell-fixture';
-    shell.src = '/apps/home-gui/';
-    document.body.append(shell);
-  });
-  const shellFrame = await (await page.waitForSelector('#shell-fixture')).contentFrame();
-  assert.ok(shellFrame, 'the Home GUI shell frame exists');
-  assert.equal(await shellFrame.evaluate(() => window.origin), 'null', 'the shell runs in an opaque origin');
   for (const app of ['assistant', 'marketplace']) {
-    const appFrame = await (await shellFrame.waitForSelector(`#${app}`)).contentFrame();
+    await page.evaluate((app) => {
+      const frame = document.createElement('iframe');
+      frame.id = app;
+      frame.src = `/apps/${app}/`;
+      document.body.append(frame);
+    }, app);
+    const appFrame = await (await page.waitForSelector(`#${app}`)).contentFrame();
     await appFrame.waitForFunction(() => window.appProbe?.ready);
-    assert.equal(appFrame.url(), `${origin}/apps/${app}/`, `${app}: opens inside the sandboxed shell`);
+    assert.equal(appFrame.url(), `${origin}/apps/${app}/`, `${app}: opens in the frame`);
+    assert.equal(await appFrame.evaluate(() => window.origin), 'null', `${app}: runs in an opaque origin`);
     const probe = await appFrame.evaluate(() => window.appProbe);
-    assert.equal(probe.reads.cookie.denied, true, `${app}: Home cookie stays private inside the shell`);
-    assert.equal(probe.reads.storage.denied, true, `${app}: Home storage stays private inside the shell`);
+    assert.equal(probe.reads.cookie.denied, true, `${app}: Home cookie stays private in a frame`);
+    assert.equal(probe.reads.storage.denied, true, `${app}: Home storage stays private in a frame`);
   }
 
   // A foreign site may frame an app document, but it gets no Home cookie, token or API authority.
@@ -291,23 +290,34 @@ async function checkFrontdoor(browser, context, page) {
   const anonymous = await browser.newContext();
   try {
     const home = await anonymous.newPage();
+    // Chat's address is the page for guests: Home's own document, for somebody without a sign-in.
     const unsignedChatRequests = [];
     const recordUnsignedChatRequest = request => {
       const path = new URL(request.url()).pathname;
       if (path.startsWith('/api/') || path.endsWith('.wasm')) unsignedChatRequests.push(path);
     };
     home.on('request', recordUnsignedChatRequest);
+    // It asks once whether this browser is a guest already.
+    const guestAlready = home.waitForResponse(`${origin}/api/apps/chat-room/poll`);
     const chatResponse = await home.goto(`${origin}/apps/chat-room/?home_origin=https%3A%2F%2Fforeign.example`);
     assert.equal(chatResponse.status(), 200);
-    const chatPolicy = chatResponse.headers()['content-security-policy'];
-    assert.ok(chatPolicy?.startsWith('sandbox ') && !chatPolicy.includes('allow-same-origin'),
-      'direct Chat keeps an opaque response sandbox');
-    assert.equal(await home.locator('#chat-open-home').isVisible(), true);
-    assert.equal(await home.locator('#chat-open-home').getAttribute('href'), '/home/');
-    assert.equal(await home.locator('#chat-open-home').getAttribute('target'), '_self');
-    assert.equal(await home.locator('#browser-access-form').count(), 0);
-    assert.match(await home.locator('#browser-access-stage').innerText(), /Sign in to Home, then open Chat\./);
-    assert.deepEqual(unsignedChatRequests, [], 'unsigned Chat starts neither WASM nor private API requests');
+    const chatPolicy = (chatResponse.headers()['content-security-policy'] || '').split('; ');
+    for (const rule of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "form-action 'none'",
+      "frame-ancestors 'none'"]) {
+      assert.ok(chatPolicy.includes(rule), `the page for guests has the rule ${rule}`);
+    }
+    await home.waitForFunction(() => document.querySelector('#page')?.dataset.step !== 'opening');
+    assert.equal(await home.locator('#page').getAttribute('data-step'), 'ask', 'a stranger is asked for a name');
+    assert.equal(await home.locator('#ask').isVisible(), true);
+    assert.equal(await home.locator('#room').isVisible(), false, 'a stranger sees no conversation');
+    assert.equal(await home.locator('#messages li').count(), 0);
+    const chatHome = home.locator('footer a');
+    assert.equal(await chatHome.isVisible(), true);
+    assert.equal(await chatHome.getAttribute('href'), '/home/', 'an address in the link leads nobody elsewhere');
+    assert.equal(await chatHome.getAttribute('target'), null);
+    assert.equal((await guestAlready).status(), 403, 'Home gives a stranger nothing of a conversation');
+    assert.deepEqual(unsignedChatRequests, ['/api/apps/chat-room/poll'],
+      'unsigned Chat starts no WASM and asks for nothing else');
     home.off('request', recordUnsignedChatRequest);
     const unsignedSummary = await anonymous.request.get(`${origin}/api/apps/chat-room/summary`);
     assert.equal(unsignedSummary.status(), 403, 'anonymous Chat summary remains private');
@@ -317,9 +327,9 @@ async function checkFrontdoor(browser, context, page) {
     assert.equal(unsignedJoin.status(), 403, 'anonymous guest admission remains refused');
     await Promise.all([
       home.waitForURL(`${origin}/home/`),
-      home.locator('#chat-open-home').click(),
+      chatHome.click(),
     ]);
-    assert.equal(anonymous.pages().length, 1, 'Open Home recovers in the same window');
+    assert.equal(anonymous.pages().length, 1, 'the way to Home stays in the same window');
     await home.waitForFunction(() => {
       const unlock = document.querySelector('#home-unlock');
       return unlock && !unlock.hidden && ['#home-unlock-primary', '#home-unlock-person'].some(selector => {

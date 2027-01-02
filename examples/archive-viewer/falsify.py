@@ -749,8 +749,9 @@ F36 = (
     "            read_counted(self.bus, self.uri, self.grant, self.left, offset, length)\n"
     "                .map_err(ReadError::Refusal)\n"
     "        }",
+    # Not the_worst_archives_run_and_write_their_views: a running app gets new
+    # fuel from Home, so a dearer run ends with the same views.
     ["worst_archives_stay_under_their_fuel_ceiling",
-     "the_worst_archives_run_and_write_their_views",
      "low_compressibility_text_costs_more_than_repeating_text",
      # A 30-byte local header per entry read one byte a call pushes the
      # 256-entry F43 listing past the fixed 100,000,000 fuel. The mutant

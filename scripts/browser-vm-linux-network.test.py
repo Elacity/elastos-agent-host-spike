@@ -453,11 +453,19 @@ class NetworkTest(unittest.TestCase):
         for uid, mode in [(0, stat.S_IFREG | 0o644), (1001, stat.S_IFREG | 0o644),
                           (0, stat.S_IFREG | 0o664), (0, stat.S_IFLNK | 0o777)]:
             file = SimpleNamespace(parents=[], lstat=lambda: SimpleNamespace(st_uid=uid, st_mode=mode), read_text=lambda: '{}')
-            if uid == 0 and mode == stat.S_IFREG | 0o644:
-                self.assertEqual(trusted_json(file), {})
-            else:
-                with self.assertRaisesRegex(RuntimeError, 'untrusted setup path'):
-                    trusted_json(file)
+            with patch.object(network, 'root_number', return_value=0):
+                if uid == 0 and mode == stat.S_IFREG | 0o644:
+                    self.assertEqual(trusted_json(file), {})
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'untrusted setup path'):
+                        trusted_json(file)
+
+    def test_only_a_box_that_does_not_know_root_gives_it_the_overflow_number(self):
+        for known, number in [('         0          0 4294967295\n', 0), ('  0 1000 1\n  1 524288 65536\n', 0),
+                              ('      1000       1000          1\n', 65534)]:
+            files = {'/proc/self/uid_map': known, '/proc/sys/kernel/overflowuid': '65534\n'}
+            with patch.object(network, 'Path', lambda name: SimpleNamespace(exists=lambda: True, read_text=lambda: files[name])):
+                self.assertEqual(network.root_number(), number)
 
     def test_setup_requires_confirmation_before_mutation(self):
         user = SimpleNamespace(pw_uid=self.uid, pw_name='elastos-agent')
@@ -534,12 +542,15 @@ class NetworkTest(unittest.TestCase):
         self.assertNotIn('--transport', message)
 
     def assert_setup_and_removal(self, transport, missing_vsock, legacy_state=None, automatic=False, custom_data=False):
+        # The setup gets the umask of whoever asked for it, and some keep all they make to themselves.
+        self.addCleanup(network.os.umask, network.os.umask(0o077))
         root = network.RUN.parent
         unit_dir, udev_dir = root / 'systemd', root / 'udev'
         unit_dir.mkdir()
         udev_dir.mkdir()
         state_dir, helper = root / 'state', root / 'lib/network.py'
         state = state_dir / f'{self.uid}.json'
+        helper.parent.mkdir()  # An earlier try left it so.
         if legacy_state is not None:
             state_dir.mkdir()
             state.write_text(json.dumps(legacy_state))
@@ -602,6 +613,10 @@ class NetworkTest(unittest.TestCase):
             self.assertIn('ExecReload=', unit.read_text())
             rule = udev_dir / '99-elastos-browser-kvm-1001.rules'
             self.assertIn('-m u:1001:rw /dev/kvm', rule.read_text())
+            # Runtime looks at all of this as the Home user.
+            for made, mode in [(state_dir, 0o755), (helper.parent, 0o755), (helper, 0o755), (state, 0o644),
+                               (unit, 0o644), (rule, 0o644)]:
+                self.assertEqual(stat.S_IMODE(made.stat().st_mode), mode, made)
             if transport == 'kernel-vsock':
                 self.assertIn('-m u:1001:rw /dev/vhost-vsock', rule.read_text())
             else:
@@ -635,6 +650,12 @@ class NetworkTest(unittest.TestCase):
             unit.unlink()
             # Setup can fail before boot restore creates any volatile state.
             # Removal recreates only the trusted locks needed to retire it.
+            shutil.rmtree(network.RUN)
+            # An administrator can restore by hand too, with a umask of their own.
+            network.os.umask(0o077)
+            network.restore(user)
+            for made, mode in [(network.RUN, 0o755), (receipt, 0o644)]:
+                self.assertEqual(stat.S_IMODE(made.stat().st_mode), mode, made)
             shutil.rmtree(network.RUN)
             exists = Path.exists
             if missing_vsock:

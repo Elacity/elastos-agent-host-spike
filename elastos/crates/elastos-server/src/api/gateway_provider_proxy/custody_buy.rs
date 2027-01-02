@@ -172,7 +172,7 @@ impl RuntimePurchaseBinding<'_> {
             }
             Self::AppPass { name, .. } => format!("Buy the pass of {name}"),
             Self::ListingPackage { .. } | Self::Market { .. } => {
-                "Buy protected content access".to_string()
+                say!("server.buy_protected_content_access").to_string()
             }
         }
     }
@@ -750,6 +750,10 @@ pub(in crate::api::gateway) enum RuntimeCustodyPurchaseStageOutcome {
     Declined,
     /// Nobody answered in time. Nothing was signed either.
     Lapsed,
+    /// The buyer says that their wallet did not send it. Its hash can still come.
+    SaidNotSent,
+    /// Its time is over and Wallet let go of it. It may have been sent.
+    Forgotten,
     /// The request reached an external wallet and its result is unknown.
     AwaitingExternalWalletResult,
     /// The transaction can no longer land because its wallet nonce was spent.
@@ -761,7 +765,10 @@ impl RuntimeCustodyPurchaseStageOutcome {
     /// old effect stays closed. An external wallet can still settle a request
     /// that reached it, so that one goes on.
     pub(in crate::api::gateway) const fn ends_attempt(&self) -> bool {
-        matches!(self, Self::Declined | Self::Lapsed | Self::CannotLand)
+        matches!(
+            self,
+            Self::Declined | Self::Lapsed | Self::SaidNotSent | Self::Forgotten | Self::CannotLand
+        )
     }
 }
 
@@ -781,32 +788,11 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
     };
     match ensure_exact_runtime_transaction_approval(state, authority, request.clone()).await {
         Ok(_) => {}
-        Err((_, message))
-            if message
-                == super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED =>
-        {
-            return Ok(RuntimeCustodyPurchaseStageOutcome::AwaitingExternalWalletResult);
-        }
-        // The attempt stays: a new one would pay for the same item again.
-        Err((_, message))
-            if message == crate::protected_content_runtime::RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE =>
-        {
-            return Err(anyhow::Error::new(RuntimeCustodyApprovalClosed::new(
-                RuntimeCustodyApprovalClosedReason::MaybeSent,
-            )));
-        }
         Err(error) => {
-            if let Some(refusal) =
-                super::custody_buy_reconcile::runtime_custody_stage_funds_refusal(&error)
-            {
-                tracing::warn!(
-                    effect_id = %request.effect_id,
-                    code = refusal.code(),
-                    "runtime custody purchase: the chain refused the stage at estimation; nothing signed"
-                );
-                return Err(runtime_market_buy_refused(refusal, line!()));
-            }
-            return Err(purchase_unavailable!()(error));
+            return super::custody_buy_reconcile::purchase_not_asked(
+                state, authority, request, error,
+            )
+            .await
         }
     }
     let completion = match complete_runtime_transaction_effect(
@@ -837,22 +823,13 @@ pub(in crate::api::gateway) async fn complete_runtime_custody_purchase_stage(
         // offer a new purchase instead of a retry that cannot work.
         Err((status, message))
             if status == StatusCode::BAD_REQUEST
-                && (message
-                    == super::gateway_transaction_effects::TRANSACTION_APPROVAL_REJECTED
-                    || message
-                        == super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED) =>
+                && super::gateway_transaction_effects::ends_a_purchase(&message) =>
         {
             tracing::warn!(
                 effect_id = %request.effect_id,
                 "runtime custody purchase: wallet approval closed without completing"
             );
-            return Ok(
-                if message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_REJECTED {
-                    RuntimeCustodyPurchaseStageOutcome::Declined
-                } else {
-                    RuntimeCustodyPurchaseStageOutcome::Lapsed
-                },
-            );
+            return Ok(super::custody_buy_reconcile::purchase_ended_by(&message));
         }
         Err((_, message))
             if message
@@ -970,6 +947,12 @@ pub(in crate::api::gateway) fn runtime_custody_buy_stage_answer(
             RuntimeCustodyApprovalClosed::new(RuntimeCustodyApprovalClosedReason::Expired),
         )
         .context(crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_UNAVAILABLE_MESSAGE),
+        RuntimeCustodyPurchaseStageOutcome::SaidNotSent => anyhow::Error::new(
+            RuntimeCustodyApprovalClosed::new(RuntimeCustodyApprovalClosedReason::SaidNotSent),
+        ),
+        RuntimeCustodyPurchaseStageOutcome::Forgotten => anyhow::Error::new(
+            RuntimeCustodyApprovalClosed::new(RuntimeCustodyApprovalClosedReason::Forgotten),
+        ),
     }
 }
 

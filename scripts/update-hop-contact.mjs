@@ -13,6 +13,34 @@ import { until } from "./lib/update-hop-kept.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const NAME = "Contact Before Update";
+const requests = (value) => !value || typeof value !== "object" ? []
+  : typeof value.action_id === "string" && value.action_id.startsWith("contact-accept-request:") ? [value.action_id]
+  : Object.values(value).flatMap(requests);
+
+// One look at everything that waits for an answer. `done` says what has one already.
+async function answersWhatCame({ ask, received, inbox, chat, done }) {
+  for (const action_id of requests(await ask("inbox/summary", inbox))) {
+    if (done.accepted.has(action_id)) continue;
+    await ask("inbox/actions", inbox, { action_id });
+    done.accepted.add(action_id);
+  }
+  for (const { conversation_id } of (await ask("chat-room/direct/conversations", chat)).conversations) {
+    const { messages } = await ask(`chat-room/direct/conversations/${encodeURIComponent(conversation_id)}/messages`, chat);
+    for (const { message_id, direction, text } of messages) {
+      const [what, id, link] = text.split(" ");
+      if (direction !== "incoming" || !["Question", "Document"].includes(what) || done.answered.has(message_id)) continue;
+      // What did not arrive is asked for again at the next look. The person who sent it waits only so long.
+      const file = what === "Document" && await received({ conversation_id, message_id }, link).catch((error) => console.error(error.message));
+      if (what === "Document" && !file) continue;
+      const reply = file ? `Received ${id} ${createHash("sha256").update(Buffer.from(file)).digest("hex")}` : text.replace("Question ", "Answer ");
+      // An answer whose acknowledgement was lost goes again under its own name, so it arrives once.
+      if (!done.named.has(message_id)) done.named.set(message_id, "contact:" + randomUUID());
+      await ask("chat-room/direct/messages/send", chat, { request_id: done.named.get(message_id), conversation_id, text: reply });
+      done.answered.add(message_id);
+    }
+  }
+}
+
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
 const { chromium } = withBrowserLaunchRecovery(require("playwright"));
 const [base, folder] = process.argv.slice(2);
@@ -57,9 +85,6 @@ try {
   writeFileSync(file + ".tmp", JSON.stringify({ name: NAME, profile_id }), { mode: 0o600 });
   renameSync(file + ".tmp", file);
 
-  const requests = (value) => !value || typeof value !== "object" ? []
-    : typeof value.action_id === "string" && value.action_id.startsWith("contact-accept-request:") ? [value.action_id]
-    : Object.values(value).flatMap(requests);
   // The link of a contact's document, as Home's page opens it from Chat: ask what it is, get it, and read it here.
   const received = (source, uri) => page.evaluate(async ({ source, uri, chat, home }) => {
     const send = async (path, body) => {
@@ -74,26 +99,10 @@ try {
     if (state !== "local") await send(shared + "get", { check_id });
     return Array.from(new Uint8Array(await (await send(`/content/${cid}`)).arrayBuffer()));
   }, { source, uri, chat, home });
-  const accepted = new Set(), answered = new Set();
+  const done = { accepted: new Set(), answered: new Set(), named: new Map() };
   while (!existsSync(join(folder, "stop"))) {
-    for (const action_id of requests(await ask("inbox/summary", inbox))) {
-      if (accepted.has(action_id)) continue;
-      await ask("inbox/actions", inbox, { action_id });
-      accepted.add(action_id);
-    }
-    for (const { conversation_id } of (await ask("chat-room/direct/conversations", chat)).conversations) {
-      const { messages } = await ask(`chat-room/direct/conversations/${encodeURIComponent(conversation_id)}/messages`, chat);
-      for (const { message_id, direction, text } of messages) {
-        const [what, id, link] = text.split(" ");
-        if (direction !== "incoming" || !["Question", "Document"].includes(what) || answered.has(message_id)) continue;
-        // What did not arrive is asked for again at the next look. The person who sent it waits only so long.
-        const file = what === "Document" && await received({ conversation_id, message_id }, link).catch((error) => console.error(error.message));
-        if (what === "Document" && !file) continue;
-        const reply = file ? `Received ${id} ${createHash("sha256").update(Buffer.from(file)).digest("hex")}` : text.replace("Question ", "Answer ");
-        await ask("chat-room/direct/messages/send", chat, { request_id: "contact:" + randomUUID(), conversation_id, text: reply });
-        answered.add(message_id);
-      }
-    }
+    // One bad answer of this Home, which is the older release, does not end the contact. The next look asks again.
+    await answersWhatCame({ ask, received, inbox, chat, done }).catch((error) => console.error(error.message));
     await new Promise((resolve) => setTimeout(resolve, 2_000));
   }
 } finally {

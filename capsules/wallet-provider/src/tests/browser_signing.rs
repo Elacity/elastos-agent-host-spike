@@ -115,6 +115,9 @@ fn browser_personal_sign_is_a_typed_approval_request() {
     };
     assert_eq!(handoff_message, message);
 
+    // The clock was put back since the question: the answer still stands behind.
+    provider.store.approval_requests[0].created_at += 10;
+    let asked_at = provider.store.approval_requests[0].created_at;
     let signature = sign_message(&signing_key, message);
     match invoke_wallet(
         &mut provider,
@@ -140,6 +143,8 @@ fn browser_personal_sign_is_a_typed_approval_request() {
                 data["approval_request"]["signed_result"]["signature"],
                 signature
             );
+            let answered_at = data["approval_request"]["completed_at"].as_u64();
+            assert!(answered_at > Some(asked_at));
         }
         other => panic!("expected browser signature completion, got {other:?}"),
     };
@@ -380,4 +385,68 @@ fn init_and_status_do_not_expose_internal_storage_paths() {
         }
         other => panic!("expected status ok, got {other:?}"),
     }
+}
+
+#[test]
+fn an_erc1271_account_is_refused_before_the_person_is_asked_to_sign() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+    let address = "0xcccccccccccccccccccccccccccccccccccccccc";
+    let account_id = format!("wallet:eip155:1:{address}");
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "wallet-metamask",
+            WalletProviderOperationV2::LinkVerifiedAccount {
+                proof_binding_id: format!("proof:eip155:1:{address}"),
+                chain_namespace: "eip155:1".into(),
+                address: address.into(),
+                proof_type: "siwe_erc1271".into(),
+                label: None,
+                provider_id: None,
+                wallet_peer_name: None,
+            },
+        ),
+        Response::Ok { .. }
+    ));
+    match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "browser",
+        WalletProviderOperationV2::RequestApproval {
+            account_id: account_id.clone(),
+            chain_namespace: "eip155:1".into(),
+            intent: "browser_personal_sign".into(),
+            resource: "elastos://wallet/eip155:1/sign/browser_personal_sign".into(),
+            reason: "Browser page requests personal_sign".into(),
+            payload: json!({
+                "schema": "elastos.browser.wallet-signature-request/v1",
+                "method": "personal_sign",
+                "params": ["Sign into Glide", address],
+                "message": "Sign into Glide",
+                "address": address,
+                "account_id": account_id,
+                "chain_namespace": "eip155:1",
+                "page_url": "https://glidefinance.io/",
+                "origin": "https://glidefinance.io",
+                "requires_wallet_approval": true
+            }),
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    ) {
+        Response::Error { code, message } => {
+            assert_eq!(code, "unsupported_erc1271_signature");
+            assert!(
+                message.contains("contract"),
+                "refusal names the contract account: {message}"
+            );
+        }
+        other => panic!("expected ERC-1271 refusal before approval, got {other:?}"),
+    }
+    assert!(
+        provider.store.approval_requests.is_empty(),
+        "no approval card is stored for a contract signature Home cannot check"
+    );
 }

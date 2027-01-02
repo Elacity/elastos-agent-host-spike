@@ -411,7 +411,7 @@ async fn buy_offer_answers_plain_failure_on_a_text_only_revert() {
 }
 
 /// R20: the request the page really builds. This body is byte for byte what
-/// `buyOfferRequestBody` in capsules/marketplace/browser/marketplace.js
+/// `buyOfferRequestBody` in scripts/fixtures/former-pages/marketplace/browser/marketplace.js
 /// produces (`JSON.stringify`, its key order, no operative, `kid` only when
 /// the listing carried one, the seller once, at the top) for the native offer
 /// of this item -- and it buys the item end to end.
@@ -820,6 +820,207 @@ fn catalog_row(token_id: &str) -> MarketCatalogItem {
     }
 }
 
+/// D4: a paid item whose copy could not be made yet is among the items of
+/// whoever paid, without the index and after a restart. Nobody else here
+/// sees it, a copy that is here takes its place, and the pass of an app is no
+/// item.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn a_purchase_without_a_copy_is_among_the_items_of_whoever_paid() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        unreadable_document(),
+    )
+    .await;
+    let home = env.state.data_dir.as_path();
+    let registry = env.state.provider_registry.clone().unwrap();
+    let library =
+        crate::library::ObjectProvider::new(home.into(), std::sync::Arc::downgrade(&registry));
+    registry
+        .register_sub_provider("object", std::sync::Arc::new(library))
+        .await
+        .unwrap();
+    let complete = buy_and_complete(&env).await;
+    assert_eq!(complete["adoption"], "pending", "{complete}");
+
+    let who = &env.authority;
+    let person = HomeLaunchTokenContext::for_test(
+        who.principal_id.clone(),
+        who.session_id.clone(),
+        Some(who.proof_binding_id.clone()),
+        who.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    let mine =
+        super::gateway_catalog_service::answer(&env.state, &person, "mine", json!({}), None).await;
+    let mine = mine.unwrap();
+    assert_eq!(mine["listings"], json!([]), "{mine}");
+    assert_eq!(mine["truncated"], false, "{mine}");
+    let recorded = env.market_purchase().unwrap();
+    let paid = json!({
+        "chain_namespace": "eip155:8453",
+        "ledger": LISTING_LEDGER,
+        "token_id": LISTING_TOKEN_ID,
+        "metadata_cid": LISTING_FOLDER,
+        "seller_address": LISTING_NATIVE_SELLER,
+        "bought_at": recorded.created_at,
+    });
+    assert_eq!(mine["bought"], json!([paid]), "{mine}");
+
+    let rows = |person: &str, held: Value| {
+        let (rows, cut) = market_purchases_without_a_copy(home, person, &held);
+        assert!(!cut);
+        rows.len()
+    };
+    assert_eq!(rows("someone-else", json!([])), 0);
+    let held = |state: &str| {
+        json!([{"chain_namespace": "eip155:8453", "ledger": LISTING_LEDGER,
+            "token_id": LISTING_TOKEN_ID, "access_state": state}])
+    };
+    assert_eq!(rows(&who.principal_id, held("purchased")), 0);
+    assert_eq!(rows(&who.principal_id, held("available")), 1);
+    let pass = crate::protected_content_market::RuntimeMarketPurchaseRecord {
+        asset_uri: crate::protected_content_market::app_pass_uri("did:key:zMaker", "notes"),
+        ..recorded.clone()
+    };
+    crate::protected_content_market::persist_runtime_market_purchase(home, &pass).unwrap();
+    assert_eq!(rows(&who.principal_id, json!([])), 0);
+
+    // One answer names 128. Of more it names the newest, and says that there
+    // are others.
+    let pay = |number: u64| {
+        let mut paid = recorded.clone();
+        paid.item.token_id = format!("0x{number:x}");
+        paid.created_at = number;
+        crate::protected_content_market::persist_runtime_market_purchase(home, &paid).unwrap();
+    };
+    (2..=129).for_each(pay);
+    assert_eq!(rows(&who.principal_id, json!([])), 128);
+    pay(1);
+    let mine =
+        super::gateway_catalog_service::answer(&env.state, &person, "mine", json!({}), None).await;
+    let mine = mine.unwrap();
+    assert_eq!(mine["truncated"], true, "{mine}");
+    let named = mine["bought"].as_array().unwrap().iter();
+    let named: Vec<_> = named
+        .map(|row| row["bought_at"].as_u64().unwrap())
+        .collect();
+    assert_eq!(named, (2..=129).rev().collect::<Vec<_>>());
+}
+
+/// The market is there for every app that the person lets see it. What they
+/// bought there is for Marketplace.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn another_app_reads_the_market_without_what_this_person_bought() {
+    use super::market_directory::{spawn_directory_server, DirectoryReply};
+    use crate::api::home_door::{self, App};
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        unreadable_document(),
+    )
+    .await;
+    let home = env.state.data_dir.as_path();
+    let complete = buy_and_complete(&env).await;
+    assert_eq!(complete["adoption"], "pending", "{complete}");
+
+    MARKET_DIRECTORY
+        .store_policy(home, "principal-directory-test", 1)
+        .unwrap();
+    crate::carrier_www::set_policy(home, true, Some(vec!["127.0.0.1".into()])).unwrap();
+    let row = json!({"contractAddress": LISTING_LEDGER, "hexTokenID": LISTING_TOKEN_ID});
+    let payload = json!({"data": {"result": {"data": [row]}}});
+    let body: &'static str = Box::leak(payload.to_string().into_boxed_str());
+    let twice = vec![
+        DirectoryReply::Answer(200, body),
+        DirectoryReply::Answer(200, body),
+    ];
+    let (index, asked) = spawn_directory_server(twice).await;
+    INDEX_FOR_TEST.set(Some(index));
+
+    let registry = env.state.provider_registry.clone().unwrap();
+    let _door = home_door::host(home, registry);
+    let _router = gateway_router(env.state.clone());
+    let services = home_door::services_of(home).unwrap();
+    let who = &env.authority;
+    let person = HomeLaunchTokenContext::for_test(
+        who.principal_id.clone(),
+        who.session_id.clone(),
+        Some(who.proof_binding_id.clone()),
+        who.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    let ask = async |app: &str, params: Value| {
+        let call = home_door::ServiceCall {
+            step: home_door::ServiceStep::Do,
+            service: elastos_compute::providers::screen::words::Service::Catalog,
+            operation: "items".into(),
+            params,
+            consent: None,
+            sign_in: None,
+        };
+        let app = App::Release(app.into());
+        let who = (&person, &app, "run:test");
+        services.service(who, &call, &|| false).await
+    };
+    let own = ask(MARKETPLACE_CAPSULE_ID, json!({})).await;
+    let row = &own["data"]["items"][0];
+    assert_eq!(row["accessState"], "purchased", "{own}");
+    // The list that Home keeps tells when the person looked, so no other app gets it.
+    let kept = ask("kit", json!({"kept": true})).await;
+    assert_eq!(kept["code"], "invalid", "{kept}");
+    let other = ask("kit", json!({})).await;
+    let as_it_is = market_catalog_from_payload(&payload, &[]).unwrap();
+    assert_eq!(other["data"]["items"], json!(as_it_is), "{other}");
+    assert_ne!(json!(as_it_is)[0]["accessState"], "purchased");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    INDEX_FOR_TEST.set(None);
+}
+
+/// What one person here bought is no offer to another. Their row in Explore
+/// says what the market says, and Buy reads the live offers. Only a purchase
+/// that they began on the terms of that copy keeps its place, to go on with.
+#[test]
+fn another_persons_copy_gives_nothing_to_a_row_of_the_market() {
+    use crate::protected_content_config::tests::{owner_only_dir, safe_ancestor_tempdir};
+    use crate::protected_content_runtime as custody;
+    let temp = safe_ancestor_tempdir();
+    let home = temp.path().join("home");
+    owner_only_dir(&home);
+    owner_only_dir(&home.join("protected-content"));
+    let held = custody::tests::adopted_listing_record_for_test();
+    custody::persist_runtime_custody_listing(&home, &held).unwrap();
+    let person = "person:local:another";
+    let row = || {
+        let mut rows = [catalog_row(&held.package.token_id)];
+        rows[0].ledger = held.package.ledger.clone();
+        mark_held_market_catalog_items(
+            &home,
+            person,
+            Some(&held.package.chain_namespace),
+            &mut rows,
+        );
+        let [row] = rows;
+        row
+    };
+    let shelf =
+        || custody::list_runtime_custody_listings(&home, person).unwrap()["listings"].clone();
+    let seen = row();
+    assert_eq!((&*seen.mint_id, &*seen.content_kind), ("", ""));
+    assert_eq!(seen.access_state, "available");
+    assert_eq!(seen.price, LISTING_NATIVE_PRICE);
+    assert_eq!(seen.seller_address, LISTING_NATIVE_SELLER);
+    assert_eq!(shelf(), json!([]));
+
+    let mut begun = pending_listing_purchase(person, "0x0000000000000000000000000000000000000077");
+    begun.mint_id = held.package.mint_id.clone();
+    begun.content_id = held.package.content_id.clone();
+    custody::persist_runtime_custody_purchase(&home, &begun).unwrap();
+    assert_eq!(row().mint_id, held.package.mint_id);
+    assert_eq!(shelf()[0]["mint_id"], held.package.mint_id);
+    assert_eq!(shelf()[0]["purchase_in_flight"], true);
+}
+
 /// Review focus 5: a foreign asset -- no ElastOS protection anywhere in its
 /// shared document, as an ela.city (Lit) mint writes it -- is bought all the
 /// same (D8). The purchase completes, adoption says `foreign`, nothing
@@ -1092,7 +1293,7 @@ async fn buy_offer_writes_the_capsule_parser_fixture() {
         "no answer may carry this Home's account"
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../capsules/marketplace/browser/src/fixtures/buy-offer-answers.json");
+        .join("../../../scripts/fixtures/former-pages/marketplace/browser/src/fixtures/buy-offer-answers.json");
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(answers)).unwrap();
     bytes.push(b'\n');
     std::fs::write(&path, bytes).unwrap();
@@ -1358,6 +1559,75 @@ async fn buy_offer_retires_a_declined_attempt() {
     assert_eq!(env.wallet_transaction_requests().await, 2);
 }
 
+/// The buyer dismissed the request here, or said that it was not sent, and then
+/// said yes in the other wallet. The payment is on the chain. The next press
+/// goes on with it: no second request, and the buyer has what they paid for.
+#[tokio::test]
+async fn buy_offer_goes_on_with_a_payment_that_was_sent_after_it_was_given_up() {
+    for allowance in [false, true] {
+        for said_not_sent in [false, true] {
+            let case = format!("allowance {allowance}, said not sent {said_not_sent}");
+            let env = buy_env().await;
+            for account in env.wallet.accounts.lock().await.iter_mut() {
+                account["connector_id"] = json!("wallet-walletconnect");
+                account["proof_type"] = json!("siwe");
+                account["signing_status"] = json!("external_connector_available");
+            }
+            let body = if allowance {
+                buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN)
+            } else {
+                native_buy_body()
+            };
+            env.buy_offer(body.clone()).await;
+            let original = env.market_purchase().unwrap();
+            for step in 1.. {
+                let sent = env
+                    .wallet
+                    .send_latest_transaction_after_dismissal(said_not_sent)
+                    .await;
+                let last = !allowance || step == 2;
+                {
+                    let mut chain = env.chain.lock().unwrap();
+                    chain.sent_elsewhere = Some(sent.clone());
+                    chain.has_access = last;
+                }
+                let (_, answer) = env.buy_offer(body.clone()).await;
+                {
+                    let approvals = env.wallet.approvals.lock().await;
+                    let mut paid = approvals
+                        .iter()
+                        .filter(|it| it["signed_result"]["transaction_hash"] == sent["hash"]);
+                    let paid = paid.next().unwrap();
+                    assert_eq!(paid["status"], "rejected", "{case}: it stays dismissed");
+                    assert_eq!(
+                        paid["validated_chain_outcome"]["transaction_hash"], sent["hash"],
+                        "{case}: Wallet knows what the chain said"
+                    );
+                }
+                if last {
+                    assert_eq!(answer["status"], "ok", "{case}: {answer}");
+                    break;
+                }
+                // Only the allowance is paid. The purchase itself is asked for once.
+                assert_eq!(
+                    answer["buy_progress"]["stage"], "purchase_approval",
+                    "{case}: {answer}"
+                );
+                assert_eq!(
+                    env.market_purchase().unwrap().attempt_id,
+                    original.attempt_id
+                );
+            }
+            let requests = if allowance { 2 } else { 1 };
+            assert_eq!(
+                env.wallet_transaction_requests().await,
+                requests,
+                "{case}: nothing is paid twice"
+            );
+        }
+    }
+}
+
 /// Dispatched requests keep the same purchase while the wallet result is unknown.
 #[tokio::test]
 async fn buy_offer_keeps_dispatched_handoff_until_wallet_result() {
@@ -1444,6 +1714,201 @@ async fn buy_offer_keeps_dispatched_handoff_until_wallet_result() {
             original.attempt_id
         );
         assert_eq!(env.wallet_transaction_requests().await, 2);
+    }
+}
+
+/// The buyer looked in their wallet and says that it did not send the payment.
+/// They can buy again, and Wallet says with the new request that nobody knows
+/// whether the first one was sent. Once their wallet names its hash, it says so.
+#[tokio::test]
+async fn buy_offer_says_what_is_known_of_the_payment_that_its_buyer_gave_up() {
+    for allowance in [false, true] {
+        let env = buy_env().await;
+        for account in env.wallet.accounts.lock().await.iter_mut() {
+            account["connector_id"] = json!("wallet-metamask");
+            account["proof_type"] = json!("siwe");
+            account["signing_status"] = json!("external_connector_available");
+        }
+        let body = if allowance {
+            buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN)
+        } else {
+            native_buy_body()
+        };
+        env.buy_offer(body.clone()).await;
+        let first = env.wallet.approvals.lock().await.last().unwrap().clone();
+        // The buyer gives up the newest request, and presses Buy twice: the old
+        // attempt ends, and then a new one asks.
+        let give_up_and_buy = async || {
+            {
+                let mut approvals = env.wallet.approvals.lock().await;
+                let newest = approvals.last_mut().unwrap();
+                newest["status"] = json!("rejected");
+                newest["approved_at"] = json!(crate::auth::now_ts());
+                newest["wallet_outcome"] = json!("declined");
+                newest["rejection_reason"] =
+                    json!(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON);
+            }
+            let (_, ended) = env.buy_offer(body.clone()).await;
+            assert_eq!(
+                ended["approval_closed"]["reason"], "maybe_sent",
+                "the buyer did not decline it: {ended}"
+            );
+            assert_eq!(
+                ended["message"],
+                crate::protected_content_runtime::RUNTIME_CUSTODY_SAID_NOT_SENT_MESSAGE
+            );
+            assert!(ended.get("buy_progress").is_none(), "{ended}");
+            assert!(env.market_purchase().is_none());
+            env.buy_offer(body.clone()).await;
+            let newest = env.wallet.approvals.lock().await.last().unwrap().clone();
+            assert_eq!(newest["status"], "pending", "{newest}");
+            newest["reason"].as_str().unwrap().to_string()
+        };
+        let asked = first["reason"].as_str().unwrap();
+        assert_eq!(
+            give_up_and_buy().await,
+            format!(
+                "{asked}. It asked for the same before, and nobody knows whether that one was sent."
+            ),
+            "allowance {allowance}"
+        );
+        for approval in env.wallet.approvals.lock().await.iter_mut() {
+            if approval["request_id"] == first["request_id"] {
+                approval["signed_result"] = json!({"transaction_hash": "0xaa"});
+            }
+        }
+        assert_eq!(
+            give_up_and_buy().await,
+            format!("{asked}. It asked for the same before, and that one was sent."),
+            "allowance {allowance}"
+        );
+        assert_eq!(env.wallet_transaction_requests().await, 3);
+    }
+}
+
+/// Wallet keeps only its newest requests. Home's own list keeps a purchase that
+/// may have been sent, so the next one still says that nobody knows of it.
+#[tokio::test]
+async fn buy_offer_knows_a_given_up_payment_that_wallet_forgot() {
+    let env = buy_env().await;
+    for account in env.wallet.accounts.lock().await.iter_mut() {
+        account["connector_id"] = json!("wallet-metamask");
+        account["proof_type"] = json!("siwe");
+        account["signing_status"] = json!("external_connector_available");
+    }
+    env.buy_offer(native_buy_body()).await;
+    let asked = {
+        let mut approvals = env.wallet.approvals.lock().await;
+        let first = approvals.last_mut().unwrap();
+        first["status"] = json!("rejected");
+        first["approved_at"] = json!(crate::auth::now_ts());
+        first["wallet_outcome"] = json!("declined");
+        first["rejection_reason"] = json!(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON);
+        first["reason"].as_str().unwrap().to_string()
+    };
+    env.buy_offer(native_buy_body()).await;
+    assert!(env.market_purchase().is_none(), "the first purchase ended");
+    env.wallet.approvals.lock().await.clear();
+    env.buy_offer(native_buy_body()).await;
+    let approvals = env.wallet.approvals.lock().await;
+    assert_eq!(
+        approvals.last().unwrap()["reason"],
+        format!(
+            "{asked}. It asked for the same before, and nobody knows whether that one was sent."
+        )
+    );
+}
+
+/// Wallet has nothing of the request any more, or never answered when it was
+/// asked for. The purchase stays while the request can still wait in another
+/// sign-in. Once its time is over it ends, and the next one says that nobody
+/// knows whether the first one was sent.
+#[tokio::test]
+async fn buy_offer_goes_on_after_wallet_forgot_the_request() {
+    for (allowance, copied) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("allowance {allowance}, copied {copied}");
+        let env = buy_env().await;
+        for account in env.wallet.accounts.lock().await.iter_mut() {
+            account["connector_id"] = json!("wallet-metamask");
+            account["proof_type"] = json!("siwe");
+            account["signing_status"] = json!("external_connector_available");
+        }
+        let (body, stage) = if allowance {
+            let body = buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN);
+            (body, "allowance_approval")
+        } else {
+            (native_buy_body(), "purchase_approval")
+        };
+        env.buy_offer(body.clone()).await;
+        let first = env.market_purchase().unwrap();
+        let asked = env.wallet.approvals.lock().await.pop().unwrap()["reason"].clone();
+        let asked = asked.as_str().unwrap();
+        if copied {
+            let (_, kept) = env.buy_offer(body.clone()).await;
+            assert_eq!(kept["status"], "error", "{case}: {kept}");
+            assert!(kept.get("approval_closed").is_none(), "{case}: {kept}");
+            let now = env.market_purchase().unwrap();
+            assert_eq!(now.attempt_id, first.attempt_id, "{case}");
+        }
+
+        let_payments_run_out_for_test(&env.state, &env.authority.principal_id, copied);
+        let (_, ended) = env.buy_offer(body.clone()).await;
+        assert_eq!(
+            ended["approval_closed"]["reason"], "maybe_sent",
+            "{case}: {ended}"
+        );
+        assert_eq!(
+            ended["message"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
+        );
+        assert!(env.market_purchase().is_none(), "{case}");
+        assert_eq!(env.wallet_transaction_requests().await, 0, "{case}");
+
+        let (_, again) = env.buy_offer(body).await;
+        assert_eq!(again["buy_progress"]["stage"], stage, "{case}: {again}");
+        assert_ne!(env.market_purchase().unwrap().attempt_id, first.attempt_id);
+        assert_eq!(env.wallet_transaction_requests().await, 1, "{case}");
+        assert_eq!(
+            env.wallet.approvals.lock().await.last().unwrap()["reason"],
+            format!(
+                "{asked}. It asked for the same before, and nobody knows whether that one was sent."
+            ),
+            "{case}"
+        );
+    }
+}
+
+/// Nobody answered in time, and the buyer opened Marketplace anew since. No
+/// other wallet got the request, so the purchase ends and another one starts.
+#[tokio::test]
+async fn buy_offer_ends_a_request_that_ran_out_before_marketplace_was_opened_anew() {
+    for allowance in [false, true] {
+        let env = buy_env().await;
+        let body = if allowance {
+            buy_offer_body(LISTING_SELLER, "0xf4240", LISTING_PAY_TOKEN)
+        } else {
+            native_buy_body()
+        };
+        env.buy_offer(body.clone()).await;
+        let first = env.market_purchase().unwrap();
+        env.wallet
+            .set_latest_transaction_approval_status("expired")
+            .await;
+        let asked = env.wallet.approvals.lock().await[0]["reason"].clone();
+
+        let anew = app_token_for_authority(env._dir.path(), MARKETPLACE_CAPSULE_ID, &env.authority);
+        let (_, ended) = env.buy_offer_with_token(&anew, body.clone()).await;
+        assert_eq!(
+            ended["approval_closed"]["reason"], "approval_expired",
+            "allowance {allowance}: {ended}"
+        );
+        assert!(env.market_purchase().is_none(), "allowance {allowance}");
+        env.buy_offer_with_token(&anew, body).await;
+        assert_ne!(env.market_purchase().unwrap().attempt_id, first.attempt_id);
+        let approvals = env.wallet.approvals.lock().await;
+        let newest = approvals.last().unwrap();
+        assert_eq!(newest["status"], "pending", "allowance {allowance}");
+        assert_eq!(newest["reason"], asked, "the first one was never sent");
     }
 }
 
@@ -1935,7 +2400,7 @@ async fn buy_and_complete(env: &ListingEnv) -> Value {
     answer["data"].clone()
 }
 
-/// Plan A ruling: the buy guard fails closed. A shared document this Home
+/// The buy guard fails closed. A shared document this Home
 /// cannot read, or a KID binding the chain cannot answer, leaves nothing to
 /// show this Home's custody pool holds the item's keys, so the buy is
 /// refused as unavailable before any Wallet request, and the same Buy tries

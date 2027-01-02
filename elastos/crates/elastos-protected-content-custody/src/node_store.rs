@@ -1,4 +1,5 @@
 mod entry_codec;
+mod handoff;
 use entry_codec::{decode_entry, encode_entry};
 
 use std::fmt;
@@ -16,9 +17,9 @@ use thiserror::Error;
 use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyNodeProvisioningRecordIdentityV1,
     CustodyNodeProvisioningRecordV1, Digest32, KeyEnvelopeIdentityV1, NodePublicKey, PoolDidV1,
-    RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1, RuntimeOperationIssuerKeyV1,
-    SealCompletedV1, SignedPoolMintHandoffV1, SignedPoolMintShareAnyV1,
-    SignedRuntimeCustodyProvisioningV1, MAX_KEY_ENVELOPE_BYTES,
+    ProtectionExecutionPolicyV1, RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1,
+    RuntimeOperationIssuerKeyV1, SealCompletedV1, SignedPoolMintHandoffAnyV1,
+    SignedPoolMintShareAnyV1, SignedRuntimeCustodyProvisioningV1, MAX_KEY_ENVELOPE_BYTES,
     MAX_REMOTE_SHARE_ADMISSION_BYTES_V1,
 };
 
@@ -372,68 +373,6 @@ impl NodeLocalShareStoreV1 {
         self.commit_pool_share(prepared, node_custody_secret)
     }
 
-    /// The full encoded share file charge when Runtime plans a handoff write.
-    pub fn handoff_storage_bytes(
-        handoff: &SignedPoolMintHandoffV1,
-    ) -> Result<u64, crate::CustodyError> {
-        let statement = handoff.statement();
-        let record_bytes = canonical_record_bytes(statement.record())?.len();
-        let provisioning_bytes =
-            canonical_signed_provisioning_bytes(statement.original_provisioning())?.len();
-        let proof_bytes = handoff.canonical_bytes()?.len();
-        let total = POOL_STORE_HEADER_BYTES
-            + STORE_DIGEST_BYTES
-            + record_bytes
-            + provisioning_bytes
-            + proof_bytes;
-        if total > MAX_STORE_FILE_BYTES {
-            return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
-        }
-        Ok(total as u64)
-    }
-
-    /// Accept a sealed delivery after Runtime has admitted the authenticated
-    /// holder, current consent, descriptor/epoch, final listing and host quota.
-    /// The independent handoff authorizes delayed acceptance; its original
-    /// short-lived provisioning is checked at its original issuance only.
-    pub fn provision_handoff_share_classified(
-        &self,
-        handoff: &SignedPoolMintHandoffV1,
-        node_custody_secret: &NodeCustodySecretKeyV1,
-        now: u64,
-    ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
-        let prepare = || {
-            let statement = handoff
-                .verify_at(now)
-                .map_err(|_| crate::CustodyError::BindingMismatch("pool_mint_handoff"))?;
-            let bytes = handoff.canonical_bytes()?;
-            if bytes.len() > MAX_REMOTE_SHARE_ADMISSION_BYTES_V1 {
-                return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
-            }
-            let share = SignedPoolMintShareAnyV1::from(statement.mint_share().clone());
-            let binding = mint_share_binding(&share, statement.record())?;
-            let mut prepared = self.prepare_node_share(
-                statement.record(),
-                statement.original_provisioning(),
-                binding.minter,
-                node_custody_secret,
-                statement.original_provisioning().statement().issued_at(),
-            )?;
-            prepared.entry.accepted_at = now;
-            prepared.receipt = receipt_for(
-                prepared.entry.slot_hash,
-                prepared.receipt.record_identity(),
-                prepared.receipt.provisioning_id(),
-                prepared.receipt.provisioning_operation_hash(),
-                self.node_public_key,
-                now,
-            );
-            Ok(self.bind_pool_slot(prepared, binding, ShareAuthority::Handoff(bytes)))
-        };
-        let prepared = prepare().map_err(NodeShareProvisionErrorV1::RefusedBeforeWrite)?;
-        self.commit_pool_share(prepared, node_custody_secret)
-    }
-
     /// The caller admits the current descriptor and this node's serving
     /// state before provisioning. The store independently verifies the
     /// signed request, sealer authorization and exact record before writing.
@@ -584,9 +523,7 @@ impl NodeLocalShareStoreV1 {
         authority: ShareAuthority,
     ) -> PreparedNodeShareV1 {
         prepared.entry.authority = authority;
-        prepared.node_share = prepared
-            .node_share
-            .bound_to(binding.content_access_id, binding.rights_origin);
+        prepared.node_share = binding.bind(prepared.node_share);
         // PM-F1: the file is the (minting Home, KID) slot, and the receipt
         // names that slot.
         let slot_hash = pool_slot_hash_for(
@@ -1033,14 +970,14 @@ impl NodeLocalShareStoreV1 {
                 SignedPoolMintShareAnyV1::from_canonical_bytes(bytes)?
             }
             ShareAuthority::Handoff(bytes) => {
-                let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
-                let statement = handoff
+                let handoff = SignedPoolMintHandoffAnyV1::from_canonical_bytes(bytes)?;
+                handoff
                     .verify_at(entry.accepted_at)
                     .map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
                 let record =
                     CustodyNodeProvisioningRecordV1::from_canonical_bytes(&entry.record_bytes)?;
                 entry.authority.binding(&record, entry.accepted_at)?;
-                statement.mint_share().clone().into()
+                handoff.mint_share_any()
             }
             _ => return Ok(None),
         };
@@ -1265,6 +1202,7 @@ struct PoolShareBinding {
     signing_issuer: RuntimeOperationIssuerKeyV1,
     content_access_id: ContentAccessIdV1,
     rights_origin: Option<(u64, [u8; 20])>,
+    execution_policy: ProtectionExecutionPolicyV1,
 }
 
 impl ShareAuthority {
@@ -1280,14 +1218,14 @@ impl ShareAuthority {
                 mint_share_binding(&share, record).map(Some)
             }
             Self::Handoff(bytes) => {
-                let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
-                let statement = handoff
+                let handoff = SignedPoolMintHandoffAnyV1::from_canonical_bytes(bytes)?;
+                handoff
                     .verify_at(accepted_at)
                     .map_err(|_| crate::CustodyError::BindingMismatch("pool_mint_handoff"))?;
-                if statement.record() != record {
+                if handoff.record() != record {
                     return Err(crate::CustodyError::BindingMismatch("handoff_record"));
                 }
-                mint_share_binding(&statement.mint_share().clone().into(), record).map(Some)
+                mint_share_binding(&handoff.mint_share_any(), record).map(Some)
             }
             Self::Remote(bytes) => {
                 let admission = RemoteShareAdmissionV1::from_canonical_bytes(bytes)?;
@@ -1300,8 +1238,8 @@ impl ShareAuthority {
         match self {
             Self::PoolMint(bytes) => Ok(bytes.clone()),
             Self::Handoff(bytes) => {
-                let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
-                Ok(handoff.statement().mint_share().canonical_bytes()?)
+                let handoff = SignedPoolMintHandoffAnyV1::from_canonical_bytes(bytes)?;
+                Ok(handoff.mint_share_any().canonical_bytes()?)
             }
             _ => Err(NodeLocalShareStoreErrorV1::Conflict.into()),
         }
@@ -1349,6 +1287,7 @@ fn remote_share_binding(
         signing_issuer: statement.sealer_runtime_issuer,
         content_access_id: statement.content_access_id,
         rights_origin: None,
+        execution_policy: ProtectionExecutionPolicyV1::PoolServedV2,
     })
 }
 
@@ -1370,6 +1309,7 @@ fn mint_share_binding(
         signing_issuer: minter,
         content_access_id: mint_share.content_access_id(),
         rights_origin: mint_share.origin(),
+        execution_policy: mint_share.execution_policy(),
     })
 }
 
@@ -1421,8 +1361,8 @@ fn validate_loaded_entry(
         return Err(NodeLocalShareStoreErrorV1::Corrupt.into());
     }
     let verified_at = if let ShareAuthority::Handoff(bytes) = &entry.authority {
-        let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
-        if handoff.statement().original_provisioning() != &signed {
+        let handoff = SignedPoolMintHandoffAnyV1::from_canonical_bytes(bytes)?;
+        if handoff.original_provisioning() != &signed {
             return Err(NodeLocalShareStoreErrorV1::Corrupt.into());
         }
         signed.statement().issued_at()
@@ -1437,7 +1377,7 @@ fn validate_loaded_entry(
         node_custody_secret,
     )?;
     if let Some(binding) = binding {
-        node_share = node_share.bound_to(binding.content_access_id, binding.rights_origin);
+        node_share = binding.bind(node_share);
     }
     let receipt = receipt_for(
         entry.slot_hash,

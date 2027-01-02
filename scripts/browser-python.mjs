@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 // -B prevents writes but still permits cache loads. A prefix beneath the
-// root-owned /dev/null device cannot contain files, so source cache lookup
+// /dev/null device, which only root can make, cannot contain files, so source cache lookup
 // always misses, including before a Home exists. CPython handles ENOTDIR as a
 // cache miss. Legacy module.pyc bypasses the prefix and is refused separately.
 function refuseSourceless(directory) {
@@ -29,8 +29,9 @@ function refuseSourceless(directory) {
 export function browserPythonCommand(dataDir, command, args) {
   const data = path.resolve(dataDir);
   const barrier = fs.lstatSync('/dev/null');
-  if (!barrier.isCharacterDevice() || barrier.uid !== 0) {
-    throw new Error('Python cache protection requires the root-owned /dev/null device.');
+  // Its owner says nothing more, and the box of Browser's machine shows root with another number.
+  if (!barrier.isCharacterDevice()) {
+    throw new Error('Python cache protection requires the /dev/null device.');
   }
   const cache = '/dev/null/elastos-python';
   for (const relative of ['libexec/browser/python3', 'capsules/python3', 'scripts']) {

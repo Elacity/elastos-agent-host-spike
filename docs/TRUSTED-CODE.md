@@ -2,12 +2,12 @@
 
 `elastos/trusted-code.json` lists the code the Runtime trusts: the ElastOS-written files that decide
 who may do what, the in-process libraries from `elastos/Cargo.lock`, and the host programs of the
-signed component set in `components.json`. This fork maintains an expanded list: the upstream #461
-candidates plus the ElastOS-written files found by the 13 Nov 2026 sweep where a capsule-rights decision
-lives. The list is that sweep's finding, not a proof that no other file decides. Two files decide and
+signed component set in `components.json`. The list holds the ElastOS-written files in which a sweep
+of the source found a decision about the rights of an app. It is what that sweep found, not a proof
+that no other file decides. Two files decide and
 stay unlisted because the counter refuses their `include!`: `api/capsule_inventory/preparation.rs`
-(its `authorize` at line 402; `include!` at line 10831) and `api/gateway.rs` (its launch-token context
-check at line 433; `include!` at line 1370).
+(its `authorize`) and `api/gateway.rs` (its launch-token
+context check).
 `scripts/trusted-code.py` prints their numbers as text and as JSON.
 
 ## The count rule
@@ -32,13 +32,21 @@ and line, so generated text cannot enter the count unnoticed. Each file is count
 `mod name;` target is not followed, so the list must name each file the sweep found to make a
 decision. A non-test `mod name;` in a listed file whose own file is not listed is an error: the counter names it and ends
 with 1. So a module of a listed file is listed too, also when it decides nothing itself, as `elastos-identity/src/store_files.rs`
-(owner and mode checks on the identity files). On 26 Dec 2026 this brought 40 files into the list, 11 of them of the
-paid-content engine: 275 files, 257,953 code lines with the core crate, up from 235 files and 244,808 lines. No line of
-the product changed for it.
-`api/capsule_inventory/preparation.rs` is the known gap in that rule: its `authorize` decides at
-line 402, and the counter cannot follow the file because it uses `include!` at line 10831.
-`api/gateway.rs` is the second: its launch-token context check decides at line 433, and its
-`include!` at line 1370 brings in `gateway_models.rs`.
+(owner and mode checks on the identity files).
+The files of the key keeper (`elastos-server/src/key_keeper/`) are on the list: it holds the keys and
+decides what may be signed and sealed for whom.
+So are the rules of the local engine (`elastos-common/src/local_engine.rs` and its three modules):
+they decide which engine and model start, with which arguments.
+`gateway_storage.rs`, `gateway_rights.rs`, `gateway_custody.rs` and `gateway_room.rs` in `api/` decide what
+only the owner may clear, end or allow. The other parts of `api/` that ask for the owner before they act are:
+`gateway_home_number.rs`, `gateway_home_sleep.rs`, `gateway_public_ipfs.rs`, `gateway_local_control.rs`, `gateway_update_notice.rs`,
+`gateway_marketplace_sell.rs`, `gateway_marketplace_pass.rs` and `gateway_catalog_service/goods.rs`. The counter does not follow
+`api/gateway.rs`, which declares them, so a test of `audit_record.rs` looks through `api/` and wants each file that asks for the
+owner on this list and in the scope of the review. It names the three files that only choose what a person sees.
+`api/capsule_inventory/preparation.rs` is the known gap in that rule: its `authorize` decides,
+and the counter cannot follow the file because it uses `include!`.
+`api/gateway.rs` is the second: its launch-token context check decides, and its
+`include!` brings in `gateway_models.rs`.
 
 The number moves without a change in behaviour: splits or joins of lines, moving code under a test
 cfg, and any untracked file in the worktree all change it.

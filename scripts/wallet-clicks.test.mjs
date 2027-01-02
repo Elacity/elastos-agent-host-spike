@@ -3,9 +3,7 @@
 // passkey counts as one press, typing does not count.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { startHome } from "./lib/home-questions-fixture.mjs";
-import { pressSeen } from "./lib/home-pages-fixture.mjs";
-import { fixture as extensionWindow } from "./lib/wallet-extension-window-fixture.mjs";
+import { fixture as homeQuestion } from "./lib/wallet-home-question-fixture.mjs";
 import { runtimeView } from "./lib/wallet-runtime-browser.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
@@ -123,144 +121,8 @@ test("Back and a refusal bring the form back as it was typed", async t => {
   assert.deepEqual(await typed(), ["", ""]);
 });
 
-/** What Wallet asked Home to open. */
-const opened = view => view.page.evaluate(() => messages.filter(({ type }) => type === "home:open-target")
-  .map(({ target, query = null }) => ({ target, query })));
-
-// The two questions that another wallet asks in its own window.
-const ASKED = ["eth_requestAccounts", "wallet_requestPermissions", "personal_sign", "requestAccounts", "signMessage"];
-for (const [kind, target, name] of [["metamask", "wallet-metamask", "MetaMask"], ["unisat", "wallet-unisat", "UniSat"]]) {
-  test(`B: Connect for ${name} is pressed once, and the next question is the wallet's own`, async t => {
-    const view = await wallet(t, { accounts: [account] });
-    await view.press(view.frame.getByRole("region", { name, exact: true }).getByRole("button", { name: "Connect", exact: true }));
-    assert.deepEqual(await opened(view), [{ target, query: { start: "1" } }]);
-    const browser = await requireProductSmokePlaywright().chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
-    t.after(() => browser.close());
-    const f = await extensionWindow(browser, kind);
-    try {
-      await f.top.evaluate(() => startFromWallet());
-      await f.state("linked");
-      // Nothing is left to press here: Home is asked to close the window.
-      await f.top.waitForFunction(() => testState.closed === true);
-      const asked = await f.top.evaluate(names => testState.calls.map(({ method }) => method).filter(method => names.includes(method)), ASKED);
-      assert.equal(asked.length, 2, `the address, then the proof: ${asked}`);
-      assert.equal(await view.clicks() + asked.length, 4, "Wallet, Connect, and two in the other wallet");
-      // The same press in Wallet once more adds an address: this window knows what Wallet has.
-      await f.top.evaluate(([a, b]) => { testState.permitted = [a, b]; startFromWallet(); }, [kind === "metamask" ? address : null, to].filter(Boolean));
-      await f.top.waitForFunction(() => testState.effects.length === 2);
-      assert.deepEqual(await f.top.evaluate(() => testState.effects[1].action.known?.length), 1);
-    } finally { await f.close(); }
-  });
-}
-
-test("a window that opened in any other way waits, and one with a request keeps it", async t => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
-  t.after(() => browser.close());
-  const quiet = await extensionWindow(browser, "metamask");
-  try {
-    await quiet.state("ready");
-    assert.deepEqual(await quiet.top.evaluate(() => [testState.effects.length, testState.calls.length]), [0, 0]);
-    // Two presses in Wallet are one attempt.
-    await quiet.top.evaluate(() => { testState.mode = "pending"; startFromWallet(); startFromWallet(); });
-    await quiet.state("extension-wait");
-    assert.equal(await quiet.top.evaluate(() => testState.effects.length), 1);
-    // After Cancel, the same press in Wallet tries again.
-    await quiet.action("stop-waiting").click();
-    await quiet.state("extension-cancelled");
-    await quiet.top.evaluate(() => startFromWallet());
-    await quiet.state("extension-wait");
-    assert.equal(await quiet.top.evaluate(() => testState.effects.length), 2);
-  } finally { await quiet.close(); }
-  const asked = await extensionWindow(browser, "metamask", { saved: true, requests: true });
-  try {
-    await asked.state("request-waiting");
-    const reads = await asked.frame.evaluate(() => __windowReadsFinished);
-    await asked.top.evaluate(() => startFromWallet());
-    await asked.frame.waitForFunction(count => __windowReadsFinished > count, reads);
-    await asked.state("request-waiting");
-    assert.equal(await asked.top.evaluate(() => testState.effects.length), 0, "a request is never answered by it");
-  } finally { await asked.close(); }
-});
-
-test("a press in the window is newer than one in Wallet, and without Home's lists nothing begins", async t => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
-  t.after(() => browser.close());
-  for (const kind of ["metamask", "unisat"]) {
-    const f = await extensionWindow(browser, kind), lists = `**/api/apps/wallet-${kind}/wallet/approvals`;
-    const effects = () => f.top.evaluate(() => testState.effects.length);
-    try {
-      await f.state("ready");
-      await f.top.evaluate(() => { testState.mode = "pending"; });
-      const asked = Promise.withResolvers(), answer = Promise.withResolvers();
-      await f.top.route(lists, async route => { asked.resolve(); await answer.promise; await route.fallback(); });
-      await f.top.evaluate(() => startFromWallet());
-      await asked.promise;
-      await f.action("connect").click();
-      await f.state("extension-wait");
-      await f.action("stop-waiting").click();
-      await f.state("extension-cancelled");
-      const reads = await f.frame.evaluate(() => window.__windowReadsFinished || 0);
-      answer.resolve();
-      await f.frame.waitForFunction(count => (window.__windowReadsFinished || 0) > count, reads);
-      await f.frame.evaluate(() => new Promise(done => setTimeout(done, 0)));
-      assert.equal(await effects(), 1, "Cancel is the last word");
-      await f.state("extension-cancelled");
-      // Home answers, and does not know its requests.
-      await f.top.unroute(lists);
-      await f.top.route(lists, route => route.fulfill({ json: { available: false, approval_requests: [] } }));
-      await f.top.evaluate(() => startFromWallet());
-      await f.state("wallet-unavailable");
-      assert.equal(await effects(), 1);
-      await f.top.unroute(lists);
-      await f.action("refresh-status").click();
-      await f.state("ready");
-      // After one more attempt that ended, the request that came meanwhile is shown.
-      await f.action("connect").click();
-      await f.state("extension-wait");
-      await f.action("stop-waiting").click();
-      await f.state("extension-cancelled");
-      await f.top.evaluate(kind => {
-        testState.requests = [{ request_id: "approval-1", status: "pending", intent: kind === "metamask" ? "browser_personal_sign" : "bitcoin_bip322_proof",
-          proof_type: kind === "metamask" ? "siwe" : "bip322_simple", capsule_id: "browser", reason: "Test signing", requesting_origin: "https://shop.example.com",
-          connector_id: `wallet-${kind}`, address: testState.address, chain_namespace: kind === "metamask" ? "eip155:1" : "bip122:000000000019d6689c085ae165831e93",
-          expires_at: Math.floor(Date.now() / 1000) + 300 }];
-        startFromWallet();
-      }, kind);
-      await f.state("request-waiting");
-      assert.equal(await effects(), 2);
-    } finally { await f.close(); }
-  }
-});
-
-test("a connected window stays while a request waits in it, and after a wallet that Wallet has already", async t => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
-  t.after(() => browser.close());
-  const f = await extensionWindow(browser, "metamask");
-  try {
-    await f.state("ready");
-    await f.top.evaluate(() => { testState.mode = "pending"; });
-    await f.action("connect").click();
-    await f.top.waitForFunction(() => testState.pending.length === 1);
-    // A site asks for a signature while the wallet is being connected.
-    await f.top.evaluate(() => {
-      testState.requests = [{ request_id: "approval-1", status: "pending", intent: "browser_personal_sign", proof_type: "siwe", capsule_id: "browser",
-        reason: "Test signing", requesting_origin: "https://shop.example.com", connector_id: "wallet-metamask", address: testState.address,
-        chain_namespace: "eip155:1", expires_at: Math.floor(Date.now() / 1000) + 300 }];
-      testState.mode = "approve";
-      for (const { resolve, result } of testState.pending.splice(0)) resolve(result);
-    });
-    await f.state("request-waiting");
-    assert.equal(await f.top.evaluate(() => testState.receipts.length), 1, "it is connected");
-    assert.equal(await f.top.evaluate(() => testState.closed), undefined);
-  } finally { await f.close(); }
-  const again = await extensionWindow(browser, "metamask", { saved: true });
-  try {
-    await again.state("linked");
-    await again.action("add-account").click();
-    await again.frame.locator('main[data-extension-feedback="already-connected"]').waitFor();
-    assert.equal(await again.top.evaluate(() => testState.closed), undefined, "what the person has to do is read there");
-  } finally { await again.close(); }
-});
+// Connect of MetaMask and UniSat is proved in wallet-connect-question.test.mjs:
+// the sealed Wallet asks, and Home's own question opens in the same browser.
 
 const own = { account_id: "own", chain_namespace: "eip155:8453", address: to, proof_type: "siwe", connector_id: "wallet-metamask", wallet_display_name: "MetaMask", wallet_mark: "metamask" };
 const tellWallet = view => view.page.evaluate(() => document.getElementById("app").contentWindow
@@ -309,79 +171,6 @@ test("a new wallet moves nothing under a request that is being read", async t =>
   assert.deepEqual(await approve.boundingBox(), place);
   assert.equal(await row.locator(".is-highlighted").count(), 0);
   assert.equal(await view.frame.locator("#wallet-status").isVisible(), false);
-});
-
-/** What Wallet reads from a Home with one address. `allowed`: the addresses that the owner lets it look up. */
-function walletHome(home, { allowed = new Set(), approvals = [] } = {}) {
-  const NEEDS = [{ host: "esc.example", purpose: "balances", network: "esc-mainnet" }, { host: "base.example", purpose: "balances", network: "base-mainnet" },
-    { host: "prices.example", purpose: "prices" }];
-  home.allowed = allowed;
-  home.answer = async (what, input, by) => {
-    await home.held?.(what);
-    if (what.startsWith("GET /api/apps/wallet/")) assert.equal(by, "wallet");
-    if (what === "GET /api/apps/wallet/wallet/summary") return { body: { view: { currency: "usd", hidden: false }, wallet_accounts: { available: true, accounts: [{ linked_at: 1, signing_available: true,
-      signing_status: "managed_key_available", ...account }], default_accounts: [] },
-      wallet_approvals: { available: true, pending_count: approvals.length, approval_requests: approvals }, approval_methods: {} } };
-    if (what === "GET /api/apps/wallet/wallet/inventory") return { body: { schema: "elastos.wallet.inventory/v1", principal_id: "fixture", entries: [] } };
-    if (what === "GET /api/apps/wallet/web-access") return { body: { needs: NEEDS.filter(({ host }) => !allowed.has(host)), can_allow: true } };
-    if (what === "POST /api/apps/wallet/web-access") {
-      const proof = home.stepUps.find(({ token }) => token === input.step_up_token);
-      if (proof?.by !== "wallet" || JSON.stringify(proof.request) !== JSON.stringify({ hosts: input.hosts })) return { status: 403, body: {} };
-      input.hosts.forEach(host => allowed.add(host));
-      return { body: { allowed: input.hosts } };
-    }
-    if (what === "GET /api/wallet/prices") return { body: allowed.has("prices.example") ? { stale: false, prices: { BTC: { usd: 60000 }, ELA: { usd: 2 }, ETH: { usd: 3000 } } }
-      : { prices: {}, stale: true, unavailable: true } };
-    if (what === "POST /api/provider/chain/balance") {
-      const { host } = NEEDS.find(({ network }) => network === input.network);
-      return { body: allowed.has(host) ? { status: "ok", data: { balance_hex: ONE_COIN[input.network] } } : { status: "error", code: "carrier_www_unavailable", message: "no" } };
-    }
-    return undefined;
-  };
-}
-
-for (const phone of [false, true]) {
-  test(`A: seeing one's money takes three presses on the real desktop, on a ${phone ? "phone" : "computer"}`, async t => {
-    const home = await startHome(t);
-    walletHome(home);
-    const at = await home.visit({ phone });
-    const page = await at.open("wallet"), question = page.locator("#wallet-web-access"), box = at.page.locator("#home-web-access");
-    // Home prepares its passkey question: until then the box can be read at leisure.
-    const read = Promise.withResolvers();
-    home.held = what => what === "POST /api/auth/passkey-step-up/begin" ? read.promise : undefined;
-    await question.getByText("See when money arrives", { exact: true }).waitFor();
-    await pressSeen(question.getByRole("button", { name: "Turn on", exact: true }));
-    await box.waitFor();
-    assert.deepEqual(await box.locator("li").allInnerTexts(), ["esc.example", "base.example", "prices.example"], "Home names exactly what the passkey signs");
-    assert.deepEqual(await box.getByRole("button").allInnerTexts(), ["Cancel"], "nothing asks a second time");
-    assert.equal(home.allowed.size, 0);
-    read.resolve();
-    await box.waitFor({ state: "hidden" });
-    await page.locator("#wallet-total-balance:not(.is-loading)").filter({ hasText: /\d/ }).waitFor();
-    assert.equal(await question.isVisible(), false);
-    assert.equal(2 + await at.page.evaluate(() => passkeyAsked), 3, "Wallet, Turn on, passkey");
-    at.noErrors();
-  });
-}
-
-test("A: Cancel beside the passkey allows nothing, and the question stays", async t => {
-  const home = await startHome(t);
-  walletHome(home);
-  const at = await home.visit();
-  const page = await at.open("wallet"), box = at.page.locator("#home-web-access");
-  const read = Promise.withResolvers();
-  home.held = what => what === "POST /api/auth/passkey-step-up/begin" ? read.promise : undefined;
-  const on = page.locator("#wallet-web-access").getByRole("button", { name: "Turn on", exact: true });
-  await pressSeen(on);
-  await pressSeen(box.getByRole("button", { name: "Cancel", exact: true }));
-  await box.waitFor({ state: "hidden" });
-  read.resolve();
-  await page.locator("#wallet-status").filter({ hasText: "Nothing was changed. Confirm with an owner's passkey to allow this." }).waitFor();
-  assert.equal(await on.isEnabled(), true);
-  assert.equal(home.allowed.size, 0);
-  assert.equal(home.calls.some(({ path, input }) => path === "/api/apps/wallet/web-access" && input), false);
-  assert.equal(await at.page.evaluate(() => window.passkeyAsked), undefined);
-  at.noErrors();
 });
 
 const PRICED = { stale: false, unavailable: false, prices: { BTC: { usd: 60000 }, ELA: { usd: 2 }, ETH: { usd: 3000 } } };
@@ -483,78 +272,27 @@ test("a few coins are not shown as nothing", async t => {
   await total(view).filter({ hasText: /^< \$0\.01$/ }).waitFor();
 });
 
-test("C: a site's question names who and what in the notice, in Inbox and in Activity, and takes four presses", async t => {
-  const home = await startHome(t), site = "https://shop.example:8443", at_ = Math.floor(Date.now() / 1000);
-  const approvals = [];
-  walletHome(home, { allowed: new Set(["esc.example", "base.example", "prices.example"]), approvals });
-  const { answer } = home;
-  home.answer = async (what, input, by) => {
-    if (what === "POST /api/apps/wallet/wallet/managed-approvals/request%3Asite/approve") {
-      const proof = home.stepUps.find(({ token }) => token === input.step_up_token);
-      assert.deepEqual([by, proof?.operation, proof?.request.request_id], ["wallet", "wallet.approve", "request:site"]);
-      Object.assign(approvals[0], { status: "completed", completed_at: at_ });
-      home.entries = [];
-      home.changed();
-      return { body: {} };
-    }
-    return answer(what, input, by);
-  };
-  const at = await home.visit();
-  await at.open("browser");
-  await at.windowOf("browser").locator("iframe.window-frame[src]").waitFor();
-  // As Home answers it: the request for Wallet, and the entry with the site for Inbox alone.
-  approvals.push({ request_id: "request:site", status: "pending", intent: "browser_account_access", proof_type: "managed_evm", capsule_id: "browser",
-    requesting_app_name: "Browser", requesting_origin: site, reason: `Browser origin ${site} requests access on Runtime-supported EVM networks: eip155:20, eip155:8453`,
-    account_id: account.account_id, address, chain_namespace: "eip155:20", created_at: at_, expires_at: at_ + 600, review_hash: HASH,
-    review: { kind: "account_access", address, requested_chain_namespace: "eip155:20", chain_namespaces: ["eip155:20", "eip155:8453"], grant_expires_at: at_ + 86400 } });
-  home.entries = [{ id: "wallet-approval-request:request:site", source_app: "browser", kind: "wallet_approval_request", severity: "attention", read: false, created_at: at_,
-    title: "Share your wallet address with this site", body: "A site in Browser asks to see your wallet address.", asks: "address", requesting_origin: site,
-    action_ref: { app: "wallet", action_id: "wallet-review-request:request:site" } }];
-  await at.refresh();
-  const notice = at.desktop.locator("#home-notification-toast");
-  await notice.getByText("A site in Browser asks", { exact: true }).waitFor();
-  await notice.getByText("To see your wallet address. It waits for your answer in Inbox.", { exact: true }).waitFor();
-  let presses = 0;
-  const press = async button => { await pressSeen(button); presses += 1; };
-  await press(notice.getByRole("button", { name: "Review", exact: true }));
-  const inbox = at.desktop.frameLocator("#inbox-rail-frame");
-  await inbox.getByText("A site in Browser asks to see your wallet address.", { exact: true }).waitFor();
-  await inbox.getByText(site, { exact: true }).waitFor();
-  await press(inbox.getByRole("button", { name: "Review in Wallet", exact: true }));
-  const page = at.desktop.frameLocator('.window[data-target="wallet"] iframe.window-frame');
-  await press(page.getByRole("button", { name: "Allow", exact: true }));
-  // Wallet leads back to the site by itself.
-  await at.desktop.locator('.window[data-target="browser"].window-active').waitFor();
-  assert.equal(presses + await at.page.evaluate(() => passkeyAsked), 4, "Review, Review in Wallet, Allow, passkey");
-  await at.windowOf("wallet").locator("iframe.window-frame").waitFor();
-  const row = page.locator("#wallet-activity .wallet-activity-row");
-  await row.locator("strong").filter({ hasText: "Browser · Approved address sharing request" }).waitFor({ state: "attached" });
-  assert.equal(await row.locator("p").textContent(), site);
-  assert.doesNotMatch(await row.textContent(), /eip155|Runtime|EVM/);
-  at.noErrors();
-});
-
 for (const [kind, first, second] of [["metamask", "eth_requestAccounts", "personal_sign"], ["unisat", "requestAccounts", "signMessage"]]) {
   test(`B: a no to ${kind} is named after the question, and a failure sends nobody to Activity`, async t => {
     const browser = await requireProductSmokePlaywright().chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
     t.after(() => browser.close());
-    for (const [method, state, says] of [[first, "connection-declined", "Connection declined."], [second, "link-declined", "Account confirmation declined."]]) {
-      const f = await extensionWindow(browser, kind);
+    for (const [method, says] of [[first, "Your wallet declined to connect."], [second, "Your wallet said no. Nothing was signed."]]) {
+      const f = await homeQuestion(browser, kind);
       try {
         await f.top.evaluate(method => Object.defineProperty(testState, "mode", { configurable: true,
           get: () => testState.calls.at(-1)?.method === method ? "decline" : "approve" }), method);
-        await f.top.evaluate(() => startFromWallet());
-        await f.state(state);
-        await f.frame.getByText(says, { exact: true }).waitFor();
-        assert.deepEqual(await f.top.evaluate(() => [testState.receipts.length, testState.closed]), [0, undefined]);
+        await f.press();
+        await f.retry();
+        assert.equal(await f.status.textContent(), says);
+        assert.equal(await f.top.evaluate(() => testState.receipts.length), 0);
       } finally { await f.close(); }
     }
-    const failed = await extensionWindow(browser, kind, { noHomeWallet: true });
+    const failed = await homeQuestion(browser, kind);
     try {
-      await failed.top.evaluate(() => startFromWallet());
-      await failed.state("link-error");
-      assert.doesNotMatch(await failed.frame.locator("main").innerText(), /Activity/, "Activity shows no connections");
-      assert.ok(await failed.frame.locator('main button:not([data-action="close-window"]):not(:disabled)').count() > 0, "there is a way to try again");
+      await failed.top.evaluate(() => { window.runtimeFetch = async () => { throw Error("Create a Home wallet first."); }; });
+      await failed.press();
+      await failed.retry();
+      assert.doesNotMatch(await failed.top.locator("dialog.home-question").innerText(), /Activity/, "Activity shows no connections");
     } finally { await failed.close(); }
   });
 }

@@ -1,10 +1,12 @@
+import "./words.js";
 import {screens} from './wallet-connection-screens.mjs';
 import {connectionView,reduceSummary} from './wallet-connection-view.mjs';
 import {isWalletConnectNetwork, walletConnectMessages as messages} from './walletconnect-client.mjs';
 
+/* words: english */
 export const connectorId = 'wallet-walletconnect';
 export const sameAccount = (a,b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
-export const networkLabel = value => ({'eip155:1':'Ethereum','eip155:20':'Elastos Smart Chain','eip155:8453':'Base','eip155:11155111':'Sepolia test network'}[value] || `Unsupported network (${String(value || '').slice(0,60)})`);
+export const networkLabel = value => ({'eip155:1':'Ethereum','eip155:20':'Elastos Smart Chain','eip155:8453':'Base','eip155:11155111':say.english("wallet-walletconnect.sepolia_test_network")}[value] || say.english("wallet-walletconnect.unsupported_network_value", { value: String(value || '').slice(0,60) }));
 export const signableRequest = request => request?.connector_id === connectorId && !['managed_evm','managed_btc_p2wpkh'].includes(request.proof_type) && request.intent !== 'bitcoin_bip322_proof' && ['siwe','siwe_erc1271'].includes(request.proof_type);
 export const sessionLinked = (session, accounts) => Boolean(session && accounts.some(account => account.chain_namespace === session.chain && sameAccount(account.address, session.address)));
 export const sendable = (request, now) => request.status === 'pending' && isWalletConnectNetwork(request.chain_namespace) && request.intent !== 'browser_typed_data_sign' && request.expires_at - now >= (request.intent === 'transaction_intent' ? 300 : 1);
@@ -42,6 +44,7 @@ export function windowPresentation(state, nowSeconds) {
   }
   else if (expired) stage = 'window-expired';
   else if (state.loading) stage = outcome==='home-read-unavailable' ? outcome : 'wallet-loading';
+  else if (outcome === 'transaction-done' && request?.status === 'dismissed') stage='transaction-late-result';
   else if (answered) stage=walletDeclined?request.intent==='transaction_intent'?'transaction-declined':'request-declined':outcome;
   else if (outcome === 'request-unavailable' && !sent && (connection?.removed || connection?.expired || permission && permission !== 'granted')) stage=outcome;
   else if (sent && permission && permission !== 'granted') stage=request.intent === 'transaction_intent' ? 'transaction-wallet-error' : 'request-unavailable';
@@ -81,7 +84,7 @@ export function windowPresentation(state, nowSeconds) {
   const requestAccount = request && (screens.walletconnect[stage].request || screens.walletconnect[stage].optionalRequest);
   const confirming = (stage.startsWith('link-') && screens.walletconnect[stage].selectedAccount || stage === 'checking-response' && state.effectPhase === 'ownership') && state.proofAccount;
   const current = requestAccount ? {address:request.address,chain:request.chain_namespace} : confirming || session || null;
-  const account = current?.address ? {name:String(requestAccount && state.resultWalletName || current?.name || session?.name || 'your wallet').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,'').trim().slice(0,40) || 'your wallet',mark:'wallet',connection:'WalletConnect',accounts:[{address:current.address,networks:[networkLabel(current.chain)]}]} : null;
+  const account = current?.address ? {name:String(requestAccount && state.resultWalletName || current?.name || session?.name || say.english("wallet-walletconnect.your_wallet")).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,'').trim().slice(0,40) || say.english("wallet-walletconnect.your_wallet"),mark:'wallet',connection:'WalletConnect',accounts:[{address:current.address,networks:[networkLabel(current.chain)]}]} : null;
   const waitDeadline = ['link-wait','request-phone','transaction-phone'].includes(stage) ? state.deadline : request?.expires_at;
   const waitSeconds = Math.max(0,Math.min(86400,(waitDeadline || nowSeconds + 300)-nowSeconds));
   const walletResult = stage === 'transaction-declined' ? {disposition:'declined',receipt:null} : undefined;
@@ -89,7 +92,7 @@ export function windowPresentation(state, nowSeconds) {
   const notice = connection?.removed ? 'connection-removed' : connection?.expired ? 'connection-expired' : selectionNotice || (!expired && permission === 'granted' && session && connection.relayConnected === false ? 'transport-reconnecting' : undefined);
   const connectionNotice=notice === stage || stage === 'wallet-removed' && notice === 'connection-removed' ? undefined : notice;
   const currentSelection=session?.address && (state.walletChanged && !linked && stage === 'network-unsupported' || requestAccount && (!sameAccount(session.address,request.address) || session.chain !== request.chain_namespace)) ? {address:session.address,network:networkLabel(session.chain)} : undefined;
-  const transactionHash = ['transaction-wallet-error','transaction-cancelled','transaction-timeout','transaction-reopened','transaction-done','checking-response'].includes(stage) && /^0x[0-9a-fA-F]{64}$/.test(state.unrecordedHash || '') ? state.unrecordedHash : undefined;
+  const transactionHash = ['transaction-wallet-error','transaction-cancelled','transaction-timeout','transaction-reopened','transaction-done','transaction-late-result','checking-response'].includes(stage) && /^0x[0-9a-fA-F]{64}$/.test(state.unrecordedHash || '') ? state.unrecordedHash : undefined;
   const localSafety=Boolean(state.paymentPending || request?.intent === 'transaction_intent' && sent && !answered);
   const supportedActions=[...baseActions].filter(action=> (!unresolvedPayment || !['connect','start-over','finish','send-message','send-request','add-account','back-to-connection','view-requests','select-request'].includes(action)) && (!['finish','send-message'].includes(action) || session?.address && isWalletConnectNetwork(session.chain)));
   return {input:{walletResult,window:'walletconnect',stage,account,waitSeconds,qrData:qrData || undefined,homeOrigin:state.homeOrigin,
@@ -100,7 +103,7 @@ export function windowPresentation(state, nowSeconds) {
 export function errorStage(error, action, phase) {
   if (action?.kind === 'disconnect') return 'disconnect-error';
   const message = error?.message || String(error);
-  if (message.includes('QR code expired')) return 'qr-expired';
+  if (message.includes(say.english("wallet-walletconnect.qr_code_expired"))) return 'qr-expired';
   if (message === messages.cancelled) return 'qr-cancelled';
   if (action?.kind === 'link') {
     if (message === messages.proposalDeclined) return 'connection-declined';
@@ -111,7 +114,7 @@ export function errorStage(error, action, phase) {
   const transaction = action?.intent === 'transaction_intent';
   if (error?.walletRemoved === true && phase === 'signature') return 'request-sent-wallet-removed';
   if (message === messages.unapprovedNetwork('Ethereum') || error?.freshConnection) return 'request-new-connection';
-  if (message.startsWith('WalletConnect in this Home does not offer chain ')) return phase === 'starting' ? 'request-unsendable' : 'request-unavailable';
+  if (message.startsWith(`${say.english("wallet-walletconnect.walletconnect_in_this_home_does_not_offer_2")} `)) return phase === 'starting' ? 'request-unsendable' : 'request-unavailable';
   if (message === messages.signatureDeclined) return 'request-declined';
   if (message === messages.signatureTimeout) return 'request-timeout';
   if (message === messages.consumed) return transaction ? 'transaction-wallet-error' : 'request-unavailable';

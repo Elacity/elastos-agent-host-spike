@@ -4,7 +4,7 @@
 //! (line 789).
 
 use super::*;
-use crate::api::gateway::gateway_home_system::{
+use crate::api::gateway::gateway_people_contacts::{
     people_contact_request_create, PeopleContactRequestCreate,
 };
 

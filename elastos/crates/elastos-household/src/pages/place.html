@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Place</title>
+<link rel="stylesheet" href="/household.css">
+<script type="module" src="/place.js"></script>
+</head>
+<body>
+<main>
+  <p><a id="door" href="/">Back to the household</a></p>
+  <h1 id="title">Place</h1>
+  <p id="said" role="alert" tabindex="-1"></p>
+
+  <section id="empty" hidden>
+    <form id="code-form">
+      <h2>This place is free</h2>
+      <p>Enter the code of your invitation.</p>
+      <label>Invitation <input name="code" autocomplete="off" spellcheck="false" required></label>
+      <button class="main">Continue</button>
+    </form>
+    <form id="move-in-form" hidden>
+      <h2>Move in</h2>
+      <p>Choose a passphrase that only you know. It closes everything you keep here. The person who invited you never sees it.</p>
+      <label>Your name <input name="name" maxlength="40" autocomplete="name" required></label>
+      <label>Passphrase, 12 characters or more
+        <input name="passphrase" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <label>The same passphrase again
+        <input name="again" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <div id="one-account">
+        <p class="warn">Everybody here uses one account of this computer. Your private files and your wallet are closed with your passphrase. Other things are not: somebody who uses this account can read, for example, the names of your documents and your notices, and can copy your browser's sign-ins.</p>
+        <label class="line"><input name="accepted" type="checkbox"> I have read this and want to live here.</label>
+      </div>
+      <p class="soft">Whoever controls this computer could change its programs. Move in only where you trust the person who owns it.</p>
+      <button class="main">Move in</button>
+    </form>
+  </section>
+
+  <section id="paper" hidden>
+    <h2>Write this code on paper</h2>
+    <p>If you forget your passphrase, only this code brings it back. Nobody here can help you without it. Keep it where the others do not find it.</p>
+    <p id="paper-code" class="code"></p>
+    <form id="paper-form">
+      <label>The last five letters, from your paper
+        <input name="end" autocomplete="off" spellcheck="false" maxlength="5" required></label>
+      <button class="main">I wrote it down</button>
+    </form>
+  </section>
+
+  <section id="paper-again" hidden>
+    <form id="paper-again-form">
+      <h2>Get a new code for your paper</h2>
+      <p>The code you had before then opens nothing any more.</p>
+      <label>Passphrase <input name="passphrase" type="password" autocomplete="current-password" required></label>
+      <button class="main">Show a new code</button>
+    </form>
+  </section>
+
+  <section id="home" hidden>
+    <h2>Your Home</h2>
+    <p id="home-state"></p>
+    <p id="ending" class="warn" hidden></p>
+    <div class="row">
+      <a id="open-home" class="button main" target="_blank" rel="noopener">Open my Home</a>
+      <button id="start-home" class="main">Start my Home</button>
+      <button id="look-again">Look again</button>
+    </div>
+    <form id="first-form" hidden>
+      <p>Nobody has opened your Home yet, and nobody else can do it before you. Type your passphrase. This browser can then open it for 15 minutes.</p>
+      <label>Your passphrase <input name="passphrase" type="password" autocomplete="current-password" required></label>
+      <button class="main">Open it for the first time</button>
+    </form>
+  </section>
+
+  <section id="living" hidden>
+    <details>
+      <summary>I forgot my passphrase</summary>
+      <form id="forgot-form">
+        <p>Enter the code from your paper. It opens the note with your passphrase.</p>
+        <label>Code <input name="code" autocomplete="off" spellcheck="false" required></label>
+        <button>Show my passphrase</button>
+      </form>
+      <p id="remembered" class="code" hidden></p>
+    </details>
+    <details>
+      <summary>I need a new paper</summary>
+      <p>Then the old code opens nothing any more.</p>
+      <button id="new-paper">Get a new code</button>
+    </details>
+    <details id="deciding">
+      <summary>Somebody new, and guests</summary>
+      <p>You have lived here longest, so you can ask for somebody new. You cannot open, change or remove anybody's place.</p>
+      <ul id="others"></ul>
+      <form id="invite-form">
+        <label>Name <input name="name" maxlength="40" required></label>
+        <label>Why they live here
+          <select name="stay">
+            <option value="resident">Part of the household</option>
+            <option value="guest">A guest: hosted here, you can end the stay with 30 days' notice</option>
+          </select>
+        </label>
+        <label>Your passphrase <input name="passphrase" type="password" autocomplete="current-password" required></label>
+        <button>Make an invitation</button>
+      </form>
+      <div id="invitation" hidden></div>
+    </details>
+    <details>
+      <summary>Leave</summary>
+      <form id="pack-form">
+        <p id="kit" class="warn" hidden>A whole Home also asks for your passkey, and that may stay on this computer. So save your Recovery Kit first: in your Home, open System, then Security. With the kit you make a new passkey on the other computer.</p>
+        <p>Take everything along in one closed file. Your passphrase or the code on your paper opens it on another computer. Your Home stops while the file is made.</p>
+        <label>Your passphrase <input name="passphrase" type="password" autocomplete="current-password" required></label>
+        <button>Make the file</button>
+      </form>
+      <p id="packed" hidden></p>
+      <form id="leave-form">
+        <p>After that, this place is emptied. Nobody can bring it back.</p>
+        <label>Your passphrase <input name="passphrase" type="password" autocomplete="current-password" required></label>
+        <label id="without" class="line"><input name="without_file" type="checkbox"> I leave without my things. They are lost for good.</label>
+        <p id="kept" class="soft" hidden>This place sees whether the whole file was sent to your browser. It cannot see whether your browser kept it, so look for the file before you leave.</p>
+        <label id="saved" class="line"><input name="have_file" type="checkbox"> I have saved the file.</label>
+        <button>Leave and erase my place</button>
+      </form>
+    </details>
+  </section>
+</main>
+</body>
+</html>

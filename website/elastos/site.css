@@ -55,18 +55,31 @@ p + p { margin-top: 14px; }
 .hero { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 76px 0 48px; }
 .hero-mark { width: 76px; height: 76px; margin-bottom: 20px; }
 .eyebrow { color: var(--brand-strong); font-size: 12px; font-weight: 650; letter-spacing: .13em; text-transform: uppercase; }
-h1 { font-size: clamp(64px, 7vw, 88px); line-height: 1.08; letter-spacing: -.065em; font-weight: 700; }
-.hero-tagline { margin-top: 24px; font-size: clamp(22px, 2.5vw, 29px); line-height: 1.4; letter-spacing: -.025em; font-weight: 550; }
+h1 { font-size: clamp(32px, 4.6vw, 56px); line-height: 1.1; letter-spacing: -.035em; font-weight: 700; }
+.hero-tagline { margin-top: 20px; max-width: 640px; font-size: 19px; line-height: 1.5; color: var(--muted); }
 .hero-lead { margin-top: 23px; max-width: 600px; font-size: 17px; line-height: 1.75; color: var(--muted); }
 .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; margin-top: 28px; }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 24px; padding: 12px 23px; min-height: 48px; border: 1px solid var(--line); border-radius: 9px; font-size: 14px; font-weight: 600; text-decoration: none; }
 .primary { background: var(--brand); color: #17100a; border-color: var(--brand); }
 .primary:hover { background: var(--brand-strong); color: #17100a; }
+button.button { color: var(--text); font-family: inherit; cursor: pointer; }
+.has-download .button { min-height: 58px; padding: 0 28px; border-radius: 14px; font-size: 17px; }
+.has-download .primary { font-weight: 700; gap: 12px; }
+.button svg { flex: none; }
+.get-files { display: grid; gap: 8px; margin: 20px 0 0; padding: 0; list-style: none; font-size: 15px; }
+.get-files a { display: inline-block; padding: 9px 4px; }
+.get-files span { color: var(--soft); }
+.get-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; width: 100%; margin: 44px 0 0; padding: 0; list-style: none; text-align: left; }
+.get-steps li { display: flex; gap: 16px; align-items: flex-start; padding: 22px; border: 1px solid var(--line); border-radius: 16px; background: linear-gradient(145deg, #17191d, #101114); }
+.get-steps b { flex: 0 0 34px; height: 34px; display: grid; place-items: center; border-radius: 99px; background: #f6921a26; color: var(--brand-strong); font-size: 16px; }
+.get-steps strong { display: block; margin-top: 4px; font-size: 17px; line-height: 1.3; }
+.get-steps span { display: block; margin-top: 4px; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .secondary { background: #151619; }
 .secondary:hover { background: #212226; color: var(--text); }
 .text-link { font-size: 13px; text-decoration: underline; text-decoration-color: #676b73; }
 .text-link span { margin-left: 8px; }
-.action-note { font-size: 12px; color: var(--soft); margin-top: 14px; }
+.action-note { font-size: 14px; color: var(--soft); margin-top: 14px; }
+.action-note a { color: var(--brand-strong); }
 .install-section { max-width: 790px; margin: 0 auto 64px; scroll-margin-top: 24px; }
 .install-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 22px 24px 0; }
 .install-heading h2 { font-size: 16px; letter-spacing: 0; }
@@ -93,6 +106,7 @@ h3 { font-size: 21px; font-weight: 550; letter-spacing: -.025em; line-height: 1.
 .developer-links p { margin-top: 14px; margin-bottom: 18px; color: var(--muted); font-size: 15px; }
 .developer-links > a { display: flex; justify-content: space-between; gap: 20px; padding-block: 13px; border-top: 1px solid var(--line); font-size: 14px; text-decoration: none; }
 .developer-links > a span { color: var(--brand-strong); }
+.developer-links > a + h3 { margin-top: 26px; }
 footer { padding-block: 32px; display: flex; align-items: center; gap: 30px; }
 footer p { font-size: 12px; color: var(--soft); }
 footer > div { display: flex; gap: 18px; margin-left: auto; }
@@ -118,7 +132,11 @@ footer > div a { color: var(--muted); font-size: 12px; text-decoration: none; }
   .command-box { flex-wrap: wrap; gap: 8px; padding: 12px; }
   .command-box pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .copy-button { margin-left: auto; }
-  h1 { font-size: clamp(58px, 10vw, 76px); }
+  .hero-tagline { font-size: 17px; }
+  .hero-actions { width: 100%; }
+  .has-download .button { width: 100%; }
+  .get-steps { grid-template-columns: 1fr; gap: 10px; margin-top: 28px; }
+  .get-steps li { padding: 15px 16px; }
   .hero-lead { max-width: 530px; }
 
   .section { padding-block: 58px; }

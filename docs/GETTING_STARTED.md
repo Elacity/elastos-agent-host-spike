@@ -21,7 +21,7 @@ The current default Home exposes Assistant, Chat (Community), System, People,
 Wallet, Library, Marketplace, Creator, and Inbox. Documents has no icon: it
 shows a text that you open in Library. On Apple Silicon Macs it also exposes
 Browser. On some Linux ARM64 computers you can
-[turn Browser on](INSTALL.md#jetson); on Linux x86-64 there is none.
+[turn Browser on](INSTALL.md#jetson); on Linux x86-64 choose a remote Browser Engine.
 
 The first page asks for your name and your passkey. Then Home offers a strong
 passphrase, which you need after a restart, and saves your Recovery Kit with
@@ -48,10 +48,10 @@ Open Library from Home to work with your files. The source Home profile
 includes Library, Documents and their content backend. For an installed release,
 its signed manifest determines the available components.
 
-Library can lose a save when the same file is saved from two places at
-once, or renamed, moved or deleted while it saves (#480). Edit a file in one
-window at a time, and let a save or upload finish before you rename, move or
-delete it.
+Two windows can work on the same file. If both save it, or one renames, moves or
+deletes it while the other saves, the one that comes too late changes nothing
+and says so. Open the file again there. An app that does not say which version
+it has read can still replace a newer one.
 
 The same install also provides the operator runtime for `serve`, remote node
 control, WASM `run`, and non-interactive capsule work. Data `run` and
@@ -144,6 +144,12 @@ by hand.
 
 ## Create a capsule
 
+Install Rust with the `wasm32-unknown-unknown` target. On Linux, run
+`cc --version` to check for the C compiler named `cc`. The release includes
+the preview worker, so you can run `elastos capsule dev` without setting up Home.
+If `init` lists a missing tool, follow the
+[installation instructions](developers/start.md#what-you-need).
+
 An app is a WASM Component that uses `elastos.component/v1` and the interfaces
 of Bus v2. This makes a small one, signs it with your own key and opens it in
 your browser:
@@ -155,9 +161,6 @@ elastos capsule build
 elastos capsule sign
 elastos capsule dev
 ```
-
-Run `elastos setup` once before `dev`, and install Rust with the
-`wasm32-unknown-unknown` target before `build`. `init` names what is missing.
 
 See [Capsule authoring](CAPSULE_AUTHORING.md) for roles, manifests, templates,
 build commands, and verification. Product Components do not receive WASI,

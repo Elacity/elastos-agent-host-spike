@@ -1,3 +1,4 @@
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -251,7 +252,7 @@ function signedSummary() {
         schema: "elastos.home.active-shell/v1",
         active: "home-cli",
         candidates: [
-          { name: "home-gui", launchable: true, title: "Home GUI" },
+          { name: "home-desk", launchable: true, title: "Home GUI" },
           { name: "home-cli", launchable: false, title: "Home CLI" },
         ],
       },
@@ -266,8 +267,8 @@ function signedSummary() {
       identity: { profile: { display_name: "Verified Person" } },
       active_shell: {
         schema: "elastos.home.active-shell/v1",
-        active: "home-gui",
-        candidates: [{ name: "home-gui", launchable: false, title: "Home GUI" }],
+        active: "home-desk",
+        candidates: [{ name: "home-desk", launchable: false, title: "Home GUI" }],
       },
       runtime: { version: "unlock-test" },
       targets: [{ target: "system" }],
@@ -279,8 +280,8 @@ function signedSummary() {
     identity: { profile: { display_name: "Verified Person" } },
     active_shell: {
       schema: "elastos.home.active-shell/v1",
-      active: "home-gui",
-      candidates: [{ name: "home-gui", launchable: true, title: "Home GUI" }],
+      active: "home-desk",
+      candidates: [{ name: "home-desk", launchable: true, title: "Home GUI" }],
     },
     runtime: { version: "unlock-test" },
     targets: [{ target: "system" }],
@@ -335,11 +336,8 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (url === "/api/apps/home/launch") {
     const target = JSON.parse(init.body).target;
-    return jsonResponse({
-      target,
-      attach_kind: "iframe",
-      route: "/apps/home-gui/#home_token=surviving-shell-token",
-    });
+    assert.equal(target, "home-desk");
+    return jsonResponse(VIEW);
   }
   if (url === "/api/home/cli-mint/waiting") {
     return jsonResponse({
@@ -392,7 +390,7 @@ test("unlock keeps the lock screen until the shell mounts and recovers from a fa
   const { getHomeAuthorityToken } = await import(
     "../capsules/home/browser/shell-core.js?v=home-wallpaper-20261030b"
   );
-  await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
+  await import("../capsules/home/browser/home-shell-host.js?v=home-31-1");
   await waitUntil(
     () => getHomeAuthorityToken() === "trusted-home-host-token",
     "signed-in Home did not keep its authority token",
@@ -406,7 +404,7 @@ test("unlock keeps the lock screen until the shell mounts and recovers from a fa
   const shellRoot = elementForSelector("#active-shell-root");
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  const shellRoute = "/apps/home-gui/#home_token=surviving-shell-token";
+  const shellRoute = "/apps/home/gui/#home_token=surviving-shell-token";
   shellFrame.dataset.route = shellRoute;
   shellFrame.src = shellRoute;
   const shellWindow = { postMessage() {} };
@@ -493,7 +491,7 @@ async function lockSignedHome(shellWindow, requestId) {
   const shellRoot = elementForSelector("#active-shell-root");
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  const shellRoute = "/apps/home-gui/#home_token=surviving-shell-token";
+  const shellRoute = "/apps/home/gui/#home_token=surviving-shell-token";
   shellFrame.dataset.route = shellRoute;
   shellFrame.src = shellRoute;
   shellFrame.contentWindow = shellWindow;

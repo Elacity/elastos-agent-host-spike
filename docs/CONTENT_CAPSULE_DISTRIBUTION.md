@@ -39,6 +39,11 @@ URL entry in Home.
 
 - A GBA game is a `role=content`, `type=data` capsule bound to a compatible
   viewer such as `gba-emulator`.
+  A viewer that is a sealed app reads it as `localhost://launch/opened` after
+  the same check as every read of an installed package, and loads and keeps the
+  person's saved games below `localhost://launch/saved/`. Runtime names the
+  folder; the app names only the package and the checksum of the game, and a
+  save names the version it goes over.
 - A GGUF model is a `role=content`, `type=data` capsule whose manifest describes
   the model format, quantization, resource requirements, license, provenance,
   and compatible model-provider interface.

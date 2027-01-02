@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createWalletSigninFlow,walletSigninError} from '../capsules/home/browser/wallet-signin-flow.mjs';
 import {windowPresentation} from '../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs';
 import {screens} from '../capsules/_shared/wallet-connection-screens.mjs';
+import { spoken } from "./words.mjs";
 const internet='/api/apps/wallet-walletconnect/internet';
 const wallet={connector:'walletconnect',address:'0x'+'12'.repeat(20),chain_id:20,network:'',close(){}};
 for(const delegateWalletConnect of [false,true])test(`System waits for the one Inbox grant and resumes once (existing connection ${delegateWalletConnect})`,async t=>{
@@ -17,7 +18,7 @@ for(const delegateWalletConnect of [false,true])test(`System waits for the one I
  },select:async()=>{selected++;return wallet;},approve(){},render(){}});
  t.after(()=>flow.cancel());
  await flow.start({action:'add',delegateWalletConnect});await flow.choose('walletconnect');
- assert.equal(flow.state.stage,'internet-pending');assert.equal(flow.state.message,'Allow WalletConnect internet access in Inbox to continue.');assert.equal(requests,1);assert.equal(selected,0,'no pairing or QR before Inbox Allow');
+ assert.equal(flow.state.stage,'internet-pending');assert.equal(flow.state.message,'Allow WalletConnect web access in Inbox to continue.');assert.equal(requests,1);assert.equal(selected,0,'no pairing or QR before Inbox Allow');
  status='granted';t.mock.timers.tick(1000);await new Promise(r=>setImmediate(r));
  assert.equal(flow.state.stage,'review');assert.equal(selected,1);
  t.mock.timers.tick(3000);await new Promise(r=>setImmediate(r));
@@ -52,7 +53,7 @@ test('Wallet app use gives the Inbox action that matches the cleanup state',asyn
   handleWalletAppUse(event,context,{inventory:async()=>({entries:[{inventory_id:'entry',sign_in:{connector:'wallet-walletconnect'},accounts:[]}]}),connect:async()=>{throw Object.assign(new Error('off'),{code});},current:()=>true,changed(){},focus(){}});
   await new Promise(r=>setImmediate(r));
   assert.equal(replies.length,1);assert.equal(replies[0].result.code,code);
-  assert.equal(replies[0].result.message,code==='permission-cleanup'?'Choose Finish disconnecting in Inbox before you allow internet access again.':'Allow WalletConnect internet access in Inbox, then select Try again.');
+  assert.equal(replies[0].result.message,code==='permission-cleanup'?'Choose Finish disconnecting in Inbox before you allow web access again.':'Allow WalletConnect web access in Inbox, then select Try again.');
  }
 });
 
@@ -60,7 +61,7 @@ for(const code of ['walletconnect_internet_off','permission-cleanup','permission
  assert.equal(walletSigninError({code},'signin'),'Choose another way to sign in.');
 });
 test('System off error uses the same instruction as its Inbox waiting state',()=>{
- assert.equal(walletSigninError({code:'walletconnect_internet_off'},'add'),'Allow WalletConnect internet access in Inbox to continue.');
+ assert.equal(walletSigninError({code:'walletconnect_internet_off'},'add'),'Allow WalletConnect web access in Inbox to continue.');
 });
 test('a remembered unavailable WalletConnect choice returns to the plain list without posting or expiring',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});const calls=[],states=[];
@@ -81,7 +82,7 @@ test('System off decision keeps the Inbox waiting instruction',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});
  const flow=createWalletSigninFlow({api:async path=>{if(path===internet)return {status:'refused'};throw Object.assign(new Error('off'),{code:'walletconnect_internet_off'});},select(){throw new Error('pairing before Allow');},approve(){},render(){}});t.after(()=>flow.cancel());
  await flow.start({action:'add'});await flow.choose('walletconnect');
- assert.equal(flow.state.stage,'internet-off');assert.equal(flow.state.message,'Allow WalletConnect internet access in Inbox to continue.');
+ assert.equal(flow.state.stage,'internet-off');assert.equal(flow.state.message,'Allow WalletConnect web access in Inbox to continue.');
 });
 
 const continues='WalletConnect continues when the update finishes.',waits='walletconnect_update_finishing';
@@ -117,7 +118,7 @@ test('the window waits for the update, keeps the saved connection and then opens
 test('a refusal during the update does not end the wallet window',async()=>{
  const {readFile}=await import('node:fs/promises'),{runInNewContext}=await import('node:vm');
  const {walletConnectMessages}=await import('../capsules/wallet-walletconnect/browser/walletconnect-client.mjs');
- const source=await readFile(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js',import.meta.url),'utf8');
+ const source=spoken(await readFile(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js',import.meta.url),'utf8'));
  const start=source.indexOf('async function fetchJson('),end=source.indexOf('function shellHeaders(',start);assert(start>=0&&end>start);
  for(const [error,message,expired]of [[waits,continues,false],['walletconnect_internet_off','This wallet window expired. Close it and open WalletConnect again.',true]]) {
   const context={launchExpired:false,walletConnectMessages,draw(){},watchConnection(){},fetch:async()=>new Response(JSON.stringify({error}),{status:403})};

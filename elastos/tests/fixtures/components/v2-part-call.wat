@@ -1,7 +1,7 @@
 ;; A Bus v2 app that runs its part `helper` once with the input "A" and ends.
 ;; It fails unless the part answers "B". A test fills in the part's bytes.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -25,7 +25,7 @@
 
           (type $call (func async (param "name" string) (param "module" (list u8))
             (param "input" (list u8)) (result (result (list u8) (error $error)))))
-          (import "elastos:bus/modules@2.0.0" (instance $modules
+          (import "elastos:modules/modules@0.1.0" (instance $modules
             (export "bus-error" (type (eq $error))) (export "instantiate" (func (type $call)))))
           (alias export $modules "instantiate" (func $request-f))
           (type $events (stream $event))
@@ -59,11 +59,11 @@
     (export "done" (func $shim-done)) (export "new" (func $shim-new))
     (export "join" (func $shim-join)))
   (core module $guest
-    (import "elastos:bus/modules@2.0.0" "request" (func $request (param i32 i32) (result i32)))
-    (import "elastos:bus/modules@2.0.0" "read" (func $read (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/modules@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
-    (import "elastos:bus/modules@2.0.0" "new" (func $new (result i32)))
-    (import "elastos:bus/modules@2.0.0" "join" (func $join (param i32 i32)))
+    (import "elastos:modules/modules@0.1.0" "request" (func $request (param i32 i32) (result i32)))
+    (import "elastos:modules/modules@0.1.0" "read" (func $read (param i32 i32 i32) (result i32)))
+    (import "elastos:modules/modules@0.1.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:modules/modules@0.1.0" "new" (func $new (result i32)))
+    (import "elastos:modules/modules@0.1.0" "join" (func $join (param i32 i32)))
     (memory (export "memory") 1)
     (data (i32.const 128) "localhost://Local/note.txt")
     (data (i32.const 192) "read")
@@ -104,7 +104,7 @@
             i32.const 15 i32.and i32.const 2 i32.eq if call $finish return end
             local.get $code i32.const 4 i32.shr_u call $park)
           (func (export "callback") (param i32 i32 i32) (result i32) call $finish))
-          (core instance $guest-i (instantiate $guest (with "elastos:bus/modules@2.0.0" (instance $host))))
+          (core instance $guest-i (instantiate $guest (with "elastos:modules/modules@0.1.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $request (canon lower (func $request-f) (memory $memory) (realloc $realloc) string-encoding=utf8 async))
@@ -131,4 +131,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

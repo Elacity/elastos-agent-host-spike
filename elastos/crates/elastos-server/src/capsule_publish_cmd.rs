@@ -3,18 +3,24 @@ use std::path::PathBuf;
 pub async fn run_publish(path: PathBuf) -> anyhow::Result<()> {
     let manifest_path = path.join("capsule.json");
     if !manifest_path.exists() {
-        anyhow::bail!("No capsule.json found at {}", path.display());
+        anyhow::bail!(
+            say!("cli.no_capsule_json_found_at_path"),
+            path = path.display()
+        );
     }
 
     let manifest_data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
     let mut manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_data)?;
     manifest
         .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_manifest_value"), value = e))?;
 
     let entrypoint_path = path.join(&manifest.entrypoint);
     if !entrypoint_path.exists() {
-        anyhow::bail!("Entrypoint {} not found", manifest.entrypoint);
+        anyhow::bail!(
+            say!("cli.entrypoint_entrypoint_not_found"),
+            entrypoint = manifest.entrypoint
+        );
     }
 
     if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
@@ -23,9 +29,9 @@ pub async fn run_publish(path: PathBuf) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!(
-        "Publishing capsule '{}' through content availability...",
-        manifest.name
+    tell!(
+        "cli.publishing_capsule_name_through_content",
+        name = manifest.name
     );
 
     let content_registry = crate::get_content_registry().await?;
@@ -38,8 +44,8 @@ pub async fn run_publish(path: PathBuf) -> anyhow::Result<()> {
     )
     .await?;
 
-    println!("\nCapsule published successfully!");
-    println!("CID: {}", cid);
+    tell!("cli.capsule_published_successfully");
+    tell!("cli.cid_cid", cid = cid);
     println!("\n{}", next_step(&manifest, &path, &cid));
 
     Ok(())
@@ -54,23 +60,29 @@ fn next_step(
 ) -> String {
     if manifest.uses_bounded_bus() {
         let path = path.display();
-        format!("Marketplace does not show this app yet. To offer it there:\n  elastos publish {path} --bundle")
+        format!(
+            say!("cli.marketplace_does_not_show_this_app_yet_to"),
+            path = path
+        )
     } else {
-        format!("Run with, on a Home without a passphrase:\n  elastos run --cid {cid}")
+        format!(
+            say!("cli.run_with_on_a_home_without_a_passphrase"),
+            cid = cid
+        )
     }
 }
 
 #[derive(clap::Subcommand, Debug)]
 pub enum CatalogCommand {
-    /// Sign an app bundle and publish its archive and catalog entry
+    #[command(about = say!("cli.sign_an_app_bundle_and_publish_its_archive"))]
     Publish { folder: PathBuf },
-    /// Withdraw a bundle and publish the signed reason
+    #[command(about = say!("cli.withdraw_a_bundle_and_publish_the_signed"))]
     Revoke {
-        /// The ID that publishing gave the app
+        #[arg(help = say!("cli.the_id_that_publishing_gave_the_app"))]
         cid: String,
         #[arg(long)]
         reason: String,
-        /// Also withdraw an app that is not listed, such as an earlier version
+        #[arg(help = say!("cli.also_withdraw_an_app_that_is_not_listed_such"))]
         #[arg(long)]
         unlisted: bool,
     },
@@ -80,6 +92,7 @@ pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
     use elastos_server::app_catalog::{publish_catalog_app, withdraw_app};
     use elastos_server::publisher_key::{keep_publisher_folder, publisher_key_path};
     let data = elastos_server::publisher_key::publisher_key_data_dir()?;
+    crate::security_cmd::ask_for_signing_keys_here();
     let catalog = match cmd {
         CatalogCommand::Publish { folder } => publish_catalog_app(&data, &folder)?,
         CatalogCommand::Revoke {
@@ -88,12 +101,15 @@ pub fn run_catalog(cmd: CatalogCommand) -> anyhow::Result<()> {
             unlisted,
         } => {
             let (catalog, told) = withdraw_app(&data, &cid, &reason, unlisted)?;
-            eprintln!("{told}");
+            eprintln!("{}", elastos_server::words::again(told));
             catalog
         }
     };
     println!("{}", serde_json::to_string(&catalog)?);
-    eprintln!("{}", keep_publisher_folder(&publisher_key_path(&data)));
+    eprintln!(
+        "{}",
+        elastos_server::words::again(keep_publisher_folder(&publisher_key_path(&data)))
+    );
     Ok(())
 }
 
@@ -106,24 +122,33 @@ pub fn signed(app: PathBuf, key: Option<PathBuf>) -> anyhow::Result<()> {
     let own = publisher_key::publisher_key_path(&home);
     anyhow::ensure!(
         key.is_none_or(|key| key == own),
-        "Choose this Home's publisher key, {}, or leave --key out.",
-        own.display()
+        say!("cli.choose_this_homes_publisher_key_own_or_leave"),
+        own = own.display()
     );
     anyhow::ensure!(
         own.is_file(),
-        "This Home has no publisher key yet. `elastos capsule sign` makes it. If you published \
-         apps before, put your copy of the folder {} back first.",
-        own.parent().unwrap_or(&own).display()
+        say!("cli.this_home_has_no_publisher_key_yet_elastos"),
+        own = own.parent().unwrap_or(&own).display()
     );
-    let (_, did) = elastos_identity::load_existing_did(&home)
-        .context("Start Home once before you publish an app")?;
+    let did = elastos_identity::existing_runtime_did(&home)
+        .context(say!("cli.start_home_once_before_you_publish_an_app"))?;
+    crate::security_cmd::ask_for_signing_keys_here();
     let notice = publish_signed_third_party_bundle(&home, did, &app)?;
     println!("{}", serde_json::to_string(&notice)?);
-    eprintln!("Signed a copy of your app with your own key. Your folder is unchanged.");
-    eprintln!("  bundle_cid:     {}", notice.bundle_cid());
-    eprintln!("  signer_did:     {}", notice.publisher_did());
-    eprintln!("Published. Other people see it while this Home is running.");
-    eprintln!("{}", publisher_key::keep_publisher_folder(&own));
+    tell_error!("cli.signed_a_copy_of_your_app_with_your_own_key");
+    tell_error!(
+        "cli.bundle_cid_bundle_cid",
+        bundle_cid = notice.bundle_cid()
+    );
+    tell_error!(
+        "cli.signer_did_publisher_did",
+        publisher_did = notice.publisher_did()
+    );
+    tell_error!("cli.published_other_people_see_it_while_this_home");
+    eprintln!(
+        "{}",
+        elastos_server::words::again(publisher_key::keep_publisher_folder(&own))
+    );
     Ok(())
 }
 
@@ -148,17 +173,12 @@ mod tests {
         };
         let digest = elastos_common::wit_interface_sha256(core).unwrap();
         let next = |keys| next_step(&app(keys), std::path::Path::new("dist/bundle"), "CID");
-        for keys in [
-            serde_json::json!({"wit_interfaces": {core: digest}}),
-            serde_json::json!({"bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT}),
-        ] {
-            let told = next(keys);
-            assert!(
-                told.ends_with("\n  elastos publish dist/bundle --bundle"),
-                "{told}"
-            );
-            assert!(!told.contains("elastos run"), "{told}");
-        }
+        let told = next(serde_json::json!({"wit_interfaces": {core: digest}}));
+        assert!(
+            told.ends_with("\n  elastos publish dist/bundle --bundle"),
+            "{told}"
+        );
+        assert!(!told.contains("elastos run"), "{told}");
         let earlier = serde_json::json!({"bus_contract": elastos_common::ELASTOS_BUS_V1_CONTRACT});
         assert!(next(earlier).ends_with("\n  elastos run --cid CID"));
     }

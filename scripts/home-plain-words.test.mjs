@@ -5,12 +5,7 @@ import test from "node:test";
 // Words of the machine room that a person does not need. A page may only lose
 // some of them, so each place that still has one stands here with its text.
 const WORDS = /\b(?:[Ii]nternet|[Nn]etworks?|[Cc]arrier|DIDs?)\b/;
-const STILL = {
-  inbox: [
-    "Turn off internet access for WalletConnect? Any wallet connected through it disconnects from this Home. Scan a new QR code to connect again.",
-    "Turn off internet access",
-  ],
-};
+const STILL = {};
 
 const root = new URL("../capsules/", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
@@ -36,7 +31,26 @@ test("pages use words that a person knows", () => {
 
 test("System and Marketplace call a chain a chain", () => {
   const texts = (path) => [...read(path).matchAll(/"((?:[^"\\\n]|\\.)*)"/g)].map((found) => found[1]);
-  assert.deepEqual(texts("marketplace/browser/marketplace.js").filter((text) => /\bnetworks?\b/i.test(text) && /[A-Z ]/.test(text)), []);
-  assert.doesNotMatch(read("marketplace/browser/marketplace.js"), /once the network/);
-  assert.deepEqual(texts("system/browser/system.js").filter((text) => /\bnetworks?\b/i.test(text) && /^[A-Z].* /.test(text)), []);
+  assert.deepEqual(texts("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js").filter((text) => /\bnetworks?\b/i.test(text) && /[A-Z ]/.test(text)), []);
+  assert.doesNotMatch(read("../scripts/fixtures/former-pages/marketplace/browser/marketplace.js"), /once the network/);
+  assert.deepEqual(texts("home/browser/settings/system.js").filter((text) => /\bnetworks?\b/i.test(text) && /^[A-Z].* /.test(text)), []);
+});
+
+test("connection and transaction messages use Home's words in both languages", () => {
+  for (const language of ["en", "de"]) {
+    for (const area of ["chat-ui", "creator", "terminal", "webspace"]) {
+      const catalogue = JSON.parse(read(`../words/${language}/${area}.json`));
+      for (const [key, value] of Object.entries(catalogue)) {
+        const text = JSON.stringify(value).replace(/\{+\w+\}+/g, "");
+        assert.doesNotMatch(text, WORDS, `${language}: ${key}`);
+      }
+    }
+    const market = JSON.parse(read(`../words/${language}/marketplace.json`));
+    assert.doesNotMatch(market["marketplace.invalid_market_listing_item_network"], WORDS);
+    assert.doesNotMatch(market["marketplace.the_network_refused_this_purchase_because_the"], WORDS);
+    assert.doesNotMatch(market["marketplace.your_wallet_needs_a_little_eth_for_the"], WORDS);
+    const wallet = JSON.parse(read(`../words/${language}/wallet.json`));
+    const shared = JSON.parse(read(`../words/${language}/shared.json`));
+    assert.ok(shared["shared.check_network"].toLowerCase().includes(wallet["wallet.chain"].toLowerCase()));
+  }
 });

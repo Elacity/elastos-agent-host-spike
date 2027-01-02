@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after, before, describe } from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { Person } from "./lib/journey.mjs";
 import { DESK, NEVER, PHONE, RESTARTED, fits, openDoor, words } from "./lib/home-door-fixture.mjs";
 
 // Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
@@ -10,8 +11,8 @@ const CASE = { timeout: 120_000 };
 // ends the question for good. The Recovery Kit is a reminder of its own.
 const FIRST = { ...RESTARTED, locked: false, session: "auth:1", signIns: 1 };
 const sheetOf = (desktop) => desktop.getByRole("dialog", { name: "What would you like to do first?", exact: true });
-const ready = (desktop) => desktop.locator('body[data-home-status="ready"]').waitFor();
-const told = (desktop) => desktop.locator(".notification-center-item-title").allTextContents();
+const ready = (desktop) => desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
+const told = (desktop) => desktop.locator('[data-panel="history"] [data-id^="news."]:not([data-id="news.clear"]) .desk-cell-label').allTextContents();
 
 describe("What would you like to do first?", () => {
   let browser;
@@ -59,20 +60,33 @@ describe("What would you like to do first?", () => {
       await expectSaved(home, false);
       await page.reload();
       await ready(desktop);
-      await page.waitForLoadState("networkidle");
+      // An app that is open again asks for its news all the time, so the page is never silent.
+      await page.waitForTimeout(3_000);
       assert.equal(await sheet.isVisible(), false);
-      // The desktop loads Wallet ahead when it has been open for two seconds, and shows nothing of it.
-      assert.equal(await desktop.locator("#wallet-rail").isVisible(), false);
+      // Nothing else opened by itself.
+      assert.equal(await desktop.locator('[data-rail="wallet"][data-shown="true"]').isVisible(), false);
       assert.equal(await desktop.locator('section.window[data-target="wallet"]').count(), 0);
       assert.deepEqual(home.launched.map(([launched]) => launched).filter((launched) => ![target, "wallet"].includes(launched)), []);
       assert.deepEqual(errors, []);
     });
   }
 
+  // The journeys end a browser as no person does: nothing of its page is sent any more.
+  test("a journey that looks around first goes on when Home has the answer", CASE, async (t) => {
+    const { home, page, desktop } = await openDoor(t, browser, FIRST);
+    await sheetOf(desktop).waitFor();
+    await page.route("**/api/apps/home/state", async (route) => {
+      await new Promise((later) => setTimeout(later, 1_000));
+      await route.continue();
+    });
+    await new Person("Ada", new URL(page.url()).origin, "desk", page.context(), page).later();
+    assert.equal(home.layout?.firstWishDue, false);
+  });
+
   test("the Assistant opens in its own room", CASE, async (t) => {
     const { desktop } = await openDoor(t, browser, FIRST);
     await sheetOf(desktop).getByRole("button", { name: /^Ask the Assistant/ }).click();
-    await desktop.locator("#assistant-space").waitFor();
+    await desktop.locator('[data-rail="room"][data-shown="true"]').waitFor();
     assert.equal(await sheetOf(desktop).isVisible(), false);
   });
 
@@ -88,7 +102,7 @@ describe("What would you like to do first?", () => {
   });
 
   test("Escape looks around, and a wish without its app is not there", CASE, async (t) => {
-    const { home, page, desktop } = await openDoor(t, browser, { ...FIRST, targets: [{ target: "library", title: "Library", description: "Library", role: "app", target_kind: "app", attach_kind: "iframe" }] });
+    const { home, page, desktop } = await openDoor(t, browser, { ...FIRST, targets: [{ target: "library", title: "Library", description: "Library", role: "app", target_kind: "app", attach_kind: "screen", route: "" }] });
     const sheet = sheetOf(desktop);
     await sheet.getByRole("button", { name: /^Bring in photos/ }).and(desktop.locator(":focus")).waitFor();
     assert.equal(await sheet.getByRole("button").count(), 2);
@@ -108,13 +122,14 @@ describe("What would you like to do first?", () => {
   test("a kit that was not saved comes back as a reminder, each time the desktop opens, until it is saved", CASE, async (t) => {
     const { home, page, desktop } = await openDoor(t, browser, { ...FIRST, kit: false });
     await sheetOf(desktop).getByRole("button", { name: "Just look around" }).click();
-    const notice = desktop.locator("#home-notification-toast");
+    const notice = desktop.locator(".home-reminder");
     assert.equal(await notice.isVisible(), false, "nothing lies beside the first question");
-    await desktop.locator("#clock").click();
+    await desktop.locator('[data-id="bar.clock"]').click();
+    await desktop.locator('[data-panel="history"] [data-id^="news."]:not([data-id="news.clear"]) .desk-cell-label').first().waitFor();
     assert.deepEqual(await told(desktop), ["Save your Recovery Kit"]);
     for (let day = 0; day < 2; day += 1) {
       await page.reload();
-      await notice.getByText("Save your Recovery Kit", { exact: true }).waitFor();
+      await notice.getByText("Save your Recovery Kit", { exact: true }).filter({ visible: true }).waitFor();
       assert.match(await notice.innerText(), /It brings back your name, your people and your Wallet\./);
     }
     // The button goes to System, which saves the kit after a fresh check.
@@ -124,9 +139,10 @@ describe("What would you like to do first?", () => {
     home.kit = true;
     await page.reload();
     await ready(desktop);
-    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(3_000);
     assert.equal(await notice.isVisible(), false);
-    await desktop.locator("#clock").click();
+    await desktop.locator('[data-id="bar.clock"]').click();
+    await desktop.locator('[data-panel="history"]').waitFor();
     assert.deepEqual(await told(desktop), []);
   });
 });

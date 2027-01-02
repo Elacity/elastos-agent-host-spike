@@ -94,7 +94,7 @@ pub(crate) async fn community_status(
         .unwrap_or_else(|| {
             serde_json::json!({
                 "state": "isolated", "connected": false,
-                "detail": "Community is unavailable on this Home.", "next_retry_seconds": null,
+                "detail": say!("server.community_is_unavailable_on_this_home"), "next_retry_seconds": null,
             })
         }),
     )
@@ -208,6 +208,8 @@ pub(crate) struct ResidentFrameQuery {
     app: String,
     principal: String,
     after: Option<u64>,
+    #[serde(default)]
+    watch_run: bool,
 }
 
 /// One stored frame. The shell token returns the frame for the principal
@@ -242,12 +244,26 @@ pub(crate) async fn resident_frame(
         Some(after) => {
             // Home may name the app. The wait needs its running id, or it
             // would end at once and Home would ask again without a pause.
-            let app = resident_app_id(&runtime, &query.app, &principal).await;
-            if let Some(app) = &app {
+            let mut live = resident_app_id(&runtime, &query.app, &principal).await;
+            if let Some(app) = &live {
                 let host = runtime.host_state();
                 host.watch_v2_media(&principal, app, after).await;
+                if query.watch_run {
+                    // Closing the guest wakes the read before the watcher records
+                    // the cause. Leave room within the gateway's two-second limit.
+                    if !host.has_guest(&elastos_common::CapsuleId::new(app))
+                        || runtime.activation_is_stopping(app)
+                    {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            runtime.until_ended(app),
+                        )
+                        .await;
+                    }
+                    live = resident_app_id(&runtime, app, &principal).await;
+                }
             }
-            (app, true)
+            (live, true)
         }
     };
     if waited {
@@ -263,14 +279,19 @@ pub(crate) async fn resident_frame(
         // why, for as long as the ended app is listed. Nobody else hears of it.
         let info = runtime.get_capsule(&query.app).await;
         let mine = info.filter(|info| info.principal.as_deref() == Some(principal.as_str()));
-        if let Some(why) = mine.and_then(|info| crate::app_openers::why_it_ended(&info)) {
+        if let Some(why) = mine.as_ref().and_then(crate::app_openers::why_it_ended) {
             return Json(ended_frame(&why)).into_response();
+        }
+        // Keep the window polling while the watcher records this person's cause.
+        // A clean stop, an expired row and another person's run look the same.
+        if query.watch_run && mine.is_none_or(|info| info.ended_at.is_some()) {
+            return Json(ended_frame(say!("cli.the_app_ended"))).into_response();
         }
     }
     resident_frame_body(&runtime, app.as_deref(), &principal).await
 }
 
-/// The answer for an app that ended with an error: no screen, and the reason.
+/// The answer for an app that ended: no screen, and the reason.
 pub(crate) fn ended_frame(why: &str) -> serde_json::Value {
     serde_json::json!({ "revision": 0, "nodes": [], "ended": why })
 }
@@ -316,6 +337,96 @@ pub(crate) struct ResidentPressRequest {
     pub(super) app: String,
     pub(super) revision: u64,
     pub(super) action: String,
+}
+
+/// The view that a turn is for. A turn itself names no app.
+pub(crate) const DESK_APP_HEADER: &str = "x-elastos-desk-app";
+pub(crate) const DESK_REVISION_HEADER: &str = "x-elastos-desk-revision";
+
+#[derive(Deserialize)]
+pub(crate) struct ResidentDeskQuery {
+    app: String,
+    page: String,
+    #[serde(default)]
+    after: u64,
+}
+
+/// The scene of the caller's desktop view, when it is another one than `after`.
+pub(crate) async fn resident_desk(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ResidentDeskQuery>,
+) -> axum::response::Response {
+    use elastos_compute::providers::DeskRead;
+    if let Some(guests) = runtime.component_guests() {
+        guests.reap_joined_residents().await;
+    }
+    let reader = || frame_shell_principal(&sessions, &shells, &headers);
+    let principal = match reader().await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    if query.app.is_empty() || query.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    if let Err(why) = elastos_home_desk::page(&query.page) {
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    }
+    let read = match resident_app_id(&runtime, &query.app, &principal).await {
+        Some(app) => {
+            let host = runtime.host_state();
+            let (page, after) = (&query.page, query.after);
+            host.watch_desk(&principal, &app, page, after).await
+        }
+        None => DeskRead::Nothing,
+    };
+    // A sign-out during the wait ends this read.
+    match reader().await {
+        Ok(current) if current == principal => {}
+        Ok(_) => return (StatusCode::UNAUTHORIZED, "no session").into_response(),
+        Err(response) => return response,
+    }
+    match read {
+        DeskRead::Nothing => (StatusCode::NOT_FOUND, "no such view").into_response(),
+        DeskRead::Same => StatusCode::NO_CONTENT.into_response(),
+        DeskRead::Scene { revision, scene } => (
+            [(DESK_REVISION_HEADER, revision.to_string())],
+            scene.as_ref().clone(),
+        )
+            .into_response(),
+    }
+}
+
+/// Tells the caller's desktop view what happened on their page.
+pub(crate) async fn resident_desk_turn(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    turn: axum::body::Bytes,
+) -> axum::response::Response {
+    let principal = match frame_shell_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let app = headers.get(DESK_APP_HEADER);
+    let app = app.and_then(|app| app.to_str().ok()).unwrap_or("");
+    if app.is_empty() || app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    let Some(provider) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the view has stopped").into_response();
+    };
+    let app = match resolve_app(&runtime, app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
+    match provider.tell_desk(&principal, &app, turn.to_vec()).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
 }
 
 /// The attach shell owns the principal. Extra body fields confer no authority.
@@ -799,6 +910,7 @@ pub(crate) async fn resident_frame_body(
     let Some(app) = app else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
+    runtime.look_now(app);
     // A picture of a shared file is gone from the first screen after sign-out.
     let (host, guests) = (runtime.host_state(), runtime.component_guests());
     runtime
@@ -887,7 +999,7 @@ pub(crate) fn check_unbound_launch(
         if auth != home {
             return Err((
                 StatusCode::FORBIDDEN,
-                "Managed launches require a signed Home grant.".into(),
+                say!("server.managed_launches_require_a_signed_home_grant").into(),
             ));
         }
         if let Some(owner) = owner {
@@ -930,12 +1042,13 @@ pub async fn launch_capsule(
         if agents_only || req.agent_id.is_some() || !req.path.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "Expected only an app bundle and grant.".into(),
+                say!("server.expected_only_an_app_bundle_and_grant").into(),
             ));
         }
-        let dir = data_dir
-            .as_deref()
-            .ok_or((StatusCode::FORBIDDEN, "Home is unavailable.".to_owned()))?;
+        let dir = data_dir.as_deref().ok_or((
+            StatusCode::FORBIDDEN,
+            say!("server.home_is_unavailable").to_owned(),
+        ))?;
         let (principal, _) =
             principal_from_capsule_name(Some(dir), &format!("bundle:{cid}"), req.launch_grant)?;
         // A visitor's files end with the visit. This start has no such storage.
@@ -953,11 +1066,11 @@ pub async fn launch_capsule(
         {
             return Err((
                 StatusCode::FORBIDDEN,
-                "Select an active app in Home.".into(),
+                say!("server.select_an_active_app_in_home").into(),
             ));
         }
         let _worker = runtime.expect_app(None).await;
-        let start = runtime.start_resident_by_bundle(dir, &cid, principal);
+        let start = runtime.start_home_app(dir, &cid, principal, req.launch_selector);
         let (started, launch) = crate::runtime::Launch::of(&runtime, Box::pin(start)).await;
         let (handle, signer) =
             started.map_err(|error| {
@@ -968,9 +1081,15 @@ pub async fn launch_capsule(
                 }
                 match cause {
                 BundleRefusal::Revoked { reason, .. } => (StatusCode::FORBIDDEN, serde_json::json!({
-                    "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
+                    "code":"bundle_revoked", "error": format!(say!("server.revoked_by_publisher_reason"), reason = reason)
                 }).to_string()),
                 BundleRefusal::PublisherChanged(_) => told_to_the_person(cause),
+                BundleRefusal::Part { name, .. } => (StatusCode::BAD_REQUEST, serde_json::json!({
+                    "code": cause.code(), "part": name
+                }).to_string()),
+                BundleRefusal::Missing(_) if matches!(&error, BundleRefusal::Requirement { .. }) => {
+                    told_to_the_person(&error)
+                }
                 BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
                     access_http_refusal(&crate::access_gate::AccessDenial::from_text(why))
                 }
@@ -981,6 +1100,11 @@ pub async fn launch_capsule(
         // Nothing is told or recorded as started before it is ready.
         let joined = launch.joined();
         let opened = launch.opened().await;
+        if !joined {
+            if let Some(compiled) = crate::speed::take_compiled(&handle.id.0) {
+                crate::speed::step(if compiled { "compiled" } else { "prepared" });
+            }
+        }
         let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
         if !joined {
             audit_log.capsule_launch(
@@ -999,7 +1123,10 @@ pub async fn launch_capsule(
         }));
     }
     if req.path.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Missing capsule path.".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            say!("server.missing_capsule_path").into(),
+        ));
     }
     let (launcher, admission, grant_name, document_uri, agent_audit) = match req.agent_id.as_deref()
     {
@@ -1089,7 +1216,7 @@ pub async fn launch_capsule(
     if launcher.is_none() {
         check_unbound_launch(
             data_dir.as_deref(),
-            "Guest launches require a signed Home grant.",
+            say!("server.guest_launches_require_a_signed_home_grant"),
         )?;
     }
     if let (Some(p), Some(home)) = (&launcher, &data_dir) {
@@ -1111,6 +1238,7 @@ pub async fn launch_capsule(
         let (live, launch) = crate::runtime::Launch::of(&runtime, Box::pin(live)).await;
         if let Some(info) = live.map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))? {
             let opened = launch.opened().await;
+            crate::speed::step("joined");
             let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             return Ok(Json(LaunchResponse {
                 id: info.id.clone(),
@@ -1131,6 +1259,7 @@ pub async fn launch_capsule(
     // A component is listed at admission with a `starting` entry and its
     // session. The worker changes it to `running` on `started`, which this
     // launch waits for, and records the status and cause when the guest ends.
+    crate::speed::step("grant");
     let start = Box::pin(async {
         match admission {
             Some(admission) => {
@@ -1170,11 +1299,22 @@ pub async fn launch_capsule(
         }
     });
     let (started, launch) = crate::runtime::Launch::of(&runtime, start).await;
+    crate::speed::step("admitted");
 
     match started {
         Ok((handle, signer)) => {
             // Nothing is told, recorded or signed as started before it is ready.
             let opened = launch.opened().await;
+            if !matches!(signer, crate::runtime::Signer::Reused(_)) {
+                if let Some(compiled) = crate::speed::take_compiled(&handle.id.0) {
+                    crate::speed::step(if compiled { "compiled" } else { "prepared" });
+                }
+            }
+            // An app that ran already is joined. Home does not time that as a start.
+            crate::speed::step(match signer {
+                crate::runtime::Signer::Reused(_) => "joined",
+                _ => "running",
+            });
             let opened = opened.map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let crate::runtime::Signer::Reused(status) = signer {
                 return Ok(Json(LaunchResponse {
@@ -1290,6 +1430,7 @@ mod access_http_refusal_tests {
             (PrincipalRequired, Http::FORBIDDEN),
             (NoVerifiedWallet, Http::FORBIDDEN),
             (OwnershipDenied, Http::FORBIDDEN),
+            (NoCopy, Http::FORBIDDEN),
             (NotConfigured, Http::SERVICE_UNAVAILABLE),
             (
                 UnsupportedChain("base-mainnet".into()),
@@ -1566,480 +1707,8 @@ fn principal_from_launch_request(
     }
 }
 
-/// The body of `DELETE /api/capsules/:id`: an optional reason (M1-R A10-R).
-/// A missing body, or a body naming no reason, keeps the earlier behaviour and
-/// records the reason `user`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StopRequest {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-/// Stops a running activation. A detached agent is ended by its watcher with
-/// `stopped: <reason>` as its cause, its pending requests denied by the
-/// Runtime, and its entry kept for 60 s. `provider.stop` ends a guest in guest
-/// code; the bridge's wait loop ends a guest inside a call.
-///
-/// An empty body is a stop with the reason `user`. Any other body is a
-/// [`StopRequest`] or the stop is refused with `400 invalid_stop_request`,
-/// and nothing is stopped. The answer is the entry as the stop left it: `200`
-/// with the status and cause its one end recorded, the same answer for every
-/// stop of that activation, or `202` if it has not ended within the stop's
-/// wait.
-pub async fn stop_capsule(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Path(id): Path<String>,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    let parsed = if body.is_empty() {
-        Ok(StopRequest::default())
-    } else {
-        serde_json::from_slice::<StopRequest>(&body)
-    };
-    let request = match parsed {
-        Ok(request) => request,
-        Err(error) => {
-            let refusal =
-                serde_json::json!({"error": "invalid_stop_request", "detail": error.to_string()});
-            return (StatusCode::BAD_REQUEST, Json(refusal)).into_response();
-        }
-    };
-    let reason = request
-        .reason
-        .map(|reason| reason.trim().to_string())
-        .filter(|reason| !reason.is_empty())
-        .unwrap_or_else(|| "user".to_string());
-    match runtime.stop_capsule_with_reason(&id, &reason).await {
-        Ok(Some(info)) => {
-            // One hold of the plan lock. A live row, or an effect that can
-            // still land, is stopping: the names are copied and stay in the
-            // book. Stopped is said only once the row has ended and nothing
-            // is in flight, and that answer is the one that removes the names.
-            capsule_stop_response(
-                info.id,
-                info.name,
-                info.status,
-                info.session_id,
-                (info.cause, info.wipe_failed),
-                info.bundle_cid,
-                runtime.plan_stop_decision(&id, info.ended_at.is_some()),
-            )
-        }
-        Ok(None) => {
-            // The registry row can be gone after its retention while an
-            // effect is still landing, or while a step resolved as unknown
-            // after that row left. That Stop still names the outcome. A row
-            // that left with nothing in the plan book is not found.
-            let decision = runtime.plan_stop_decision(&id, true);
-            if !decision.stopping && decision.unknown_steps.is_empty() {
-                (StatusCode::NOT_FOUND, format!("Capsule {} not found", id)).into_response()
-            } else {
-                capsule_stop_response(
-                    id.clone(),
-                    id.clone(),
-                    if decision.stopping {
-                        "stopping".to_string()
-                    } else {
-                        "stopped".to_string()
-                    },
-                    id,
-                    (None, false),
-                    None,
-                    decision,
-                )
-            }
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to stop capsule: {}", e),
-        )
-            .into_response(),
-    }
-}
-
-/// Body of `POST /api/capsules/stop-agent`. The agent id is the principal
-/// on the Runtime rows. A settle path that must end only the session its
-/// own Start made also names that `session_id`; without it every live row
-/// of the agent is stopped. A capsule name is not a field: an unknown field
-/// is refused and nothing is stopped.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StopAgentRequest {
-    agent_id: String,
-    #[serde(default)]
-    session_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct StoppedAgentBody {
-    session_id: String,
-    status: String,
-    /// Whether this stop left `ended_at` set. The gateway's signed row says
-    /// `ok` only when this is true and `status` is an ended status.
-    ended: bool,
-}
-
-#[derive(Serialize)]
-struct UnknownPlanStepBody {
-    session_id: String,
-    request_id: String,
-    /// Always `unknown`. The record uses the same word. This is not done
-    /// and it is not refused.
-    outcome: String,
-}
-
-#[derive(Serialize)]
-struct StopAgentResponse {
-    stopped: Vec<StoppedAgentBody>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    stopping: Vec<StoppedAgentBody>,
-    /// Steps whose record is unknown. Stop names them and does not call them
-    /// done or refused.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unknown: Vec<UnknownPlanStepBody>,
-    /// `stopped` when this call found the sessions already ended and did not
-    /// stop a further row.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    already: Option<String>,
-}
-
-fn capsule_stop_response(
-    body_id: String,
-    name: String,
-    status_text: String,
-    session_id: String,
-    // Why it ended, and whether a guest's files are still there.
-    (cause, wipe_failed): (Option<String>, bool),
-    bundle_cid: Option<String>,
-    decision: crate::runtime::PlanStopDecision,
-) -> axum::response::Response {
-    let status = if decision.stopping {
-        StatusCode::ACCEPTED
-    } else if wipe_failed {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::OK
-    };
-    let answer = CapsuleInfoResponse {
-        bundle_cid,
-        id: body_id,
-        name,
-        status: if decision.stopping {
-            "stopping".to_string()
-        } else if status_text != "failed" && !decision.unknown_steps.is_empty() {
-            "stopped".to_string()
-        } else {
-            status_text
-        },
-        session_id,
-        cause,
-        unknown_steps: decision.unknown_steps,
-    };
-    (status, Json(answer)).into_response()
-}
-
-fn unknown_step_bodies(runtime: &Runtime, agent_id: &str) -> Vec<UnknownPlanStepBody> {
-    runtime
-        .take_unknown_plan_steps(agent_id)
-        .into_iter()
-        .map(|step| UnknownPlanStepBody {
-            session_id: step.session_id,
-            request_id: step.request_id,
-            outcome: "unknown".to_string(),
-        })
-        .collect()
-}
-
-fn copy_unknown_step_bodies(runtime: &Runtime, agent_id: &str) -> Vec<UnknownPlanStepBody> {
-    runtime
-        .copy_unknown_plan_steps(agent_id)
-        .into_iter()
-        .map(|step| UnknownPlanStepBody {
-            session_id: step.session_id,
-            request_id: step.request_id,
-            outcome: "unknown".to_string(),
-        })
-        .collect()
-}
-
-fn stopped_rows_for_unknown(unknown: &[UnknownPlanStepBody]) -> Vec<StoppedAgentBody> {
-    let mut sessions: Vec<String> = unknown.iter().map(|step| step.session_id.clone()).collect();
-    sessions.sort();
-    sessions.dedup();
-    sessions
-        .into_iter()
-        .map(|session_id| StoppedAgentBody {
-            session_id,
-            status: "stopped".to_string(),
-            ended: true,
-        })
-        .collect()
-}
-
-/// Stops every live row whose principal is this agent. The start record is
-/// checked before the row is stopped: a missing record, or one that names
-/// another agent, is refused and that row stays up. The session's one end
-/// writes the one audit, with the reason of that end, and then drops the
-/// record. This route does not write a second one. A row is chosen by the
-/// principal. The host's capsule name is not read.
-pub async fn stop_agent_session(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(_audit_log): Extension<Arc<AuditLog>>,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    let request = match serde_json::from_slice::<StopAgentRequest>(&body) {
-        Ok(request) => request,
-        Err(error) => {
-            let refusal =
-                serde_json::json!({"error": "invalid_stop_request", "detail": error.to_string()});
-            return (StatusCode::BAD_REQUEST, Json(refusal)).into_response();
-        }
-    };
-    let agent_id = request.agent_id;
-    if agent_id.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "an agent stop needs an agent id".to_string(),
-        )
-            .into_response();
-    }
-    // This Stop's guard clears only its own token, including cancellation and panic.
-    // Lock order, shared with retire and one live run: `begin_agent_stop`
-    // takes `agent_launches`, then `stop_marks`. The live-run mutex is not
-    // taken here. A Start admits `live_runs` only while it already holds
-    // `agent_launches`.
-    let _stop = runtime.begin_agent_stop(&agent_id).await;
-    #[cfg(test)]
-    {
-        runtime.pause_before_stop_rows(&agent_id).await;
-        if runtime.take_stop_panic_after_mark(&agent_id) {
-            panic!("stop panicked after its mark");
-        }
-    }
-    stop_collected_agent_rows(&runtime, &agent_id, request.session_id.as_deref()).await
-}
-
-/// `stopping` (202) while a plan effect of this agent can still land.
-/// `stopped` is not said for that session.
-///
-/// The same holds for a session whose model run may still go on.
-async fn work_still_open(
-    runtime: &Runtime,
-    agent_id: &str,
-    only_session: Option<&str>,
-) -> Option<axum::response::Response> {
-    let mut sessions = runtime.inflight_plan_sessions(agent_id);
-    for session in runtime.agent_runs_left(agent_id).await {
-        if only_session.is_none_or(|only| only == session) && !sessions.contains(&session) {
-            sessions.push(session);
-        }
-    }
-    // A landing effect keeps the names in the book. Only a stopped answer
-    // removes them.
-    let unknown = if sessions.is_empty() {
-        unknown_step_bodies(runtime, agent_id)
-    } else {
-        copy_unknown_step_bodies(runtime, agent_id)
-    };
-    if sessions.is_empty() && unknown.is_empty() {
-        return None;
-    }
-    if sessions.is_empty() {
-        return Some(
-            (
-                StatusCode::OK,
-                Json(StopAgentResponse {
-                    stopped: stopped_rows_for_unknown(&unknown),
-                    stopping: Vec::new(),
-                    unknown,
-                    already: None,
-                }),
-            )
-                .into_response(),
-        );
-    }
-    Some(
-        (
-            StatusCode::ACCEPTED,
-            Json(StopAgentResponse {
-                stopped: Vec::new(),
-                stopping: sessions
-                    .into_iter()
-                    .map(|session_id| StoppedAgentBody {
-                        session_id,
-                        status: "stopping".to_string(),
-                        ended: false,
-                    })
-                    .collect(),
-                unknown,
-                already: None,
-            }),
-        )
-            .into_response(),
-    )
-}
-
-/// Reads and stops rows after the per-agent stopping flag is set.
-/// `only_session` is the settle path of a Start: keep only that row, so an
-/// earlier session of the same agent, which already has its own completion
-/// row, stays up. `None` stops every live row of the agent.
-pub(crate) async fn stop_collected_agent_rows(
-    runtime: &Runtime,
-    agent_id: &str,
-    only_session: Option<&str>,
-) -> axum::response::Response {
-    let mut ids = runtime.live_sessions_for_agent(agent_id).await;
-    if let Some(session_id) = only_session {
-        ids.retain(|id| id == session_id);
-    }
-    #[cfg(test)]
-    runtime.pause_before_stop_rows(agent_id).await;
-    if ids.is_empty() {
-        if let Some(response) = work_still_open(runtime, agent_id, only_session).await {
-            return response;
-        }
-        return (
-            StatusCode::NOT_FOUND,
-            format!("agent {agent_id} has no running session"),
-        )
-            .into_response();
-    }
-    let mut ready = Vec::new();
-    let mut refusal: Option<&'static str> = None;
-    for id in &ids {
-        let Some(info) = runtime.get_capsule(id).await else {
-            continue;
-        };
-        if info.ended_at.is_some() {
-            continue;
-        }
-        match runtime.agent_session(id).await {
-            Some(record) if record.agent_id == agent_id => ready.push(id.clone()),
-            Some(_) => {
-                refusal = Some("agent session record names a different agent");
-            }
-            None => {
-                refusal = Some("agent session has no start record");
-            }
-        }
-    }
-    if ready.is_empty() {
-        // A 409 is this call's answer. An earlier unknown step does not
-        // replace it, and this call does not take those names.
-        if let Some(reason) = refusal {
-            return (StatusCode::CONFLICT, reason.to_string()).into_response();
-        }
-        if let Some(response) = work_still_open(runtime, agent_id, only_session).await {
-            return response;
-        }
-        return (
-            StatusCode::OK,
-            Json(StopAgentResponse {
-                stopped: Vec::new(),
-                stopping: Vec::new(),
-                unknown: Vec::new(),
-                already: Some("stopped".to_string()),
-            }),
-        )
-            .into_response();
-    }
-    let mut stopped = Vec::with_capacity(ready.len());
-    let mut stopping = Vec::new();
-    for id in ready {
-        let matches = runtime
-            .agent_session(&id)
-            .await
-            .is_some_and(|record| record.agent_id == agent_id);
-        if !matches {
-            if let Some(info) = runtime.get_capsule(&id).await {
-                stopped.push(StoppedAgentBody {
-                    session_id: info.session_id,
-                    status: info.status,
-                    ended: info.ended_at.is_some(),
-                });
-            }
-            continue;
-        }
-        let info = match runtime.stop_capsule_with_reason(&id, "owner").await {
-            Ok(Some(info)) => {
-                runtime.note_agent_stop_requested(agent_id);
-                info
-            }
-            Ok(None) => continue,
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to stop agent session: {error}"),
-                )
-                    .into_response();
-            }
-        };
-        let goes_on = info.ended_at.is_none() || info.has_a_run_left();
-        if goes_on || runtime.plan_effect_inflight(&id) {
-            stopping.push(StoppedAgentBody {
-                session_id: info.session_id,
-                status: "stopping".to_string(),
-                ended: false,
-            });
-        } else {
-            stopped.push(StoppedAgentBody {
-                session_id: info.session_id,
-                status: info.status,
-                ended: true,
-            });
-        }
-    }
-    // A session whose row already ended is absent from the live list, and its
-    // effect can still be landing. Name that session here. The answer is 202
-    // while any such effect remains.
-    for session_id in runtime.inflight_plan_sessions(agent_id) {
-        if stopping.iter().any(|row| row.session_id == session_id) {
-            continue;
-        }
-        if let Some(pos) = stopped.iter().position(|row| row.session_id == session_id) {
-            stopped.remove(pos);
-        }
-        stopping.push(StoppedAgentBody {
-            session_id,
-            status: "stopping".to_string(),
-            ended: false,
-        });
-    }
-    // A session named in stopping is not also named in stopped.
-    stopped.retain(|row| {
-        !stopping
-            .iter()
-            .any(|stopping_row| stopping_row.session_id == row.session_id)
-    });
-    // While anything is still stopping, the names stay in the book for the
-    // Stop that later says stopped.
-    let unknown = if stopping.is_empty() {
-        unknown_step_bodies(runtime, agent_id)
-    } else {
-        copy_unknown_step_bodies(runtime, agent_id)
-    };
-    if stopped.is_empty() && stopping.is_empty() {
-        stopped = stopped_rows_for_unknown(&unknown);
-    }
-    let already = (stopped.is_empty() && stopping.is_empty() && unknown.is_empty())
-        .then(|| "stopped".to_string());
-    let status = if stopping.is_empty() {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    (
-        status,
-        Json(StopAgentResponse {
-            stopped,
-            stopping,
-            unknown,
-            already,
-        }),
-    )
-        .into_response()
-}
+mod stopping;
+pub use stopping::*;
 
 /// A resident launch carries only a canonical CID; the signed grant owns identity.
 #[derive(Deserialize)]
@@ -2126,7 +1795,10 @@ pub async fn open_launch(
     let guest = BridgePrincipal::visitor_id(&data_dir, person.principal_id())
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
     if guest {
-        return Err((StatusCode::FORBIDDEN, "Guests cannot open pages.".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            say!("server.guests_cannot_open_pages").into(),
+        ));
     }
     match runtime
         .open_for_page(&data_dir, &req.cid, person.principal_id())
@@ -2582,6 +2254,21 @@ pub(crate) mod tests {
             "path": "chat-room", "launch_selector": {"conversation_id": "direct:42"}
         }));
         assert!(request.is_ok(), "{request:?}");
+        // The same for the run that a window shows, and nothing beside it.
+        let for_the_run = |start: serde_json::Value| {
+            let mut start = serde_json::json!({ "run": "run-1", "start": start });
+            let asked = serde_json::json!({
+                "path": "chat-room", "launch_selector": { "open_run": start }
+            });
+            let read = serde_json::from_value::<LaunchRequest>(asked).unwrap();
+            start["principal_id"] = "b".into();
+            let more = serde_json::json!({ "path": "chat-room", "launch_selector": { "open_run": start } });
+            assert!(serde_json::from_value::<LaunchRequest>(more).is_err());
+            read.launch_selector.unwrap()
+        };
+        let ben = for_the_run(serde_json::json!({ "conversation_id": "direct:42" }));
+        assert!(ben.valid_for("chat-room"));
+        assert!(!for_the_run(serde_json::json!("direct:42")).valid_for("chat-room"));
     }
 
     #[test]
@@ -9272,7 +8959,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Row 1 refusal, round 2: the folder that would load names the stored
+    /// Row 1 refusal: the folder that would load names the stored
     /// Agent Host and writes the stored byte CID into its own `.elastos-cid`,
     /// but its entrypoint bytes are other code. Admission compares the walk of
     /// the folder with the CID the Runtime stored at creation, so the forged
@@ -9429,7 +9116,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Round 3, point 1: the launch grant is checked against the name of the
+    /// The launch grant is checked against the name of the
     /// one walked manifest, not against an earlier read of `capsule.json`.
     /// The stored host's own bytes are unchanged; a grant that names another
     /// capsule is refused before admission and before any principal binds.
@@ -9648,7 +9335,7 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }
 
-    /// Round 3, point 3: a record written before the Runtime stored the Agent
+    /// A record written before the Runtime stored the Agent
     /// Host's byte CID still loads through the real strict parser, and every
     /// launch of it is refused by name. The missing CID is never re-derived
     /// from `.elastos-cid` or from the release record.
@@ -13615,6 +13302,152 @@ pub(crate) mod tests {
         let landing_bytes = to_bytes(landing.into_body(), usize::MAX).await.unwrap();
         let landing_answer: serde_json::Value = serde_json::from_slice(&landing_bytes).unwrap();
         assert_eq!(landing_answer["status"], "stopping");
+    }
+
+    /// A settle-stop of the session this Start made leaves an earlier
+    /// session's unknown step, and a landing effect of that earlier session,
+    /// in the book. The later Stop of the whole agent still names them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_settle_stop_keeps_another_sessions_unknown_step() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "person:local:settle-unknown";
+        let earlier = "session-earlier-unknown";
+        let later = "session-later-unknown";
+        runtime.bind_plan_instance(earlier, agent);
+        let unknown_guard = Runtime::try_enter_plan_effect(
+            &runtime.plan_book(),
+            earlier,
+            agent,
+            "step-earlier-unknown",
+        )
+        .expect("the earlier step enters");
+        runtime.note_plan_instance_ended(earlier);
+        crate::runtime::resolve_unknown_plan_effect("step-earlier-unknown");
+        drop(unknown_guard);
+        runtime
+            .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
+                id: later.to_string(),
+                name: "planted".to_string(),
+                status: "running".to_string(),
+                capsule_type: elastos_common::CapsuleType::Wasm,
+                handle: None,
+                session_id: later.to_string(),
+                principal: Some(agent.to_string()),
+                cause: None,
+                authority_settled: false,
+                wipe_failed: false,
+                ended_at: None,
+            })
+            .await;
+        runtime
+            .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
+                agent_id: agent.to_string(),
+                owner: "planted-owner".into(),
+                host_cid: "planted".into(),
+                launch_id: format!("launch:{later}"),
+                session_id: later.to_string(),
+            })
+            .await;
+        let settled = stop_collected_agent_rows(&runtime, agent, Some(later)).await;
+        let settled_bytes = axum::body::to_bytes(settled.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let settled_body: serde_json::Value = serde_json::from_slice(&settled_bytes).unwrap();
+        let named = runtime.copy_unknown_plan_steps(agent, None);
+        assert_eq!(
+            named.len(),
+            1,
+            "the settle stop took the earlier unknown step: {settled_body}"
+        );
+        assert_eq!(named[0].session_id, earlier);
+        assert_eq!(named[0].request_id, "step-earlier-unknown");
+        let unknown = settled_body["unknown"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            unknown.iter().all(|step| step["session_id"] != earlier),
+            "the settle stop named the earlier unknown step: {settled_body}"
+        );
+        let again = stop_collected_agent_rows(&runtime, agent, Some(later)).await;
+        let again_bytes = axum::body::to_bytes(again.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let again_text = String::from_utf8_lossy(&again_bytes);
+        assert!(
+            !again_text.contains(earlier),
+            "the second settle stop named the earlier session: {again_text}"
+        );
+        assert_eq!(
+            runtime.copy_unknown_plan_steps(agent, None).len(),
+            1,
+            "the second settle stop took the earlier unknown step"
+        );
+
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let earlier = "session-earlier-landing";
+        let later = "session-later-landing";
+        runtime.bind_plan_instance(earlier, agent);
+        let landing = Runtime::try_enter_plan_effect(
+            &runtime.plan_book(),
+            earlier,
+            agent,
+            "step-earlier-landing",
+        )
+        .expect("the landing step enters");
+        runtime.note_plan_instance_ended(earlier);
+        runtime
+            .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
+                id: later.to_string(),
+                name: "planted".to_string(),
+                status: "running".to_string(),
+                capsule_type: elastos_common::CapsuleType::Wasm,
+                handle: None,
+                session_id: later.to_string(),
+                principal: Some(agent.to_string()),
+                cause: None,
+                authority_settled: false,
+                wipe_failed: false,
+                ended_at: None,
+            })
+            .await;
+        runtime
+            .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
+                agent_id: agent.to_string(),
+                owner: "planted-owner".into(),
+                host_cid: "planted".into(),
+                launch_id: format!("launch:{later}"),
+                session_id: later.to_string(),
+            })
+            .await;
+        let settled = stop_collected_agent_rows(&runtime, agent, Some(later)).await;
+        assert_eq!(
+            settled.status(),
+            StatusCode::OK,
+            "the settle stop of the later session waited on the earlier landing step"
+        );
+        let settled_bytes = axum::body::to_bytes(settled.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let settled_body: serde_json::Value = serde_json::from_slice(&settled_bytes).unwrap();
+        assert!(
+            settled_body["stopping"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|row| row["session_id"] != earlier),
+            "the settle stop named the earlier landing session: {settled_body}"
+        );
+        assert!(
+            runtime.plan_effect_inflight(earlier),
+            "the settle stop dropped the earlier landing step"
+        );
+        drop(landing);
     }
 }
 

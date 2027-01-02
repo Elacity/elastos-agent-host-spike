@@ -1,5 +1,5 @@
 # `wasm-capsule-tools`, the lab's host-side library. It names a lab bundle only
-# through cc-capsule-identity's lab CID (one re-export in src/lib.rs), holds
+# through capsule-identity's lab CID (one re-export in src/lib.rs), holds
 # this capsule's own `elastos.capsule/v1` manifest bytes, and holds wc-004's
 # one verify path (src/verify.rs). A member of the lab workspace, sharing its
 # Cargo.lock. The root package `capsule` uses it only as a dev-dependency for
@@ -11,12 +11,12 @@ edition = "2021"
 publish = false
 
 # The one bundle-identity rule, the checked bundle and the test-key name
-# signature live in the cc-capsule-identity lane's crate (read-only here). It
+# signature live in the capsule-identity lane's crate (read-only here). It
 # path-depends on the Runtime's `elastos-common` and `elastos-identity`, so
 # this workspace's Cargo.lock holds that crate's dependencies too (README,
 # "The lockfile coupling").
 #
-# The verifier's other two inputs: the cx-wasm-audit lane's
+# The verifier's other two inputs: the wasm-audit lane's
 # `wasm-capsule-audit` (read-only here, a member of this workspace), the one
 # import reader, so this crate has no `wasmparser` of its own; and the
 # Runtime's `CapsuleManifest` (read-only), the one reader of `capsule.json`,

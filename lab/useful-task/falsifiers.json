@@ -1,5 +1,5 @@
 {
-  "about": "Useful-task falsifiers. Paths are relative to examples/agent-host. Replace the old text exactly once; the named test must run and fail, then pass after restoring the original bytes. The command is useful-task. F-UT1 plants the unconditional accept as the first statement of judge, the hand plant in LOG.md 001.",
+  "about": "Useful-task falsifiers. Paths are relative to capsules/agent-host. Replace the old text exactly once; the named test must run and fail, then pass after restoring the original bytes. The command is useful-task. F-UT1 plants the unconditional accept as the first statement of judge, the hand plant in LOG.md 001.",
   "falsifiers": [
     {
       "id": "F-UT1",

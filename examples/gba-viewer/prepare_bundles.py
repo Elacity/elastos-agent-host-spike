@@ -2,10 +2,10 @@
 """Build the two bundle SOURCE folders for the GBA page and one game.
 
 The page folder holds the product page assets byte-for-byte
-(`capsules/gba-emulator/browser/**`, `browser/UPSTREAM.md` included) and a
+(`examples/gba-viewer/page/browser/**`, `browser/UPSTREAM.md` included) and a
 by-CID manifest derived by `derive_manifest.py`. The content folder holds the
 product ROM byte-for-byte at the path its product folder has it
-(`capsules/gba-ucity/ucity.gba`) and a by-CID manifest derived the same way.
+(`capsules/gba-nonogram/nonogram.gba`) and a by-CID manifest derived the same way.
 
 No product byte is copied into the checkout; the output folder is named on the
 command line and must be outside it. Each staged byte is compared with the
@@ -27,10 +27,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import derive_manifest as mapping  # noqa: E402
 
-PAGE_SOURCE = pathlib.Path("capsules/gba-emulator/browser")
-PAGE_MANIFEST = pathlib.Path("capsules/gba-emulator/capsule.json")
-CONTENT_SOURCE = pathlib.Path("capsules/gba-ucity/ucity.gba")
-CONTENT_MANIFEST = pathlib.Path("capsules/gba-ucity/capsule.json")
+PAGE_SOURCE = pathlib.Path("examples/gba-viewer/page/browser")
+PAGE_MANIFEST = pathlib.Path("examples/gba-viewer/page/capsule.json")
+CONTENT_SOURCE = pathlib.Path("capsules/gba-nonogram/nonogram.gba")
+CONTENT_MANIFEST = pathlib.Path("capsules/gba-nonogram/capsule.json")
 CORE_SOURCE = pathlib.Path("examples/gba-viewer/core")
 
 
@@ -79,7 +79,7 @@ def stage_page_assets(repo, out, page_out, receipt):
         if not source.is_file():
             refuse(f"prepare_bundles_not_regular_file: {source.relative_to(repo)}")
         # The bundle keeps the product layout: `browser/index.html` is the
-        # entrypoint, so the page folder mirrors `capsules/gba-emulator/`.
+        # entrypoint, so the page folder mirrors `examples/gba-viewer/page/`.
         relative = source.relative_to(source_dir.parent)
         name = f"page/{relative}"
         stage_file(repo, source, out, page_out / relative, name, receipt)

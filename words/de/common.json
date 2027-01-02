@@ -1,0 +1,18 @@
+{
+  "common.home_stopped_reading_the_shared_file": "Home hat das Lesen der geteilten Datei vorzeitig beendet. Versuche es noch einmal.",
+  "common.browser_display_attachment_is_already_pending": "Eine Verbindung zur Anzeige von Browser wird schon hergestellt.",
+  "common.browser_display_generation_changed": "Die Anzeige von Browser hat sich geändert.",
+  "common.browser_page_ownership_changed_during_display": "Während die Anzeige verbunden wurde, hat die Seite von Browser den Besitzer gewechselt.",
+  "common.browser_engine_does_not_support_display": "Die Browser-Engine kann diese Seite nicht mit einer Anzeige verbinden.",
+  "common.browser_display_attachment_failed_the_page": "Die Anzeige von Browser ließ sich nicht verbinden. Die Seite gehört weiter der Runtime.",
+  "common.browser_display_attachment_outcome_is": "Es ist nicht klar, ob die Anzeige von Browser verbunden ist. Sende dieselbe Anfrage noch einmal.",
+  "common.browser_engine_and_runtime_versions_are": "Browser-Engine und Runtime passen nicht zusammen. Aktualisiere beide auf eine passende Version.",
+  "common.browser_engine_is_unavailable_choose_an": "Die Browser-Engine ist nicht verfügbar. Wähle eine verfügbare erlaubte Engine.",
+  "common.the_selected_browser_engine_is_unavailable": "Die gewählte Browser-Engine ist nicht verfügbar. Wähle eine verfügbare erlaubte Engine.",
+  "common.the_selected_browser_engine_does_not_support": "Die gewählte Browser-Engine unterstützt diese Anzeige und Abschirmung nicht.",
+  "common.an_approved_browser_engine_with_the_required": "Es braucht eine erlaubte Browser-Engine mit der nötigen Anzeige und Abschirmung.",
+  "common.elastos_bus_v1_contract_is_deprecated_and": "{ELASTOS_BUS_V1_CONTRACT} ist veraltet und wird am {BUS_V1_REMOVAL_DATE} entfernt. Nenne in wit_interfaces jede Schnittstelle, die die App nutzt, wie `elastos capsule init` es macht.",
+  "common.elastos_bus_v1_contract_was_removed_on_bus_v1": "{ELASTOS_BUS_V1_CONTRACT} wurde am {BUS_V1_REMOVAL_DATE} entfernt. Nenne in wit_interfaces jede Schnittstelle, die die App nutzt, wie `elastos capsule init` es macht.",
+  "common.browser_engine_is_not_ready_reason_prepare": "Die Browser-Engine ist nicht bereit: {reason}. Bereite sie vor oder wähle eine andere erlaubte Engine.",
+  "common.this_folder_is_no_longer_open_to_apps_files": "Dieser Ordner ist für Apps nicht mehr offen. Dateien, die eine ältere App dort gespeichert hat, sind noch auf diesem Computer."
+}

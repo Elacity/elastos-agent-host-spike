@@ -511,6 +511,277 @@ fn create_managed_account_reuses_principal_key_across_evm_namespaces() {
     assert_eq!(provider.store.managed_wallets.len(), 2);
 }
 
+fn create_reusable_account(provider: &mut WalletProvider, principal: &str, chain: &str) -> String {
+    let response = provider.create_managed_account(CreateManagedAccountInput {
+        principal_id: principal.into(),
+        chain_namespace: chain.into(),
+        label: None,
+        create_new: false,
+    });
+    let Response::Ok { data: Some(data) } = response else {
+        panic!("managed account creation failed");
+    };
+    data["account"]["account_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn recreating_a_managed_account_keeps_one_record_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal = "person:local:alice";
+    let id = create_reusable_account(&mut provider, principal, "eip155:20");
+    let other = create_reusable_account(&mut provider, principal, "eip155:8453");
+    assert!(provider.revoke_account(principal, &id).is_ok());
+    assert_eq!(
+        create_reusable_account(&mut provider, principal, "eip155:20"),
+        id
+    );
+    drop(provider);
+
+    let provider = init_provider(dir.path());
+    let accounts = &provider.store.accounts;
+    assert_eq!(accounts.len(), 2);
+    for account_id in [id, other] {
+        assert!(accounts
+            .iter()
+            .any(|row| row.account_id == account_id && row.revoked_at.is_none()));
+    }
+}
+
+#[test]
+fn revocation_selects_the_active_record_after_an_older_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal = "person:local:alice";
+    let id = create_reusable_account(&mut provider, principal, "eip155:20");
+    let mut old = provider.store.accounts[0].clone();
+    old.revoked_at = Some(1);
+    provider.store.accounts.insert(0, old);
+    assert!(provider.revoke_account(principal, &id).is_ok());
+    assert_eq!(provider.store.accounts[0].revoked_at, Some(1));
+    assert!(provider.store.accounts[1].revoked_at.is_some());
+}
+
+fn create_shared_account(provider: &mut WalletProvider, chain: &str) -> LinkedAccount {
+    let principal = "person:local:alice";
+    let response = invoke_wallet(
+        provider,
+        principal,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: chain.into(),
+            label: None,
+            create_new: false,
+        },
+    );
+    let Response::Ok { data: Some(data) } = response else {
+        panic!("failed to create account on {chain}");
+    };
+    assert_eq!(data["created"], true);
+    let id = data["account"]["account_id"].as_str().unwrap();
+    provider.active_account(principal, id).unwrap().clone()
+}
+
+#[test]
+fn recreated_account_replaces_the_removed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    create_shared_account(&mut provider, "eip155:20");
+    let base = create_shared_account(&mut provider, "eip155:8453");
+    assert!(matches!(
+        provider.revoke_account(&base.principal_id, &base.account_id),
+        Response::Ok { .. }
+    ));
+    let recreated = create_shared_account(&mut provider, "eip155:8453");
+    assert_eq!(recreated.account_id, base.account_id);
+    assert_eq!(provider.store.accounts.len(), 2);
+    assert_eq!(provider.store.accounts[1].account_id, base.account_id);
+    assert!(provider.store.accounts[1].revoked_at.is_none());
+}
+
+// Older providers appended the active row after the removed one.
+fn legacy_recreated_account(provider: &mut WalletProvider) -> LinkedAccount {
+    let account = create_shared_account(provider, "eip155:20");
+    let mut removed = account.clone();
+    removed.revoked_at = Some(1);
+    provider.store.accounts.insert(0, removed);
+    account
+}
+
+#[test]
+fn legacy_account_import_exports_one_recovery_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let account = legacy_recreated_account(&mut provider);
+    let Response::Ok { data: Some(key) } =
+        provider.export_managed_recovery_key(&account.principal_id, &account.account_id)
+    else {
+        panic!("expected recovery key");
+    };
+    assert!(provider
+        .import_managed_recovery_key(ImportManagedRecoveryKeyInput {
+            principal_id: account.principal_id.clone(),
+            recovery_key: &key,
+            label: None,
+        })
+        .is_ok());
+    let Response::Ok { data: Some(set) } =
+        provider.export_managed_recovery_set(&account.principal_id)
+    else {
+        panic!("expected a valid recovery set after import");
+    };
+    assert_eq!(set["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(set["keys"][0]["account_id"], account.account_id);
+    assert_eq!(provider.store.accounts.len(), 1);
+}
+
+fn link_external(provider: &mut WalletProvider, account: &LinkedAccount) {
+    let response = invoke_wallet(
+        provider,
+        &account.principal_id,
+        "wallet-metamask",
+        WalletProviderOperationV2::LinkVerifiedAccount {
+            proof_binding_id: "proof:eip155:20:connector".into(),
+            chain_namespace: account.chain_namespace.clone(),
+            address: account.address.clone(),
+            proof_type: "siwe".into(),
+            label: None,
+            provider_id: None,
+            wallet_peer_name: None,
+        },
+    );
+    assert!(response.is_ok());
+}
+
+#[test]
+fn legacy_account_relink_keeps_the_active_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let account = legacy_recreated_account(&mut provider);
+    provider.store.accounts[0].label = Some("Old".into());
+    provider.store.accounts[1].label = Some("Current".into());
+    link_external(&mut provider, &account);
+    let provider = init_provider(dir.path());
+    assert_eq!(provider.store.accounts.len(), 1);
+    let linked = provider
+        .active_account(&account.principal_id, &account.account_id)
+        .unwrap();
+    assert_eq!(linked.label.as_deref(), Some("Current"));
+    assert_eq!(linked.connector_id.as_deref(), Some("wallet-metamask"));
+}
+
+#[test]
+fn legacy_account_removal_ends_requests_for_all_active_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let account = create_shared_account(&mut provider, "eip155:20");
+    link_external(&mut provider, &account);
+    // A legacy relink left the managed row behind the new connector row.
+    provider.store.accounts.push(account.clone());
+    provider.store.recovery_check = None;
+    let mut other = provider.store.accounts[0].clone();
+    other.principal_id = "person:local:bob".into();
+    provider.store.accounts.push(other.clone());
+    assert!(invoke_wallet(
+        &mut provider,
+        &account.principal_id,
+        "documents",
+        WalletProviderOperationV2::RequestApproval {
+            account_id: account.account_id.clone(),
+            chain_namespace: account.chain_namespace,
+            intent: "publish_envelope".into(),
+            resource: "elastos://content/publish".into(),
+            reason: "Publish document revision".into(),
+            payload: json!({"cid": "bafy-test"}),
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    )
+    .is_ok());
+    assert_eq!(
+        provider.store.approval_requests[0].status,
+        ApprovalStatus::Pending
+    );
+    assert!(provider
+        .revoke_account(&account.principal_id, &account.account_id)
+        .is_ok());
+    assert_eq!(
+        provider.store.approval_requests[0].status,
+        ApprovalStatus::Rejected
+    );
+    let provider = init_provider(dir.path());
+    assert!(provider.store.recovery_check.is_some());
+    assert_eq!(
+        provider.store.approval_requests[0].status,
+        ApprovalStatus::Rejected
+    );
+    assert!(provider
+        .active_account(&account.principal_id, &account.account_id)
+        .is_none());
+    assert!(provider
+        .active_account(&other.principal_id, &other.account_id)
+        .is_some());
+}
+
+#[test]
+fn recreated_account_keeps_open_requests_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let account = legacy_recreated_account(&mut provider);
+    let requested = invoke_wallet(
+        &mut provider,
+        &account.principal_id,
+        "system",
+        WalletProviderOperationV2::RequestApproval {
+            account_id: account.account_id.clone(),
+            chain_namespace: account.chain_namespace,
+            intent: "transaction_intent".into(),
+            resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+            reason: "Send EVM transaction".into(),
+            payload: transaction_intent_payload(&account.address),
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+    );
+    assert!(matches!(requested, Response::Ok { .. }), "{requested:?}");
+    let mut approved = provider.store.approval_requests[0].clone();
+    approved.request_id = "request:approved".into();
+    approved.status = ApprovalStatus::Approved;
+    approved.approved_at = Some(now_ts());
+    provider.store.approval_requests.push(approved);
+    provider.save().unwrap();
+    drop(provider);
+
+    let mut provider = init_provider(dir.path());
+    let requests = &provider.store.approval_requests;
+    assert_eq!(requests.len(), 2);
+    for status in [ApprovalStatus::Pending, ApprovalStatus::Approved] {
+        assert!(requests.iter().any(|request| request.status == status));
+    }
+    assert!(matches!(
+        provider.revoke_account(&account.principal_id, &account.account_id),
+        Response::Ok { .. }
+    ));
+    assert!(provider
+        .store
+        .approval_requests
+        .iter()
+        .all(|request| request.status == ApprovalStatus::Rejected));
+}
+
+#[test]
+fn recreated_account_can_be_removed_again_with_an_older_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let account = legacy_recreated_account(&mut provider);
+    assert!(matches!(
+        provider.revoke_account(&account.principal_id, &account.account_id),
+        Response::Ok { .. }
+    ));
+    assert!(provider
+        .active_account(&account.principal_id, &account.account_id)
+        .is_none());
+    assert_eq!(provider.store.accounts[0].revoked_at, Some(1));
+}
+
 /// A fresh Wallet's first EVM account is what Home setup creates. Without a
 /// transaction default it could pay for nothing: Creator found no account to
 /// mint with and listed no channels until the person found "Use by default".
@@ -1263,6 +1534,7 @@ fn a_contract_account_serves_only_its_own_chain() {
         Response::Error { code, .. } => assert_eq!(code, "invalid_request"),
         other => panic!("a contract account must not serve another chain, got {other:?}"),
     }
+    // Its wallet answers a payment with a hash, so nobody checks a signature.
     assert!(matches!(
         request_on(&mut provider, &contract_account_id, "eip155:20"),
         Response::Ok { .. }

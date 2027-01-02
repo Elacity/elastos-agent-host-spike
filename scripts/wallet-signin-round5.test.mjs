@@ -23,12 +23,12 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
  const system=page.frameLocator('iframe[title=system]'),wallet=page;
  const name=`${engine}-${width}-${kind.toLowerCase()}`;
  const signatures=async()=>f.state.calls.filter(c=>c.path==='/api/fixture-sdk'&&c.body.method==='personal_sign').length+await page.evaluate(()=>window.walletFixture.calls.filter(c=>['personal_sign','signMessage'].includes(c.method)).length);
- const pair=async purpose=>{await page.locator('.signin-dialog[data-state=pairing]').waitFor();assert.equal((await page.locator('.signin-dialog').innerText()).match(/relay that can see this computer's internet address/g)?.length,1,'pairing shows the relay disclosure once');const bounds=await page.locator('.signin-dialog').boundingBox();assert(purpose==='signin'?bounds.height<=900:bounds.height<700,'QR dialog fits its content and the sign-in choices stay within the viewport');await shot(page,name+'-'+purpose+'-qr');await page.locator('iframe[title=WalletConnect]').evaluate(frame=>frame.contentWindow.postMessage('fixture-pair','*'));};
+ const pair=async purpose=>{await page.locator('.signin-dialog[data-state=pairing]').waitFor();assert.equal((await page.locator('.signin-dialog').innerText()).match(/relay that can see the address this computer connects from/g)?.length,1,'pairing shows the relay disclosure once');const bounds=await page.locator('.signin-dialog').boundingBox();assert(purpose==='signin'?bounds.height<=900:bounds.height<700,'QR dialog fits its content and the sign-in choices stay within the viewport');await shot(page,name+'-'+purpose+'-qr');f.phone('fixture-pair');};
  try{
   await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);if(process.env.WALLET_ROUND5_BASELINE)assert(baselineLoads>0,'pinned baseline module was served');await page.evaluate(()=>{window.showFixtureApps();window.walletFixture.passkeyMode='pending';});
   await system.locator(ADD_READY).waitFor();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await wallet.locator('.signin-dialog[data-state=options]').waitFor();
   assert.doesNotMatch(await wallet.locator('.signin-dialog').innerText(),/Not connected|\bConnected\b/i);
-  if(kind==='WalletConnect'){assert.match(await wallet.locator('.signin-dialog').innerText(),/Rainbow, Trust/);assert.match(await wallet.locator('.signin-dialog').innerText(),/relay.*internet address/);}
+  if(kind==='WalletConnect'){assert.match(await wallet.locator('.signin-dialog').innerText(),/Rainbow, Trust/);assert.match(await wallet.locator('.signin-dialog').innerText(),/relay.*address this computer connects from/);}
   await shot(page,name+'-chooser');
   const choice=wallet.locator('.connection-option').filter({hasText:kind});
   await pressSeen(choice);
@@ -36,7 +36,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
   await wallet.getByRole('button',{name:'Sign message',exact:true}).click();
   await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();
   await wallet.locator('.signin-dialog[data-state=passkey]').waitFor();
-  if(kind==='WalletConnect'){assert.match(await wallet.locator('.signin-dialog').innerText(),/relay.*internet address/);assert.match(await wallet.locator('.signin-dialog').innerText(),/Fixture Wallet/);}
+  if(kind==='WalletConnect'){assert.match(await wallet.locator('.signin-dialog').innerText(),/relay.*address this computer connects from/);assert.match(await wallet.locator('.signin-dialog').innerText(),/Fixture Wallet/);}
   await shot(page,name+'-passkey');assert.equal(await signatures(),1);assert.equal(f.state.connected.length,0);
   assert(!f.state.calls.some(c=>/wallet\/(accounts|link)/.test(c.path)&&c.body));
   await page.evaluate(()=>{window.walletFixture.passkeyMode='normal';for(const job of window.walletFixture.pending.splice(0))job.resolve(job.result);});

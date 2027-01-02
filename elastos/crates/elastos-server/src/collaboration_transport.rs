@@ -124,7 +124,8 @@ struct GossipSchedule {
     last_repeat: Option<(String, Instant)>,
 }
 
-/// The acceptance receipts this Home owes senders whose posts it holds
+/// The acceptance receipts this Home owes: for a presence until it is this
+/// Home's turn (`presence_receipt_wait`), and to senders whose posts it holds
 /// durably and whose receipt reached nobody. The post is delivered, so the
 /// sender needs the confirmation and nothing else: this queue sends it again
 /// without the sender re-sending the post to every Home on the topic.
@@ -147,12 +148,35 @@ struct HeldReceipt {
     expires_at: u64,
     last_send: Instant,
     sends: u32,
+    /// For a presence, how long the receipt waits before its first send.
+    turn: Option<Duration>,
 }
 
 impl HeldReceipt {
     fn bytes(&self) -> usize {
         self.receipt_frame.len() + self.original_frame.len()
     }
+
+    fn wait(&self) -> Duration {
+        match self.sends {
+            0 => self.turn.unwrap_or_default(),
+            sends => gossip_resend_interval(true, sends),
+        }
+    }
+}
+
+/// How long this Home waits before it confirms a presence. Every Home hears
+/// every confirmation and the sender needs one, so whoever hears another
+/// Home's stays silent (`forget_confirmed_presence`). Among 20 people that
+/// leaves about 2 of 19 for each presence. A later step is twice as likely as
+/// the one before it, so few Homes answer first in a large room too, and the
+/// last step still ends before the sender's next send after 5 s. The step
+/// comes from the Home and the message, so it is another Home each time.
+fn presence_receipt_wait(local_device_did: &str, message_hash: &str) -> Duration {
+    const STEPS: u32 = 7;
+    let digest = Sha256::digest(format!("{local_device_did}\n{message_hash}"));
+    let drawn = u32::from(digest[0]) % ((1 << STEPS) - 1);
+    SHARED_CUSTODY_FAST_RETRY * (drawn + 1).ilog2()
 }
 
 impl ReceiptQueue {
@@ -228,6 +252,15 @@ impl GossipSchedule {
             .collect::<HashSet<_>>();
         self.sent.retain(|hash, _| hashes.contains(hash.as_str()));
         let one_waits = live.iter().any(|message| message.shared_chat());
+        // In the order in which Core took them, so the last one is the newest.
+        let newest = live
+            .iter()
+            .filter_map(|message| Some((message.presence_sender()?.1, message)))
+            .map(|(profile_did, message)| {
+                let hash = message.envelope_sha256().to_string();
+                (profile_did.to_string(), hash)
+            })
+            .collect::<HashMap<_, _>>();
         let mut shared = 0;
         let mut selected = live
             .into_iter()
@@ -235,13 +268,15 @@ impl GossipSchedule {
                 if message.shared_chat() && shared == MAX_CUSTODY_RETRIES_PER_CYCLE {
                     return false;
                 }
-                let due = self
-                    .sent
-                    .get(message.envelope_sha256())
-                    .is_none_or(|(last, sends)| {
-                        attempted_at.duration_since(*last)
+                let hash = message.envelope_sha256();
+                let replaced = message
+                    .presence_sender()
+                    .is_some_and(|(_, profile_did)| newest[profile_did] != hash);
+                let due = self.sent.get(hash).is_none_or(|(last, sends)| {
+                    !replaced
+                        && attempted_at.duration_since(*last)
                             >= gossip_resend_interval(message.shared_chat(), *sends)
-                    });
+                });
                 shared += usize::from(due && message.shared_chat());
                 due
             })
@@ -610,8 +645,15 @@ impl CollaborationTransportDriver {
         summary.remote_broadcasts += homes.remote_broadcasts;
         summary.send_failures += homes.send_failures;
         // The owed receipts follow the originals on the same Carrier link, so
-        // one send waits for the one before it.
-        let receipts = self.retry_receipts_once(now).await?;
+        // one send waits for the one before it. One that hangs holds up no post.
+        let receipts = self.retry_receipts_once(now);
+        let receipts = match tokio::time::timeout(SHARED_CUSTODY_FAST_RETRY, receipts).await {
+            Ok(result) => result?,
+            Err(_) => CollaborationOutgoingRetrySummary {
+                send_failures: 1,
+                ..CollaborationOutgoingRetrySummary::default()
+            },
+        };
         summary.attempted += receipts.attempted;
         summary.remote_broadcasts += receipts.remote_broadcasts;
         summary.local_only_buffered += receipts.local_only_buffered;
@@ -644,9 +686,7 @@ impl CollaborationTransportDriver {
                 if due.len() == MAX_CUSTODY_RETRIES_PER_CYCLE {
                     break;
                 }
-                if attempted_at.duration_since(held.last_send)
-                    < gossip_resend_interval(true, held.sends)
-                {
+                if attempted_at.duration_since(held.last_send) < held.wait() {
                     continue;
                 }
                 held.last_send = attempted_at;
@@ -683,14 +723,15 @@ impl CollaborationTransportDriver {
         Ok(summary)
     }
 
-    /// Keeps the receipt for a post this Home holds durably and whose receipt
-    /// reached nobody.
+    /// Keeps the receipt for a presence until its turn, and for a post this
+    /// Home holds durably when that receipt reached nobody.
     fn hold_receipt(
         &self,
         message_hash: &str,
         receipt_frame: &[u8],
         original_frame: &[u8],
         expires_at: u64,
+        turn: Option<Duration>,
     ) -> anyhow::Result<()> {
         let held = HeldReceipt {
             message_hash: message_hash.to_string(),
@@ -698,12 +739,22 @@ impl CollaborationTransportDriver {
             original_frame: original_frame.to_vec(),
             expires_at,
             last_send: Instant::now(),
-            sends: 1,
+            sends: u32::from(turn.is_none()),
+            turn,
         };
         let mut queue = self
             .receipts
             .lock()
             .map_err(|_| anyhow::anyhow!("held receipt lock poisoned"))?;
+        // A copy that comes while the receipt waits does not start its turn anew.
+        if turn.is_some()
+            && queue
+                .held
+                .iter()
+                .any(|entry| entry.message_hash == held.message_hash)
+        {
+            return Ok(());
+        }
         queue.retain(|entry| entry.message_hash != held.message_hash);
         while queue.held.len() >= MAX_HELD_RECEIPTS
             || queue.bytes.saturating_add(held.bytes()) > MAX_HELD_RECEIPT_BYTES
@@ -726,8 +777,27 @@ impl CollaborationTransportDriver {
         Ok(())
     }
 
+    /// Drops the presence receipt that this Home still owes when `frame` is
+    /// another Home's receipt that the sender takes. A post's receipt is each
+    /// Home's own and stays.
+    fn forget_confirmed_presence(&self, frame: &[u8], now: u64) -> anyhow::Result<()> {
+        let Some(hash) = self.core.receipted_message(frame) else {
+            return Ok(());
+        };
+        self.receipts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("held receipt lock poisoned"))?
+            .retain(|held| {
+                held.turn.is_none()
+                    || held.message_hash != hash
+                    || !self.core.receipt_confirms(frame, &held.original_frame, now)
+            });
+        Ok(())
+    }
+
     /// Broadcasts each pending original at once, then resends it until a
-    /// receipt settles it: Presence every 5 s, a Shared post with back-off
+    /// receipt settles it: Presence every 5 s until a newer one of the same
+    /// person replaces it, a Shared post with back-off
     /// (`gossip_resend_interval`). Gossip reaches Homes that no presence or
     /// Discovery lists and no direct dial reaches. A bootstrap node only
     /// forwards and sends nothing. A receipt says that one Home has the post;
@@ -910,7 +980,8 @@ impl CollaborationTransportDriver {
         Ok(())
     }
 
-    /// Ingests one frame and sends its receipt. Returns false when the frame
+    /// Ingests one frame and sends its receipt, for a presence at this Home's
+    /// turn. Returns false when the frame
     /// is not ingested and the cycle must retry it later.
     async fn ingest_frame(
         &self,
@@ -922,7 +993,7 @@ impl CollaborationTransportDriver {
             Ok(true) => {}
             Ok(false) => {
                 summary.deterministic_rejections += 1;
-                return true;
+                return self.forget_confirmed_presence(frame, now).is_ok();
             }
             Err(_) => return false,
         }
@@ -944,6 +1015,18 @@ impl CollaborationTransportDriver {
                 else {
                     return false;
                 };
+                if accepted.is_presence() {
+                    let hash = accepted.message_hash();
+                    return self
+                        .hold_receipt(
+                            hash,
+                            &receipt_frame,
+                            frame,
+                            accepted.message_expires_at(),
+                            Some(presence_receipt_wait(&self.core.local_device_did(), hash)),
+                        )
+                        .is_ok();
+                }
                 match self
                     .network
                     .send_gossip(&self.core, &receipt_frame, Some(frame))
@@ -965,6 +1048,7 @@ impl CollaborationTransportDriver {
                                 &receipt_frame,
                                 frame,
                                 accepted.message_expires_at(),
+                                None,
                             )
                             .is_err()
                         {
@@ -1950,10 +2034,10 @@ mod tests {
         assert_eq!(driver.retry_outgoing_once(NOW).await.unwrap().attempted, 1);
         authority.manager().revoke_all("test epoch").unwrap();
         tokio::time::advance(SHARED_CUSTODY_RETRY).await;
-        assert_eq!(
-            driver.retry_outgoing_once(NOW + 5).await.unwrap().attempted,
-            0
-        );
+        // Without the time limit around it: this look takes the turn that all answers of this process take, and while
+        // another test has it the stopped clock would jump past the limit.
+        let look = driver.retry_gossip_once(NOW + 5).await.unwrap();
+        assert_eq!(look.attempted, 0);
         assert!(ac.pending_outgoing(NOW + 5).unwrap().is_empty());
     }
     #[cfg(unix)]
@@ -2870,6 +2954,158 @@ mod tests {
         assert_eq!(ticks[post.envelope_sha256()][0], 0);
         assert_eq!(gaps(post.envelope_sha256()), [5, 10, 20, 40, 60, 60]);
     }
+
+    /// However many people are there, a presence gets about two confirmations,
+    /// and all of them within the 5 s after which its sender sends it again.
+    #[test]
+    fn a_presence_gets_few_confirmations_in_a_room_of_any_size() {
+        for (homes, most) in [(1, 1.0), (4, 2.0), (19, 2.5), (99, 3.0), (300, 4.0)] {
+            let mut sent = 0;
+            for message in 0..400 {
+                let waits = (0..homes)
+                    .map(|home| {
+                        presence_receipt_wait(&format!("home-{home}"), &message.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                let first = waits.iter().min().unwrap();
+                assert!(waits.iter().all(|wait| *wait <= Duration::from_secs(3)));
+                // Whoever waits one step longer has heard the first ones.
+                sent += waits.iter().filter(|wait| *wait == first).count();
+            }
+            let mean = sent as f64 / 400.0;
+            assert!(mean <= most, "{mean} confirmations among {homes} Homes");
+        }
+    }
+
+    /// Twenty Homes: those whose turn comes first confirm, the others hear it
+    /// and stay silent. When the sender did not hear it and sends the presence
+    /// again, it is confirmed again.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn homes_that_hear_a_presence_confirmed_stay_silent() {
+        let a = Fixture::new();
+        let ac = a.core();
+        let relay = BootstrapRelay::new(&a.profile);
+        let a_carrier = relay.join();
+        let (ad, port, _authority) =
+            granted_presence_driver(&a, ac.clone(), a_carrier.clone()).await;
+        let mut homes = Vec::new();
+        for _ in 0..19 {
+            let home = peer_fixture(&a);
+            let core = home.core();
+            let driver = home.driver(core.clone(), relay.join()).await;
+            homes.push((home, core, driver));
+        }
+        let presence = queued_presence(&a, &port, "here").await;
+        let hash = presence.envelope_sha256();
+        let waits = homes
+            .iter()
+            .map(|(_, core, _)| presence_receipt_wait(&core.local_device_did(), hash))
+            .collect::<Vec<_>>();
+        let first = waits
+            .iter()
+            .filter(|wait| *wait == waits.iter().min().unwrap());
+        let first = first.count();
+        assert!(first < homes.len());
+        for sends in 1..=2 {
+            ad.retry_outgoing_once(NOW).await.unwrap();
+            for _ in 0..9 {
+                for (_, _, driver) in &homes {
+                    driver.process_incoming_once(NOW).await.unwrap();
+                }
+                for (_, _, driver) in &homes {
+                    driver.retry_outgoing_once(NOW).await.unwrap();
+                }
+                tokio::time::advance(SHARED_CUSTODY_FAST_RETRY).await;
+            }
+            assert_eq!(relay.inbox(&a_carrier).len(), sends * first);
+            for (_, core, _) in &homes {
+                assert_eq!(core.pending_product_handoffs().unwrap().len(), 1);
+            }
+            tokio::time::advance(SHARED_CUSTODY_FAST_RETRY).await;
+        }
+        assert_eq!(ac.pending_outgoing(NOW).unwrap().len(), 1);
+        ad.process_incoming_once(NOW).await.unwrap();
+        assert!(ac.pending_outgoing(NOW).unwrap().is_empty());
+    }
+
+    /// A Home goes on to confirm a presence when what it heard is no
+    /// confirmation that the sender would take, and it keeps its own receipt
+    /// for a post whatever other Homes confirm.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn only_a_confirmation_that_the_sender_takes_silences_a_home() {
+        let a = Fixture::new();
+        let ac = a.core();
+        let (_, port, _authority) =
+            granted_presence_driver(&a, ac.clone(), FakeCarrier::new()).await;
+        let presence = queued_presence(&a, &port, "here").await;
+        let post = prepare_outgoing(&ac, "post", serde_json::json!({"body":"hi"}));
+        let (other, carrying) = (generate_keypair().0, generate_keypair().0);
+        for (message, carried_by, confirms) in [
+            (&presence, &other, 0),
+            (&presence, &carrying, 1),
+            (&post, &other, 1),
+        ] {
+            let b = peer_fixture(&a);
+            let carrier = FakeCarrier::new();
+            let driver = b.driver(b.core(), carrier.clone()).await;
+            let frame = sign_collaboration_transport_frame(&a.device_key, message.envelope_bytes());
+            let receipt = remote_receipt(&a, message, other.clone());
+            let receipt = sign_collaboration_transport_frame(carried_by, &receipt).unwrap();
+            let local_only = serde_json::json!({"status":"ok","broadcast":"local_only","data":{"remote_peer_count":0}});
+            let mut replies = vec![peek(0, 2, vec![gossip(&frame.unwrap()), gossip(&receipt)])];
+            // A post is confirmed at once; here nobody takes that.
+            replies.extend(message.shared_chat().then_some(local_only));
+            replies.push(ack(0, 2));
+            carrier.push(replies);
+            driver.process_incoming_once(NOW + 1).await.unwrap();
+            let before = receipted_hashes(&carrier).len();
+            tokio::time::advance(SHARED_CUSTODY_RETRY).await;
+            carrier.push([serde_json::json!({"status":"ok","data":{"remote_peer_count":1}})]);
+            driver.retry_outgoing_once(NOW + 1).await.unwrap();
+            assert_eq!(receipted_hashes(&carrier).len() - before, confirms);
+        }
+    }
+
+    /// A person says every 15 s that they are here, and each of these lives for
+    /// 45 s. While no Home answers, only the newest goes out again.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_presence_that_a_newer_one_replaced_is_not_sent_again() {
+        let a = Fixture::new();
+        let ac = a.core();
+        let carrier = FakeCarrier::new();
+        let (driver, port, _authority) =
+            granted_presence_driver(&a, ac.clone(), carrier.clone()).await;
+        let mut said = Vec::new();
+        let mut sent = Vec::new();
+        for tick in 0..90 {
+            if tick % 30 == 0 {
+                let presence = queued_presence(&a, &port, &format!("here-{tick}")).await;
+                said.push(presence.envelope_sha256().to_string());
+            }
+            let before = carrier.requests().len();
+            driver.retry_outgoing_once(NOW).await.unwrap();
+            for request in &carrier.requests()[before..] {
+                if request["op"] == "gossip_send" {
+                    let frame =
+                        crate::collaboration_protocol::verify_collaboration_transport_frame(
+                            request["message"].as_str().unwrap().as_bytes(),
+                        )
+                        .unwrap();
+                    let hash = collaboration_message_envelope_sha256(frame.envelope_bytes());
+                    let number = said.iter().position(|said| *said == hash).unwrap();
+                    sent.push((tick / 2, number));
+                }
+            }
+            tokio::time::advance(SHARED_CUSTODY_FAST_RETRY).await;
+        }
+        assert_eq!(ac.pending_outgoing(NOW).unwrap().len(), 3);
+        let expected = (0..9).map(|n| (n * 5, n / 3)).collect::<Vec<_>>();
+        assert_eq!(sent, expected);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn bootstrap_node_admits_and_sends_nothing_and_consumes_the_topic() {
@@ -2947,10 +3183,9 @@ mod tests {
             if !at_capacity {
                 ac.inject_write_fault(WriteFault::BeforeWrite);
             }
-            let (other, _) = generate_keypair();
             let frames = vec![
                 gossip(&receipt_frame(generate_keypair().0)),
-                gossip(&presence_frame(&a, &other, NOW)),
+                gossip(&remote_post(&a, "a post")),
             ];
             let carrier = FakeCarrier::new();
             let driver = a.driver(ac.clone(), carrier.clone()).await;
@@ -3157,7 +3392,7 @@ mod tests {
         );
     }
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn mixed_batch_waits_for_retryable_core_work_but_consumes_deterministic_rejections() {
         let fixture = Fixture::new();
         let core = fixture.core();
@@ -3221,7 +3456,6 @@ mod tests {
             peek(0, 7, frames.clone()),
             peek(0, 7, frames),
             sent.clone(),
-            sent,
             ack(0, 7),
         ]);
         core.inject_write_fault(WriteFault::BeforeWrite);
@@ -3240,11 +3474,16 @@ mod tests {
             CollaborationIncomingOnceOutcome::Acknowledged(CollaborationIncomingOnceSummary {
                 carrier_rejected_frames: 2,
                 incoming_acceptances: 2,
-                acceptance_receipt_broadcasts: 2,
+                acceptance_receipt_broadcasts: 1,
                 ..CollaborationIncomingOnceSummary::default()
             })
         );
         assert_eq!(core.pending_product_handoffs().unwrap().len(), 2);
+        // The presence is confirmed at this Home's turn.
+        tokio::time::advance(SHARED_CUSTODY_RETRY).await;
+        carrier.push([sent]);
+        let turn = driver.retry_outgoing_once(NOW + 5).await.unwrap();
+        assert_eq!((turn.attempted, turn.remote_broadcasts), (1, 1));
         let requests = carrier.requests();
         assert_eq!(
             requests
@@ -3260,8 +3499,8 @@ mod tests {
                 "gossip_peek",
                 "gossip_peek",
                 "gossip_send",
-                "gossip_send",
-                "gossip_ack"
+                "gossip_ack",
+                "gossip_send"
             ]
         );
         assert_eq!(
@@ -3308,7 +3547,7 @@ mod tests {
         );
     }
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_incoming_receipt_is_durable_before_its_single_send() {
         let fixture = Fixture::new();
         let core = fixture.core();
@@ -3324,16 +3563,18 @@ mod tests {
         carrier.observe_durable_incoming_before_send(fixture.core());
         // A receipt that reaches no gossip neighbour leaves the acceptance
         // durable, so the batch completes and the Home stops reading it.
-        carrier.push([
-            peek(0, 1, vec![gossip(&frame)]),
-            serde_json::json!({"status":"ok","broadcast":"local_only","data":{"remote_peer_count":0}}),
-            ack(0, 1),
-        ]);
+        carrier.push([peek(0, 1, vec![gossip(&frame)]), ack(0, 1)]);
         assert!(matches!(
             driver.process_incoming_once(NOW).await.unwrap(),
             CollaborationIncomingOnceOutcome::Acknowledged(_)
         ));
         assert_eq!(core.summary().unwrap().pending_product_handoffs, 1);
+        tokio::time::advance(SHARED_CUSTODY_RETRY).await;
+        carrier.push([
+            serde_json::json!({"status":"ok","broadcast":"local_only","data":{"remote_peer_count":0}}),
+        ]);
+        let turn = driver.retry_outgoing_once(NOW).await.unwrap();
+        assert_eq!((turn.attempted, turn.local_only_buffered), (1, 1));
         core.acknowledge_product_handoff(&collaboration_message_envelope_sha256(&envelope))
             .unwrap();
         // Presence is suppressed in memory until its expiry, not tombstoned,
@@ -3342,13 +3583,15 @@ mod tests {
         *carrier.durable_incoming_before_send.lock().unwrap() = None;
 
         // A send that fails outright ingests the frame just the same.
-        carrier.push([peek(1, 2, vec![gossip(&frame)])]);
-        carrier.push_failure("receipt send failed");
-        carrier.push([ack(1, 2)]);
+        carrier.push([peek(1, 2, vec![gossip(&frame)]), ack(1, 2)]);
         assert!(matches!(
             driver.process_incoming_once(NOW + 1).await.unwrap(),
             CollaborationIncomingOnceOutcome::Acknowledged(_)
         ));
+        tokio::time::advance(SHARED_CUSTODY_RETRY).await;
+        carrier.push_failure("receipt send failed");
+        let turn = driver.retry_outgoing_once(NOW + 1).await.unwrap();
+        assert_eq!((turn.attempted, turn.send_failures), (1, 1));
         let receipts: Vec<Vec<u8>> = carrier
             .requests()
             .iter()
@@ -3362,11 +3605,11 @@ mod tests {
             [
                 "gossip_join_exact",
                 "gossip_peek",
-                "gossip_send",
                 "gossip_ack",
+                "gossip_send",
                 "gossip_peek",
-                "gossip_send",
                 "gossip_ack",
+                "gossip_send",
             ]
         );
     }

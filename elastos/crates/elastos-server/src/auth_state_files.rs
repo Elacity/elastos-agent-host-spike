@@ -145,6 +145,20 @@ pub(crate) fn open_new_secret_file(_path: &Path) -> anyhow::Result<File> {
     Err(unsupported_on_this_platform())
 }
 
+/// The data folder of this Home, before a save below it. It keeps the rights
+/// that an earlier installer or the owner's umask gave it (0755, 0775), as Home
+/// starts and signs in over it. Every folder below it stays owner-only.
+#[cfg(unix)]
+pub(crate) fn ensure_own_data_root(data_dir: &Path) -> anyhow::Result<()> {
+    elastos_runtime::provider::installed_release::check_directory_mode(data_dir, 0o002, false)
+        .context("this Home's data folder must be its owner's, and not everybody may change it")
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_own_data_root(_data_dir: &Path) -> anyhow::Result<()> {
+    Err(unsupported_on_this_platform())
+}
+
 #[cfg(unix)]
 pub(crate) fn ensure_regular_auth_parent(data_dir: &Path, parent: &Path) -> anyhow::Result<()> {
     let relative = parent
@@ -156,8 +170,16 @@ pub(crate) fn ensure_regular_auth_parent(data_dir: &Path, parent: &Path) -> anyh
         let metadata = match std::fs::symlink_metadata(&current) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                std::fs::create_dir(&current)
-                    .with_context(|| format!("failed to create auth state path {current:?}"))?;
+                match std::fs::create_dir(&current) {
+                    // Another program of this Home made it a moment ago. What
+                    // stands there is looked at below like any other folder.
+                    Err(err) if err.kind() != ErrorKind::AlreadyExists => {
+                        return Err(err).with_context(|| {
+                            format!("failed to create auth state path {current:?}")
+                        });
+                    }
+                    _ => {}
+                }
                 std::fs::symlink_metadata(&current).with_context(|| {
                     format!("failed to inspect created auth state path {current:?}")
                 })?
@@ -547,8 +569,8 @@ fn open_checked_key(path: &Path, repair: bool) -> anyhow::Result<File> {
     let legacy = plaintext_archive_key_path(path);
     let remedy = || {
         format!(
-            "Check ownership of {} and set permissions to 0600",
-            path.display()
+            say!("server.check_ownership_of_path_and_set_permissions"),
+            path = path.display()
         )
     };
     let mut options = OpenOptions::new();
@@ -785,6 +807,31 @@ mod tests {
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    /// Home and its helpers can need the folder at the same moment. Whoever comes
+    /// second finds it made, and each one goes on.
+    #[test]
+    fn a_folder_that_somebody_else_just_made_is_no_failure() {
+        for _ in 0..200 {
+            let home = tempfile::tempdir().unwrap();
+            let folder = home.path().join("ElastOS/System/Auth");
+            let at_once = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        at_once.wait();
+                        super::ensure_regular_auth_parent(home.path(), &folder).unwrap();
+                    });
+                }
+            });
+            assert!(folder.is_dir());
+        }
+        // A link that somebody put there in between is still refused.
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/tmp", home.path().join("ElastOS")).unwrap();
+        let folder = home.path().join("ElastOS/System");
+        super::ensure_regular_auth_parent(home.path(), &folder).unwrap_err();
+    }
 
     /// The digest stands for exactly these bytes, however often it is asked for.
     #[test]

@@ -4,94 +4,168 @@
 /// packages in `wit/` and `wit-bindgen` in its `Cargo.toml`, as `elastos capsule
 /// init` writes them. The built app asks for the packages it calls and no other;
 /// `wit_interfaces` in its `capsule.json` names them, and Home gives it exactly
-/// those. `$app` has [`App`](crate::App) and `Default`.
+/// those. `$app` has [`App`](crate::App) and `Default`. An app whose packages lie
+/// elsewhere names the folders of core, ui and modules, in this order, and of
+/// messaging when it calls that.
 ///
-/// An app of Home's own release can name the folder of the whole interface
-/// instead, as the apps of Home do whose `capsule.json` names it by one digest.
+/// An app that sends or receives messages says `export_app!(MyApp, messages);`
+/// and has `wit/messaging-0.1` too, see [`messages`](crate::messages).
 #[macro_export]
 macro_rules! export_app {
     ($app:ty) => {
         $crate::export_app!(@app $app; {
-            path: ["wit/core-0.1", "wit/ui-0.2", "wit/modules-0.1"],
+            path: ["wit/core-0.1", "wit/ui-0.2", "wit/modules-0.1", "wit/access-0.1"],
+            inline: "package elastos:app; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; import elastos:access/proof@0.1.0; }",
+            world: "elastos:app/app",
+            generate_all,
+        }; pass; none);
+    };
+    ($app:ty, messages) => {
+        $crate::export_app!(@app $app; {
+            path: ["wit/core-0.1", "wit/ui-0.2", "wit/modules-0.1", "wit/access-0.1", "wit/messaging-0.1"],
+            inline: "package elastos:app; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; import elastos:access/proof@0.1.0; import elastos:messaging/people@0.1.0; import elastos:messaging/inbox@0.1.0; }",
+            world: "elastos:app/app",
+            generate_all,
+        }; pass; messages);
+    };
+    ($app:ty, $core_wit:literal, $ui_wit:literal, $modules_wit:literal) => {
+        $crate::export_app!(@app $app; {
+            path: [$core_wit, $ui_wit, $modules_wit],
             inline: "package elastos:app; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; }",
             world: "elastos:app/app",
             generate_all,
-        }; elastos::core, elastos::ui::ui, elastos::modules::modules, exports::elastos::core);
+        }; none; none);
     };
-    ($app:ty, $wit:literal) => {
-        $crate::export_app!(@app $app; { path: $wit, world: "product-capsule-v2" };
-            elastos::bus, elastos::bus::ui, elastos::bus::modules, exports::elastos::bus);
+    ($app:ty, $core_wit:literal, $ui_wit:literal, $modules_wit:literal, $messaging_wit:literal) => {
+        $crate::export_app!(@app $app; {
+            path: [$core_wit, $ui_wit, $modules_wit, $messaging_wit],
+            inline: "package elastos:app; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; import elastos:messaging/people@0.1.0; import elastos:messaging/inbox@0.1.0; }",
+            world: "elastos:app/app",
+            generate_all,
+        }; none; messages);
     };
-    (@app $app:ty; { $($wit:tt)* };
-        $($core:ident)::+, $($ui:ident)::+, $($modules:ident)::+, $($exports:ident)::+) => {
+    (@app $app:ty; { $($wit:tt)* }; $pass:ident; $messages:ident) => {
         type ElastosExportedApp = $app;
 
         mod elastos_exported_app {
             wit_bindgen::generate!({ $($wit)* });
 
-            use $($core)::+::types::{BusError, Event as BusEvent, InvokeRequest};
-            use $($core)::+::{capabilities, clock, identity, providers, random, runtime};
-            use $($modules)::+;
-            use $($ui)::+;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            use elastos::core::handles::{self, Grant};
+            use elastos::core::types::BusError;
+            use elastos::core::{clock, identity, providers, random, runtime};
+            use elastos::modules::modules;
+            use elastos::ui::ui;
+            use exports::elastos::core::lifecycle::{self, Deed, Event as BusEvent, Input};
+            use $crate::seen::{Rights, SmallSeen, NOT_HELD};
             use $crate::{Block, Choice, Control, Document, Event, HostError, Item, Span};
 
             /// Bytes asked for in one piece of a read.
             const PIECE: usize = 16 * 1024;
 
             struct Program;
-            struct Home {
-                /// The resource each permission of this run is for.
-                grants: Vec<(String, String)>,
-            }
-            struct Incoming(wit_bindgen::StreamReader<BusEvent>);
 
-            impl $($exports)::+::lifecycle::Guest for Program {
+            /// What the app holds and what it shows. The loop of events and the
+            /// calls of the app both need it.
+            #[derive(Default)]
+            struct Kept {
+                rights: Rights<Grant>,
+                people: $crate::seen::People<handles::Person>,
+                seen: SmallSeen,
+            }
+
+            #[derive(Default)]
+            struct Home {
+                kept: Rc<RefCell<Kept>>,
+                screens: u64,
+                /// The app's own check of its parts.
+                loader: $crate::parts::Loader,
+            }
+
+            struct Incoming {
+                events: wit_bindgen::StreamReader<BusEvent>,
+                kept: Rc<RefCell<Kept>>,
+                /// Home ends the app.
+                over: bool,
+            }
+
+            impl lifecycle::Guest for Program {
                 async fn run(events: wit_bindgen::StreamReader<BusEvent>) -> Result<(), BusError> {
                     let mut app = super::ElastosExportedApp::default();
-                    let mut home = Home { grants: Vec::new() };
-                    let mut events = Incoming(events);
+                    let mut home = Home::default();
+                    let kept = home.kept.clone();
+                    let over = false;
+                    let mut events = Incoming { events, kept, over };
                     let ended = $crate::run(&mut app, &mut home, &mut events);
                     ended.await.map_err(to_bus_error)
+                }
+            }
+
+            impl Kept {
+                fn input(&mut self, Input { revision, action, deed }: Input) -> Option<Event> {
+                    let event = match deed {
+                        Deed::Pressed => Event::Pressed(action),
+                        Deed::Text(text) => Event::text_submitted(action, text),
+                        Deed::TabSelected => Event::TabSelected(action),
+                        Deed::Confirmed => Event::Confirmed(action),
+                        Deed::Toggled(on) => Event::ToggleChanged { action, on },
+                        Deed::Selected(option) => Event::SelectChanged { action, option },
+                        Deed::Cancelled => Event::Cancelled(action),
+                        Deed::FilePicked(file) => {
+                            let grant = self.rights.keep(file.key(), file);
+                            Event::FilePicked { action, grant }
+                        }
+                    };
+                    self.seen.fits(revision, event)
                 }
             }
 
             impl $crate::Events for Incoming {
                 async fn next(&mut self) -> Option<Event> {
                     loop {
-                        return Some(match self.0.next().await? {
-                            BusEvent::StopRequested => return None,
-                            // Raw keys belong to a terminal, which this app has not.
-                            BusEvent::UserInput(_) => continue,
+                        if self.over {
+                            return None;
+                        }
+                        return Some(match self.events.next().await? {
+                            BusEvent::StopRequested => {
+                                self.over = true;
+                                Event::Closed
+                            }
                             BusEvent::Message(bytes) => Event::Message(bytes),
-                            BusEvent::GrantRevoked(id) => Event::GrantRevoked(id),
+                            BusEvent::GrantRevoked(key) => {
+                                Event::GrantRevoked(self.kept.borrow_mut().rights.end(key))
+                            }
                             BusEvent::Opened => Event::Opened,
                             BusEvent::Closed => Event::Closed,
-                            BusEvent::Pressed(action) => Event::Pressed(action),
-                            BusEvent::TextSubmitted((action, text)) => {
-                                Event::text_submitted(action, text)
+                            BusEvent::Input(input) => {
+                                let event = self.kept.borrow_mut().input(input);
+                                let Some(event) = event else { continue };
+                                event
                             }
-                            BusEvent::TabSelected(action) => Event::TabSelected(action),
-                            BusEvent::Confirmed(action) => Event::Confirmed(action),
-                            BusEvent::ToggleChanged((action, on)) => {
-                                Event::ToggleChanged { action, on }
-                            }
-                            BusEvent::SelectChanged((action, option)) => {
-                                Event::SelectChanged { action, option }
-                            }
-                            BusEvent::FilePicked((action, grant)) => {
-                                Event::FilePicked { action, grant }
-                            }
-                            BusEvent::Cancelled(action) => Event::Cancelled(action),
                         });
                     }
                 }
             }
 
+            /// A call with one of the app's rights: the resource, or what the
+            /// right is for, the operation, and its params.
+            type Asked = (Option<String>, String, Vec<u8>);
+
             /// Every byte of one answer, or none.
             async fn whole(
-                request: InvokeRequest,
+                right: Option<Rc<Grant>>,
+                (resource, operation, params): Asked,
                 mut read: $crate::WholeRead,
             ) -> Result<Vec<u8>, HostError> {
+                let right = right.ok_or_else(|| HostError::Denied(NOT_HELD.into()))?;
+                let request = providers::InvokeRequest {
+                    on: &right,
+                    resource: resource.unwrap_or_else(|| right.resource()),
+                    operation,
+                    params,
+                };
                 let answer = providers::invoke(request, None).await;
                 let (_, mut stream, ending) = answer.map_err(to_host_error)?;
                 loop {
@@ -116,14 +190,16 @@ macro_rules! export_app {
                     reason: &'a str,
                 ) -> Result<$crate::Grant, HostError> {
                     let actions = actions.iter().map(|action| action.to_string()).collect();
-                    let asked = capabilities::request(resource.into(), actions, reason.into());
-                    let grant = asked.await.map_err(to_host_error)?;
-                    self.grants.push((grant.id.clone(), grant.resource.clone()));
+                    let asked = handles::request(resource.into(), actions, reason.into());
+                    let right = asked.await.map_err(to_host_error)?;
+                    let (resource, actions) = (right.resource(), right.actions());
+                    let expires_at_ms = right.expires_at_ms();
+                    let id = self.kept.borrow_mut().rights.keep(right.key(), right);
                     Ok($crate::Grant {
-                        id: grant.id,
-                        resource: grant.resource,
-                        actions: grant.actions,
-                        expires_at_ms: grant.expires_at_ms,
+                        id,
+                        resource,
+                        actions,
+                        expires_at_ms,
                     })
                 }
 
@@ -133,33 +209,18 @@ macro_rules! export_app {
                     max_bytes: usize,
                 ) -> Result<Vec<u8>, HostError> {
                     let read = $crate::WholeRead::new(max_bytes)?;
-                    // A grant this run did not ask for is a file the person
-                    // handed over, or none at all. Home knows which.
-                    let held = self.grants.iter().find(|(id, _)| id == grant);
-                    let resource = match held {
-                        Some((_, resource)) => resource.clone(),
-                        None => $crate::SHARED_FILE.into(),
-                    };
-                    let request = InvokeRequest {
-                        resource,
-                        operation: "read".into(),
-                        grant: Some(grant.into()),
-                        params: format!(r#"{{"max_bytes":{max_bytes}}}"#).into_bytes(),
-                    };
-                    whole(request, read).await
+                    let right = self.kept.borrow().rights.get(grant);
+                    let params = format!(r#"{{"max_bytes":{max_bytes}}}"#).into_bytes();
+                    whole(right, (None, "read".into(), params), read).await
                 }
 
                 fn call(
                     &mut self,
                     call: $crate::Call,
                 ) -> impl std::future::Future<Output = Result<Vec<u8>, HostError>> + 'static {
-                    let request = InvokeRequest {
-                        resource: call.resource,
-                        operation: call.operation,
-                        grant: Some(call.grant),
-                        params: call.params,
-                    };
-                    async move { whole(request, $crate::WholeRead::new($crate::ANSWER_MAX)?).await }
+                    let right = self.kept.borrow().rights.get(&call.grant);
+                    let asked = (Some(call.resource), call.operation, call.params);
+                    async move { whole(right, asked, $crate::WholeRead::new($crate::ANSWER_MAX)?).await }
                 }
 
                 fn sleep(
@@ -171,8 +232,25 @@ macro_rules! export_app {
                 }
 
                 async fn present<'a>(&'a mut self, document: &'a Document) -> Result<(), HostError> {
-                    let blocks = document.blocks().iter().map(block).collect();
-                    ui::present(blocks).await.map_err(to_host_error)
+                    // The handles stay with the app while Home draws them.
+                    let rights = self.kept.borrow().rights.clone();
+                    if !document.rights().all(|word| rights.get(word).is_some()) {
+                        return Err(HostError::Denied(NOT_HELD.into()));
+                    }
+                    let all = document.blocks().iter();
+                    let blocks = all.map(|it| block(it, &rights)).collect();
+                    let revision = ui::present(blocks).await.map_err(to_host_error)?;
+                    self.kept.borrow_mut().seen.shown(document, revision);
+                    self.screens += 1;
+                    Ok(())
+                }
+
+                fn screens(&self) -> u64 {
+                    self.screens
+                }
+
+                fn late(&mut self) -> Vec<Event> {
+                    self.kept.borrow_mut().seen.late()
                 }
 
                 async fn run_part<'a>(
@@ -180,12 +258,16 @@ macro_rules! export_app {
                     name: &'a str,
                     input: &'a [u8],
                 ) -> Result<Vec<u8>, HostError> {
-                    let parts = modules::inputs().map_err(to_host_error)?.dependencies;
-                    let part = parts.into_iter().find(|part| part.name == name);
-                    let bytes = part
-                        .map(|part| part.bytes)
-                        .ok_or_else(|| HostError::NotFound(format!("the app has no part named {name}")))?;
-                    let answer = modules::instantiate(name.into(), bytes, input.into());
+                    let part = self.loader.part(name, || {
+                        let own = modules::inputs().map_err(to_host_error)?;
+                        let files = own.dependencies.into_iter();
+                        Ok::<_, HostError>($crate::parts::Brought {
+                            program: own.root,
+                            files: files.map(|file| (file.name, file.bytes)).collect(),
+                            makers: own.trusted_creators,
+                        })
+                    })?;
+                    let answer = modules::instantiate(name.into(), part, input.into());
                     answer.await.map_err(to_host_error)
                 }
 
@@ -216,8 +298,22 @@ macro_rules! export_app {
                         device: who.device,
                     }
                 }
+
+                fn pass_holder(&self) -> String {
+                    $crate::__pass!($pass holder)
+                }
+
+                async fn pass_proof<'a>(
+                    &'a mut self,
+                    nonce: &'a [u8],
+                ) -> Result<$crate::PassProof, HostError> {
+                    $crate::__pass!($pass proof nonce)
+                }
+
+                $crate::__messages!($messages);
             }
 
+            $crate::__messages!(words $messages);
             $crate::__same_error!(to_host_error, BusError, HostError);
             $crate::__same_error!(to_bus_error, HostError, BusError);
 
@@ -234,17 +330,22 @@ macro_rules! export_app {
                 list.iter().map(span).collect()
             }
 
-            fn button(Control(action, label, grant): &Control) -> ui::Button {
+            fn button<'a>(control: &Control, rights: &'a Rights<Grant>) -> ui::Button<'a> {
+                let Control(action, label, grant) = control;
                 ui::Button {
                     action: action.clone(),
                     label: spans(label),
-                    grant: grant.clone(),
+                    grant: grant.as_deref().map(|word| rights.held(word)),
                 }
             }
 
-            fn choice(control: &Control, state: &Choice) -> ui::Choice {
+            fn choice<'a>(
+                control: &Control,
+                state: &Choice,
+                rights: &'a Rights<Grant>,
+            ) -> ui::Choice<'a> {
                 ui::Choice {
-                    control: button(control),
+                    control: button(control, rights),
                     state: match state {
                         Choice::Toggle(on) => ui::ChoiceState::Toggle(*on),
                         Choice::Select { options, selected } => {
@@ -261,14 +362,14 @@ macro_rules! export_app {
                 paragraphs.iter().map(|paragraph| spans(paragraph)).collect()
             }
 
-            fn image(grant: &str, alt: &str) -> ui::Image {
+            fn image<'a>(grant: &str, alt: &str, rights: &'a Rights<Grant>) -> ui::Image<'a> {
                 ui::Image {
-                    grant: grant.into(),
+                    grant: rights.held(grant),
                     alt: alt.into(),
                 }
             }
 
-            fn block(block: &Block) -> ui::Block {
+            fn block<'a>(block: &Block, rights: &'a Rights<Grant>) -> ui::Block<'a> {
                 match block {
                     Block::Heading { level, spans: label } => {
                         ui::Block::Heading((*level, spans(label)))
@@ -280,18 +381,19 @@ macro_rules! export_app {
                         let items = items.iter().map(|item| match item {
                             Item::Spans(text) => ui::Item::Spans(spans(text)),
                             Item::Blocks(blocks) => {
-                                ui::Item::Blocks(blocks.iter().filter_map(nested).collect())
+                                let inside = blocks.iter().filter_map(|it| nested(it, rights));
+                                ui::Item::Blocks(inside.collect())
                             }
                         });
                         ui::Block::List((*ordered, items.collect()))
                     }
                     Block::Rule => ui::Block::Rule,
-                    Block::Image { grant, alt } => ui::Block::Image(image(grant, alt)),
-                    Block::FilePicker(control) => ui::Block::FilePickerIntent(button(control)),
-                    Block::Picture { grant, alt } => ui::Block::MediaSurface(image(grant, alt)),
-                    Block::Button(control) => ui::Block::Button(button(control)),
-                    Block::Composer(control) => ui::Block::Composer(button(control)),
-                    Block::Choice { control, state } => ui::Block::Choice(choice(control, state)),
+                    Block::Image { grant, alt } => ui::Block::Image(image(grant, alt, rights)),
+                    Block::FilePicker(control) => ui::Block::FilePickerIntent(button(control, rights)),
+                    Block::Picture { grant, alt } => ui::Block::MediaSurface(image(grant, alt, rights)),
+                    Block::Button(control) => ui::Block::Button(button(control, rights)),
+                    Block::Composer(control) => ui::Block::Composer(button(control, rights)),
+                    Block::Choice { control, state } => ui::Block::Choice(choice(control, state, rights)),
                     Block::Tabs { tabs } => ui::Block::Tabs(
                         tabs.iter()
                             .map(|tab| ui::Tab {
@@ -299,13 +401,13 @@ macro_rules! export_app {
                                 content: spans(&tab.1),
                                 selection: tab.2.clone().map(|action| ui::Control {
                                     action,
-                                    grant: tab.3.clone(),
+                                    grant: tab.3.as_deref().map(|word| rights.held(word)),
                                 }),
                             })
                             .collect(),
                     ),
                     Block::ModalConfirm(body) => ui::Block::ModalConfirm(ui::Confirmation {
-                        opener: button(&body.0),
+                        opener: button(&body.0, rights),
                         prompt: spans(&body.1),
                     }),
                     Block::Table(body) => ui::Block::Table(ui::Table {
@@ -325,7 +427,7 @@ macro_rules! export_app {
 
             /// A block inside a list. `Document` lets no other kind in, so
             /// nothing is left out here.
-            fn nested(block: &Block) -> Option<ui::Nested> {
+            fn nested<'a>(block: &Block, rights: &'a Rights<Grant>) -> Option<ui::Nested<'a>> {
                 Some(match block {
                     Block::Heading { level, spans: label } => {
                         ui::Nested::Heading((*level, spans(label)))
@@ -341,10 +443,10 @@ macro_rules! export_app {
                         ui::Nested::List((*ordered, items.collect()))
                     }
                     Block::Rule => ui::Nested::Rule,
-                    Block::Image { grant, alt } => ui::Nested::Image(image(grant, alt)),
-                    Block::Button(control) => ui::Nested::Button(button(control)),
-                    Block::Composer(control) => ui::Nested::Composer(button(control)),
-                    Block::Choice { control, state } => ui::Nested::Choice(choice(control, state)),
+                    Block::Image { grant, alt } => ui::Nested::Image(image(grant, alt, rights)),
+                    Block::Button(control) => ui::Nested::Button(button(control, rights)),
+                    Block::Composer(control) => ui::Nested::Composer(button(control, rights)),
+                    Block::Choice { control, state } => ui::Nested::Choice(choice(control, state, rights)),
                     Block::Tabs { .. }
                     | Block::ModalConfirm(_)
                     | Block::Table(_)
@@ -356,6 +458,188 @@ macro_rules! export_app {
             }
 
             export!(Program);
+        }
+    };
+}
+
+/// The proof, in an app whose project has its package. An app that names its
+/// three folders sells nothing, or asks with [`export_paid_app!`](crate::export_paid_app).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pass {
+    (none holder) => {
+        String::new()
+    };
+    (none proof $nonce:ident) => {{
+        let _ = $nonce;
+        Err(HostError::Unavailable("this app sells nothing".into()))
+    }};
+    (pass holder) => {
+        elastos::access::proof::holder()
+    };
+    (pass proof $nonce:ident) => {{
+        use elastos::access::proof::{check, AccessError};
+        let answer = check($nonce.to_vec()).await.map_err(|error| match error {
+            AccessError::Denied(why) => HostError::Denied(why),
+            AccessError::Invalid(why) => HostError::Invalid(why),
+            AccessError::Unavailable(why) => HostError::Unavailable(why),
+        })?;
+        Ok($crate::PassProof {
+            item_id: answer.item_id,
+            holder: answer.holder,
+            block: answer.block,
+            session: answer.session,
+            nonce: answer.nonce,
+            expires_at: answer.expires_at,
+            checked_at: answer.checked_at,
+            signer_did: answer.signer_did,
+            signature: answer.signature,
+        })
+    }};
+}
+
+/// The calls about people and messages, for an app that is made for them.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __messages {
+    (none) => {};
+    (messages) => {
+        async fn choose_person<'a>(
+            &'a mut self,
+            reason: &'a str,
+        ) -> Result<$crate::Person, $crate::MessageError> {
+            let person = elastos::messaging::people::choose(reason.into());
+            let person = person.await.map_err(messages::error)?;
+            Ok(messages::known(&self.kept, person))
+        }
+
+        async fn person_again<'a>(
+            &'a mut self,
+            conversation: &'a str,
+        ) -> Result<$crate::Person, $crate::MessageError> {
+            let person = elastos::messaging::people::again(conversation.into());
+            let person = person.await.map_err(messages::error)?;
+            Ok(messages::known(&self.kept, person))
+        }
+
+        async fn send_message<'a>(
+            &'a mut self,
+            conversation: &'a str,
+            grant: &'a str,
+            body: &'a str,
+            attachments: &'a [String],
+        ) -> Result<String, $crate::MessageError> {
+            use elastos::messaging::{inbox, people};
+            let right = messages::right(&self.kept, grant)?;
+            let known = self.kept.borrow().people.get(conversation);
+            let to = match known {
+                Some(known) => known,
+                // The app kept the word of an earlier start.
+                None => {
+                    let again = people::again(conversation.into()).await;
+                    Rc::new(again.map_err(messages::error)?)
+                }
+            };
+            let sent = inbox::send(&to, &right, body.into(), attachments.to_vec());
+            sent.await.map_err(messages::error)
+        }
+
+        async fn message_state<'a>(
+            &'a mut self,
+            grant: &'a str,
+            message: &'a str,
+        ) -> Result<$crate::Delivery, $crate::MessageError> {
+            let right = messages::right(&self.kept, grant)?;
+            let state = elastos::messaging::inbox::look_up(&right, message.into());
+            state.await.map(messages::delivery).map_err(messages::error)
+        }
+
+        async fn message_shown<'a>(
+            &'a mut self,
+            grant: &'a str,
+            message: &'a str,
+        ) -> Result<(), $crate::MessageError> {
+            let right = messages::right(&self.kept, grant)?;
+            let shown = elastos::messaging::inbox::shown(&right, message.into());
+            shown.await.map_err(messages::error)
+        }
+
+        fn next_message(
+            &mut self,
+            grant: &str,
+        ) -> impl std::future::Future<Output = Result<$crate::MessageEvent, $crate::MessageError>>
+               + 'static {
+            let kept = self.kept.clone();
+            let right = messages::right(&kept, grant);
+            async move { messages::next(kept, right?).await }
+        }
+    };
+    (words $messages:ident) => {
+        $crate::__messages!(@words $messages);
+    };
+    (@words none) => {};
+    (@words messages) => {
+        mod messages {
+            use super::elastos::core::handles::{Grant, Person};
+            use super::elastos::messaging::{inbox, types};
+            use super::{Kept, Rc, RefCell};
+            use $crate::{Delivery, Message, MessageError, MessageEvent};
+
+            pub fn error(error: types::MessagingError) -> MessageError {
+                use types::MessagingError as E;
+                match error {
+                    E::Unreachable(why) => MessageError::Unreachable(why),
+                    E::Busy(why) => MessageError::Busy(why),
+                    E::Rejected(why) => MessageError::Rejected(why),
+                    E::NoCapability(why) => MessageError::NoCapability(why),
+                    E::Offline(why) => MessageError::Offline(why),
+                    E::Timeout(why) => MessageError::Timeout(why),
+                    E::PayloadTooLarge(why) => MessageError::PayloadTooLarge(why),
+                }
+            }
+
+            pub fn delivery(state: types::Delivery) -> Delivery {
+                use types::Delivery as D;
+                match state {
+                    D::Waiting => Delivery::Waiting,
+                    D::Delivered => Delivery::Delivered,
+                    D::Shown => Delivery::Shown,
+                    D::Failed(why) => Delivery::Failed(why),
+                    D::Expired => Delivery::Expired,
+                }
+            }
+
+            pub fn right(
+                kept: &RefCell<Kept>,
+                grant: &str,
+            ) -> Result<Rc<Grant>, MessageError> {
+                let right = kept.borrow().rights.get(grant);
+                right.ok_or_else(|| MessageError::NoCapability($crate::seen::NOT_HELD.into()))
+            }
+
+            /// Keeps the handle, and tells the app who that is for it.
+            pub fn known(kept: &RefCell<Kept>, person: Person) -> $crate::Person {
+                let (conversation, name) = (person.conversation(), person.name());
+                kept.borrow_mut().people.keep(conversation.clone(), person);
+                $crate::Person { conversation, name }
+            }
+
+            pub async fn next(
+                kept: Rc<RefCell<Kept>>,
+                right: Rc<Grant>,
+            ) -> Result<MessageEvent, MessageError> {
+                Ok(match inbox::next_event(&right).await.map_err(error)? {
+                    types::InboxEvent::Received(message) => MessageEvent::Received(Message {
+                        id: message.id,
+                        sender: known(&kept, message.sender),
+                        body: message.body,
+                        attachments: message.attachments,
+                    }),
+                    types::InboxEvent::Changed((id, state)) => {
+                        MessageEvent::Changed(id, delivery(state))
+                    }
+                })
+            }
         }
     };
 }

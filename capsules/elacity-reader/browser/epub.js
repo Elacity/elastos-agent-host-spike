@@ -4,6 +4,7 @@
 // once, and rebuilt as nodes from a fixed list of tags and attributes. Anything
 // not on that list does not survive the walk.
 
+import "./words.js";
 import { findEntry, listEntries, readEntry } from "./zip.js";
 
 export const MAX_CHAPTER_NODES = 50000;
@@ -17,11 +18,11 @@ const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 const CDATA_NODE = 4;
 
-const BOOK_DAMAGED = "This book is damaged.";
-const BOOK_EMPTY = "This book has no readable pages.";
-const NO_SUCH_CHAPTER = "This book does not have that chapter.";
-const CHAPTER_UNREADABLE = "This chapter cannot be shown.";
-const CHAPTER_TOO_LARGE = "This chapter is too large to show.";
+const BOOK_DAMAGED = say("elacity-reader.this_book_is_damaged");
+const BOOK_EMPTY = say("elacity-reader.this_book_has_no_readable_pages");
+const NO_SUCH_CHAPTER = say("elacity-reader.this_book_does_not_have_that_chapter");
+const CHAPTER_UNREADABLE = say("elacity-reader.this_chapter_cannot_be_shown");
+const CHAPTER_TOO_LARGE = say("elacity-reader.this_chapter_is_too_large_to_show");
 
 const CONTAINER_PATH = "META-INF/container.xml";
 const PACKAGE_MEDIA_TYPE = "application/oebps-package+xml";

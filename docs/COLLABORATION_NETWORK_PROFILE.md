@@ -104,8 +104,8 @@ The release availability contract while this node is unreachable is:
 - Homes already connected keep exchanging Community messages and catch-up.
 - A Home that starts or restarts cannot join Community.
 - Discovery and new contact requests stop.
-- New Direct messages show **Sending**. Runtime retries them for up to
-  24 hours, then shows **Expired**.
+- New Direct messages show one tick and wait. Home delivers them when it can
+  reach the friend's Home again, however long that takes.
 - Homes keep all messages they already received.
 
 Chat shows **Reconnecting to Community…** while Runtime repairs a locally
@@ -189,7 +189,9 @@ change and a Profile change revoke the token; an epoch bump revokes every
 grant, and Chat asks again. A shown person's signed presence carries their
 Profile to the Community topic (including the seed's Community node),
 expiring 45 seconds after the last renewal, and signs the Home's requests for
-earlier posts. Undecided, Later and Never announce nothing to the members. The
+earlier posts. The sender repeats an announcement until one Home confirms it. So
+each Home waits up to three seconds with its confirmation, and stays silent when
+it hears another Home's. Undecided, Later and Never announce nothing to the members. The
 Community node still gets the signed Profile, with the name, of each person who
 is signed in, because their Home asks it for contact requests. Leave Community
 ends that. Discovery is a separate choice, for being found outside Community and

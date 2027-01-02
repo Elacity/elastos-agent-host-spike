@@ -1,0 +1,2070 @@
+/* The desktop that a sealed view decides and desk/page.js draws
+   (docs/HOME_DESK.md). It uses the looks of ../style.css for what both
+   desktops have: the bar, windows, icons, the Dock. Here is what is new: one
+   kind of panel for everything that opens, and the states that a scene names. */
+
+:root {
+  --desk-pad: 10px;
+  --desk-row-h: 34px;
+}
+
+/* -- the bar --------------------------------------------------------------- */
+
+.toolbar[hidden],
+.taskbar[hidden],
+.desk-home[hidden],
+.desk-toast[hidden] {
+  display: none;
+}
+
+.desk-bar-items {
+  display: flex;
+  align-items: center;
+}
+
+.desk-bar-text {
+  margin-inline-start: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.desk-bar-button {
+  color: var(--text);
+}
+
+.desk-bar-button[aria-expanded="true"] {
+  opacity: 1;
+  background-color: var(--lift-strong);
+}
+
+.desk-bar-icon,
+.desk-bar-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* A window that has its own space gets the whole screen. The bar and the Dock
+   come back when the pointer or the keyboard reaches their edge. */
+body[data-space="window"][data-desk-open=""] .toolbar:not(:hover):not(:focus-within) {
+  transform: translateY(-100%);
+}
+
+.toolbar {
+  transition: transform 200ms var(--shell-motion-enter-ease);
+}
+
+body[data-space="window"] .toolbar::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 5px;
+}
+
+/* -- windows --------------------------------------------------------------- */
+
+.desktop > .window {
+  /* A tile is moved and made smaller from this corner. */
+  transform-origin: 0 0;
+}
+
+.desktop > .window.window-enter {
+  transform-origin: 0 0;
+  animation: desk-window-enter 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes desk-window-enter {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+.window[data-moves] .window-head-draggable {
+  cursor: grab;
+}
+
+.window:not([data-moves]) .window-resize-handle,
+.window[data-placed="maximized"] .window-resize-handle {
+  display: none;
+}
+
+.window[data-placed="full_screen"]:not(.desk-tile) {
+  position: fixed;
+  inset: 0 !important;
+  width: auto !important;
+  height: auto !important;
+  z-index: 100005 !important;
+  border-radius: 0;
+}
+
+.window[data-placed="full_screen"]:not(.desk-tile) .window-head {
+  border-radius: 0;
+}
+
+/* All windows side by side. A press on one brings it to the front, so its app
+   gets no press now. */
+.window.desk-tile {
+  z-index: 100110 !important;
+  cursor: pointer;
+}
+
+.window.desk-tile::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  border-radius: inherit;
+}
+
+.window.desk-tile:hover::after {
+  box-shadow: inset 0 0 0 5px var(--el-accent, #4f7fff);
+}
+
+.window.desk-tile .window-head {
+  z-index: 9;
+}
+
+.window.desk-tile:not(.window-chrome-unified-sidebar) .window-head {
+  position: relative;
+}
+
+.window.desk-tile .window-resize-handle {
+  display: none;
+}
+
+.desktop[data-slide="next"] > .window:not(.hidden):not(.desk-tile) {
+  animation: desk-slide-next 260ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.desktop[data-slide="before"] > .window:not(.hidden):not(.desk-tile) {
+  animation: desk-slide-before 260ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes desk-slide-next {
+  from {
+    transform: translateX(calc(100vw * var(--el-side, 1)));
+  }
+}
+
+@keyframes desk-slide-before {
+  from {
+    transform: translateX(calc(-100vw * var(--el-side, 1)));
+  }
+}
+
+/* Words in the place of an app. */
+.desk-note {
+  position: absolute;
+  inset: 37px 0 0;
+  z-index: 2;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px;
+  background: var(--frame-fill);
+  color: var(--text);
+  text-align: center;
+}
+
+.window-chrome-unified-sidebar > .desk-note {
+  inset: 52px 0 0;
+}
+
+.desk-note h3,
+.desk-note p {
+  margin: 0;
+  max-width: 46ch;
+}
+
+.desk-note h3 {
+  font-size: 16px;
+}
+
+.desk-note p {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.desk-note p:empty {
+  display: none;
+}
+
+/* A name has two lines, so that it ends above the next icon. */
+.desktop-shortcut:not(.editing) .desktop-shortcut-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.desktop-shortcut-rename {
+  color: #f5f7fa;
+}
+
+/* While something is dragged, the pages of the apps would take the pointer. */
+body.desk-dragging :is(iframe, .window-frame) {
+  pointer-events: none;
+}
+
+body.desk-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.desk-ghost {
+  position: fixed !important;
+  z-index: 100200;
+  margin: 0;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.window.desk-ghost {
+  transition: none;
+}
+
+.drag-source {
+  opacity: 0.35;
+}
+
+.desk-drop {
+  outline: 2px solid var(--el-accent, #4f7fff);
+  outline-offset: 3px;
+}
+
+/* -- the screens of sealed apps -------------------------------------------- */
+
+.desk-screen {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  padding: 16px max(18px, calc(50% - 380px)) 24px;
+  background: var(--frame-fill);
+  color: var(--text);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.window-chrome-unified-sidebar .desk-screen {
+  padding-top: 56px;
+}
+
+/* The title bar has the name of the app and the button that closes. */
+.desk-screen > h2,
+.desk-screen > [data-frame-part="close"] {
+  display: none;
+}
+
+.desk-screen > [data-frame-part="body"] > :is(div, article, form, img) {
+  margin-block: 12px;
+}
+
+.desk-screen :is(p, li, label, blockquote, td, th, article, [role="tabpanel"]) {
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.desk-screen form,
+.desk-screen label:has(> select) {
+  display: block;
+  margin: 12px 0;
+}
+
+.desk-screen :is(textarea, select, input:not([type="checkbox"])) {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  margin-top: 6px;
+  padding: 9px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+}
+
+.desk-screen textarea {
+  min-height: 88px;
+  resize: vertical;
+}
+
+.desk-screen select option {
+  background: var(--menu-fill);
+  color: var(--text);
+}
+
+.desk-screen label:has(> input[type="checkbox"]) {
+  display: inline-flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-height: 40px;
+  cursor: pointer;
+}
+
+.desk-screen input[type="checkbox"] {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  accent-color: var(--el-accent, #4f7fff);
+}
+
+.desk-screen :is(textarea, select, input, button):disabled,
+.desk-screen button[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.desk-screen :is(textarea, select, input, button, [role="tabpanel"], [role="region"]):focus-visible {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 2px;
+}
+
+.desk-screen [role="tab"][aria-selected="true"] {
+  border-color: var(--brand-border);
+}
+
+.desk-screen table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.desk-screen :is(th, td) {
+  padding-block: 8px; padding-inline: 0 12px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}
+
+.desk-screen pre {
+  overflow-x: auto;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--panel-soft);
+  font-size: 13px;
+}
+
+/* An ID in People is one long word, and all of it can be seen. */
+.desk-screen[data-app="people"] pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The invite in People. The card is white in every theme, so that another
+   phone can scan it. */
+.desk-screen > [data-frame-part="body"]:has(> .home-invite) > :is(h3, p) {
+  text-align: center;
+}
+
+/* An invite that somebody else sent: one line, with Send beside it. */
+.desk-screen > [data-frame-part="body"]:has(> .home-invite) > form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.desk-screen .home-invite ~ form textarea {
+  height: 46px;
+  min-height: 46px;
+}
+
+.desk-screen .home-invite ~ form [role="status"] {
+  grid-column: 1 / -1;
+}
+
+.desk-screen .home-invite {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+}
+
+.desk-screen .home-invite-card {
+  display: grid;
+  gap: 8px;
+  width: min(300px, 100%);
+  padding: 14px 24px 16px;
+  border-radius: 24px;
+  background: #fff;
+  color: #14161a;
+}
+
+.desk-screen .home-invite-name {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+}
+
+.desk-screen .home-invite-name strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.desk-screen .home-invite-initial {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #2f5fe0;
+  color: #fff;
+  font-weight: 700;
+}
+
+/* A phone reads the picture from 160 pixels on. */
+.desk-screen .home-invite-card img {
+  justify-self: center;
+  width: clamp(160px, 23dvh, 252px);
+  border-radius: 0;
+  image-rendering: pixelated;
+}
+
+.desk-screen .home-invite-card button,
+.desk-screen .home-invite-card button:hover:not(:disabled) {
+  margin: 0;
+  border-color: transparent;
+  background: #2f5fe0;
+  color: #fff;
+}
+
+.desk-screen .home-invite pre {
+  width: 100%;
+  text-align: start;
+}
+
+.desk-screen blockquote {
+  margin: 12px 0;
+  padding-inline-start: 14px;
+  border-inline-start: 3px solid var(--line-strong);
+}
+
+.desk-screen img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+}
+
+.desk-screen iframe {
+  display: block;
+  margin: 12px 0;
+  border: 0;
+  background: #fff;
+}
+
+.desk-screen dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--menu-fill);
+  color: var(--text);
+}
+
+.desk-screen dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.desk-screen-status {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 3;
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--menu-fill);
+  color: var(--text);
+  font-size: 13px;
+  transform: translateX(-50%);
+}
+
+.desk-screen-status:empty {
+  display: none;
+}
+
+/* The picture that says an app is starting goes when its screen is there. */
+.window-body-frame[data-ready]::before {
+  display: none;
+}
+
+/* -- buttons with words: one kind for all ---------------------------------- */
+
+.desk-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--desk-row-h);
+  padding: 5px 10px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.3;
+  text-align: start;
+}
+
+.desk-cell [hidden] {
+  display: none;
+}
+
+button.desk-cell {
+  cursor: pointer;
+}
+
+button.desk-cell:hover:not(:disabled),
+button.desk-cell:focus-visible {
+  background: var(--lift-strong);
+  outline: none;
+}
+
+button.desk-cell:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--brand-focus);
+}
+
+button.desk-cell:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.desk-cell[data-danger] {
+  color: #ff7b72;
+}
+
+:root[data-el-theme="light"] .desk-cell[data-danger] {
+  color: #b3261e;
+}
+
+.desk-cell[role="option"][aria-selected="true"] {
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #ffffff);
+}
+
+.desk-cell[role="option"][aria-selected="true"] .desk-cell-detail {
+  color: inherit;
+  opacity: 0.92;
+}
+
+.desk-cell-icon {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+
+/* The picture of a file has its own shape. It stands where the others stand. */
+.desk-cell-icon[data-tone="file"] {
+  padding: 2px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Drawn lines have the colour of the words beside them. */
+:is(.desk-cell-icon, .desk-toast-close span)[data-tone="line"] {
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+}
+
+.desk-cell-icon[data-tone="line"] {
+  flex-basis: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+.desk-cell-icon[data-tone="line"] svg {
+  width: 100%;
+  height: 100%;
+}
+
+.desk-cell-words {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.desk-cell-label {
+  overflow-wrap: anywhere;
+}
+
+.desk-cell-detail {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.desk-cell-time,
+.desk-cell-keys {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.desk-cell-badge {
+  flex: 0 0 auto;
+  min-width: 18px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #ffffff);
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.desk-cell-switch {
+  position: relative;
+  flex: 0 0 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--lift-strong);
+  box-shadow: inset 0 0 0 1px var(--line);
+  transition: background-color 140ms ease;
+}
+
+.desk-cell-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  inset-inline-start: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 140ms ease;
+}
+
+.desk-cell[data-on] .desk-cell-switch {
+  background: var(--el-accent, #4f7fff);
+}
+
+.desk-cell[data-on] .desk-cell-switch::after {
+  transform: translateX(calc(14px * var(--el-side, 1)));
+}
+
+.desk-line {
+  height: 1px;
+  margin: 5px 8px;
+  background: var(--line);
+}
+
+/* A button that stands by itself, and the one that is most likely meant. */
+:is([data-shape="line"], [data-shape="steps"], .desk-note-act, .desk-toast) button.desk-cell {
+  width: auto;
+  justify-content: center;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  background: var(--lift);
+  font-weight: 600;
+  text-align: center;
+}
+
+:is([data-shape="line"], [data-shape="steps"], .desk-note-act, .desk-toast) button.desk-cell:hover:not(:disabled) {
+  background: var(--lift-strong);
+}
+
+:is([data-shape="line"], [data-shape="steps"], .desk-note-act, .desk-toast) button.desk-cell[data-main] {
+  border-color: transparent;
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #ffffff);
+}
+
+/* The app of a sealed screen has the same buttons. */
+.desk-screen button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  margin-block: 8px 0; margin-inline: 0 8px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--lift);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.desk-screen button:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--lift-strong);
+}
+
+/* -- apps beside the windows ----------------------------------------------- */
+
+.desk-rail {
+  position: fixed;
+  top: calc(var(--stage-top) + 8px);
+  inset-inline-end: 8px;
+  bottom: 8px;
+  z-index: 100120;
+  display: flex;
+  flex-direction: column;
+  width: min(392px, calc(100vw - 16px));
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--popover-radius);
+  background: var(--frame-fill);
+  box-shadow: var(--shadow-soft);
+  outline: none;
+  transition: transform 240ms cubic-bezier(0.2, 0, 0, 1), visibility 0s;
+}
+
+.desk-rail[data-kind="room"] {
+  top: var(--stage-top);
+  right: 0;
+  bottom: var(--stage-bottom);
+  left: 0;
+  z-index: 100090;
+  width: auto;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* It keeps its size while it is away, so its app goes on as it was. */
+.desk-rail[data-shown="false"] {
+  visibility: hidden;
+  transform: translateX(calc((100% + 16px) * var(--el-side, 1)));
+  transition: transform 240ms cubic-bezier(0.2, 0, 0, 1), visibility 0s 240ms;
+}
+
+.desk-rail[data-kind="room"][data-shown="false"] {
+  transform: translateY(24px);
+  opacity: 0;
+}
+
+.desk-rail-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-block: 10px 9px; padding-inline: 16px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.desk-rail[data-kind="room"] .desk-rail-head {
+  display: none;
+}
+
+.desk-rail-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.desk-rail-buttons {
+  display: flex;
+  gap: 4px;
+}
+
+.desk-rail-buttons .desk-cell {
+  width: auto;
+  min-width: 30px;
+  min-height: 30px;
+  justify-content: center;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.desk-rail-buttons .desk-cell:has(.desk-cell-icon:not([hidden])) .desk-cell-words {
+  display: none;
+}
+
+.desk-rail-buttons .desk-cell[data-on] {
+  background: var(--lift-strong);
+}
+
+.desk-rail > .window-body {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
+.desk-rail > .desk-note {
+  inset: 50px 0 0;
+}
+
+/* -- the Dock -------------------------------------------------------------- */
+
+.desk-dock-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-height: var(--dock-icon-slot);
+}
+
+.taskbar-entry[data-gap] {
+  margin-inline-start: 13px;
+}
+
+.taskbar-entry[data-gap]::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  inset-inline-start: -7px;
+  width: 1px;
+  height: 38px;
+  border-radius: 1px;
+  background: var(--hairline);
+}
+
+.taskbar-item[data-id="dock.apps"][data-active="true"] .taskbar-icon {
+  opacity: 0.7;
+}
+
+/* The name of an item stands under it. One that is too long for its place is
+   shown whole for a pointer and for the keyboard. */
+@media (min-width: 641px) and (hover: hover) and (pointer: fine) {
+  /* The icon under the pointer grows, and its neighbours a little with it.
+     Apps and Assistant have no plate and stay as they are. */
+  .desk-dock-row .taskbar-item[data-target]:hover .taskbar-icon {
+    transform: translateY(-3px) scale(1.24);
+  }
+
+  .taskbar-entry:has(> .taskbar-item[data-target]:hover) + .taskbar-entry > .taskbar-item[data-target] .taskbar-icon,
+  .taskbar-entry:has(+ .taskbar-entry > .taskbar-item[data-target]:hover) > .taskbar-item[data-target] .taskbar-icon {
+    transform: translateY(-1px) scale(1.1);
+  }
+
+  .desk-dock-row .taskbar-item:is(:hover, :focus-visible) .taskbar-item-name {
+    max-width: none;
+    overflow: visible;
+    padding-inline: 5px;
+    border-radius: 6px;
+    background: var(--dock-fill);
+    z-index: 2;
+  }
+}
+
+/* The others make room for the app that is held over the Dock. */
+.desk-dock-row .taskbar-entry.desk-dock-gap {
+  margin-inline-start: 44px;
+}
+
+.desk-dock-row .taskbar-entry.desk-dock-gap-after {
+  margin-inline-end: 44px;
+}
+
+.desk-dock-row .taskbar-entry {
+  transition: margin 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.taskbar[data-tucked]:not(:hover):not(:focus-within) {
+  transform: translateY(calc(100% + var(--taskbar-offset) + env(safe-area-inset-bottom, 0px)));
+}
+
+/* The strip at the lower edge that brings it up, and what keeps it there. */
+.taskbar[data-tucked]::before,
+.taskbar[data-tucked]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+
+.taskbar[data-tucked]::before {
+  bottom: 100%;
+  height: 6px;
+}
+
+.taskbar[data-tucked]::after {
+  top: 100%;
+  height: calc(var(--taskbar-offset) + env(safe-area-inset-bottom, 0px));
+}
+
+/* -- pictures that are Home's own ------------------------------------------ */
+
+[data-place="bin"] {
+  background: url("../icons/bin/icon-128.png") center / contain no-repeat !important;
+}
+
+[data-place="apps"] {
+  background: url("../icons/apps-launcher/dark-dock/icon-128.png") center / contain no-repeat !important;
+}
+
+:root[data-el-theme="light"] [data-place="apps"] {
+  background-image: url("../icons/apps-launcher/light-dock/icon-128.png") !important;
+}
+
+[data-place="assistant"] {
+  background:
+    url("../icons/assistant-mark/glass/icon-128.png") center / 91% no-repeat,
+    url("../icons/assistant-mark/orange/icon-128.png") center / 91% no-repeat !important;
+}
+
+[data-place="home"] {
+  background: url("../../../icons/icon-128.png") center / contain no-repeat !important;
+}
+
+/* -- what opens ------------------------------------------------------------ */
+
+.desk-panels {
+  position: fixed;
+  inset: 0;
+  z-index: 100130;
+  pointer-events: none;
+}
+
+.desk-panel-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.desk-panel-layer[data-modal] {
+  pointer-events: auto;
+  background: var(--overlay-dim);
+}
+
+/* Home has just said welcome in front of the landscape. It stays there. */
+.desk-panel-layer[data-kind="welcome"][data-modal] {
+  background: color-mix(in srgb, #000 12%, transparent);
+}
+
+.desk-panel {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 16px);
+  padding: var(--desk-pad);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--line);
+  border-radius: var(--popover-radius);
+  background: var(--menu-fill);
+  box-shadow: var(--popover-shadow);
+  color: var(--text);
+  outline: none;
+  pointer-events: auto;
+  animation: desk-panel-enter var(--shell-motion-enter) var(--shell-motion-enter-ease);
+}
+
+.desk-leaving .desk-panel {
+  animation: desk-panel-leave var(--shell-motion-leave) var(--shell-motion-leave-ease) both;
+  pointer-events: none;
+}
+
+.desk-panel-layer.desk-leaving {
+  pointer-events: none;
+}
+
+@keyframes desk-panel-enter {
+  from {
+    opacity: 0;
+    translate: 0 -6px;
+  }
+}
+
+@keyframes desk-panel-leave {
+  to {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+.desk-panel-title {
+  margin: 4px 8px 8px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.desk-panel-title[hidden],
+.desk-panel-field[hidden] {
+  display: none;
+}
+
+.desk-panel-field input {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 15px;
+}
+
+.desk-panel-field input:focus {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 0;
+}
+
+.desk-panel-parts {
+  display: grid;
+  gap: 8px;
+}
+
+.desk-panel-field:not([hidden]) + .desk-panel-parts {
+  margin-top: 8px;
+}
+
+.desk-panel-parts:empty {
+  display: none;
+}
+
+/* The field that finds something stays where it is, and what it has found moves
+   below it: also when the arrow keys go down a long list. */
+.desk-panel:is([data-kind="apps"], [data-kind="search"]) {
+  overflow: hidden;
+  overflow: clip;
+}
+
+.desk-panel:is([data-kind="apps"], [data-kind="search"]) > .desk-panel-parts {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.desk-part {
+  min-width: 0;
+}
+
+.desk-part-label {
+  margin: 4px 10px;
+  color: var(--soft);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.desk-part-label[hidden] {
+  display: none;
+}
+
+.desk-part[data-shape="line"] > .desk-part-cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.desk-part[data-shape="grid"] > .desk-part-cells {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 6px;
+}
+
+.desk-part[data-shape="grid"] .desk-cell {
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 7px;
+  min-height: 96px;
+  padding: 10px 4px 8px;
+  text-align: center;
+}
+
+.desk-part[data-shape="grid"] .desk-cell-icon {
+  flex-basis: 52px;
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+}
+
+.desk-part[data-shape="grid"] .desk-cell-words {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
+.desk-part[data-shape="grid"] .desk-cell-label {
+  font-size: 12px;
+}
+
+.desk-part[data-shape="grid"] .desk-cell-detail {
+  display: none;
+}
+
+.desk-part[data-shape="segments"] > .desk-part-cells {
+  display: flex;
+  gap: 3px;
+  margin: 0 8px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--lift);
+}
+
+.desk-part[data-shape="segments"] .desk-cell {
+  flex: 1 1 auto;
+  justify-content: center;
+  width: auto;
+  min-height: 28px;
+  padding: 3px 8px;
+}
+
+.desk-part[data-shape="segments"] .desk-cell-words {
+  display: block !important;
+  text-align: center;
+}
+
+.desk-part[data-shape="segments"] .desk-cell[aria-checked="true"] {
+  background: var(--menu-fill);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  font-weight: 600;
+}
+
+.desk-part[data-shape="dots"] {
+  --el-accent-blue: #4f7fff;
+  --el-accent-purple: #8b5cf6;
+  --el-accent-pink: #db2777;
+  --el-accent-red: #e85d4c;
+  --el-accent-orange: #f6921a;
+  --el-accent-yellow: #e6b422;
+  --el-accent-green: #34d399;
+  --el-accent-graphite: #64748b;
+}
+
+.desk-part[data-shape="dots"] > .desk-part-cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: 2px 10px 6px;
+}
+
+.desk-part[data-shape="dots"] .desk-cell {
+  flex: 0 0 22px;
+  width: 22px;
+  min-height: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--dot);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.desk-part[data-shape="dots"] .desk-cell > * {
+  display: none !important;
+}
+
+.desk-part[data-shape="dots"] .desk-cell[aria-checked="true"] {
+  outline: 2px solid var(--dot);
+  outline-offset: 2px;
+}
+
+.desk-part[data-shape="dots"] .desk-cell:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.desk-calendar {
+  display: grid;
+  gap: 4px;
+  padding: 4px 8px;
+}
+
+.desk-calendar .nc-cal-days {
+  display: grid;
+  gap: 2px;
+  margin-top: 6px;
+}
+
+.desk-calendar .nc-cal-row {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  justify-items: center;
+}
+
+/* A menu */
+.desk-panel[data-kind="menu"] {
+  min-width: 216px;
+  max-width: 340px;
+  padding: 5px;
+  border-radius: 11px;
+}
+
+.desk-panel[data-kind="menu"] .desk-cell {
+  min-height: 29px;
+  padding: 4px 10px;
+  border-radius: 7px;
+}
+
+.desk-panel[data-kind="menu"] button.desk-cell:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #ffffff);
+  box-shadow: none;
+}
+
+.desk-panel[data-kind="menu"] button.desk-cell:is(:hover, :focus-visible):not(:disabled) :is(.desk-cell-keys, .desk-cell-detail) {
+  color: inherit;
+}
+
+/* "Signed in as" stands over the name. */
+.desk-panel[data-kind="menu"] .desk-cell[data-kind="heading"] .desk-cell-detail {
+  order: -1;
+}
+
+.desk-panel[data-kind="menu"] .desk-cell[data-kind="heading"] .desk-cell-label {
+  font-weight: 700;
+}
+
+/* All apps, over the Dock */
+.desk-panel[data-kind="apps"] {
+  width: min(680px, calc(100vw - 24px));
+  max-height: min(560px, calc(100dvh - var(--stage-top) - max(var(--stage-bottom), var(--low-edge)) - 16px));
+}
+
+.desk-panel[data-kind="apps"] .desk-panel-title {
+  display: none;
+}
+
+/* A label with its buttons at the other end of the line. */
+.desk-part[data-shape="line"]:has(> .desk-part-label:not([hidden])) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.desk-panel:is([data-kind="apps"], [data-kind="history"]) .desk-part[data-shape="line"] .desk-cell {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+/* Search, in the upper third */
+.desk-panel[data-kind="search"] {
+  top: min(18vh, 160px);
+  left: 50%;
+  width: min(600px, calc(100vw - 24px));
+  max-height: calc(100dvh - min(18vh, 160px) - max(var(--stage-bottom), var(--low-edge)));
+  transform: translateX(-50%);
+}
+
+.desk-panel[data-kind="search"] .desk-cell {
+  gap: 12px;
+}
+
+.desk-panel[data-kind="search"] .desk-cell-words {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* The next window */
+.desk-panel[data-kind="switcher"] {
+  top: 50%;
+  left: 50%;
+  max-width: calc(100vw - 32px);
+  transform: translate(-50%, -50%);
+}
+
+.desk-panel[data-kind="switcher"] .desk-part-cells {
+  justify-content: center;
+}
+
+.desk-panel[data-kind="switcher"] .desk-cell {
+  flex-direction: column;
+  width: 112px !important;
+  padding: 12px 8px !important;
+  border-color: transparent !important;
+  text-align: center;
+}
+
+.desk-panel[data-kind="switcher"] .desk-cell-icon {
+  flex-basis: 56px;
+  width: 56px;
+  height: 56px;
+  border-radius: 13px;
+}
+
+.desk-panel[data-kind="switcher"] .desk-cell-label {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desk-panel[data-kind="switcher"] .desk-cell[aria-selected="true"] {
+  background: var(--el-accent, #4f7fff);
+}
+
+/* The row of spaces, over the windows side by side */
+body[data-desk-open~="overview"] :is(.desktop-shortcuts, .desk-home) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+body[data-desk-open~="overview"] .desktop-backdrop {
+  filter: brightness(0.7);
+}
+
+.desk-panel[data-kind="overview"] {
+  top: calc(var(--stage-top) + 6px);
+  left: 0;
+  right: 0;
+  width: fit-content;
+  max-width: calc(100vw - 24px);
+  max-height: none;
+  margin-inline: auto;
+  overflow: visible;
+}
+
+.desk-part[data-shape="spaces"] > .desk-part-cells {
+  display: flex;
+  gap: 8px;
+  max-width: calc(100vw - 48px);
+  overflow-x: auto;
+}
+
+.desk-part[data-shape="spaces"] .desk-part-label,
+.desk-panel[data-kind="overview"] .desk-part[data-shape="spaces"] > .desk-part-label {
+  display: none;
+}
+
+.desk-part[data-shape="spaces"] .desk-cell {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 104px;
+  max-width: 180px;
+  min-height: 56px;
+  justify-content: center;
+  border: 1px solid var(--line);
+  background: var(--lift);
+  text-align: center;
+}
+
+.desk-part[data-shape="spaces"] .desk-cell[data-on] {
+  border-color: var(--el-accent, #4f7fff);
+  box-shadow: inset 0 0 0 1px var(--el-accent, #4f7fff);
+}
+
+.desk-part[data-shape="spaces"] .desk-cell:not([data-drags]) {
+  min-width: 44px;
+}
+
+/* Date and news, settings of the desktop */
+.desk-panel:is([data-kind="history"], [data-kind="status"]) {
+  width: min(330px, calc(100vw - 16px));
+  max-height: calc(100dvh - var(--stage-top) - var(--low-edge) - 16px);
+}
+
+.desk-panel[data-kind="history"] .desk-panel-parts,
+.desk-panel[data-kind="status"] .desk-panel-parts {
+  gap: 6px;
+}
+
+.desk-panel[data-kind="status"] {
+  flex-flow: column;
+}
+
+/* The own colour is written below the dots, at the end of the card. */
+.desk-panel[data-kind="status"] .desk-panel-field {
+  order: 2;
+  margin: 8px 8px 2px;
+}
+
+.desk-panel[data-kind="status"] .desk-cell:not([data-kind="switch"]) .desk-cell-words {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* A card in the middle */
+.desk-panel:is([data-kind="card"], [data-kind="welcome"], [data-kind="peek"]) {
+  top: 50%;
+  left: 50%;
+  width: min(440px, calc(100vw - 24px));
+  padding: 18px;
+  box-shadow: var(--shadow);
+  transform: translate(-50%, -50%);
+}
+
+.desk-panel[data-kind="welcome"] {
+  width: min(580px, calc(100vw - 24px));
+}
+
+.desk-panel:is([data-kind="card"], [data-kind="peek"]) .desk-part[data-shape="line"] > .desk-part-cells {
+  justify-content: center;
+}
+
+.desk-panel[data-panel="about"] .desk-cell,
+.desk-panel[data-kind="peek"] .desk-cell[data-kind="heading"] {
+  flex-direction: column;
+  text-align: center;
+}
+
+.desk-panel:is([data-panel="about"], [data-kind="peek"]) .desk-cell[data-kind="heading"] {
+  gap: 12px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.desk-panel:is([data-panel="about"], [data-kind="peek"]) .desk-cell[data-kind="heading"] .desk-cell-icon {
+  flex-basis: 88px;
+  width: 88px;
+  height: 88px;
+  border-radius: 20px;
+}
+
+.desk-panel[data-kind="peek"] .desk-cell-detail {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* Numbered steps: a heading with its words, and its button beside it. */
+.desk-part[data-shape="steps"] > .desk-part-cells {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 12px;
+  counter-reset: desk-step;
+}
+
+.desk-part[data-shape="steps"] .desk-cell[data-kind="heading"] {
+  position: relative;
+  padding-inline-start: 40px;
+  counter-increment: desk-step;
+}
+
+.desk-part[data-shape="steps"] .desk-cell[data-kind="heading"]::before {
+  content: counter(desk-step);
+  position: absolute;
+  top: 50%;
+  inset-inline-start: 4px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--lift-strong);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 26px;
+  text-align: center;
+  transform: translateY(-50%);
+}
+
+.desk-part[data-shape="steps"] .desk-cell[data-kind="heading"][data-on]::before {
+  content: "✓" / "Done";
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #ffffff);
+}
+
+.desk-part[data-shape="steps"] .desk-cell[data-kind="heading"] .desk-cell-label {
+  font-weight: 600;
+}
+
+/* What a person would like to do first */
+.desk-panel[data-kind="welcome"] .desk-part[data-shape="rows"] button.desk-cell {
+  min-height: 64px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  background: var(--lift);
+}
+
+.desk-panel[data-kind="welcome"] .desk-part[data-shape="rows"] > .desk-part-cells {
+  display: grid;
+  gap: 8px;
+}
+
+.desk-panel[data-kind="welcome"] button.desk-cell .desk-cell-label {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.desk-panel[data-kind="welcome"] .desk-cell-icon:not([hidden]) {
+  flex-basis: 40px;
+  width: 40px;
+  height: 40px;
+}
+
+.desk-panel[data-kind="welcome"] .desk-part[data-shape="line"] > .desk-part-cells {
+  justify-content: center;
+}
+
+.desk-panel[data-kind="welcome"] .desk-part[data-shape="line"] button.desk-cell {
+  min-height: 44px;
+}
+
+.desk-panel[data-kind="welcome"] .desk-cell[data-kind="text"] {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* The way out that can be seen. */
+.desk-panel-close {
+  position: absolute;
+  top: 12px;
+  inset-inline-end: 12px;
+  width: 28px;
+  height: 28px;
+  padding: 6px;
+  border-radius: 50%;
+  background: var(--lift);
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* The sign stays small, and 44 px around it take the finger. */
+.desk-panel-close::after,
+.desk-toast-close::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+
+.desk-panel-close:hover,
+.desk-panel-close:focus-visible {
+  background: var(--lift-strong);
+}
+
+/* -- people, files, what fits ---------------------------------------------- */
+
+[data-tone="person"] {
+  display: grid;
+  place-items: center;
+  border-radius: 50% !important;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.desk-file-icon {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.desk-cell-label mark {
+  background: none;
+  color: inherit;
+  font-weight: 700;
+}
+
+.desk-panel[data-kind="search"] .desk-cell-label > span {
+  opacity: 0.86;
+}
+
+/* -- Overview -------------------------------------------------------------- */
+
+/* The window that Enter goes to. */
+.window.desk-tile[data-chosen]::after {
+  box-shadow: inset 0 0 0 5px var(--el-accent, #4f7fff);
+}
+
+/* The buttons of a small window are as large as those of any other. */
+.window.desk-tile .window-traffic-lights {
+  transform: scale(calc(1 / var(--desk-scale, 1)));
+  transform-origin: 0 0;
+}
+
+.desk-part[data-shape="spaces"] .desk-cell[data-id^="space."] {
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+}
+
+.desk-cell-minis {
+  position: relative;
+  display: block;
+  width: 104px;
+  height: 58px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+
+.desk-cell-minis[hidden] {
+  display: none;
+}
+
+.desk-mini {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--frame-fill);
+}
+
+.desk-mini-icon {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+.desk-part[data-shape="spaces"] .desk-cell[data-id^="space."] .desk-cell-icon {
+  display: none;
+}
+
+/* -- the parts at the edges ------------------------------------------------ */
+
+.desk-edge-peek[hidden],
+.arrange-line[hidden],
+.desktop-being-read[hidden],
+.desk-toast [hidden] {
+  display: none;
+}
+
+.window > .window-body-frame::before,
+.window:has(> .window-body[data-ready], > .desk-note) > .window-opening-mark {
+  display: none;
+}
+
+/* An app that takes long to open says so below its picture. */
+.desk-opening {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 22%;
+  margin: 0;
+  padding: 0 24px;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+.desk-accent-picker {
+  position: relative;
+  margin-bottom: 8px;
+}
+
+/* -- a notice -------------------------------------------------------------- */
+
+.desk-toast-words {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.desk-toast-words strong {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.desk-toast-words p {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.desk-toast > .desk-cell {
+  flex: 0 0 auto;
+}
+
+/* Inbox's own page answers in the notice. It says who asks. */
+.desk-toast[data-answers="here"] {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+}
+
+.desk-toast[data-answers="here"] > :is(.desk-toast-words, .desk-cell) {
+  display: none;
+}
+
+.desk-toast[data-answers="here"] > .desk-toast-close {
+  position: absolute;
+  top: 8px;
+  inset-inline-end: 8px;
+  z-index: 5;
+}
+
+.desk-toast-close {
+  position: relative;
+  flex: 0 0 28px;
+  height: 28px;
+  padding: 5px;
+  border-radius: 7px;
+  background: var(--lift);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.desk-toast-close:focus-visible {
+  outline: 2px solid var(--brand-focus);
+}
+
+/* A finger cannot rest at an edge. The bar stays, and the Dock has a handle. */
+@media (pointer: coarse) {
+  body[data-space="window"][data-desk-open=""] .toolbar:not(:hover):not(:focus-within) {
+    transform: none;
+  }
+
+  .window[data-placed="full_screen"]:not(.desk-tile) {
+    inset: var(--stage-top) 0 var(--keyboard-inset, 0px) !important;
+  }
+}
+
+/* A tablet: the panels and the small apps take a finger, as the bar does (style.css). A phone has its own sizes below. */
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) :is(.desk-panel, .desk-rail, .desk-toast, .desk-note) button.desk-cell.desk-cell {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Under 16 px an iPad enlarges the page when a field takes the keyboard. */
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .desk-panel-field input {
+  min-height: 44px;
+  font-size: 16px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .desk-accent-picker .el-accent-picker-swatch {
+  width: 44px;
+  height: 44px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .desk-screen :is(button, select, textarea, input:not([type="checkbox"], [type="radio"], [type="file"])) {
+  min-height: 44px;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .desk-part[data-shape="dots"] > .desk-part-cells {
+  gap: 0;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .desk-part[data-shape="dots"] .desk-cell {
+  flex-basis: 44px;
+  width: 44px;
+  height: 44px;
+  padding: 11px;
+  background: var(--dot) content-box;
+  box-shadow: none;
+}
+
+body[data-pointer="coarse"]:not([data-form-factor="phone"]) .desk-part[data-shape="dots"] .desk-cell:is([aria-checked="true"], :focus-visible) {
+  outline-offset: -9px;
+}
+
+@media (prefers-contrast: more) {
+  .desk-screen .home-invite-card button,
+  .desk-screen .home-invite-card button:hover:not(:disabled) {
+    background: #1d3f9e;
+  }
+}
+
+/* -- a phone --------------------------------------------------------------- */
+
+.phone-dock-handle:not([hidden]) {
+  display: grid;
+}
+
+@media (max-width: 640px), (pointer: coarse) and (max-height: 500px) and (max-width: 1100px), (hover: none) and (max-height: 500px) and (max-width: 1100px) {
+  :root {
+    --desk-row-h: 46px;
+  }
+
+  .desk-bar-items [data-id="bar.overview"],
+  .desk-bar-text {
+    display: none;
+  }
+
+  /* The app in front has the screen down to the handle that brings up the
+     Dock. */
+  body[data-desk-dock="tucked"] {
+    --dock-room: calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .taskbar[data-tucked]:not(:focus-within) {
+    transform: translateY(calc(100% + var(--taskbar-offset) + env(safe-area-inset-bottom, 0px)));
+    pointer-events: none;
+  }
+
+  .desk-dock-row {
+    max-width: calc(100vw - 36px);
+    /* Room for the numbers at the upper corner of an icon. */
+    margin-top: -6px;
+    padding-top: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .window .window-head .window-head-icon {
+    display: grid;
+  }
+
+  .desk-home:not([hidden]) {
+    position: fixed;
+    top: var(--stage-top);
+    right: 0;
+    /* Nobody writes here. It keeps its rows while the keyboard is up. */
+    bottom: var(--dock-room);
+    left: 0;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    touch-action: pan-y;
+  }
+
+  .desk-home-pages {
+    flex: 1 1 auto;
+    display: flex;
+    min-height: 0;
+    transition: transform 260ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .desk-home-page {
+    flex: 0 0 100%;
+    display: grid;
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    grid-template-rows: repeat(var(--rows), minmax(0, 1fr));
+    align-content: start;
+    gap: 4px;
+    padding: 12px max(12px, env(safe-area-inset-right, 0px)) 4px max(12px, env(safe-area-inset-left, 0px));
+  }
+
+  .desk-home-dots {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 36px;
+  }
+
+  .desk-home-dot {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 36px;
+  }
+
+  .desk-home-dot::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.45);
+  }
+
+  .desk-home-dot[aria-current]::before {
+    background: #fff;
+  }
+
+  /* A narrow phone has no room for it beside the clock. Status has it too. */
+  @media (max-width: 359px) {
+    .desk-bar-items [data-id="bar.wallet"] {
+      display: none;
+    }
+  }
+
+  .desk-sheet-handle {
+    order: 9;
+  }
+
+  .desk-home-done {
+    position: absolute;
+    top: 8px;
+    inset-inline-end: max(12px, var(--el-safe-end, 0px));
+    z-index: 2;
+    min-width: 72px;
+    min-height: 44px;
+    padding: 0 18px;
+    border-radius: 22px;
+    background: rgba(20, 22, 28, 0.72);
+    color: #fff;
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .desk-home-done[hidden] {
+    display: none;
+  }
+
+  .desk-home[data-editing] .phone-home-app {
+    touch-action: none;
+  }
+
+  .desk-home[data-editing] .phone-home-icon {
+    animation: desk-jiggle 0.3s ease-in-out infinite alternate;
+  }
+
+  .desk-home[data-editing] .phone-home-app:nth-child(odd) .phone-home-icon {
+    animation-delay: -0.15s;
+  }
+
+  @keyframes desk-jiggle {
+    from {
+      rotate: -1.6deg;
+    }
+    to {
+      rotate: 1.6deg;
+    }
+  }
+
+  /* Side by side, a window has the place of the scene, not the whole screen. */
+  .window.desk-tile {
+    position: absolute !important;
+    inset: auto !important;
+    top: var(--desk-y) !important;
+    inset-inline-start: var(--desk-x) !important;
+    width: var(--desk-w) !important;
+    height: var(--desk-h) !important;
+    border-radius: 18px !important;
+  }
+
+  .desk-rail:not([data-kind="room"]) {
+    top: var(--stage-top);
+    right: 0;
+    bottom: var(--keyboard-inset, 0px);
+    left: 0;
+    width: auto;
+    border: 0;
+    border-radius: 0;
+  }
+
+  /* As high as the title bar of a window, for a finger. */
+  .desk-rail-head {
+    padding-block: 0;
+  }
+
+  .desk-rail-buttons button.desk-cell,
+  .desk-accent-picker .el-accent-picker-swatch {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .desk-note {
+    inset: 44px 0 0 !important;
+  }
+
+  /* Menus and settings come from the lower edge, where the thumb is. */
+  .desk-panel:is([data-kind="menu"], [data-kind="history"], [data-kind="status"]) {
+    top: auto;
+    right: 8px;
+    bottom: calc(8px + var(--low-edge));
+    left: 8px;
+    width: auto;
+    max-width: none;
+    max-height: calc(100dvh - var(--stage-top) - var(--low-edge) - 16px);
+    border-radius: 18px;
+    box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.32);
+    animation-name: desk-sheet-enter;
+  }
+
+  .desk-panel[data-kind="menu"] .desk-cell {
+    min-height: 46px;
+    font-size: 16px;
+  }
+
+  .desk-panel .desk-cell-label,
+  .desk-panel-field input {
+    font-size: 16px;
+  }
+
+  /* Each button takes a finger (44 px), and no text is smaller than 12 px. */
+  .desk-panel-field input,
+  .desk-panel .desk-part:is([data-shape="segments"], [data-shape="line"]) button.desk-cell.desk-cell {
+    min-height: 44px;
+  }
+
+  .desk-part-label,
+  .desk-cell-badge {
+    font-size: 12px;
+  }
+
+  /* Nothing stands beside the last icon, and on a narrow phone the next one begins at once. */
+  .taskbar-notification-badge {
+    inset-inline-end: 1px;
+    min-width: 17px;
+    height: 17px;
+    font-size: 12px;
+  }
+
+  .taskbar-window-count-chip {
+    padding: 0 3px;
+    font-size: 12px;
+  }
+
+  .desk-part[data-shape="dots"] > .desk-part-cells {
+    gap: 0;
+  }
+
+  /* The colour is smaller than the place that takes the finger. */
+  .desk-part[data-shape="dots"] .desk-cell {
+    flex-basis: 44px;
+    width: 44px;
+    height: 44px;
+    padding: 7px;
+    background: var(--dot) content-box;
+    box-shadow: none;
+  }
+
+  .desk-part[data-shape="dots"] .desk-cell:is([aria-checked="true"], :focus-visible) {
+    outline-offset: -5px;
+  }
+
+  @keyframes desk-sheet-enter {
+    from {
+      opacity: 0;
+      translate: 0 24px;
+    }
+  }
+
+  .desk-panel[data-kind="search"] {
+    top: calc(var(--stage-top) + 8px);
+    max-height: calc(100dvh - var(--stage-top) - var(--stage-bottom) - 16px);
+  }
+
+  /* Held sideways there is no line to spare for Close: it stands beside the field. */
+  @media (max-height: 500px) {
+    .desk-panel[data-kind="search"] > .desk-panel-field {
+      margin-inline-end: 48px;
+    }
+
+    .desk-panel[data-kind="search"] > .desk-sheet-handle {
+      position: absolute;
+      top: var(--desk-pad);
+      inset-inline-end: var(--desk-pad);
+      width: 44px;
+    }
+  }
+
+  .desk-part[data-shape="steps"] > .desk-part-cells {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .desk-part[data-shape="steps"] button.desk-cell {
+    margin-inline-start: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toolbar,
+  .taskbar,
+  .desk-rail,
+  .desk-rail[data-shown="false"],
+  .desk-home-pages,
+  .desktop > .window,
+  .desk-cell-switch,
+  .desk-cell-switch::after,
+  .taskbar-icon {
+    transition: none !important;
+  }
+
+  .desk-dock-row .taskbar-icon {
+    transform: none !important;
+  }
+
+  .desk-panel,
+  .desktop > .window,
+  .desktop > .window.window-enter,
+  .desk-home[data-editing] .phone-home-icon {
+    animation: none !important;
+  }
+}

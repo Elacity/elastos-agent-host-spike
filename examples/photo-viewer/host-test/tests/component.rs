@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use capsule_v1_host_test::{validate_component_imports, Bridge, ALLOWED_BUS_IMPORTS};
+use capsule_v1_host_test::{core_imports_for, validate_component_imports_for_manifest, Bridge};
 use elastos_common::CapsuleManifest;
 use serde_json::{json, Value};
 
@@ -17,7 +17,7 @@ const PLAYLIST: &str = "localhost://Users/self/.AppData/App/photo-viewer/playlis
 const A: &str = "localhost://Users/self/Pictures/a.png";
 const B: &str = "localhost://Users/self/Pictures/b.jpg";
 const C: &str = "localhost://Users/self/Pictures/c.webp";
-const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ALBUM_BYTES: usize = 16 * 1024;
 const MAX_ALBUM_ITEMS: usize = 64;
 const MAX_JPEG_SEGMENTS: usize = 32;
@@ -107,26 +107,28 @@ fn component_imports_only_the_elastos_bus() {
     println!("imports: {imports:?}");
     println!("exports: {exports:?}");
     assert!(!imports.is_empty());
+    let core = core_imports_for(&manifest());
     for import in &imports {
         assert!(
-            ALLOWED_BUS_IMPORTS.contains(&import.as_str()),
-            "import {import} is outside elastos:bus@v1"
+            core.contains(import),
+            "import {import} is outside elastos:core@0.1"
         );
         assert!(!import.to_ascii_lowercase().contains("wasi"));
     }
-    assert_eq!(exports, vec!["elastos:bus/lifecycle@1.0.0".to_string()]);
+    assert_eq!(exports, vec!["elastos:core/lifecycle@0.1.0".to_string()]);
 }
 
 #[test]
 fn component_passes_the_runtime_admission_import_check() {
     let bytes = std::fs::read(component_path()).unwrap();
-    validate_component_imports(&bytes).expect("Runtime would admit these imports");
+    validate_component_imports_for_manifest(&bytes, &manifest())
+        .expect("Runtime would admit these imports");
 }
 
 #[test]
 fn the_runtime_admission_check_refuses_a_core_module() {
     // A plain core module (version 1, no component layer) is not admissible.
-    let err = validate_component_imports(b"\0asm\x01\0\0\0").unwrap_err();
+    let err = validate_component_imports_for_manifest(b"\0asm\x01\0\0\0", &manifest()).unwrap_err();
     assert!(err.contains("must be a WebAssembly component"), "{err}");
 }
 
@@ -146,8 +148,8 @@ fn manifest_is_a_valid_component_capsule_with_narrow_asks() {
     assert_eq!(
         bounds,
         [
-            "elastos://launch/content/* [read]",
-            "elastos://launch/output/* [write]",
+            "localhost://launch/content/* [read]",
+            "localhost://launch/output/* [write]",
             "localhost://Users/self/Pictures/* [read]",
             "localhost://Users/self/.AppData/App/photo-viewer/* [read, write]",
         ]
@@ -163,7 +165,7 @@ fn playlist(bridge: &Bridge) -> Value {
 }
 
 fn denied(err: &str) -> bool {
-    err.contains("Component capsule denied: BusError::Denied(")
+    err.starts_with("the app ended: denied: ")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -175,6 +177,15 @@ async fn album_plays_and_the_playlist_is_written() {
     ];
     let (result, bridge) = run(bridge_with(&objects)).await;
     result.expect("component run succeeds");
+    let read = bridge
+        .lines
+        .iter()
+        .find(|line| line["request"]["uri"] == A)
+        .unwrap();
+    let body = &read["request"]["body"];
+    assert_eq!(body["ranged"], true);
+    assert_eq!(body["check_revision"], true);
+    assert_eq!(body["length"], HEADER_BYTES);
     let playlist = playlist(&bridge);
     println!("playlist: {playlist}");
     let items: Vec<_> = playlist["items"]
@@ -269,6 +280,20 @@ async fn content_failures_are_skipped_and_listed_through_the_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_object_store_can_refuse_size_before_the_header() {
+    let mut bridge = bridge_with(&[(A, png(10, 10, MAX_OBJECT_BYTES + 1)), (B, jpeg(320, 240))]);
+    bridge.whole_object_store = true;
+    let (result, bridge) = run(bridge).await;
+    result.unwrap();
+    assert_eq!(bridge.invokes_on(A), 1);
+    assert!(!bridge.bytes_served.contains_key(A));
+    let playlist = playlist(&bridge);
+    assert_eq!(playlist["skipped"][0]["uri"], A);
+    assert_eq!(playlist["skipped"][0]["reason"], "oversize");
+    assert_eq!(playlist["items"][0]["uri"], B);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_grant_stops_the_run_through_the_runtime() {
     let mut bridge = bridge_with(&[(A, png(1, 1, 64)), (B, jpeg(2, 2))]);
     bridge.deny(A, "read");
@@ -293,8 +318,7 @@ async fn provider_error_stops_the_run_through_the_runtime() {
     let (result, bridge) = run(bridge).await;
     let err = result.unwrap_err();
     assert!(
-        err.contains("Component capsule denied: BusError::Unavailable(")
-            && err.contains("disk gone"),
+        err.starts_with("the app ended: internal error: ") && err.contains("disk gone"),
         "{err}"
     );
     assert_eq!(bridge.invokes_on(B), 0);
@@ -395,8 +419,8 @@ fn the_worst_case_album_is_written_without_a_value_per_byte() {
 
 // --- a content launch ---------------------------------------------------------------
 
-const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-const LAUNCH_PLAYLIST: &str = "elastos://launch/output/playlist.json";
+const LAUNCH_CONTENT: &str = "localhost://launch/content/";
+const LAUNCH_PLAYLIST: &str = "localhost://launch/output/playlist.json";
 
 /// A bridge that plays a content launch of these files (path, bytes): the
 /// Runtime's listing at the bare content name, each file under it, and the
@@ -423,8 +447,8 @@ fn launch_with(files: &[(String, Vec<u8>)]) -> Bridge {
     for (path, bytes) in files {
         bridge.put(&format!("{LAUNCH_CONTENT}{path}"), bytes.clone());
     }
-    bridge.allow("elastos://launch/content/*", "read");
-    bridge.allow("elastos://launch/output/*", "write");
+    bridge.allow("localhost://launch/content/*", "read");
+    bridge.allow("localhost://launch/output/*", "write");
     bridge
 }
 
@@ -433,6 +457,7 @@ fn launch_with(files: &[(String, Vec<u8>)]) -> Bridge {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launched_photo_set_plays_through_the_runtime() {
     let files = vec![
+        ("images/00.png".to_string(), png(1, 1, MAX_OBJECT_BYTES + 1)),
         ("images/01.png".to_string(), png(640, 480, 2048)),
         ("images/02.jpg".to_string(), jpeg(1920, 1080)),
         ("notes.txt".to_string(), b"not in the album".to_vec()),
@@ -442,6 +467,11 @@ async fn a_launched_photo_set_plays_through_the_runtime() {
     assert_eq!(bridge.written.keys().collect::<Vec<_>>(), [LAUNCH_PLAYLIST]);
     let playlist: Value = serde_json::from_str(&bridge.written[LAUNCH_PLAYLIST]).unwrap();
     assert_eq!(playlist["album"], LAUNCH_CONTENT);
+    let large = "localhost://launch/content/images/00.png";
+    assert_eq!(bridge.bytes_served[large], MAX_OBJECT_BYTES + 1);
+    assert_eq!(playlist["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(playlist["skipped"][0]["uri"], large);
+    assert_eq!(playlist["skipped"][0]["reason"], "oversize");
     let uris: Vec<&str> = playlist["items"]
         .as_array()
         .unwrap()
@@ -451,11 +481,22 @@ async fn a_launched_photo_set_plays_through_the_runtime() {
     assert_eq!(
         uris,
         [
-            "elastos://launch/content/images/01.png",
-            "elastos://launch/content/images/02.jpg"
+            "localhost://launch/content/images/01.png",
+            "localhost://launch/content/images/02.jpg"
         ]
     );
-    assert_eq!(bridge.invokes_on("elastos://launch/content/notes.txt"), 0);
+    assert_eq!(bridge.invokes_on("localhost://launch/content/notes.txt"), 0);
+    for uri in [LAUNCH_CONTENT, large, uris[0], uris[1]] {
+        assert_eq!(bridge.invokes_on(uri), 1, "one whole read of {uri}");
+        let body = &bridge
+            .lines
+            .iter()
+            .find(|line| line["request"]["uri"] == uri)
+            .unwrap()["request"]["body"];
+        assert_eq!(body["check_revision"], true);
+        assert!(body.get("ranged").is_none());
+        assert_eq!(body["offset"], 0);
+    }
 }
 
 /// The launched sets that cost the most fuel within the core's limits: the

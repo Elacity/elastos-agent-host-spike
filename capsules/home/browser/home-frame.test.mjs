@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import { paintFrame, startHomeFrame } from "./home-frame.js";
+import { handOn, paintFrame, startHomeFrame } from "./home-frame.js";
+import answers from "./answers.js";
 
 function element(tag, doc = null) {
   const listeners = new Map();
@@ -23,6 +24,9 @@ function element(tag, doc = null) {
     appendChild(child) {
       const idx = this.children.indexOf(child);
       if (idx !== -1) this.children.splice(idx, 1);
+      if (tag === "form" && child.type === "submit") {
+        child.addEventListener("click", () => this.onsubmit({ preventDefault() {} }));
+      }
       this.children.push(child);
       return child;
     },
@@ -82,6 +86,9 @@ function element(tag, doc = null) {
       const pending = [];
       for (const fn of listeners.get("click") || []) pending.push(fn({ target: this }));
       return pending.length ? Promise.all(pending) : undefined;
+    },
+    setSelectionRange(start, end) {
+      Object.assign(node, { selectionStart: start, selectionEnd: end });
     },
     focus(options) {
       if (this.disabled) return;
@@ -451,7 +458,7 @@ test("Home's own page start says Picture for an image without a text, never wher
   const from = host.indexOf("if (homeV2Frame) {\n  const sendPanelInput");
   assert.ok(from >= 0);
   const start = host.slice(from, host.indexOf("\n}\n", from) + 2);
-  assert.match(start, /\n  startHomeFrame\(homeV2Frame, readHomeV2Frame, /);
+  assert.match(start, /\n  startHomeFrame\(homeV2Frame, \(signal, after\) => \{[^}]*\n    return readHomeFrame\(shownHomeV2App\(\), signal, after, Boolean\(homeV2Frame\.dataset\.opening\)\);\n  \}, /);
   for (const resource of ["localhost://Users/self/Pictures/cat.png", "shared-file:340282366920938463"]) {
     const panel = root();
     panel.dataset.app = "Docs";
@@ -467,8 +474,12 @@ test("Home's own page start says Picture for an image without a text, never wher
       startHomeFrame,
       homeV2Frame: panel,
       homeV2FrameStatus: element("p"),
-      readHomeV2Frame: async () => ({ revision: 1, nodes }),
+      readHomeFrame: async () => ({ revision: 1, nodes }),
+      shownHomeV2App: () => "docs",
+      watchAppQuestions: () => {},
+      openChooser: () => {},
       createHomeAuthorityCheck: () => () => true,
+      openHomeV2FrameAgain: async () => {},
       pressHomeV2Frame: async () => {},
       refreshV2Frame: null,
       frameTimers: { setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {} },
@@ -609,6 +620,205 @@ test("two failed polls clear the panel and the first failure keeps it", async ()
     assert.ok(calls >= 3);
   } finally {
     clearInterval(timer);
+  }
+});
+
+// What the preview's server answers; each start of it has a token of its own.
+const answerOf = (session, path, frame = trip) => ({
+  ok: true, status: 200, headers: new Headers({ "x-elastos-dev-token": session.csrf_token }),
+  json: async () => path === "/api/dev/meta" ? session : frame,
+});
+
+test("a stopped preview replaces the verification banner with restart steps until it answers again", async () => {
+  const panel = root();
+  const banner = element("header");
+  banner.dataset.sha256 = "digest";
+  const meta = { loader_verified: true, loader_sha256: "digest", app_name: "Starter",
+    bundle_cid: "bundle", signer_did: "author", capsule_id: "app", csrf_token: "fixture" };
+  const script = name => readFileSync(new URL(
+    `../../../elastos/crates/elastos-server/src/dev_loader/${name}.js`, import.meta.url), "utf8");
+  let poll, stopped = false;
+  const page = vm.createContext({
+    AbortSignal,
+    async fetch(path) {
+      if (stopped) throw new TypeError("Failed to fetch");
+      return answerOf(meta, path);
+    },
+    startHomeFrame(root, read, interval, options) {
+      startHomeFrame(root, read, interval, {
+        ...options, hidden: () => page.document.hidden, setInterval(tick) { poll = tick; },
+      });
+    },
+  });
+  vm.runInContext(script("words"), page);
+  page.document = { getElementById: id => id === "dev-verification" ? banner : panel };
+  vm.runInContext(script("dev-shell").replace(/^import .*;$/gm, ""), page);
+  await new Promise(setImmediate);
+  const verified = banner.textContent;
+  assert.match(verified, /Loader verified/);
+  page.document.hidden = true;
+  stopped = true;
+  await poll();
+  page.document.hidden = false;
+  await poll();
+  assert.equal(panel.hidden, undefined);
+  assert.equal(banner.textContent, verified);
+  await poll();
+  assert.equal(panel.hidden, "");
+  assert.match(banner.textContent, /Preview stopped\.[\s\S]*elastos capsule dev/);
+  assert.doesNotMatch(banner.textContent, /Loader verified/);
+  stopped = false;
+  await poll();
+  assert.equal(panel.hidden, undefined);
+  assert.equal(banner.textContent, verified);
+});
+
+test("a restarted preview with another session asks to reload and never paints its frame", async () => {
+  const base = {
+    loader_verified: true, loader_sha256: "digest", app_name: "Starter",
+    bundle_cid: "bundle-v1", signer_did: "author", capsule_id: "app-v1", csrf_token: "token-v1",
+  };
+  const script = name => readFileSync(new URL(
+    `../../../elastos/crates/elastos-server/src/dev_loader/${name}.js`, import.meta.url), "utf8");
+  // `left`: how many requests of the next poll the old preview still answers.
+  for (const [label, changed, stopFirst, left] of [
+    ["same app", {}, true, 0],
+    ["bundle_cid", { bundle_cid: "bundle-v2" }, true, 0],
+    ["signer_did", { signer_did: "other-author" }, true, 0],
+    ["capsule_id", { capsule_id: "app-v2" }, true, 0],
+    ["app_name", { app_name: "Other" }, true, 0],
+    ["loader_sha256", { loader_sha256: "other-digest" }, true, 0],
+    ["loader_verified", { loader_verified: false }, true, 0],
+    ["fast restart", { bundle_cid: "bundle-v2" }, false, 0],
+    ["restart inside a poll", { bundle_cid: "bundle-v2" }, false, 1],
+  ]) {
+    const panel = root();
+    const banner = element("header");
+    banner.dataset.sha256 = "digest";
+    const next = { ...base, csrf_token: "token-v2", ...changed };
+    let poll, stopped = false, old = Infinity;
+    const shown = [];
+    const nextFrame = { revision: 2, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "new app" }] }] };
+    const page = vm.createContext({
+      AbortSignal,
+      async fetch(path) {
+        if (stopped) throw new TypeError("Failed to fetch");
+        old -= 1;
+        return old >= 0 ? answerOf(base, path) : answerOf(next, path, nextFrame);
+      },
+      startHomeFrame(target, read, interval, options) {
+        startHomeFrame(target, read, interval, {
+          ...options, hidden: () => page.document.hidden, setInterval(tick) { poll = tick; },
+          onAvailability(...state) {
+            options.onAvailability(...state);
+            shown.push([JSON.stringify(texts(panel)), banner.textContent]);
+          },
+        });
+      },
+    });
+    vm.runInContext(script("words"), page);
+    page.document = { getElementById: id => id === "dev-verification" ? banner : panel };
+    vm.runInContext(script("dev-shell").replace(/^import .*;$/gm, ""), page);
+    await new Promise(setImmediate);
+    assert.match(banner.textContent, /Loader verified/, label);
+    assert.equal(panel.hidden, undefined, label);
+
+    if (stopFirst) {
+      stopped = true;
+      await poll();
+      await poll();
+      assert.equal(panel.hidden, "", label);
+      assert.match(banner.textContent, /Preview stopped\./, label);
+      stopped = false;
+    }
+
+    old = left;
+    for (let i = 0; i <= left; i += 1) await poll();
+    assert.equal(panel.hidden, "", label);
+    // Nothing of either app: only the frame's own heading, on the hidden panel.
+    assert.deepEqual(texts(panel), ["app-v1"], label);
+    assert.ok(shown.length > 1 && !shown.some(([words]) => words.includes("new app")), label);
+    assert.equal(banner.textContent, "Could not read the preview session. Reload this page.", label);
+    assert.doesNotMatch(banner.textContent, /Loader verified/, label);
+  }
+});
+
+test("a slow preview that answers inside the deadline is not called stopped", async () => {
+  const meta = {
+    loader_verified: true, loader_sha256: "digest", app_name: "Starter",
+    bundle_cid: "bundle", signer_did: "author", capsule_id: "app", csrf_token: "fixture",
+  };
+  const script = name => readFileSync(new URL(
+    `../../../elastos/crates/elastos-server/src/dev_loader/${name}.js`, import.meta.url), "utf8");
+  const panel = root();
+  const banner = element("header");
+  banner.dataset.sha256 = "digest";
+  let poll, deadline, now = 0;
+  const page = vm.createContext({
+    AbortSignal,
+    async fetch(path) {
+      await null; // the poll sets its deadline first
+      now += 810; // every answer takes this long, by the test's own clock
+      if (deadline && now >= deadline.at) deadline.end();
+      return answerOf(meta, path);
+    },
+    startHomeFrame(target, read, interval, options) {
+      startHomeFrame(target, read, interval, {
+        ...options, hidden: () => page.document.hidden, setInterval(tick) { poll = tick; },
+        setTimeout(end, ms) { deadline = { end, at: now + ms }; },
+        clearTimeout() { deadline = null; },
+      });
+    },
+  });
+  vm.runInContext(script("words"), page);
+  page.document = { getElementById: id => id === "dev-verification" ? banner : panel };
+  vm.runInContext(script("dev-shell").replace(/^import .*;$/gm, ""), page);
+  await new Promise(setImmediate);
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(panel.hidden, undefined, `poll ${i}`);
+    assert.ok(panel.children.length > 0, `poll ${i}`);
+    assert.match(banner.textContent, /Loader verified/, `poll ${i}`);
+    await poll();
+  }
+});
+
+test("a preview that answers with an error or an unreadable screen asks to reload instead of saying it stopped", async () => {
+  const meta = {
+    loader_verified: true, loader_sha256: "digest", app_name: "Starter",
+    bundle_cid: "bundle", signer_did: "author", capsule_id: "app", csrf_token: "fixture",
+  };
+  const script = name => readFileSync(new URL(
+    `../../../elastos/crates/elastos-server/src/dev_loader/${name}.js`, import.meta.url), "utf8");
+  for (const [status, polls, unreadable] of [[403, 1], [413, 2], [429, 2], [200, 2, true]]) {
+    const panel = root();
+    const banner = element("header");
+    banner.dataset.sha256 = "digest";
+    let poll, failing = false;
+    const page = vm.createContext({
+      AbortSignal,
+      async fetch(path) {
+        const answer = answerOf(meta, path);
+        if (path === "/api/dev/meta" || !failing) return answer;
+        return unreadable ? { ...answer, json: async () => JSON.parse("{") } : { ok: false, status };
+      },
+      startHomeFrame(target, read, interval, options) {
+        startHomeFrame(target, read, interval, {
+          ...options, hidden: () => page.document.hidden, setInterval(tick) { poll = tick; },
+        });
+      },
+    });
+    vm.runInContext(script("words"), page);
+    page.document = { getElementById: id => id === "dev-verification" ? banner : panel };
+    vm.runInContext(script("dev-shell").replace(/^import .*;$/gm, ""), page);
+    await new Promise(setImmediate);
+    assert.match(banner.textContent, /Loader verified/, String(status));
+    assert.equal(panel.hidden, undefined, String(status));
+
+    failing = true;
+    for (let i = 0; i < polls; i += 1) await poll();
+    assert.equal(panel.hidden, "", String(status));
+    assert.equal(banner.textContent, "Could not read the preview session. Reload this page.", String(status));
+    assert.doesNotMatch(banner.textContent, /Preview stopped/, String(status));
   }
 });
 
@@ -852,6 +1062,8 @@ test("a 409 revision refusal shows status and immediately repolls, and already-p
 
   let reads = 0;
   let revision = 7;
+  let finishRefresh;
+  const refreshing = new Promise((resolve) => { finishRefresh = resolve; });
   const presses = [];
   const answers = [
     { ok: false, status: 409, text: "the frame revision is stale" },
@@ -862,6 +1074,7 @@ test("a 409 revision refusal shows status and immediately repolls, and already-p
     panel,
     async () => {
       reads += 1;
+      if (reads === 2) await refreshing;
       return {
         revision,
         nodes: [
@@ -899,6 +1112,8 @@ test("a 409 revision refusal shows status and immediately repolls, and already-p
     button.click();
     await until(() => status.textContent === "This document changed; it will refresh." && reads >= 2);
     assert.deepEqual(presses, [{ app: "docs-v2", revision: 7, action: "save" }]);
+    finishRefresh();
+    await until(() => status.textContent === "");
 
     // After repoll, revision advanced to 8 without replacing the button.
     button.click();
@@ -1278,14 +1493,96 @@ test("a composer keeps its draft on repaint and Enter submits one typed value", 
   editor().oninput();
   paint(2);
   assert.equal(editor().value, "drafṭ");
+  const button = panel.children[1].children[0].children[1];
+  let clicks = 0;
+  button.addEventListener("click", () => { clicks += 1; });
   const key = { key: "Enter", preventDefault() {} };
+  await editor().onkeydown({ ...key, repeat: true });
   await editor().onkeydown({ ...key, isComposing: true });
   await editor().onkeydown({ ...key, shiftKey: true });
   assert.deepEqual(sent, []);
   await editor().onkeydown(key);
   await editor().onkeydown(key);
   assert.deepEqual(sent, [{ app: "notes", revision: 2, action: "save", text: "drafṭ" }]);
+  assert.equal(clicks, 1, "Enter activates Send once");
   assert.equal(editor().value, "");
+});
+
+// The app could not use the text, and shows it above the field that it came from.
+test("a sent text that the app shows again above the field is back in it, once", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  let answer = Promise.resolve();
+  const submit = () => answer;
+  const field = { kind: "composer", action: "save", spans: [], disabled: false };
+  const code = (text) => ({ kind: "code", text });
+  const paint = (revision, ...nodes) => paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, submit);
+  const form = () => panel.children[1].children.at(-1);
+  const editor = () => form().children[0].children[0];
+  const edit = (value) => { editor().value = value; editor().oninput(); };
+  const send = () => form().onsubmit({ preventDefault() {} });
+  paint(1, field);
+  edit(" 1234 5687 ");
+  await send();
+  assert.equal(editor().value, "");
+  // The field stands there before the app has answered, and somebody else's text is not theirs.
+  paint(2, field);
+  paint(3, code("2718-2814"), field);
+  assert.equal(editor().value, "");
+  paint(4, code("1234 5687"), field);
+  assert.equal(editor().value, " 1234 5687 ");
+  // What they do with it now is theirs.
+  edit("");
+  paint(5, code("1234 5687"), field);
+  assert.equal(editor().value, "");
+  // The same mistake again gives the same screen, here before the send is confirmed.
+  edit("1234 5687");
+  let confirmed;
+  answer = new Promise((resolve) => { confirmed = resolve; });
+  const pending = send();
+  paint(6, code("1234 5687"), field);
+  confirmed();
+  await pending;
+  assert.equal(editor().value, "1234 5687");
+  answer = Promise.resolve();
+  await send();
+  assert.equal(editor().value, "", "the screen from before the send says nothing of it");
+  paint(7, code("1234 5687"), field);
+  assert.equal(editor().value, "1234 5687");
+  // A sign for what no screen takes is still their text.
+  edit("Bo\nCy\u202e");
+  await send();
+  paint(8, code("Bo Cy\ufffd"), field);
+  assert.equal(editor().value, "Bo\nCy\u202e");
+  edit("1234 5687");
+  // Other screens can come between, and the field with them.
+  await send();
+  paint(9, code("Is it this one?"));
+  paint(10, code("1234 5687"), field);
+  assert.equal(editor().value, "1234 5687");
+});
+
+test("a long paste cannot silently turn into a different invite", () => {
+  const panel = root();
+  panel.dataset.app = "people";
+  const field = { kind: "composer", action: "add", spans: [], disabled: false };
+  paintFrame(panel, { revision: 1, nodes: [field] }, null, null, null, async () => {});
+  const form = panel.children[1].children[0];
+  const editor = form.children[0].children[0];
+  editor.value = "old";
+  editor.oninput();
+  const paste = (text, end) => {
+    editor.selectionStart = 0;
+    editor.selectionEnd = end;
+    let stopped = false;
+    editor.onpaste?.({ clipboardData: { getData: () => text }, preventDefault() { stopped = true; } });
+    return stopped;
+  };
+  assert.equal(paste("x".repeat(998), 0), true);
+  assert.equal(editor.value, "old");
+  assert.match(form.children[2].textContent, /Shorten/);
+  assert.equal(paste("é".repeat(501), 3), true);
+  assert.equal(paste("é".repeat(500), 3), false);
 });
 
 test("a composer keeps a failed draft, bounds bytes, and discards another sign-in's draft", async () => {
@@ -1312,6 +1609,8 @@ test("a composer keeps a failed draft, bounds bytes, and discards another sign-i
   await form().onsubmit({ preventDefault() {} });
   assert.equal(sends, 0);
   assert.match(form().children[2].textContent, /1,000 UTF-8 bytes/);
+  assert.match(form().children[2].textContent, /Shorten/);
+  assert.equal(editor().value, "é".repeat(501));
   edit("keep me");
   const pending = form().onsubmit({ preventDefault() {} });
   paint(2, () => signedIn);
@@ -1444,6 +1743,282 @@ for (const scope of ["same app and sign-in", "another app", "another sign-in"]) 
     assert.equal(editor().value, scope === "same app and sign-in" ? "keep this draft" : "");
   });
 }
+
+for (const between of ["another app", "the closed panel", "another app and another sign-in"]) {
+  test(`what a person typed into an app and did not send stays with it (${between})`, async () => {
+    const panel = root();
+    panel.dataset.app = "notes";
+    let authority = 1;
+    let tick;
+    const editor = () => panel.children[1].children[0].children[0].children[0];
+    const sent = [];
+    startHomeFrame(panel, async () => (panel.dataset.app ? {
+      revision: 1,
+      nodes: [{ kind: "composer", action: "save", spans: [], disabled: false }],
+    } : { revision: 0, nodes: [] }), 2000, {
+      hidden: () => false,
+      setInterval(callback) { tick = callback; },
+      checkAuthority() {
+        const initial = authority;
+        return () => authority === initial;
+      },
+      submit: async (body) => { sent.push(body); },
+    });
+    await tick();
+    await tick();
+    editor().value = "half a sentence";
+    editor().oninput();
+    if (between === "the closed panel") {
+      delete panel.dataset.app;
+      await tick();
+      await tick();
+    } else {
+      panel.dataset.app = "other";
+      await tick();
+      assert.equal(editor().value, "", "it belongs to the first app only");
+      editor().value = "for the other app";
+      editor().oninput();
+    }
+    if (between.endsWith("sign-in")) authority += 1;
+    panel.dataset.app = "notes";
+    await tick();
+    const stays = !between.endsWith("sign-in");
+    assert.equal(editor().value, stays ? "half a sentence" : "");
+    if (!stays) return;
+    // It can be sent as if nothing had come between, and is gone then.
+    await editor().onkeydown({ key: "Enter", preventDefault() {} });
+    assert.deepEqual(sent, [{ app: "notes", revision: 1, action: "save", text: "half a sentence" }]);
+    assert.equal(editor().value, "");
+  });
+}
+
+for (const between of ["another app is on the screen", "the app stays on the screen"]) {
+  test(`a text stays with its field when a second window turns the app to another page (${between})`, () => {
+    const panel = root();
+    const field = (label) => ({ kind: "composer", action: "name", spans: [{ style: "plain", text: label }], disabled: false });
+    const title = (text) => ({ kind: "heading", level: 1, spans: [{ style: "plain", text }] });
+    const profile = [title("Your Profile"), field("Change your name")];
+    const contacts = [title("Contacts")];
+    const contact = [title("Rosa"), field("Change your name")];
+    const paint = (app, revision, nodes) => {
+      panel.dataset.app = app;
+      paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, async () => {});
+    };
+    const editor = () => panel.children[1].children[1].children[0].children.at(-1);
+    paint("people", 1, profile);
+    editor().value = "Half a na";
+    editor().oninput();
+    if (between.startsWith("another")) paint("notes", 1, [title("Notes")]);
+    // The same app in the other window: it shows its contacts now, and then something else.
+    paint("people", 2, contacts);
+    paint("people", 3, [title("Contacts"), title("One more")]);
+    paint("people", 4, contact);
+    assert.equal(editor().value, "", "a field with this name on another page is another field");
+    if (between.startsWith("another")) paint("notes", 1, [title("Notes")]);
+    paint("people", 5, profile);
+    assert.equal(editor().value, "Half a na");
+    // What was emptied does not come back.
+    editor().value = "";
+    editor().oninput();
+    paint("people", 6, contacts);
+    paint("people", 7, profile);
+    assert.equal(editor().value, "");
+  });
+}
+
+// Of an app that has one window the panel knows the name, of an installed app only the run.
+for (const [kind, first, next] of [["Home's own app", "notes", "notes"], ["an installed app", "run-1", "run-2"]]) {
+  test(`a text that was not sent when ${kind} ended stands in it again after Open again`, async () => {
+    const panel = root();
+    Object.assign(panel.dataset, { app: first, openedAs: "notes", opening: "run-1" });
+    const editor = (node) => node.tag === "textarea" ? node : node.children.map(editor).find(Boolean);
+    const screen = { revision: 4, nodes: [{ kind: "heading", level: 1, spans: [{ text: "Note" }] },
+      { kind: "composer", action: "write", spans: [{ text: "Text" }], disabled: false }] };
+    let answer = screen, poll, again = 0;
+    startHomeFrame(panel, async () => answer, 60000, {
+      hidden: () => !poll, setInterval(callback) { poll = callback; },
+      press: () => assert.fail("no app hears of it"), submit: async () => {},
+      openAgain: async () => { again += 1; return { ok: true, status: 204 }; },
+    });
+    await poll();
+    editor(panel).value = "Half a sen";
+    editor(panel).oninput();
+    answer = { revision: 0, nodes: [], ended: "The app ended." };
+    await poll();
+    assert.equal(editor(panel), undefined);
+    // Home still answers, and the button follows the language of the person.
+    elastosWords.set("de");
+    try {
+      await poll();
+      assert.equal(texts(panel.children[1].children[1]).join(""), "Noch einmal öffnen");
+    } finally {
+      elastosWords.set("en");
+    }
+    await poll();
+    const button = panel.children[1].children[1];
+    assert.equal(texts(button).join(""), "Open again");
+    await button.click();
+    assert.equal(again, 1);
+    // Home closes the panel, and the desktop opens the app once more.
+    for (const name of ["app", "openedAs", "opening"]) delete panel.dataset[name];
+    paintFrame(panel, { revision: 0, nodes: [] });
+    Object.assign(panel.dataset, { app: next, openedAs: "notes", opening: "run-2" });
+    answer = screen;
+    await poll();
+    assert.equal(editor(panel).value, "Half a sen");
+  });
+}
+
+test("a window of the desktop goes on with what was not sent when it draws the next run", () => {
+  // Each run of a window has a panel of its own there.
+  const editor = (node) => node.tag === "textarea" ? node : node.children.map(editor).find(Boolean);
+  const draw = (panel, opening, nodes) => {
+    Object.assign(panel.dataset, { app: opening, openedAs: "notes", opening });
+    paintFrame(panel, { revision: 1, nodes }, undefined, undefined, undefined, async () => {});
+  };
+  const field = [{ kind: "heading", level: 1, spans: [{ text: "Note" }] },
+    { kind: "composer", action: "write", spans: [{ text: "Text" }], disabled: false }];
+  const [first, second, third, stranger] = [root(), root(), root(), root()];
+  draw(first, "run-1", field);
+  editor(first).value = "Half a sen";
+  editor(first).oninput();
+  draw(first, "run-1", []);
+  // The second run ends before it shows anything.
+  handOn(first, second);
+  handOn(second, third);
+  draw(third, "run-3", field);
+  assert.equal(editor(third).value, "Half a sen");
+  draw(stranger, "run-4", field);
+  assert.equal(editor(stranger).value, "");
+});
+
+for (const nested of [false, true]) {
+  test(`two pages can use the same field without sharing a draft (nested: ${nested})`, async () => {
+    const panel = root();
+    panel.dataset.app = "notes";
+    const sent = [];
+    const field = { kind: "composer", action: "write", spans: [{ text: "Note" }], disabled: false };
+    const block = nested ? { kind: "list", items: [{ blocks: [field] }] } : field;
+    const editor = (node) => node.tag === "textarea" ? node : node.children.map(editor).find(Boolean);
+    const paint = (revision, title, show = true) => {
+      const nodes = [{ kind: "heading", level: 1, spans: [{ text: title }] }];
+      if (show) nodes.push(block);
+      paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, async (body) => sent.push(body));
+      return editor(panel);
+    };
+    const first = paint(1, "Trip (1)");
+    first.value = "Friday";
+    first.oninput();
+    if (nested) paint(2, "Index", false);
+    const second = paint(3, nested ? "Work" : "Trip (2)");
+    assert.equal(second.value, "");
+    second.value = "Monday";
+    second.oninput();
+    const back = paint(4, "Trip (1)");
+    assert.equal(back.value, "Friday");
+    await back.onkeydown({ key: "Enter", preventDefault() {} });
+    assert.deepEqual(sent, [{ app: "notes", revision: 4, action: "write", text: "Friday" }]);
+    assert.equal(paint(5, nested ? "Work" : "Trip (2)").value, "Monday");
+    assert.equal(paint(6, "Trip (1)").value, "");
+  });
+}
+
+test("whoever sends goes on writing in the same field of the page that answers", async () => {
+  const panel = root();
+  panel.dataset.app = "home-cli";
+  const line = { kind: "composer", action: "command", spans: [{ style: "plain", text: "Type a command" }], disabled: false };
+  const page = (text) => [{ kind: "heading", level: 1, spans: [{ style: "plain", text }] }, line];
+  const editor = (node = panel) => (node.tag === "textarea" ? node : node.children.map(editor).find(Boolean));
+  let arrived = () => {};
+  const paint = (revision, title, nodes = page(title)) =>
+    paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, () => new Promise((done) => { arrived = done; }));
+  const enter = () => editor().onkeydown({ key: "Enter", preventDefault() {} });
+  const write = (text) => { editor().value = text; editor().oninput(); };
+  paint(1, "Terminal");
+  editor().focus();
+  write("help");
+  let sent = enter();
+  arrived();
+  await sent;
+  paint(2, "Help");
+  assert.equal(panel.ownerDocument.activeElement, editor(), "the next command needs a click first");
+  assert.equal(editor().value, "");
+  // The next page can be there before Home has confirmed the press.
+  write("apps");
+  sent = enter();
+  paint(3, "Apps");
+  assert.equal(panel.ownerDocument.activeElement, editor());
+  assert.equal(editor().value, "", "a command that is on its way stands there as if it were not sent");
+  arrived();
+  await sent;
+  // Letters that came after the press, before the answer, are the next command.
+  write("home");
+  sent = enter();
+  arrived();
+  await sent;
+  write("peo");
+  paint(4, "Home");
+  assert.equal(editor().value, "peo");
+  assert.equal(panel.ownerDocument.activeElement, editor());
+  // Nobody sent anything here: another window turned the page, and the next letters are not for it.
+  const before = editor();
+  paint(5, "People");
+  assert.notEqual(editor(), before);
+  assert.equal(editor().value, "");
+  assert.notEqual(panel.ownerDocument.activeElement, editor());
+  paint(6, "Home");
+  assert.equal(editor().value, "peo");
+});
+
+test("a text stays with its field when the heading's count of contacts changes", () => {
+  const panel = root();
+  const field = (label) => ({ kind: "composer", action: "find", spans: [{ style: "plain", text: label }], disabled: false });
+  const title = (text) => ({ kind: "heading", level: 1, spans: [{ style: "plain", text }] });
+  const contacts = (n) => [title(`Contacts (${n})`), field("Open somebody: type their name")];
+  const paint = (app, revision, nodes) => {
+    panel.dataset.app = app;
+    paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, async () => {});
+  };
+  const editor = () => {
+    const walk = (node) => (node.tag === "textarea" ? node : node.children.map(walk).find(Boolean));
+    return walk(panel);
+  };
+  paint("people", 1, contacts(6));
+  editor().value = "Rosa";
+  editor().oninput();
+  paint("notes", 1, [title("Notes")]);
+  // The other window turns People to Profile, so the text is filed under Contacts (6).
+  paint("people", 2, [title("Your Profile"), { kind: "composer", action: "name", spans: [{ style: "plain", text: "Change your name" }], disabled: false }]);
+  // A seventh contact connects. Contacts is the same page, with a new count.
+  paint("people", 3, contacts(7));
+  assert.equal(editor().value, "Rosa");
+});
+
+test("a text that is on its way when another app opens is not sent twice", async () => {
+  const panel = root();
+  const nodes = [{ kind: "composer", action: "save", spans: [], disabled: false }];
+  let arrive;
+  let sends = 0;
+  const submit = () => { sends += 1; return new Promise((done) => { arrive = done; }); };
+  const paint = (app, revision) => {
+    panel.dataset.app = app;
+    paintFrame(panel, { revision, nodes }, undefined, undefined, undefined, submit);
+  };
+  const editor = () => panel.children[1].children[0].children[0].children[0];
+  const key = { key: "Enter", preventDefault() {} };
+  paint("notes", 1);
+  editor().value = "once";
+  editor().oninput();
+  const sending = editor().onkeydown(key);
+  paint("other", 1);
+  paint("notes", 1);
+  assert.equal(editor().value, "once");
+  await editor().onkeydown(key);
+  assert.equal(sends, 1, "it is still on its way");
+  arrive();
+  await sending;
+  assert.equal(editor().value, "", "it arrived");
+});
 
 function widgets(press) {
   const panel = root();
@@ -1761,7 +2336,7 @@ test("a picture that Home sent before the window was hidden is not shown after i
       { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] }] });
     await turn();
   };
-  const pictures = (item) => [item, ...(item.children || []).flatMap(pictures)].filter((node) => node.tag === "iframe");
+  const pictures = (item) => [item, ...(item.children || []).flatMap(pictures)].filter((node) => node.tag === "img");
   await turn();
   // Hidden and shown again, both while Home answers.
   hidden = true;
@@ -1900,7 +2475,13 @@ test("an app that ended with an error leaves its reason in the panel until somet
   await sees(hello, "Hello");
   await sees({ ...nothing, ended: why }, why);
   // Home has forgotten the app by now, and the person was away.
+  await sees({ ...nothing, ended: "The app ended." }, why);
   await sees(nothing, why);
+  // An app that runs again under the same name can end for another reason.
+  await sees(hello, "Hello");
+  await sees({ ...nothing, ended: "The app ended: no space" }, "The app ended: no space");
+  await sees(hello, "Hello");
+  await sees({ ...nothing, ended: why }, why);
   // Whoever is signed out sees nothing of it, and neither does the next person.
   await sees(Object.assign(new Error("signed out"), { status: 403 }), "");
   await sees(nothing, "");
@@ -2054,25 +2635,41 @@ test("a delivered tab press stays locked until a new revision", async () => {
 
 const pixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
-test("a live media surface uses a sandbox and clears on revoke or stop", () => {
+test("a picture of an app is a picture of Home's page, and is let go on revoke or stop", async (t) => {
+  const [made, gone] = [[], []];
+  const { createObjectURL } = URL;
+  t.mock.method(URL, "createObjectURL", (blob) => {
+    const url = createObjectURL.call(URL, blob);
+    made.push([url, blob]);
+    return url;
+  });
+  t.mock.method(URL, "revokeObjectURL", (url) => { gone.push(url); });
   const panel = root();
   panel.dataset.app = "media-app";
   const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng, size: [1, 1] };
-  const show = () => paintFrame(panel, { revision: 1, nodes: [media] });
+  const show = (revision = 1, more = []) => paintFrame(panel, { revision, nodes: [media, ...more] });
   show();
   const surface = panel.children[1].children[0];
-  assert.equal(surface.tag, "iframe");
-  assert.equal(surface.sandbox, "");
-  assert.ok(surface.srcdoc.includes("data:image/png;base64," + pixelPng));
-  assert.equal(surface.title, media.alt);
+  assert.equal(surface.tag, "img");
+  const [[url, blob]] = made;
+  assert.equal(surface.src, url);
+  assert.equal(blob.type, "image/png", "an address of Home is a picture and nothing else");
+  assert.deepEqual(Buffer.from(await blob.arrayBuffer()).toString("base64"), pixelPng);
+  assert.equal(surface.alt, media.alt, "words stay words");
   assert.equal(surface.style.aspectRatio, "1 / 1");
   assert.match(surface.style.width, /^min\(100%, 1px, /);
-  assert.ok(!surface.srcdoc.includes(media.alt));
+  assert.equal(surface.srcdoc, undefined);
+  // The same picture beside something new stays the same one.
+  show(2, [{ kind: "rule" }]);
+  assert.equal(panel.children[1].children[0], surface);
+  assert.deepEqual([made.length, gone], [1, []]);
   paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null, size: null }] });
   assert.equal(panel.children[1].children[0].tag, "p");
+  assert.deepEqual(gone, [url], "the right to it ended, and so did its address");
   show();
   paintFrame(panel, { revision: 0, nodes: [] });
   assert.deepEqual(panel.children[1].children, []);
+  assert.deepEqual(gone, made.map(([each]) => each));
 });
 
 test("Home draws no surface for invalid media type, bytes or size", () => {
@@ -2088,7 +2685,7 @@ test("Home draws no surface for invalid media type, bytes or size", () => {
   ]) {
     paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", size: [1, 1], ...bad }] });
     assert.equal(panel.children[1].children[0].tag, "p");
-    assert.equal(panel.children[1].children[0].srcdoc, undefined);
+    assert.equal(panel.children[1].children[0].src, "");
   }
 });
 
@@ -2141,14 +2738,14 @@ test("a hidden window holds no picture and shows it again only after a fresh ans
     };
     const shown = () => panel.children[1].children[0].tag;
     await answer([media]);
-    assert.equal(shown(), "iframe");
+    assert.equal(shown(), "img");
     await see(false);
     assert.equal(shown(), "p", "the hidden window lets go of the picture");
     await see(true);
     assert.equal(shown(), "p", "the picture waits for an answer");
     assert.equal(waiting.length, 1);
     await answer([media]);
-    assert.equal(shown(), "iframe");
+    assert.equal(shown(), "img");
     // Hidden and shown again while Home answers: that answer is from before.
     await see(false);
     await see(true);
@@ -2181,7 +2778,7 @@ test("while media is visible Home watches the revision and clears without waitin
     clearTimeout: () => {},
   });
   await new Promise(setImmediate);
-  assert.equal(panel.children[1].children[0].tag, "iframe");
+  assert.equal(panel.children[1].children[0].tag, "img");
   assert.equal(ready.length, 1);
   await ready.shift()();
   assert.deepEqual(asked, [undefined, 7]);
@@ -2241,3 +2838,363 @@ test("the panel asks which app may be copied from, by the shown app", async () =
     assert.equal(texts(panel).filter((text) => text === "Copy").length, buttons, app);
   }
 });
+
+test("Home says an app's sentences in the person's language, and leaves names, a search and a document as they are", () => {
+  const { elastosWords } = globalThis;
+  elastosWords.add(answers);
+  const plain = (...pieces) => pieces.map((text) => ({ style: "plain", text }));
+  const says = (...pieces) => ({ kind: "paragraph", spans: plain(...pieces) });
+  const shown = (app, ...nodes) => {
+    const panel = root();
+    panel.dataset = { app };
+    paintFrame(panel, { revision: 1, nodes }, null, async () => {});
+    // The first one is the title of the panel.
+    return texts(panel).filter(Boolean).slice(1);
+  };
+  const blocked = "\u2068Blocked\u2069";
+  const people = [
+    { kind: "heading", level: 1, spans: plain(blocked) },
+    says("Blocked"),
+    says(`1 with “${blocked}” in their name:`),
+    says(`Nobody here has “${blocked}” in their name.`),
+    { kind: "table", headers: ["Name", "Status"], rows: [[blocked, "Blocked"]] },
+  ];
+  try {
+    elastosWords.set("de");
+    assert.deepEqual(shown("people", ...people),
+      ["Blocked", "Blockiert", "1 mit „Blocked“ im Namen:", "Hier hat niemand „Blocked“ im Namen.", "Name", "Status", "Blocked", "Blockiert"]);
+    const panel = root();
+    panel.dataset = { app: "people", title: "People" };
+    paintFrame(panel, { revision: 1, nodes: people }, null, async () => {});
+    assert.equal(texts(panel).filter(Boolean)[0], "Personen", "the panel has the name that stands in the Dock");
+    // Archive marks no names since it has the larger screen, so it stays as it is.
+    assert.deepEqual(shown("archive-manager", says("Blocked"), says("Name")), ["Blocked", "Name"]);
+    // The name of a thing that Home shares is a word of Home, and the name of a contact is not.
+    const [shared] = shown("services", says("You asked \u2068Browser Exit\u2069. The answer shows up here."));
+    assert.ok(shared.includes("Browser Exit") && !shared.includes("You asked"), shared);
+    // All of a document is the person's own, and so is its title.
+    assert.deepEqual(shown("documents", { kind: "heading", level: 1, spans: plain("Document outline") }, says("Document outline"), says("Document outline", "")),
+      ["Document outline", "Document outline", "Gliederung des Dokuments"]);
+    for (const [target, blocks] of [["people", people], ["services", [says("You asked \u2068Browser Exit\u2069. The answer shows up here.")]],
+      ["documents", [says("Document outline", "")]]]) {
+      const window = root();
+      window.dataset = { app: "component-7", target };
+      paintFrame(window, { revision: 1, nodes: blocks }, null, async () => {});
+      assert.deepEqual(texts(window).filter(Boolean).slice(1), shown(target, ...blocks), target);
+    }
+    // An app of somebody else is shown as it is, with its own marks.
+    assert.deepEqual(shown("notes", says("Blocked"), says(blocked)), ["Blocked", blocked]);
+  } finally {
+    elastosWords.set("en");
+  }
+  assert.deepEqual(shown("people", ...people).slice(0, 3), ["Blocked", "Blocked", "1 with “Blocked” in their name:"]);
+  assert.ok(shown("people", ...people).every((text) => !/[\u2068\u2069]/.test(text)), "no mark reaches the person");
+});
+
+test("a sentence of People in several pieces is said whole in the person's language", () => {
+  const { elastosWords } = globalThis;
+  elastosWords.add(answers);
+  const plain = (...pieces) => pieces.map((text) => ({ style: "plain", text }));
+  const block = { kind: "modal-confirm", action: "remove.a", disabled: false, spans: plain("Remove"),
+    prompt: plain("Remove ", "\u2068Blocked\u2069", " from People?") };
+  const shown = () => {
+    const panel = root();
+    panel.dataset = { app: "people" };
+    paintFrame(panel, { revision: 1, nodes: [block] }, null, async () => {});
+    return texts(panel).filter(Boolean).join("");
+  };
+  try {
+    elastosWords.set("de");
+    assert.ok(shown().includes("Blocked aus „Personen“ entfernen?"), shown());
+  } finally {
+    elastosWords.set("en");
+  }
+  assert.ok(shown().includes("Remove Blocked from People?"), shown());
+});
+
+test("a People window gives the invite to the card renderer and copies its full text", async () => {
+  const { invite } = JSON.parse(readFileSync(new URL("../../people/tests/screens.json", import.meta.url)));
+  const panel = root();
+  panel.dataset = { app: "component-7", target: "people" };
+  let card, copied;
+  paintFrame(panel, { nodes: invite, revision: 1 }, null, null, null, null, null, null,
+    async text => { copied = text; }, parts => { card = parts; });
+  assert.equal(card?.text, invite.find(node => node.kind === "code").text);
+  await card.button.onclick();
+  assert.equal(copied, card.text);
+});
+
+test("Copy ID on a connected friend's page copies the friend's full Profile ID", async () => {
+  const { contact } = JSON.parse(readFileSync(new URL("../../people/tests/screens.json", import.meta.url)));
+  const panel = root();
+  panel.dataset = { app: "component-7", target: "people" };
+  const copied = [];
+  paintFrame(panel, { nodes: contact, revision: 1 }, null, null, null, null, null, null,
+    async text => copied.push(text));
+  const find = node => node.textContent === "Copy ID" ? node : node.children.map(find).find(Boolean);
+  const button = find(panel);
+  assert.ok(button);
+  await button.onclick();
+  const id = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+  assert(texts(panel).includes(id));
+  assert.deepEqual(copied, [`did:key:${id}`]);
+  assert(texts(panel).includes("Copied."));
+});
+
+test("People keeps the Profile ID out of the page and Copy ID copies it whole", async () => {
+  const { profile } = JSON.parse(readFileSync(new URL("../../people/tests/screens.json", import.meta.url)));
+  const panel = root();
+  panel.dataset.app = "people";
+  const copied = [];
+  const id = profile.find(node => node.kind === "code").text;
+  const paint = (copy) => paintFrame(panel, { nodes: profile, revision: 1 }, null, null, null, null, null, null, copy);
+  paint(undefined);
+  assert(!texts(panel).includes(id));
+  paint(async text => copied.push(text));
+  assert(!texts(panel).includes(id));
+  const find = node => node.textContent === "Copy ID" ? node : node.children.map(find).find(Boolean);
+  await find(panel).onclick();
+  assert.deepEqual(copied, [id]);
+  assert(texts(panel).includes("Copied."));
+  assert(!texts(panel).includes(id));
+});
+
+test("a scan that finishes late keeps the invite now in the field", async () => {
+  const source = readFileSync(new URL("./home-invite.js", import.meta.url), "utf8");
+  let finish;
+  const scan = vm.runInNewContext(source.slice(source.indexOf("function scanner("),
+    source.indexOf("async function textIn(")) + "\nscanner", {
+    say, Event, AbortController, textIn: () => new Promise(resolve => { finish = resolve; }),
+  });
+  const field = { value: "", dispatchEvent() {} };
+  const parent = { addEventListener() {} };
+  const status = {};
+  const [, file] = scan((tag, props) => ({ ...props, setAttribute() {} }), status,
+    { place: () => parent, form: () => ({ field, send: { focus() {} } }), done: "Scanned." });
+  file.files = [{}];
+  const pending = file.onchange();
+  field.value = "From Jo";
+  finish("From Bo");
+  await pending;
+  assert.equal(field.value, "From Jo");
+  assert.match(status.textContent, /clear.*scan again/i);
+  field.value = "";
+  const again = file.onchange();
+  finish("From Bo");
+  await again;
+  assert.equal(field.value, "From Bo");
+  assert.match(status.textContent, /Scanned/);
+});
+
+test("a German copy failure still shows the invite to select", async () => {
+  const { drawInvite } = await import("./home-invite.js");
+  const { elastosWords } = globalThis;
+  const before = elastosWords.language();
+  const panel = root();
+  panel.dataset = { app: "people" };
+  const text = "Ann invites you to write to each other on Home.\ndid:key:z6MkOwner\nOnly people with your invite can find you.";
+  const copy = async () => {
+    throw new Error("not allowed");
+  };
+  panel.ownerDocument.defaultView = {
+    matchMedia: () => ({ matches: false }),
+    navigator: {},
+  };
+  const make = panel.ownerDocument.createElement;
+  panel.ownerDocument.createElement = (tag) => {
+    const node = make(tag);
+    node.hidden = false;
+    node.append = (...inside) => {
+      for (const child of inside) node.appendChild(child);
+    };
+    node.replaceChildren = (...inside) => {
+      node.children.length = 0;
+      for (const child of inside) node.appendChild(child);
+    };
+    return node;
+  };
+  try {
+    elastosWords.set("de");
+    paintFrame(
+      panel,
+      { revision: 1, nodes: [{ kind: "code", text }] },
+      null,
+      async () => {},
+      () => true,
+      null,
+      null,
+      null,
+      copy,
+      drawInvite,
+    );
+    const find = (node, tag) => {
+      if (!node || typeof node !== "object") return [];
+      return [
+        ...(node.tag === tag ? [node] : []),
+        ...(node.children || []).flatMap((child) => find(child, tag)),
+      ];
+    };
+    const [button] = find(panel, "button");
+    const shown = find(panel, "pre")[0];
+    assert.equal(shown.hidden, true);
+    await button.onclick();
+    assert.equal(
+      shown.hidden,
+      false,
+      "German copy failure left the invite hidden",
+    );
+    const phone = root();
+    phone.dataset = { app: "people" };
+    phone.ownerDocument.defaultView = {
+      matchMedia: () => ({ matches: true }),
+      navigator: {
+        share: async () => {
+          const error = new Error("denied");
+          error.name = "NotAllowedError";
+          throw error;
+        },
+      },
+    };
+    const makePhone = phone.ownerDocument.createElement;
+    phone.ownerDocument.createElement = (tag) => {
+      const node = makePhone(tag);
+      node.hidden = false;
+      node.append = (...inside) => {
+        for (const child of inside) node.appendChild(child);
+      };
+      node.replaceChildren = (...inside) => {
+        node.children.length = 0;
+        for (const child of inside) node.appendChild(child);
+      };
+      return node;
+    };
+    paintFrame(
+      phone,
+      { revision: 1, nodes: [{ kind: "code", text }] },
+      null,
+      async () => {},
+      () => true,
+      null,
+      null,
+      null,
+      copy,
+      drawInvite,
+    );
+    const send = find(phone, "button")[0];
+    const again = find(phone, "pre")[0];
+    assert.equal(again.hidden, true);
+    await send.onclick();
+    assert.equal(
+      again.hidden,
+      false,
+      "German share failure left the invite hidden",
+    );
+  } finally {
+    elastosWords.set(before);
+  }
+});
+
+test("onPainted reports the opening or app name once per opening, not the internal showing key", async () => {
+  const ready = [];
+  const reported = [];
+  const panel = root();
+  panel.dataset = { app: "documents", opening: "opening-1", frameEpoch: "1" };
+  let refresh;
+  startHomeFrame(
+    panel,
+    async () => ({ revision: 1, nodes: [{ kind: "paragraph", spans: [{ text: "Hello" }] }] }),
+    2000,
+    {
+      hidden: () => false,
+      setInterval: () => 0,
+      setTimeout: (fn, delay) => { if (delay === 0) ready.push(fn); return 0; },
+      clearTimeout: () => {},
+      onRefresh: (repoll) => { refresh = repoll; },
+      onPainted: (app) => reported.push(app),
+    },
+  );
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  while (ready.length) ready.shift()();
+  assert.deepEqual(reported, ["opening-1"]);
+  // A second frame for the same opening does not report again.
+  refresh();
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  while (ready.length) ready.shift()();
+  assert.deepEqual(reported, ["opening-1"]);
+  // An opening without a distinct opening id falls back to dataset.app.
+  panel.dataset = { app: "documents", frameEpoch: "2" };
+  refresh();
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  while (ready.length) ready.shift()();
+  assert.deepEqual(reported, ["opening-1", "documents"]);
+});
+
+test("a 503 preserves the composer and reports a failed read separately from an empty screen", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const availability = [];
+  let tick;
+  let status = 200;
+  const editor = () => panel.children[1].children[0].children[0].children[0];
+  startHomeFrame(panel, async () => {
+    if (status === 503) throw Object.assign(new Error("unavailable"), { status });
+    if (status === "empty") return { revision: 0, nodes: [] };
+    return { revision: 1, nodes: [{ kind: "composer", action: "save", spans: [] }] };
+  }, 2000, {
+    hidden: () => false,
+    onAvailability: available => availability.push(available),
+    setInterval(callback) { tick = callback; },
+    submit: async () => {},
+  });
+  await new Promise(setImmediate);
+  editor().value = "unsent";
+  editor().oninput();
+  status = 503;
+  await tick();
+  assert.equal(editor().value, "unsent");
+  await tick();
+  status = 200;
+  await tick();
+  assert.equal(editor().value, "unsent");
+  status = "empty";
+  await tick();
+  status = 200;
+  await tick();
+  assert.equal(editor().value, "unsent");
+  assert.deepEqual(availability, [true, false, true, true, true]);
+});
+
+test("separate app windows keep distinct headings", () => {
+  const headings = ["notes", "tasks"].map(app => {
+    const panel = root();
+    panel.id = "";
+    panel.dataset.app = app;
+    paintFrame(panel, { revision: 1, nodes: [{ kind: "paragraph", spans: [{ text: app }] }] });
+    assert.equal(panel["aria-labelledby"], panel.children[0].id);
+    return panel.children[0].id;
+  });
+  assert.notEqual(...headings);
+});
+
+for (const [app, action, heading] of [
+  ["people", "more.people", "Contacts (90)"], ["people", "more.public", "Public"],
+  ["documents", "document.2", "Daily log"], ["documents", "outline.2", "Daily log"],
+]) {
+  test(`${app} starts the next page at the top even when the first line repeats (${action})`, async () => {
+    const panel = root();
+    panel.dataset.app = app;
+    const words = text => [{ style: "plain", text }];
+    const page = (text, next) => [
+      { kind: "heading", level: 1, spans: words(heading) },
+      { kind: "paragraph", spans: words(text) },
+      { kind: "button", action: next, spans: words("More"), disabled: false },
+    ];
+    const press = async () => {};
+    paintFrame(panel, { revision: 1, nodes: page("First", action) }, undefined, press);
+    panel.scrollTop = 400;
+    await panel.children[1].children.find(node => node.tag === "button").click();
+    const next = action.replace(/\.2$/, ".3");
+    paintFrame(panel, { revision: 2, nodes: page("Second", next) }, undefined, press);
+    assert.equal(panel.scrollTop, 0);
+  });
+}

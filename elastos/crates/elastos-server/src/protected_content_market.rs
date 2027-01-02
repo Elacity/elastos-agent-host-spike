@@ -76,8 +76,8 @@ pub(crate) struct RuntimeMarketOffer {
     pub(crate) quantity: String, // agreed quantity, "0x1" in this slice
 }
 
-const RUNTIME_MARKET_ITEM_INVALID_MESSAGE: &str = "Runtime market item is invalid";
-const RUNTIME_MARKET_OFFER_INVALID_MESSAGE: &str = "Runtime market offer is invalid";
+const RUNTIME_MARKET_ITEM_INVALID_MESSAGE: &str = say!("server.runtime_market_item_is_invalid");
+const RUNTIME_MARKET_OFFER_INVALID_MESSAGE: &str = say!("server.runtime_market_offer_is_invalid");
 
 /// Bound for `chain_namespace` / `network`, matching the bound
 /// `protected_content_runtime`'s own public-text fields use.
@@ -548,7 +548,13 @@ fn write_runtime_market_purchase(
     record: &RuntimeMarketPurchaseRecord,
 ) -> anyhow::Result<()> {
     let path = runtime_market_purchase_path(data_dir, &record.principal_id, &record.item)?;
-    write_owner_only_bytes(&path, &serde_json::to_vec(record)?)
+    write_owner_only_bytes(&path, &serde_json::to_vec(record)?)?;
+    // The writer saves the file and its immediate folder. The first purchase
+    // may also have made that folder and the store above it.
+    if let Some(folder) = path.parent() {
+        elastos_common::durable_file::confirm(data_dir, folder)?;
+    }
+    Ok(())
 }
 
 /// Write `record` unconditionally -- a test fixture's way to seed a record.
@@ -654,15 +660,25 @@ pub(crate) fn retire_runtime_listing_purchase(
 
 /// Advance an attempt's record (R26): written only if the record on disk is
 /// still THIS attempt. `Ok(false)` when it was retired or superseded by a
-/// newer attempt -- which is then left exactly as it is.
+/// newer attempt -- which is then left exactly as it is. So is one that is
+/// complete: whoever read it earlier never makes it wait again.
 pub(crate) fn update_runtime_market_purchase(
     data_dir: &Path,
     record: &RuntimeMarketPurchaseRecord,
 ) -> anyhow::Result<bool> {
     validate_runtime_market_purchase_for_write(record)?;
+    let waits = |record: &RuntimeMarketPurchaseRecord| {
+        matches!(
+            record.progress,
+            RuntimeCustodyPurchaseProgress::Pending { .. }
+        )
+    };
     with_runtime_market_purchase_lock(data_dir, &record.principal_id, || {
         match load_runtime_market_purchase(data_dir, &record.principal_id, &record.item)? {
-            Some(current) if current.attempt_id == record.attempt_id => {
+            Some(current)
+                if current.attempt_id == record.attempt_id
+                    && (waits(&current) || !waits(record)) =>
+            {
                 write_runtime_market_purchase(data_dir, record)?;
                 Ok(true)
             }
@@ -694,6 +710,14 @@ pub(crate) fn load_runtime_market_purchase(
         )
     {
         anyhow::bail!("Runtime market purchase is invalid");
+    }
+    // A previous attempt may have stopped after the rename. Confirm the
+    // original request before the buyer resumes it.
+    if matches!(
+        record.progress,
+        RuntimeCustodyPurchaseProgress::Pending { .. }
+    ) {
+        elastos_common::durable_file::confirm(data_dir, &path)?;
     }
     Ok(Some(record))
 }
@@ -733,6 +757,12 @@ pub(crate) fn load_runtime_market_purchase_by_key(
         )
     {
         anyhow::bail!("Runtime market purchase is invalid");
+    }
+    if matches!(
+        record.progress,
+        RuntimeCustodyPurchaseProgress::Pending { .. }
+    ) {
+        elastos_common::durable_file::confirm(data_dir, &path)?;
     }
     Ok(Some(record))
 }
@@ -777,13 +807,39 @@ pub(crate) fn completed_runtime_market_purchases(
     data_dir: &Path,
     principal_id: &str,
 ) -> Vec<RuntimeMarketPurchaseRecord> {
+    let mut all = runtime_market_purchases(data_dir, principal_id);
+    all.retain(|record| {
+        matches!(
+            record.progress,
+            RuntimeCustodyPurchaseProgress::Complete { .. }
+        )
+    });
+    all
+}
+
+/// Whether a purchase of what `asset_uri` names is recorded, for a caller that
+/// cannot ask now which item of the chain that is.
+pub(crate) fn has_runtime_market_purchase(
+    data_dir: &Path,
+    principal_id: &str,
+    asset_uri: &str,
+) -> bool {
+    let all = runtime_market_purchases(data_dir, principal_id);
+    all.iter().any(|record| record.asset_uri == asset_uri)
+}
+
+/// Every market purchase of this principal that can be read.
+fn runtime_market_purchases(
+    data_dir: &Path,
+    principal_id: &str,
+) -> Vec<RuntimeMarketPurchaseRecord> {
     let directory = data_dir
         .join(RUNTIME_MARKET_PURCHASE_ROOT)
         .join(runtime_market_purchase_principal_hash(principal_id));
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return Vec::new();
     };
-    let mut completed = Vec::new();
+    let mut all = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -802,15 +858,7 @@ pub(crate) fn completed_runtime_market_purchases(
                     && record.item.validate().is_ok()
             });
         match record {
-            Some(record)
-                if matches!(
-                    record.progress,
-                    RuntimeCustodyPurchaseProgress::Complete { .. }
-                ) =>
-            {
-                completed.push(record)
-            }
-            Some(_) => {}
+            Some(record) => all.push(record),
             // A record this Home wrote and can no longer read is damage, not
             // a purchase in progress: said where an operator will see it.
             None => tracing::warn!(
@@ -819,7 +867,7 @@ pub(crate) fn completed_runtime_market_purchases(
             ),
         }
     }
-    completed
+    all
 }
 
 /// This principal's COMPLETED market purchase of the item keyed `(chain, ledger,

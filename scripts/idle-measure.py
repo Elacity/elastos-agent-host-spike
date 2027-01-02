@@ -163,7 +163,7 @@ def answer(browser, step):
 
 def states(gate, home, names, count, seconds, credentials, result, open_states, mode="open"):
     """Weigh the states into `result`. The browser is another program and is not counted."""
-    browser = subprocess.Popen([gate.node(), str(ROOT / "scripts/idle-measure-home.mjs"), home.origin, credentials, mode],
+    browser = subprocess.Popen([os.environ["V3_NODE"], str(ROOT / "scripts/idle-measure-home.mjs"), home.origin, credentials, mode],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                env=dict(os.environ, HOME=os.environ["V3_REAL_HOME"]))
     try:
@@ -224,7 +224,7 @@ def community(home):
 
 def week(gate, home, credentials):
     """Seven days of one person, as their pages would ask for them. Returns what was done."""
-    done = subprocess.run([gate.node(), str(ROOT / "scripts/idle-measure-home.mjs"), home.origin, credentials, "week"],
+    done = subprocess.run([os.environ["V3_NODE"], str(ROOT / "scripts/idle-measure-home.mjs"), home.origin, credentials, "week"],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3600,
                           env=dict(os.environ, HOME=os.environ["V3_REAL_HOME"]))
     said = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
@@ -276,7 +276,8 @@ def main():
     os.environ.update(V3_SAFE=str(base), V3_WORK=str(work))
     import v3home
     gate = v3home.script("perf-gate")
-    pages, components = gate.standard_parts()
+    gate.find_browser(run)
+    pages, components = gate.standard_parts(old_pages=True)
     v3home.PAGES = (*pages, *components)
     turn = None if os.environ.get("IDLE_MEASURE_OWN_PORT") == "1" else run.alone(base, "home")
     if turn and turn[1]:

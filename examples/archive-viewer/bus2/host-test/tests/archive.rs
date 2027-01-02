@@ -216,21 +216,27 @@ fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Host interfaces in the sealed `product-capsule-v2` world (no `credentials`,
-/// no `wasi:*`, no Bus v1 `@1.0.0`).
+/// The interfaces of the packages that the guest's manifest names (no test
+/// credentials, no `wasi:*`, no Bus v1 `@1.0.0`).
 const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
-    "elastos:bus/types@2.0.0",
-    "elastos:bus/runtime@2.0.0",
-    "elastos:bus/identity@2.0.0",
-    "elastos:bus/capabilities@2.0.0",
-    "elastos:bus/providers@2.0.0",
-    "elastos:bus/clock@2.0.0",
-    "elastos:bus/random@2.0.0",
-    "elastos:bus/ui@2.0.0",
+    "elastos:core/types@0.1.0",
+    "elastos:core/runtime@0.1.0",
+    "elastos:core/identity@0.1.0",
+    "elastos:core/capabilities@0.1.0",
+    "elastos:core/providers@0.1.0",
+    "elastos:core/clock@0.1.0",
+    "elastos:core/random@0.1.0",
+    "elastos:ui/ui@0.2.0",
+];
+
+const USED: [&str; 3] = [
+    "elastos:core/capabilities@0.1.0",
+    "elastos:core/providers@0.1.0",
+    "elastos:ui/ui@0.2.0",
 ];
 
 /// Exact Component Model async core builtins emitted by `wit-bindgen 0.60` /
-/// `wit-component 0.254.2` for `product-capsule-v2` (mirrors
+/// `wit-component 0.254.2` for such a guest (mirrors
 /// `elastos/crates/elastos-server/src/component.rs`).
 const ALLOWED_V2_CORE_BUILTINS: &[(&str, &str)] = &[
     ("$root", "[backpressure-inc]"),
@@ -246,30 +252,30 @@ const ALLOWED_V2_CORE_BUILTINS: &[(&str, &str)] = &[
     ("$root", "[context-get-0]"),
     ("$root", "[context-set-0]"),
     ("[export]$root", "[task-cancel]"),
-    ("[export]elastos:bus/lifecycle@2.0.0", "[task-return]run"),
-    ("[export]elastos:bus/lifecycle@2.0.0", "[stream-new-0]run"),
+    ("[export]elastos:core/lifecycle@0.1.0", "[task-return]run"),
+    ("[export]elastos:core/lifecycle@0.1.0", "[stream-new-0]run"),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-cancel-read-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-cancel-write-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-drop-readable-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[stream-drop-writable-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[async-lower][stream-read-0]run",
     ),
     (
-        "[export]elastos:bus/lifecycle@2.0.0",
+        "[export]elastos:core/lifecycle@0.1.0",
         "[async-lower][stream-write-0]run",
     ),
 ];
@@ -319,8 +325,8 @@ fn check_sealed_core_module(core: &[u8]) -> Result<Vec<(String, String)>, String
                 for export in section {
                     let export = export.map_err(|err| format!("parse export: {err}"))?;
                     if export.name.contains("@1.")
-                        || (export.name.starts_with("elastos:bus/")
-                            && !export.name.starts_with("elastos:bus/lifecycle@2.0.0"))
+                        || (export.name.starts_with("elastos:")
+                            && !export.name.starts_with("elastos:core/lifecycle@0.1.0"))
                     {
                         let name = export.name;
                         return Err(format!("core export {name:?} is outside Bus v2"));
@@ -354,8 +360,8 @@ fn the_guest_core_module_has_no_bus_v1_or_foreign_imports() {
         std::fs::read(&core_path).unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
     let core_imports = check_sealed_core_module(&core)
         .unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
-    for used in ["capabilities", "providers", "ui"] {
-        let module = format!("elastos:bus/{used}@2.0.0");
+    for used in USED {
+        let module = used.to_string();
         assert!(
             core_imports.iter().any(|(m, _)| *m == module),
             "missing core import {module}: {core_imports:?}"
@@ -389,15 +395,15 @@ fn the_guest_imports_only_the_bus_v2_interfaces_it_uses() {
     let imports = bus2_host::admission::check_imports(&bytes).unwrap();
     assert!(imports
         .iter()
-        .all(|name| name.starts_with("elastos:bus/") && name.ends_with("@2.0.0")));
-    for used in ["capabilities", "providers", "ui"] {
+        .all(|name| ALLOWED_BUS_V2_IMPORTS.contains(&name.as_str())));
+    for used in USED {
         assert!(
-            imports.contains(&format!("elastos:bus/{used}@2.0.0")),
+            imports.contains(&used.to_string()),
             "missing expected import {used}: {imports:?}"
         );
     }
     assert!(
-        !imports.contains(&"elastos:bus/credentials@2.0.0".to_string()),
+        !imports.contains(&"elastos:bus2-proof/credentials@0.1.0".to_string()),
         "product Bus v2 component must not import test-only credentials: {imports:?}"
     );
     let engine = bus2_host::engine().unwrap();
@@ -408,7 +414,6 @@ fn the_guest_imports_only_the_bus_v2_interfaces_it_uses() {
 fn the_capsule_manifest_passes_bus_v2_checks() {
     let root = common::root();
     let manifest_path = root.join("guests/archive/capsule.json");
-    let wit_path = root.join("../../../elastos/wit-bus-v2/elastos-bus-v2.wit");
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     let object = manifest.as_object().expect("manifest must be an object");
@@ -419,19 +424,30 @@ fn the_capsule_manifest_passes_bus_v2_checks() {
     assert_eq!(field("role"), Some("app"));
     assert_eq!(field("type"), Some("wasm"));
     assert_eq!(field("runtime_abi"), Some("elastos.component/v1"));
-    assert_eq!(field("bus_contract"), Some("elastos:bus@2.0.0"));
     assert_eq!(field("execution"), Some("component"));
     assert_eq!(
         field("entrypoint"),
         Some("archive-bus2-guest.component.wasm")
     );
 
-    let wit_sha256 = common::sha256_hex(&std::fs::read(&wit_path).unwrap());
-    assert_eq!(
-        field("wit_world_sha256"),
-        Some(wit_sha256.as_str()),
-        "wit_world_sha256 must match elastos/wit-bus-v2/elastos-bus-v2.wit"
-    );
+    // Each package it uses, by that package's own digest, and no other.
+    let named = object["wit_interfaces"]
+        .as_object()
+        .expect("the interfaces");
+    let packages = [
+        ("elastos:core@0.1", "core-0.1"),
+        ("elastos:ui@0.2", "ui-0.2"),
+    ];
+    assert_eq!(named.len(), packages.len());
+    for (id, folder) in packages {
+        let path = format!("../../../elastos/wit/packages-earlier/{folder}/package.wit");
+        let digest = common::sha256_hex(&std::fs::read(root.join(path)).unwrap());
+        assert_eq!(
+            named[id],
+            digest.as_str(),
+            "{id} must be the checked-in package"
+        );
+    }
 
     // No agent, no access, no network, no provider authority.
     for forbidden in [
@@ -458,8 +474,7 @@ fn the_capsule_manifest_passes_bus_v2_checks() {
         "role",
         "type",
         "runtime_abi",
-        "bus_contract",
-        "wit_world_sha256",
+        "wit_interfaces",
         "execution",
         "entrypoint",
         "asks",

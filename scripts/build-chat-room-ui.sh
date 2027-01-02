@@ -3,10 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_DIR="${ROOT}/capsules/chat-room-ui"
-OUT_DIR="${ROOT}/capsules/chat-room/browser"
+OUT_DIR="${ROOT}/scripts/fixtures/former-pages/chat-room/browser"
 TARGET_WASM="${CARGO_TARGET_DIR:-${UI_DIR}/target}/wasm32-unknown-unknown/release/chat_room_ui.wasm"
 TARGET_JS="${OUT_DIR}/chat_room_ui.js"
-TARGET_BINDGEN_WASM="${OUT_DIR}/chat_room_ui_bg.wasm"
+TARGET_BINDGEN_WASM="${OUT_DIR}/chat_room_ui_bg.wasm.fixture"
 
 # Remap builder-specific paths so the wasm is byte-identical across machines
 # and checkout locations (panic/debug strings otherwise embed absolute paths).

@@ -110,25 +110,26 @@ test("a request that was signed in another Wallet window is not asked for again"
 test("Activity calls a payment sent only when the chain or the other wallet said so", async t => {
   // Home says of every one of them what it would pay.
   const review = { kind: "payment", transaction: { ...transaction, value: "0xb1a2bc2ec50000", data: "0xa9059cbb" } };
-  const signed = { ...payment("request:signed"), status: "completed", completed_at: now(), review, review_hash: undefined, signed_transaction_hash: SENT };
+  const signed = { ...payment("request:signed"), status: "completed", created_at: now() - 900, completed_at: now(), review, review_hash: undefined, signed_transaction_hash: SENT };
   const unsent = { ...signed, signed_transaction_hash: undefined };
   const view = await runtimeView(t, "wallet", { accounts: [account], approvals: [signed,
     { ...signed, request_id: "request:sent", completed_at: now() - 60, signed_transaction_hash: undefined, transaction_hash: SENT },
     { ...signed, request_id: "request:number", completed_at: now() - 120, wallet_outcome: "number_used" },
     { ...unsent, request_id: "request:rejected", status: "rejected", completed_at: now() - 180 },
     { ...unsent, request_id: "request:expired", status: "expired", completed_at: now() - 240 },
-    { ...unsent, request_id: "request:dismissed", status: "rejected", approved_at: now() - 400, completed_at: now() - 360, transaction_hash: SENT }] });
+    { ...unsent, request_id: "request:dismissed", status: "rejected", approved_at: now() - 400, completed_at: now() - 360, transaction_hash: SENT },
+    { ...signed, request_id: "request:stopped", completed_at: now() - 420, wallet_outcome: "not_sent" }] });
   await view.frame.getByRole("button", { name: "Activity", exact: true }).click();
   const rows = view.frame.locator("#wallet-activity-drawer .wallet-activity-row");
-  await rows.nth(5).waitFor();
+  await rows.nth(6).waitFor();
   // One more arrives while Activity is open, and waits for an answer.
   view.state.approvals.push({ ...payment("request:waiting"), created_at: now() - 300, review });
   await view.page.evaluate(() => document.getElementById("app").contentWindow
     .postMessage({ type: "elastos:runtime-events", events: [{ kind: "wallet.transaction.requested", scope: "wallet" }] }, "*"));
-  await rows.nth(6).waitFor();
+  await rows.nth(7).waitFor();
   const paid = `Instruction to the contract ${to} on Elastos Smart Chain, sent with 0.05 ELA`;
   assert.deepEqual(await rows.evaluateAll(all => all.map(row => row.querySelector(".wallet-activity-payment")?.textContent || "")),
-    ["", paid, "", "", "", "", paid], "only a payment that was sent says what was sent");
+    ["", paid, "", "", "", "", paid, ""], "only a payment that was sent says what was sent");
   assert.equal(await rows.nth(0).locator("strong").textContent(), "Browser · Signed. Home cannot confirm it was sent.");
   assert.equal(await rows.nth(0).locator(".wallet-activity-icon").textContent(), "!");
   assert((await rows.nth(0).locator("small").textContent()).includes(`Transaction hash: ${SENT}`), "the whole hash can be looked up");
@@ -137,6 +138,9 @@ test("Activity calls a payment sent only when the chain or the other wallet said
   assert.equal(await rows.nth(2).locator("strong").textContent(), "Browser · Not sent. Another payment used its number.");
   assert.equal(await rows.nth(2).locator(".wallet-activity-icon").textContent(), "×");
   assert.doesNotMatch(await rows.nth(2).locator("small").textContent(), /hash|0xcdcd/i, "no chain knows the hash of a payment that was not sent");
+  assert.equal(await rows.nth(7).locator("strong").textContent(), "Browser · Not sent. Home stopped before it could send it.");
+  assert.equal(await rows.nth(7).locator(".wallet-activity-icon").textContent(), "×");
+  assert.doesNotMatch(await rows.nth(7).locator("small").textContent(), /hash|0xcdcd/i, "nothing went out under this hash");
 });
 
 // Send, from its button to the page that shows the payment.
@@ -434,7 +438,7 @@ test("Send names the most that an address can send, and offers no signature for 
 
 test("Activity asks again about a payment that Home could not confirm", async t => {
   const signed = { ...payment("request:signed"), status: "completed", completed_at: now(), review: undefined, review_hash: undefined, signed_transaction_hash: SENT };
-  for (const [row, asks] of [[signed, 1], [{ ...signed, wallet_outcome: "number_used" }, 0], [{ ...signed, signed_transaction_hash: undefined, transaction_hash: SENT }, 0]]) {
+  for (const [row, asks] of [[signed, 1], [{ ...signed, wallet_outcome: "number_used" }, 0], [{ ...signed, wallet_outcome: "not_sent" }, 0], [{ ...signed, signed_transaction_hash: undefined, transaction_hash: SENT }, 0]]) {
     const state = { accounts: [account], approvals: [row], answer: path => {
       // The chain has it by now.
       if (path === "POST /api/apps/wallet/wallet/activity/check") state.approvals = [{ ...signed, signed_transaction_hash: undefined, transaction_hash: SENT }];
@@ -443,7 +447,7 @@ test("Activity asks again about a payment that Home could not confirm", async t 
     await view.frame.locator("#wallet-total-balance:not(.is-loading)").waitFor();
     await view.frame.getByRole("button", { name: "Activity", exact: true }).click();
     const title = view.frame.locator("#wallet-activity-drawer .wallet-activity-row strong");
-    await title.filter({ hasText: asks || row.transaction_hash ? "Browser · Sent transaction" : "Browser · Not sent. Another payment used its number." }).waitFor();
+    await title.filter({ hasText: asks || row.transaction_hash ? "Browser · Sent transaction" : `Browser · Not sent. ${row.wallet_outcome === "not_sent" ? "Home stopped before it could send it." : "Another payment used its number."}` }).waitFor();
     assert.equal(view.calls.filter(call => call.path.endsWith("/activity/check")).length, asks);
   }
 });
@@ -451,7 +455,7 @@ test("Activity asks again about a payment that Home could not confirm", async t 
 test("while a request waits, Activity still opens for a payment that the chain has not confirmed", async t => {
   const signed = { ...payment("request:signed"), status: "completed", completed_at: now(), review: undefined, review_hash: undefined, signed_transaction_hash: SENT };
   const waits = { ...payment("request:waits"), intent: "browser_personal_sign", review: undefined, review_hash: undefined };
-  for (const [row, opens] of [[signed, true], [{ ...signed, wallet_outcome: "number_used" }, false]]) {
+  for (const [row, opens] of [[signed, true], [{ ...signed, wallet_outcome: "number_used" }, false], [{ ...signed, wallet_outcome: "not_sent" }, false]]) {
     const view = await runtimeView(t, "wallet", { accounts: [account], approvals: [row, waits] });
     await view.frame.locator("#wallet-total-balance:not(.is-loading)").waitFor();
     const asked = view.page.waitForRequest(request => request.url().endsWith("/activity/check"), { timeout: 5000 }).then(() => true, () => false);

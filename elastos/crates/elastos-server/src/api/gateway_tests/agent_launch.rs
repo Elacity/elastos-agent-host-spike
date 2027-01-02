@@ -2110,6 +2110,101 @@ async fn stub_runtime_stop(
     (answers.stop_status, axum::Json(answers.stop_body))
 }
 
+/// The owner, and nobody else, sees what a running agent shows.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owner_alone_sees_the_screen_of_a_running_agent() {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    const SCREEN: &str = "/api/apps/system/agents/screen";
+    let world = world().await;
+    let runtime = world.runtime.runtime.clone();
+    crate::api::agent_plane::plant_retiring_runtime(&world.home.data, runtime.clone());
+    let ask = |person: &'static str, body: Value| {
+        let token = match person {
+            "owner" => world.admin.system_token.clone(),
+            "other" => world.other.system_token.clone(),
+            _ => world.guest.system_token.clone(),
+        };
+        let app = world.app.clone();
+        async move {
+            let (status, text) = call(&app, SCREEN, &token, "null", Some(body)).await;
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(text.into()),
+            )
+        }
+    };
+    let look = json!({"agent_id": &world.agent_a});
+    let (status, body) = ask("owner", look.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"running": false, "revision": 0, "nodes": []}));
+
+    // A running agent that has shown nothing yet, and then its first screen.
+    let guests = runtime.component_guests().unwrap();
+    let wasm = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("shown")).unwrap();
+    elastos_common::name_app_interfaces(&mut manifest);
+    let handle = guests.load_admitted(wasm, manifest).await.unwrap();
+    runtime
+        .plant_open_agent_row_for_test(&world.agent_a, &handle.id.0)
+        .await;
+    let (_, body) = ask("owner", look.clone()).await;
+    assert_eq!(body, json!({"running": true, "revision": 0, "nodes": []}));
+    guests.testing_store_v2_frame(
+        &handle.id.0,
+        Some(&world.agent_a),
+        vec![
+            Block::Paragraph {
+                spans: vec![Span::Plain("I have no task yet.".into())],
+            },
+            Block::Button {
+                action: "again".into(),
+                spans: vec![Span::Plain("Read my task".into())],
+                grant: None,
+                disabled: false,
+            },
+        ],
+    );
+    let (status, body) = ask("owner", look.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["running"], true);
+    assert_eq!(body["nodes"].as_array().map(Vec::len), Some(2), "{body}");
+    assert!(body.to_string().contains("I have no task yet."), "{body}");
+    let revision = body["revision"].as_u64().unwrap();
+
+    // Another administrator gets the same words as for an agent that is not
+    // there. A guest is refused before that.
+    for (person, refused) in [
+        ("other", StatusCode::CONFLICT),
+        ("guest", StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = ask(person, look.clone()).await;
+        assert_eq!(status, refused, "{person}: {body}");
+        assert!(
+            !body.to_string().contains("no task yet"),
+            "{person}: {body}"
+        );
+    }
+    let nobody = json!({"agent_id": "agent:v2:0123456789abcdef0123456789abcdef"});
+    let (status, body) = ask("owner", nobody).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // A press is for the screen that the owner looked at and one of its buttons.
+    for (revision, action) in [(revision + 1, "again"), (revision, "write"), (revision, "")] {
+        let press =
+            json!({"agent_id": &world.agent_a, "press": {"revision": revision, "action": action}});
+        let (status, body) = ask("owner", press).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{revision} {action}: {body}");
+    }
+    let more = json!({"agent_id": &world.agent_a, "text": "do it"});
+    let (status, body) = ask("owner", more).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+}
+
 #[tokio::test]
 async fn agents_audit_settle_stop_ends_only_the_session_this_start_made() {
     let world = world().await;

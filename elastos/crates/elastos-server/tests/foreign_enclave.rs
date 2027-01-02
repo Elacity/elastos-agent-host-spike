@@ -47,7 +47,7 @@ fn wait<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 fn managed_serve_leaves_the_gateway_update_journal_to_its_owner() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     visitor_env();
-    let temp = tempfile::tempdir()?;
+    let temp = elastos_common::ProgramDir::new()?;
     let parent = temp.path().canonicalize()?;
     // Not in the data folder itself: on a Mac its name is that of `ElastOS`.
     let program = parent.join("program");
@@ -926,7 +926,7 @@ fn installed_home(end: End) -> anyhow::Result<()> {
     let body = json!({"content":secret}).to_string();
     let mut wat = include_str!("../../../tests/fixtures/components/v2-grant.wat")
         // Admission lets core modules import only by an interface name.
-        .replace("\"host\"", "\"elastos:bus/types@2.0.0\"");
+        .replace("\"host\"", "\"elastos:core/types@0.1.0\"");
     // Ask to write one file, write it, then ask again and stay open.
     for (from, to) in [
         (
@@ -955,8 +955,7 @@ fn installed_home(end: End) -> anyhow::Result<()> {
     fs::write(app.join("guest-notes.wasm"), wat::parse_str(wat)?)?;
     let manifest = json!({"schema":"elastos.capsule/v1","name":"guest-notes","version":"0.1.0",
         "description":"Guest scratch fixture","author":"elastos","role":"app","type":"wasm",
-        "runtime_abi":"elastos.component/v1","bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT,
-        "wit_world_sha256":elastos_common::elastos_bus_v2_wit_sha256(),"execution":"component",
+        "runtime_abi":"elastos.component/v1","wit_interfaces": elastos_common::app_interfaces(),"execution":"component",
         "entrypoint":"guest-notes.wasm",
         "asks":[{"resource":FILE_URI,"actions":["write"]}]});
     fs::write(app.join("capsule.json"), manifest.to_string())?;

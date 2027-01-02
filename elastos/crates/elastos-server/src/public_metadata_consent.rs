@@ -25,8 +25,7 @@ use sha2::{Digest as _, Sha256};
 pub(crate) const CONSENT_WORDING_VERSION: u32 = 2;
 
 /// Concise consent copy shown in Inbox before enabling public IPFS metadata sharing.
-pub(crate) const CONSENT_WORDING: &str = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\n\
-Published before mint approval; shows your Home's network address. Copies can't be recalled; stop anytime.";
+pub(crate) const CONSENT_WORDING: &str = say!("server.shares_only_each_listings_title_description");
 
 /// The passkey step-up operation that enables the public store.
 pub(crate) const ENABLE_OPERATION: &str = "creator.public_ipfs.enable";
@@ -469,7 +468,7 @@ pub(crate) fn public_metadata_not_offered(data_dir: &Path) -> Option<&'static st
     let config = crate::protected_content_runtime::read_home_config(data_dir);
     #[cfg(all(test, unix))]
     test_seams::after_offering_read(data_dir);
-    if !crate::protected_content_runtime::protected_content_enabled_in(config.as_ref()) {
+    if !crate::protected_content_runtime::protected_content_enabled_in(data_dir, config.as_ref()) {
         return Some(NOT_OFFERED_PROTECTED_CONTENT_OFF);
     }
     let offered = config
@@ -1265,7 +1264,7 @@ pub(crate) mod tests {
         assert_eq!(refused.code(), PublicMetadataErrorCode::Disabled);
     }
 
-    /// Review T3-F2 (round 2): the phase reads Enabled while Stop A's marker
+    /// T3-F2: the phase reads Enabled while Stop A's marker
     /// exists; Stop A completes (Disabled, marker removed) before the marker
     /// read; then a fresh Enable passes its no-marker check, Stop B creates
     /// its marker, and Enable writes a record identical to the first one in
@@ -1378,7 +1377,7 @@ pub(crate) mod tests {
     // ── A5: the offering gate (amendment §2.1), on by default (MP-U11) ──
 
     /// The gate is declared once and offers sharing by default once protected
-    /// content is on (user ruling MP-U11, 2026-11-16): the Inbox consent is
+    /// content is on (MP-U11): the Inbox consent is
     /// the only switch for the public store. `public_metadata = false` still
     /// closes it, and while it is closed every phase answers the typed
     /// `disabled`, even with consent Enabled.

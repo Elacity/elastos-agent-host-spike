@@ -173,6 +173,7 @@ pub fn watch_reexec() -> Result<bool, String> {
 #[cfg(test)]
 pub(in crate::provider) mod tests {
     use super::*;
+    use elastos_common::test_process::TestCommand as _;
     use sha2::{Digest, Sha256};
     use std::{
         ffi::CString,
@@ -400,7 +401,7 @@ int main(int argc, char **argv) {
                 .arg(&source)
                 .arg("-o")
                 .arg(&executable)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -416,8 +417,8 @@ int main(int argc, char **argv) {
         pub(in crate::provider) fn spec(&self) -> ChildSpec<'_> {
             let meta = std::fs::metadata(&self.root).unwrap();
             let digest = format!(
-                "sha256:{:x}",
-                Sha256::digest(std::fs::read(&self.executable).unwrap())
+                "sha256:{}",
+                hex::encode(Sha256::digest(std::fs::read(&self.executable).unwrap()))
             );
             ChildSpec {
                 model: None,
@@ -808,7 +809,7 @@ int main(int argc, char **argv) {
                 .args(["--exact", test, "--nocapture", "--test-threads=1"])
                 .env(ISOLATED, "1")
                 .env("RUST_BACKTRACE", "1")
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 result.status.success(),

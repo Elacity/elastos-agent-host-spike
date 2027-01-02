@@ -214,7 +214,7 @@ pub(super) async fn public_metadata_enable(
         record if record.as_ref().map(|record| &record.generation) == seen.as_ref() => {}
         // Another Enable won the race: the consent this one asks for stands.
         Some(record) if record.is_current_enabled() => {
-            return Ok("Metadata sharing is on.".to_string());
+            return Ok(say!("server.metadata_sharing_is_on").to_string());
         }
         _ => return Err(CustodyRefusal::new("withdrawal_in_progress").into()),
     }
@@ -234,10 +234,36 @@ pub(super) async fn public_metadata_enable(
         );
     }
     drop(guard);
-    Ok("Metadata sharing is on. Your Home is starting its public IPFS node.".to_string())
+    Ok(say!("server.metadata_sharing_is_on_your_home_is_starting").to_string())
 }
 
-const STOPPING: &str = "Stopping metadata sharing. Your Home keeps trying until it is off.";
+const STOPPING: &str = say!("server.stopping_metadata_sharing_your_home_keeps");
+
+#[cfg(all(test, unix))]
+pub(super) mod test_repair_events {
+    use tokio::sync::{mpsc, oneshot};
+
+    // These tests each run their requests and the detached repairs on one thread.
+    type Finished = oneshot::Receiver<()>;
+    thread_local! {
+        static STARTED: std::cell::RefCell<Option<mpsc::UnboundedSender<Finished>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn observe() -> mpsc::UnboundedReceiver<Finished> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        STARTED.set(Some(tx));
+        rx
+    }
+
+    pub(super) fn entering_lock() -> Option<oneshot::Sender<()>> {
+        STARTED.with_borrow(|watch| {
+            let (done, finished) = oneshot::channel();
+            watch.as_ref()?.send(finished).ok()?;
+            Some(done)
+        })
+    }
+}
 
 /// Inbox Stop sharing (and Try again): needs the Inbox launch and an admin,
 /// never either flag, and no step-up. It records the withdrawal now and
@@ -271,6 +297,8 @@ pub(super) async fn public_metadata_stop(
     // repair to be durable.
     let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
+        #[cfg(all(test, unix))]
+        let _repair = test_repair_events::entering_lock();
         let guard =
             match consent::acquire_public_state_lock(&data_dir, WITHDRAWAL_LOCK_BUDGET).await {
                 Ok(guard) => guard,
@@ -297,7 +325,9 @@ pub(super) async fn public_metadata_stop(
         }
     });
     match acknowledgement.await {
-        Ok(Ok(MarkerRepair::AlreadyRemoved)) => Ok("Metadata sharing is off.".to_string()),
+        Ok(Ok(MarkerRepair::AlreadyRemoved)) => {
+            Ok(say!("server.metadata_sharing_is_off").to_string())
+        }
         Ok(Ok(_)) => Ok(STOPPING.to_string()),
         Ok(Err(error)) => Err(error.context("the withdrawal could not be recorded")),
         Err(_) => Err(anyhow::anyhow!("the withdrawal could not be recorded")),
@@ -363,7 +393,8 @@ fn public_metadata_card_state(state: &GatewayState) -> PublicMetadataCardState {
 }
 
 /// Adds the public metadata card for an admin, as custody requests are
-/// added: the files stay the only truth.
+/// added: the files stay the only truth. An unreadable `config.toml` that
+/// hides protected items is told here too.
 pub(super) fn append_public_metadata_notifications(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -371,6 +402,21 @@ pub(super) fn append_public_metadata_notifications(
 ) {
     if !public_ipfs_admin(&state.data_dir, context).unwrap_or(false) {
         return;
+    }
+    if crate::protected_content_runtime::unreadable_config_hides_items(&state.data_dir) {
+        notifications.entries.push(HomeNotificationEntrySummary {
+            id: "home-config-unreadable".into(),
+            source_app: "inbox".into(),
+            kind: "home_config_unreadable".into(),
+            title: say!("server.home_cannot_read_its_settings").into(),
+            body: say!("server.nothing_is_deleted_your_protected_items_are").into(),
+            severity: "attention".into(),
+            read: false,
+            created_at: 0,
+            ..Default::default()
+        });
+        notifications.unread_count += 1;
+        notifications.attention_count += 1;
     }
     let mut projected = crate::notifications::NotificationSummary::default();
     crate::notifications::project_public_metadata_notifications(

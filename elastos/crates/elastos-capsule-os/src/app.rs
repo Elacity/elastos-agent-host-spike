@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::task::Poll;
 
 use crate::host::{Bus, HostError, News};
+use crate::messages::{MessageError, MessageEvent};
 use crate::ui::Document;
 
 /// What the person did, or what Home tells the app.
@@ -66,10 +67,39 @@ pub trait App {
     fn screen(&self) -> Result<Document, String>;
 
     /// A call that Home answers when there is something new, if the app wants
-    /// one. It goes on beside the events, one at a time, and its answer comes as
-    /// [`Event::News`]. After each event the app is asked whether it wants one.
+    /// one, or only some time that passes. It goes on beside the events, one at
+    /// a time, and its answer comes as [`Event::News`]. After each event the app
+    /// is asked whether it wants one.
     fn news(&self) -> Option<News> {
         None
+    }
+
+    /// The right to receive messages, once the person gave it. While the app
+    /// names one, each message comes to [`App::on_message`], and so does what
+    /// became of the app's own.
+    fn messages(&self) -> Option<String> {
+        None
+    }
+
+    /// A message, or news about one that the app sent. When this function has
+    /// returned, the app is finished with it: keep what has to last before that.
+    /// An app that ends earlier gets it again when it is opened the next time.
+    fn on_message<B: Bus>(
+        &mut self,
+        event: MessageEvent,
+        bus: &mut B,
+    ) -> impl Future<Output = Result<(), HostError>> {
+        let _ = (event, bus);
+        async { Ok(()) }
+    }
+
+    /// What the person did on a screen that the app has replaced since: they
+    /// pressed "Yes" to one question, and another one stands there by now. The
+    /// app must not take it for an answer to that. It comes here instead, so
+    /// that an app can keep what somebody wrote. Without this function nothing
+    /// is done.
+    fn late(&mut self, event: Event) {
+        let _ = event;
     }
 
     /// Change the state. An error ends the app, and Home shows its text.
@@ -86,26 +116,113 @@ pub trait Events {
     fn next(&mut self) -> impl Future<Output = Option<Event>>;
 }
 
-type Pending = Pin<Box<dyn Future<Output = Result<Vec<u8>, HostError>>>>;
+type Pending<T> = Pin<Box<dyn Future<Output = T>>>;
 
-/// The next thing that happens: an event, the end of them, or the answer to the
-/// call for news. An event waits in `next` until it is taken, so an answer that
-/// comes first loses none.
-async fn first(
-    next: &mut Pin<&mut impl Future<Output = Option<Event>>>,
-    news: &mut Option<Pending>,
-) -> Option<Event> {
-    std::future::poll_fn(|context| {
-        if let Poll::Ready(event) = next.as_mut().poll(context) {
-            return Poll::Ready(event);
+/// What an app waits for beside its events.
+#[derive(Default)]
+struct Beside {
+    news: Option<Pending<Result<Vec<u8>, HostError>>>,
+    /// The next message, and the right it is asked for with.
+    message: Option<(String, Pending<Result<MessageEvent, MessageError>>)>,
+    /// Home has nothing more for this right.
+    over: Option<String>,
+}
+
+/// Before Home is asked again for a message when it was not ready.
+const MESSAGE_PAUSE_MS: u64 = 5_000;
+
+enum Came {
+    Event(Event),
+    Message(MessageEvent),
+    /// No message: Home had none for a while, or was not ready. Then the app
+    /// waits before it asks again.
+    NoMessage {
+        ready: bool,
+    },
+}
+
+impl Beside {
+    /// Asks for what the app wants now and does not ask for yet.
+    fn ask(&mut self, app: &impl App, bus: &mut impl Bus, pause: bool) {
+        if self.news.is_none() {
+            self.news = app.news().map(|News { after_ms, call }| {
+                let pause = bus.sleep(after_ms);
+                // A pause names no resource, and Home is asked nothing.
+                let answer = (!call.resource.is_empty()).then(|| bus.call(call));
+                Box::pin(async move {
+                    if after_ms > 0 {
+                        pause.await;
+                    }
+                    match answer {
+                        Some(answer) => answer.await,
+                        None => Ok(Vec::new()),
+                    }
+                }) as Pending<_>
+            });
         }
-        let Some(call) = news else {
+        let wanted = app.messages();
+        // An app that wants none now, or has another right, waits no longer.
+        // Home gives what was on its way again.
+        self.message
+            .take_if(|(right, _)| Some(&*right) != wanted.as_ref());
+        self.over.take_if(|right| Some(&*right) != wanted.as_ref());
+        if let (None, None, Some(right)) = (&self.message, &self.over, wanted) {
+            let wait = pause.then(|| bus.sleep(MESSAGE_PAUSE_MS));
+            let next = bus.next_message(&right);
+            let next = async move {
+                if let Some(wait) = wait {
+                    wait.await;
+                }
+                next.await
+            };
+            self.message = Some((right, Box::pin(next)));
+        }
+    }
+
+    fn poll(&mut self, context: &mut std::task::Context<'_>) -> Poll<Came> {
+        if let Some(call) = &mut self.news {
+            if let Poll::Ready(answer) = call.as_mut().poll(context) {
+                self.news = None;
+                return Poll::Ready(Came::Event(Event::News(answer)));
+            }
+        }
+        let Some((_, next)) = &mut self.message else {
             return Poll::Pending;
         };
-        call.as_mut().poll(context).map(|answer| {
-            *news = None;
-            Some(Event::News(answer))
+        let answer = std::task::ready!(next.as_mut().poll(context));
+        let right = self.message.take().map(|(right, _)| right);
+        Poll::Ready(match answer {
+            Ok(event) => Came::Message(event),
+            Err(MessageError::Timeout(_)) => Came::NoMessage { ready: true },
+            Err(why) => {
+                self.over = right.filter(|_| !why.passes());
+                Came::NoMessage { ready: false }
+            }
         })
+    }
+}
+
+/// The next thing that happens: an event, the end of them, or something that
+/// the app waits for beside them. An event waits in `next` until it is taken,
+/// so an answer that comes first loses none.
+///
+/// Without an event only inputs came, for a screen that is gone. They are in
+/// `late`, as those are that came just before an event.
+async fn first(
+    next: &mut Pin<&mut impl Future<Output = Option<Event>>>,
+    beside: &mut Beside,
+    (bus, late): (&mut impl Bus, &mut Vec<Event>),
+) -> Option<Option<Came>> {
+    std::future::poll_fn(|context| {
+        let event = next.as_mut().poll(context);
+        late.extend(bus.late());
+        if let Poll::Ready(event) = event {
+            return Poll::Ready(event.map(|event| Some(Came::Event(event))));
+        }
+        if !late.is_empty() {
+            return Poll::Ready(Some(None));
+        }
+        beside.poll(context).map(|came| Some(Some(came)))
     })
     .await
 }
@@ -113,6 +230,8 @@ async fn first(
 /// The app's screen, and the refusal of a newer one that still has to be explained.
 struct Shown {
     screen: Document,
+    /// Its number, see [`Bus::screens`].
+    number: u64,
     refused: Option<(HostError, String)>,
 }
 
@@ -141,10 +260,21 @@ impl Shown {
                 | Event::News(_)
         );
         app.on_event(event, bus).await?;
+        self.show(app, bus, owed || !by_home).await
+    }
+
+    /// Shows the screen of now, if it is another one or Home waits for one. The
+    /// app can have shown one by itself since, to say what is going on.
+    async fn show(
+        &mut self,
+        app: &impl App,
+        bus: &mut impl Bus,
+        wanted: bool,
+    ) -> Result<(), HostError> {
         let screen = app.screen()?;
-        if owed || !by_home || screen != self.screen {
+        if wanted || screen != self.screen || bus.screens() != self.number {
             match (bus.present(&screen).await, screen.picture_grant()) {
-                (Ok(()), _) => self.screen = screen,
+                (Ok(()), _) => (self.screen, self.number) = (screen, bus.screens()),
                 (Err(why @ HostError::Denied(_)), Some(picture)) => {
                     self.refused = Some((why, picture.to_string()));
                 }
@@ -168,24 +298,44 @@ pub async fn run(
     // waits for that event: only the end of this very right explains it, and
     // anything else ends the app with Home's reason.
     let refused = None;
-    let mut shown = Shown { screen, refused };
-    let mut news: Option<Pending> = None;
+    let number = bus.screens();
+    let mut shown = Shown {
+        screen,
+        number,
+        refused,
+    };
+    let mut beside = Beside::default();
+    let mut pause = false;
     loop {
         let mut next = std::pin::pin!(events.next());
         loop {
-            if news.is_none() {
-                news = app.news().map(|News { after_ms, call }| {
-                    let (pause, answer) = (bus.sleep(after_ms), bus.call(call));
-                    Box::pin(async move {
-                        if after_ms > 0 {
-                            pause.await;
-                        }
-                        answer.await
-                    }) as Pending
-                });
+            beside.ask(app, bus, std::mem::take(&mut pause));
+            let mut late = Vec::new();
+            let came = first(&mut next, &mut beside, (bus, &mut late)).await;
+            for event in late {
+                app.late(event);
             }
-            let Some(event) = first(&mut next, &mut news).await else {
-                return shown.refused.map_or(Ok(()), |(why, _)| Err(why));
+            let event = match came {
+                Some(Some(Came::Event(event))) => event,
+                Some(Some(Came::Message(event))) => {
+                    app.on_message(event, bus).await?;
+                    // A picture that Home refused waits for its own event.
+                    if shown.refused.is_none() {
+                        shown.show(app, bus, false).await?;
+                    }
+                    continue;
+                }
+                Some(Some(Came::NoMessage { ready })) => {
+                    pause = !ready;
+                    continue;
+                }
+                // Only what came too late. The app may show that it kept it.
+                Some(None) if shown.refused.is_none() => {
+                    shown.show(app, bus, false).await?;
+                    continue;
+                }
+                Some(None) => continue,
+                None => return shown.refused.map_or(Ok(()), |(why, _)| Err(why)),
             };
             let is_news = matches!(event, Event::News(_));
             shown.after(event, app, bus).await?;
@@ -201,6 +351,7 @@ mod tests {
     use super::*;
     use crate::fake::{drive, FakeHost};
     use crate::host::Call;
+    use crate::messages::{self, Delivery, Message, Person};
 
     #[derive(Default)]
     struct Notes {
@@ -255,6 +406,39 @@ mod tests {
         assert_eq!(host.presented().len(), 3);
         assert_eq!(app.note, "ab\n");
         assert_eq!(app.saved, b"saved part");
+    }
+
+    /// Says that it works while it does, and then has nothing new to show.
+    struct Works(bool);
+
+    impl App for Works {
+        fn screen(&self) -> Result<Document, String> {
+            let mut page = Document::new();
+            page.paragraph(if self.0 { "One moment" } else { "Done" })?;
+            Ok(page)
+        }
+
+        async fn on_event<B: Bus>(&mut self, event: Event, bus: &mut B) -> Result<(), HostError> {
+            if matches!(event, Event::Message(_)) {
+                self.0 = true;
+                bus.present(&self.screen()?).await?;
+                self.0 = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// Nobody pressed anything, and the app ends where it began. What it showed
+    /// by itself meanwhile does not stay.
+    #[test]
+    fn a_screen_that_an_app_shows_by_itself_does_not_stay_when_it_is_done() {
+        let mut host = FakeHost::new();
+        let mut app = Works(false);
+        let events = vec![Event::Message(vec![1]), Event::Opened];
+        drive(run(&mut app, &mut host, &mut Script(events))).unwrap();
+        let done = app.screen().unwrap();
+        assert_eq!(host.presented().last(), Some(&done));
+        assert_eq!(host.presented().len(), 3, "and no screen for nothing");
     }
 
     #[derive(Default)]
@@ -401,6 +585,44 @@ mod tests {
         }
     }
 
+    /// Lets time pass until it has done so three times.
+    #[derive(Default)]
+    struct Waits(u32);
+
+    impl App for Waits {
+        fn screen(&self) -> Result<Document, String> {
+            let mut page = Document::new();
+            page.paragraph(&self.0.to_string())?;
+            Ok(page)
+        }
+
+        fn news(&self) -> Option<News> {
+            // The shortest pause is a second, whatever an app asks for.
+            (self.0 < 3).then(|| News::pause(u64::from(self.0)))
+        }
+
+        async fn on_event<B: Bus>(&mut self, event: Event, _: &mut B) -> Result<(), HostError> {
+            if event == Event::News(Ok(Vec::new())) {
+                self.0 += 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_app_can_let_time_pass_without_a_call() {
+        let mut host = FakeHost::new();
+        let mut app = Waits::default();
+        {
+            let events = &mut Late(vec![(9, Event::Opened)]);
+            let mut running = std::pin::pin!(run(&mut app, &mut host, events));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            while running.as_mut().poll(&mut context).is_pending() {}
+        }
+        assert_eq!((app.0, host.now), (3, 3000));
+        assert_eq!(host.calls, []);
+    }
+
     /// Each event is held back for so many looks at it.
     struct Late(Vec<(usize, Event)>);
 
@@ -496,5 +718,129 @@ mod tests {
         let mut long = WholeRead::new(4).unwrap();
         long.push(b"abc").unwrap();
         assert!(long.push(b"de").is_err());
+    }
+
+    /// An app that answers each message and keeps what became of its own.
+    #[derive(Default)]
+    struct Letters {
+        right: Option<String>,
+        may_send: String,
+        came: Vec<String>,
+    }
+
+    impl App for Letters {
+        fn screen(&self) -> Result<Document, String> {
+            let mut page = Document::new();
+            page.heading(1, "Letters")?;
+            page.paragraph(&self.came.join(" "))?;
+            Ok(page)
+        }
+
+        fn messages(&self) -> Option<String> {
+            self.right.clone()
+        }
+
+        async fn on_event<B: Bus>(&mut self, event: Event, bus: &mut B) -> Result<(), HostError> {
+            match event {
+                Event::Opened => {
+                    let grant = bus.request_grant(messages::MAY_SEND, &[messages::MESSAGE], "send");
+                    self.may_send = grant.await?.id;
+                    let grant =
+                        bus.request_grant(messages::MAY_RECEIVE, &[messages::MESSAGE], "get");
+                    self.right = Some(grant.await?.id);
+                    let person = bus.choose_person("whom to write to").await?;
+                    bus.send_message(&person.conversation, &self.may_send, "hello", &[])
+                        .await?;
+                }
+                Event::Closed => self.right = None,
+                _ => {}
+            }
+            Ok(())
+        }
+
+        async fn on_message<B: Bus>(
+            &mut self,
+            event: MessageEvent,
+            bus: &mut B,
+        ) -> Result<(), HostError> {
+            match event {
+                MessageEvent::Received(message) => {
+                    let to = message.sender.conversation;
+                    bus.send_message(&to, &self.may_send, "thank you", &[])
+                        .await?;
+                    self.came.push(message.body);
+                }
+                MessageEvent::Changed(id, state) => self.came.push(format!("{id}:{state:?}")),
+            }
+            Ok(())
+        }
+    }
+
+    /// Waits for good after its events, as Home does while the app is open.
+    struct Open(Vec<Event>);
+
+    impl Events for Open {
+        async fn next(&mut self) -> Option<Event> {
+            match self.0.is_empty() {
+                true => std::future::pending().await,
+                false => Some(self.0.remove(0)),
+            }
+        }
+    }
+
+    #[test]
+    fn messages_come_to_an_app_beside_its_events_while_it_has_the_right() {
+        let ann = Person {
+            conversation: "word-of-ann".into(),
+            name: "Ann".into(),
+        };
+        let letter = |body: &str| {
+            Ok(MessageEvent::Received(Message {
+                id: "m-1".into(),
+                sender: ann.clone(),
+                body: body.into(),
+                attachments: Vec::new(),
+            }))
+        };
+        let nothing = || Err(MessageError::Timeout("nothing came".into()));
+        let not_ready = || Err(MessageError::Busy("one moment".into()));
+        let run_with = |events: Vec<Event>, messages: Vec<_>| {
+            let mut host = FakeHost::new();
+            host.contacts = vec![ann.clone()];
+            host.messages = messages.into();
+            let mut app = Letters::default();
+            let mut events = Open(events);
+            {
+                let mut running = std::pin::pin!(run(&mut app, &mut host, &mut events));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                let ended = running.as_mut().poll(&mut context);
+                assert!(ended.is_pending(), "{ended:?}");
+            }
+            (app, host)
+        };
+        let delivered = Ok(MessageEvent::Changed("sent-0".into(), Delivery::Delivered));
+        let all = vec![
+            nothing(),
+            letter("one"),
+            not_ready(),
+            delivered,
+            letter("two"),
+        ];
+        let (app, host) = run_with(vec![Event::Opened], all);
+        assert_eq!(app.came, ["one", "sent-0:Delivered", "two"]);
+        let texts: Vec<_> = host.sent.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, ["hello", "thank you", "thank you"]);
+        assert_eq!(
+            host.now, MESSAGE_PAUSE_MS,
+            "it waited where Home was not ready"
+        );
+        assert_eq!(host.presented().len(), 4, "a new screen after each message");
+
+        // Without the right nothing is asked for, and a refusal ends it.
+        let (app, host) = run_with(Vec::new(), vec![letter("one")]);
+        assert!(app.came.is_empty() && host.messages.len() == 1);
+        let gone = Err(MessageError::NoCapability("taken back".into()));
+        let (app, host) = run_with(vec![Event::Opened], vec![gone, letter("one")]);
+        assert!(app.came.is_empty() && host.messages.len() == 1);
     }
 }

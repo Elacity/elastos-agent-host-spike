@@ -1,7 +1,8 @@
 // The real Library page in a browser, with a small Home behind it that changes
 // its folder as the real one does and reports each change as an event.
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
-import http from "node:http";
+import * as http from "./lib/stand-in.mjs";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
@@ -100,8 +101,8 @@ async function openLibrary(t, names) {
       return;
     }
     const [, app, file] = url.pathname.match(/^\/apps\/([a-z-]+)\/(.*)$/) || [];
-    const path = resolve(root, "capsules", app || "", "browser", file || "index.html");
-    assert(path.startsWith(`${root}capsules${sep}`), url.pathname);
+    const path = resolve(root, pageFolder(app || ""), file || "index.html");
+    assert(path.startsWith(root), url.pathname);
     const bytes = await readFile(path).catch(() => null);
     response.writeHead(bytes ? 200 : 404, { "content-type": TYPES[extname(path)] || "application/octet-stream" });
     response.end(bytes || "");

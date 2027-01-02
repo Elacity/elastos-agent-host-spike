@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Test an app | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html" aria-current="page">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Test an app</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#on-your-computer">On your computer</a></li><li><a href="#in-the-preview">In the preview</a></li><li><a href="#in-a-script">In a script</a></li><li><a href="#the-same-app-from-two-computers">The same app from two computers</a></li><li><a href="#in-a-home">In a Home</a></li></ul></nav>
+<p>You can test an app in three places: as ordinary Rust on your computer, in the preview, and in a Home.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init tested
+cd tested</code></pre></figure>
+<h2 id="on-your-computer"><a href="#on-your-computer">On your computer</a></h2>
+<p><code>cargo test</code> runs the tests in <code>src/lib.rs</code> without Home. <code>FakeHost</code> stands in for it. The <a href="examples.html#shopping">shopping list</a> tests a full list like this.</p>
+<figure class="from"><pre tabindex="0"><code>#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    fn send(app: &amp;mut Shopping, event: Event) {
+        drive(app.on_event(event, &amp;mut FakeHost::new())).unwrap();
+        app.screen()
+            .expect("every state of the app has a screen that Home takes");
+    }
+
+    #[test]
+    fn a_full_list_says_so_and_a_bought_thing_makes_room() {
+        let mut app = Shopping::default();
+        for name in ["milk", "bread", "salt", "rice", "tea", "eggs", "jam"] {
+            send(&amp;mut app, Event::text_submitted("add".into(), name.into()));
+        }
+        assert_eq!(app.things.len(), MOST);
+        assert_eq!(app.said, "The list is full: 6 things.");
+        send(&amp;mut app, Event::Pressed("got-0".into()));
+        send(&amp;mut app, Event::text_submitted("add".into(), "jam".into()));
+        assert_eq!(app.things.last().unwrap().name, "jam");
+    }
+}</code></pre></figure>
+<ul><li><code>FakeHost::new()</code> allows every permission. Set <code>deny_grants</code> to <code>true</code> to see what your app does after a no.</li><li><code>bytes</code> is what a read gives, <code>parts</code> what a part answers, <code>now</code> the clock, and <code>random</code> the random bytes.</li><li><code>hand_over_a_file()</code> gives the grant for a <code>FilePicked</code>, and <code>ended</code> holds the grants that are over.</li><li><code>presented()</code> lists the screens that Home would have shown.</li><li><code>drive(...)</code> polls an <code>async</code> function once. If the function is still waiting for an answer, the test fails.</li></ul>
+<p>Call <code>screen()</code> after every event of a test, as this one does. A state without a screen ends the app.</p>
+<p>For <code>home.call</code>, put one answer per call in <code>home.answers</code> under the operation name. The <a href="examples.html#diary">diary</a> checks what it sent in <code>home.calls</code> and what the screen shows. Test the actual file in Home.</p>
+<figure class="from"><pre tabindex="0"><code>#[test]
+fn a_write_sends_the_page_and_shows_the_result() {
+    use elastos_capsule_os::{Block, Span};
+
+    let (mut app, mut home) = (Diary::default(), FakeHost::new());
+    let saved = br#"{"status":"ok","data":{"revision":"1"}}"#.to_vec();
+    home.answers.insert("write".into(), [Ok(saved)].into());
+    let event = Event::text_submitted("write".into(), "hi".into());
+    drive(app.on_event(event, &amp;mut home)).unwrap();
+    assert_eq!(home.calls.len(), 1);
+    assert_eq!(home.calls[0].resource, PAGE);
+    assert_eq!(
+        home.calls[0].params.as_slice(),
+        br#"{"content":[104, 105]}"#
+    );
+    assert_eq!((app.page.as_str(), app.said.as_str()), ("hi", "Saved."));
+    let page = app.screen().unwrap();
+    for text in ["hi", "Saved."] {
+        assert!(page.blocks().contains(&amp;Block::Paragraph {
+            spans: vec![Span::Plain(text.into())],
+        }));
+    }
+}</code></pre></figure>
+<p>In the new <code>tested</code> project, run the starter test.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>test tests::a_press_adds_one ... ok
+test result: ok. 1 passed; 0 failed; …</code></pre></figure>
+<h2 id="in-the-preview"><a href="#in-the-preview">In the preview</a></h2>
+<p><code>elastos capsule dev</code> admits your app by the same checks as a Home, runs it in the same separate process, and shows it with the same page. It trusts only the key that signed on this computer. It has no files, no people and no services: a permission for one of them is refused there.</p>
+<p>An app that is not signed gets no preview:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build
+elastos capsule dev</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>… bundle_unsigned: no signature file beside the bundle
+The preview shows only an app that you built and signed. In your app's folder, run:</code></pre></figure>
+<p>An app that changed after the signature gets none either:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule sign
+touch dist/bundle/added.txt
+elastos capsule dev</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>… bundle_signature_names_another_cid: …</code></pre></figure>
+<p>The build notices the added file too, and keeps the folder instead of deleting it:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --replace
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<h2 id="in-a-script"><a href="#in-a-script">In a script</a></h2>
+<p>Each command can answer as one line of JSON:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --replace --json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>{"bundle_cid":"&lt;built-id&gt;","bundle_dir":"…","component_sha256":"&lt;program&gt;"…}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule sign --json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>{"cid":"&lt;signed-id&gt;","signer_did":"&lt;your-key&gt;","fingerprint":"&lt;fingerprint&gt;","signature_file":"…"}</code></pre></figure>
+<p>The two IDs differ: <code>sign</code> adds a signed record of the program to the app. <code>elastos capsule dev --no-open --json</code> prints the address of the preview and what it verified, also as one line. Every command that fails ends with a code other than 0 and writes its reason to the error output.</p>
+<h2 id="the-same-app-from-two-computers"><a href="#the-same-app-from-two-computers">The same app from two computers</a></h2>
+<p>Use the same version of ElastOS on both computers. Copy the <code>tested</code> project, including <code>Cargo.lock</code>, to the other computer. Leave out <code>target</code> and <code>dist</code>. On each computer, open the project folder and <a href="commands.html#prepare-a-reproducible-build">prepare the builder</a>.</p>
+<p>On the Mac, run this command. The builder works offline. <code>--replace</code> lets it use <code>dist/bundle</code> again after the earlier examples.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --hermetic --replace --json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>{…"bundle_cid":"&lt;bundle-id&gt;","bundle_dir":"…","component_sha256":"&lt;component&gt;"…}</code></pre></figure>
+<p>On Linux, run the same command from the copy.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build --hermetic --replace --json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>{…"bundle_cid":"&lt;bundle-id&gt;","bundle_dir":"…","component_sha256":"&lt;component&gt;"…}</code></pre></figure>
+<p>Compare <code>bundle_cid</code> and <code>component_sha256</code> character by character. Both values should match. The folder in <code>bundle_dir</code> can differ. If either value differs, check the source files, the lockfile and the ElastOS version on both computers.</p>
+<h2 id="in-a-home"><a href="#in-a-home">In a Home</a></h2>
+<p>Permissions, files, messages and updates need a Home. Use one that you can throw away: on Linux another account, on a Mac another user. <a href="files.html#try-it">Files and saved data</a> shows how an app gets there.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="files.html">Files and saved data</a><a class="next" href="interfaces.html">The interface between an app and Home</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

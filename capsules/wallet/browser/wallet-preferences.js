@@ -1,3 +1,4 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import {
   METHOD_MONOGRAMS,
@@ -96,6 +97,12 @@ export function createWalletPreferences({
       return;
     }
     const { useInventory, entries } = inventoryRows(accounts, inventory);
+    if (!useInventory) {
+      // Remove acts on one chain record. Include each record in the render key too.
+      accounts = accounts.flatMap(account => accountRecords(account).map(record => ({
+        ...record, method: account.method, name: account.name, network: chainLabel(record.chain_namespace),
+      })));
+    }
     const key = JSON.stringify([accounts.map(account => ({
       account_id: account.account_id, method: account.method, name: account.name,
       network: account.network, address: account.address,
@@ -117,17 +124,17 @@ export function createWalletPreferences({
     const walletConnectConnected = connectedNames("wc");
     const walletConnectAvailable = approvalMethods.walletconnect?.available === true;
     const methods = [
-      { id: "passkey", label: "Built-in addresses", hint: `Passkey-controlled · Wallet Send ${approvalMethods.left_out?.includes("browser") ? "needs one" : "and sites in Browser need one"}`, connected: connectedNames("passkey") },
-      { id: "metamask", label: "MetaMask", hint: "MetaMask or another wallet in this browser", connected: connectedNames("metamask"), target: "wallet-metamask", addLabel: "Connect", openLabel: "Add address" },
-      { id: "btc", label: "UniSat", hint: "Connect with UniSat", connected: connectedNames("btc"), target: "wallet-unisat", addLabel: "Connect", openLabel: "Add address" },
+      { id: "passkey", label: say("wallet.built_in_addresses"), hint: approvalMethods.left_out?.includes("browser") ? say("wallet.passkey_controlled_wallet_send_needs_one") : say("wallet.passkey_controlled_wallet_send_and_sites_in"), connected: connectedNames("passkey") },
+      { id: "metamask", label: "MetaMask", hint: say("wallet.metamask_or_another_wallet_in_this_browser"), connected: connectedNames("metamask"), target: "wallet-metamask", addLabel: say("wallet.connect"), openLabel: say("wallet.add_address") },
+      { id: "btc", label: "UniSat", hint: say("wallet.connect_with_unisat"), connected: connectedNames("btc"), target: "wallet-unisat", addLabel: say("wallet.connect"), openLabel: say("wallet.add_address") },
       {
         id: "wc",
         label: "WalletConnect",
-        hint: walletConnectAvailable ? "Connect with your wallet" : "WalletConnect connection is unavailable",
+        hint: walletConnectAvailable ? say("wallet.connect_with_your_wallet") : say("wallet.walletconnect_connection_is_unavailable"),
         connected: walletConnectConnected,
         target: walletConnectAvailable ? "wallet-walletconnect" : "",
-        addLabel: "Connect",
-        openLabel: "Add address",
+        addLabel: say("wallet.connect"),
+        openLabel: say("wallet.add_address"),
       },
     ].filter((method) => method.id !== "wc" || walletConnectAvailable || method.connected.length > 0);
 
@@ -165,6 +172,12 @@ export function createWalletPreferences({
       && inventoryAddressEquals(entry.chain_namespace, entry.address, record.address);
   }
 
+  function accountRecords(account) {
+    return Array.isArray(account.account_records) && account.account_records.length
+      ? account.account_records
+      : [account];
+  }
+
   function inventoryRows(accounts, inventory) {
     if (!inventory || inventory.unavailable || !Array.isArray(inventory.entries)) {
       return { useInventory: false, entries: [] };
@@ -174,10 +187,7 @@ export function createWalletPreferences({
       accounts: Array.isArray(entry.accounts) ? entry.accounts : [],
     }));
     for (const account of accounts) {
-      const records = Array.isArray(account.account_records) && account.account_records.length
-        ? account.account_records
-        : [account];
-      for (const record of records) {
+      for (const record of accountRecords(account)) {
         if (entries.some(entry => entryCoversRecord(entry, record))) continue;
         entries.push({
           inventory_id: `${record.chain_namespace}:${readText(record.address)}`,
@@ -198,10 +208,7 @@ export function createWalletPreferences({
     if (withId) return withId;
     if (records.length === 0) return null;
     for (const account of accounts) {
-      const groupRecords = Array.isArray(account.account_records) && account.account_records.length
-        ? account.account_records
-        : [account];
-      const match = groupRecords.find(record =>
+      const match = accountRecords(account).find(record =>
         record.account_id
         && record.chain_namespace === entry.chain_namespace
         && inventoryAddressEquals(entry.chain_namespace, record.address, entry.address)
@@ -226,18 +233,18 @@ export function createWalletPreferences({
     const reported = entry.wallet_display_name || entry.accounts[0]?.wallet_display_name;
     if (typeof reported === "string" && reported.trim()) return reported;
     const uses = inventoryEntryUses(entry);
-    if (uses.builtIn) return "Built-in address";
+    if (uses.builtIn) return say("wallet.built_in_address");
     const connector = walletConnectorKind(entry.sign_in?.connector || entry.accounts[0]?.connector_id || "");
-    return ({ metamask: "MetaMask", unisat: "UniSat", walletconnect: "WalletConnect" })[connector] || "Your wallet";
+    return ({ metamask: "MetaMask", unisat: "UniSat", walletconnect: "WalletConnect" })[connector] || say("wallet.your_wallet");
   }
 
   function walletUseLine(entry, payment) {
     const uses = inventoryEntryUses(entry);
     const payments = uses.payments || Boolean(payment?.account_id);
     if (uses.builtIn) return "";
-    if (payments && uses.signIn) return "Payments in Wallet · Sign-in managed in System > Accounts";
-    if (uses.signIn) return "Sign-in managed in System > Accounts";
-    if (payments) return "Payments in Wallet · Sign-in available in System > Accounts";
+    if (payments && uses.signIn) return say("wallet.payments_in_wallet_sign_in_managed_in_system");
+    if (uses.signIn) return say("wallet.sign_in_managed_in_system_accounts");
+    if (payments) return say("wallet.payments_in_wallet_sign_in_available_in");
     return "";
   }
 
@@ -262,7 +269,7 @@ export function createWalletPreferences({
 
   function methodHeadSubtitle(method) {
     return method.connected.length > 0
-      ? `${method.id === "passkey" ? "Passkey" : "Connected"} · ${method.addresses} address${method.addresses === 1 ? "" : "es"}`
+      ? (method.id === "passkey" ? say("wallet.passkey_addresses_addresses", { addresses: method.addresses }) : say("wallet.connected_addresses_addresses", { addresses: method.addresses }))
       : method.hint;
   }
 
@@ -276,8 +283,8 @@ export function createWalletPreferences({
     const chip = head.querySelector(".wallet-method-chip");
     if (method.target) {
       const label = method.connected.length > 0
-        ? method.openLabel || "Open"
-        : method.addLabel || "Add";
+        ? method.openLabel || say("wallet.open")
+        : method.addLabel || say("wallet.add");
       chip?.remove();
       if (existing && existing.dataset.walletOpenMethod === method.target) {
         if (existing.textContent !== label) existing.textContent = label;
@@ -287,7 +294,7 @@ export function createWalletPreferences({
       }
     } else if (method.connected.length > 0 || method.id === "passkey") {
       existing?.remove();
-      if (!chip) head.append(textNode("span", "Connected", "wallet-method-chip"));
+      if (!chip) head.append(textNode("span", say("wallet.connected"), "wallet-method-chip"));
     } else {
       existing?.remove();
       chip?.remove();
@@ -313,13 +320,13 @@ export function createWalletPreferences({
       }
     } else {
       for (const account of methodItems) {
-        const row = existingRows.find(node =>
-          node.querySelector(`[data-wallet-remove-account="${CSS.escape(account.account_id)}"]`));
+        const signature = JSON.stringify([account.account_id, account.name, account.network]);
+        const row = existingRows.find(node => node.dataset.walletAccountKey === signature);
         if (row) {
           unused.delete(row);
           nextRows.push(row);
         } else {
-          nextRows.push(methodAccountRow(account));
+          nextRows.push(methodAccountRow(account, signature));
         }
       }
     }
@@ -351,11 +358,11 @@ export function createWalletPreferences({
     row.append(body);
     if (method.target) {
       const label = method.connected.length > 0
-        ? method.openLabel || "Open"
-        : method.addLabel || "Add";
+        ? method.openLabel || say("wallet.open")
+        : method.addLabel || say("wallet.add");
       row.append(actionButton(label, "walletOpenMethod", method.target, true));
     } else if (method.connected.length > 0 || method.id === "passkey") {
-      row.append(textNode("span", "Connected", "wallet-method-chip"));
+      row.append(textNode("span", say("wallet.connected"), "wallet-method-chip"));
     }
     return row;
   }
@@ -392,7 +399,7 @@ export function createWalletPreferences({
     const title = isolatedName("strong", name, "wallet-card-name");
     body.append(title, textNode("span", network));
     const display = walletDisplay(displayAccount);
-    if (!uses.builtIn && display.name !== "Your wallet" && display.name !== title.textContent) {
+    if (!uses.builtIn && display.name !== say("wallet.your_wallet") && display.name !== title.textContent) {
       body.append(isolatedName("span", display.name, "wallet-display-name"));
     }
     const useLine = walletUseLine(entry, payment);
@@ -404,7 +411,7 @@ export function createWalletPreferences({
       body,
     );
     if (payment && payment.account_id) {
-      const remove = actionButton("Remove", "walletRemoveAccount", payment.account_id, true);
+      const remove = actionButton(say("wallet.remove"), "walletRemoveAccount", payment.account_id, true);
       remove.dataset.walletAccountName = name;
       remove.dataset.walletDisplayName = name;
       remove.dataset.walletAccountManaged = String(uses.builtIn);
@@ -414,9 +421,10 @@ export function createWalletPreferences({
     return row;
   }
 
-  function methodAccountRow(account) {
+  function methodAccountRow(account, signature) {
     const row = document.createElement("article");
     row.className = "wallet-method wallet-method-account";
+    row.dataset.walletAccountKey = signature;
     const monogram = accountMonogram(account);
     const body = document.createElement("div");
     const name = isolatedName("strong", accountDisplayName(account), "wallet-card-name");
@@ -431,8 +439,8 @@ export function createWalletPreferences({
         : walletDisplayMark(display.mark),
       body,
     );
-    const remove = actionButton("Remove", "walletRemoveAccount", account.account_id, true);
-    remove.dataset.walletAccountName = account.name;
+    const remove = actionButton(say("wallet.remove"), "walletRemoveAccount", account.account_id, true);
+    remove.dataset.walletAccountName = `${account.name} (${account.network})`;
     remove.dataset.walletDisplayName = accountDisplayName(account);
     remove.dataset.walletAccountManaged = String(isPasskeyManagedAccount(account));
     remove.dataset.walletAccountDescription = `${account.network} · ${shortAddress(account.address)}`;
@@ -464,16 +472,18 @@ export function createWalletPreferences({
     const displayName = readText(remove.dataset.walletDisplayName) || name;
     // Keep peer identity separate from the trusted confirmation sentence.
     const heading = textNode("h2", "");
-    heading.append("Remove ", elastosSheet.nameNode(displayName), "?");
+    heading.append(...say.parts("wallet.remove_name", { name: elastosSheet.nameNode(displayName) }));
+    // In-window confirm sheet (same modal the flows use); the passkey prompt
+    // that follows remains the real authority gate.
     openFlowModal(
-      `Remove ${displayName}?`,
+      say("wallet.remove_display_name", { displayName }),
       remove.dataset.walletAccountManaged === "true"
-        ? "Built-in addresses require their Wallet recovery key to restore later. Passkey confirmation is required."
-        : "Remove this address from Wallet. Your funds stay unchanged. This does not cancel a transaction in your wallet. Removing the last address connected through your wallet also clears Home's saved connection. Your wallet can still list this Home until you remove it there. Confirm with your passkey to remove the address.",
+        ? say("wallet.built_in_addresses_require_their_wallet")
+        : say("wallet.remove_this_address_from_wallet_your_funds_2"),
       [textNode("p", remove.dataset.walletAccountDescription || "", "wallet-state")],
       [
-        modalButton("Cancel", closeModal, true),
-        modalButton("Remove", () => removeAccount(remove, accountId, name), false, true),
+        modalButton(say("wallet.cancel"), closeModal, true),
+        modalButton(say("wallet.remove"), () => removeAccount(remove, accountId, name), false, true),
       ],
       { surface: "modal", headingNode: heading },
     );
@@ -492,7 +502,7 @@ export function createWalletPreferences({
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ step_up_token: stepUpToken }),
       });
-      showStatus(`${name} removed.`, "success", { safe: true });
+      showStatus(say("wallet.name_removed", { name }), "success", { safe: true });
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {
@@ -580,7 +590,7 @@ export function createWalletPreferences({
         pressed = { ...pressed, [name]: null };
         kept = { ...kept, [name]: saves };
       }
-    }).catch(() => showStatus("Home could not keep this choice. It lasts until you close Wallet.", "error", { safe: true }));
+    }).catch(() => showStatus(say("wallet.home_could_not_keep_this_choice_it_lasts"), "error", { safe: true }));
   }
 
   function onTogglePrivacy() {
@@ -607,8 +617,8 @@ export function createWalletPreferences({
   }
 
   function applyPrivacyState() {
-    const label = privacyMode ? "Show balances" : "Hide balances";
-    const short = privacyMode ? "Show" : "Hide";
+    const label = privacyMode ? say("wallet.show_balances") : say("wallet.hide_balances");
+    const short = privacyMode ? say("wallet.show") : say("wallet.hide");
     if (privacyButton) {
       privacyButton.querySelector("span").textContent = short;
       privacyButton.setAttribute("aria-label", label);

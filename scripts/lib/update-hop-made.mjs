@@ -19,7 +19,7 @@ export const FILES = { published: "Documents/Published before the update.md", la
   photo: "Pictures/Photo before the update.jpg" };
 export const TALK = { title: "Plan a garden", question: "Which plants need little water?",
   answer: "Lavender, thyme and sage need little water, also in Köln. 你好!" };
-const PUBLISHED = "# Published before the update\n\nWith ümläuts and 你好.\n";
+export const PUBLISHED = "# Published before the update\n\nWith ümläuts and 你好.\n";
 
 export const sha256 = (value) => createHash("sha256")
   .update(Buffer.isBuffer(value) ? value : JSON.stringify(value)).digest("hex");
@@ -187,6 +187,8 @@ export function madeBeforeUpdates({ page, base = "http://localhost:8090", fetch 
     /** The address of the published document, for a contact who gets it. */
     shared: () => ({ link: `elastos://${published}`, sha256: sha256(Buffer.from(PUBLISHED)) }),
     walletAddress: wallet.address,
+    get largeHash() { return sha256(large); },
+    get photoHash() { return sha256(photo); },
     async check(name, launch, { root, account, homeToken }) {
       const make = name === "before", at = (file) => `${root}/${file}`;
       const library = await launch("library");

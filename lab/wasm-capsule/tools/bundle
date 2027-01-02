@@ -8,7 +8,7 @@
 # capsule.json (this capsule's elastos.capsule/v1 manifest) and capsule.wasm
 # (the module tools/build wrote and receipted, moved in unchanged). stdout
 # carries only the lab CID; a refusal goes to stderr with its reason (exit
-# status 2 for the arguments, 1 for the run). The name is cc-capsule-identity's
+# status 2 for the arguments, 1 for the run). The name is capsule-identity's
 # lab CID, through wasm_capsule_tools::bundle_identity; it is not the
 # Runtime's CID. README.md, "tools/bundle", has the rules.
 #

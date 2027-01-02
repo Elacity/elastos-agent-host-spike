@@ -260,7 +260,10 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    `inputs_sha256` in the archive's `browser-vm-rootfs-manifest.json`. If it
    differs, run `scripts/build/build-browser-vm-rootfs.sh --out-dir DIR` on ARM64
    Linux as root, put its four files into a folder of their own beside `bin/node`,
-   and pack that folder with `scripts/package-browser-vm-image.py`. Configure the
+   and pack that folder with `scripts/package-browser-vm-image.py`. Open a website
+   with it before you publish it: prepare a release with the archive on a Mac and
+   on ARM Linux, and run `scripts/v3-acceptance/real_browser.py` there. No other
+   test has a real image, and without one this says NO RESULT. Configure the
    repository variables `BROWSER_IMAGE_PUBLISHER_DID` and
    `BROWSER_IMAGE_PUBLISHER_NODE_ID`; an optional
    `BROWSER_IMAGE_CONNECT_TICKET` secret supplies the direct bootstrap route.
@@ -275,6 +278,8 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    three systems pack those files: a release has one file of each app, and the
    compilers of two systems make other bytes of the same source. Each pair uses fresh Cargo directories and checks versions,
    source and support parity; ARM64 also passes the Jetson compatibility gate.
+   Each Linux pair also gets its [second Runtime](#two-linux-runtimes), built for
+   both processors in the model engine's Ubuntu 22.04 container.
    Build jobs have read-only permissions. Fresh hosted attester jobs execute W's
    helpers, read the downloaded payloads as inert data, and seal source H/tree and
    version from the original workflow inputs and admission output. The attesters
@@ -513,6 +518,52 @@ every value as one shell word; `seed` refuses a signed head whose `signer_did`
 is not a `did:key` or whose `prev_head_cid` is not a canonical CID, and a first
 publication (no `prev_head_cid`) may start without saved publish state.
 
+## Two Linux Runtimes
+
+A Linux platform of a release has two Runtime files. They are built from the same
+source with the same compiler and start the same providers, apps and components.
+
+| File | Release field | C library | Runs on | Loads a connection module |
+| --- | --- | --- | --- | --- |
+| `elastos-PLATFORM` | `binary` | musl, linked in | every Linux system | no |
+| `elastos-PLATFORM-glibc` | `glibc.binary` | the system's glibc | glibc `glibc.min_version` or newer | yes |
+
+The second Runtime is linked with glibc 2.35, the version of Ubuntu 22.04 and Jetson
+Linux 36, which the release's model engine needs too. `scripts/build-glibc-runtime.sh`
+refuses to build with any other version. `scripts/verify-glibc-runtime.py` reads the
+finished file wherever a release is prepared: its loader, the libraries it needs, the
+glibc symbols it asks for, and that it can load a module at all. The newest of these
+symbols gives `min_version`, so the file itself says on which systems it starts.
+`scripts/prepare-release-platform.sh --glibc-runtime DIR` takes it only with the
+receipt of the same commit, version, meeting point and compiler. Without that option
+a platform has the static Runtime alone, which stays a complete release.
+
+Which file a computer has:
+
+- **Installer.** It takes the second Runtime when `getconf GNU_LIBC_VERSION` names at
+  least `min_version`, and the static one on every other system. It starts the file
+  once; if that fails, it installs the static one, and if the start was stopped from
+  outside, it installs nothing. `--static` asks for the static one.
+- **Update and Undo.** They install the kind that is installed now. When the release
+  has no second Runtime, or it does not start on this computer, they go on with the
+  static one. A file that differs from its signed digest stops the update either way.
+  "Does not start" is an answer of the program or of the system that loads it. A
+  check without an answer ends the update with nothing changed, and the Home keeps its
+  kind: one that ran out of time, was stopped from outside, or got no box to run in.
+- **Changing it.** Run the installer again, with or without `--static`. It replaces
+  the Runtime of the same version and leaves the data alone.
+
+`scripts/linux-runtimes-install-journey.py` tries this with the two files of a
+release and the real installer. The release workflow runs it on both processors.
+
+This Runtime and the one of the Mac also carry the connection module
+[Direct line](CONNECTION_MODULE.md#direct-line-the-module-that-comes-with-elastos), built
+for the same target just before them. The release scripts refuse a Runtime without it.
+
+Releases before 3.0 know only `binary`. Their updates install the static Runtime, and
+an Undo to one of them does too. The publisher's own Runtime and the installed signer
+must be from 3.0 before they accept a release with a second Runtime.
+
 ## Skipped releases
 
 A Home may skip any number of releases, as long as no release ships what the
@@ -530,12 +581,27 @@ pin with `python3 scripts/update-hop-compare.py pin-oldest-release` (it takes
 the previous pin and reads that release's signed components from the origin).
 
 An installed AI engine is a folder without write permission, and updaters before
-3.0.0 cannot replace one. While the oldest release is older than that, the same
-check requires the engine packages of 2.0.2 byte for byte, which every updater
-leaves alone. `published` in `scripts/release-upstream-recipes.json` names them.
-Release preparation fetches those bytes from the publisher and ships them again;
-`source` names the engine that CI builds and tests. From 3.0.0 on, a Home
-replaces its engine itself.
+3.0.0 cannot replace one. From 3.0.0 on, a Home replaces its engine itself. While the
+oldest release is older than that, the same check requires the engine packages of
+2.0.2 byte for byte on Mac and ARM Linux, which every updater leaves alone.
+`published` in `scripts/release-upstream-recipes.json` names them. Release preparation
+fetches those bytes from the publisher and ships them again; `source` names the
+engine that CI builds and tests.
+
+Linux x86-64 has no `published`: 3.0.0 ships the engine that CI builds there, with a
+library for each kind of processor. The one of 2.0.2 has no AVX and is many times
+slower. This has a price for one group, a Home older than 3.0.0 on that system that
+has a local model. Without a model no engine is installed and the update goes on as
+ever. With one, the older updater stops at the engine:
+
+- In System it says each time that the update could not be completed. It changes
+  nothing, but leaves about 440 MB in a `.tmp` folder. The first start of 3.0 removes it.
+- `elastos update` has changed other parts by then. Home then does not start:
+  "Permission denied". No older release can be told to stop before that.
+
+`install.sh` finishes both. The last sentence of the 3.0.0 notes says so, because in
+System it stands beside the button and the error stands above all of them. Keep it in
+the notes of every release while people still update from 2.0.2 or 2.1.
 
 A Home that still meets such a release does not change. From the release after
 0.8.0-alpha.15, System and `elastos update` then say the install command is
@@ -553,10 +619,15 @@ and uses the installed executable so the older release sees its installed
 path and mode.
 
 macOS makes a check of its own when it first sees a program file, and its
-service for that crashes when the file goes away meanwhile. Then no new program
-starts on this Mac for up to 20 minutes. Runtime removes a private copy with
-the program that ran from it, so it asks macOS for that check before the start
-(`elastos_common::first_check`). A start waits for it for at most 30 seconds.
+service for that likely crashes when the file goes away meanwhile. Then no new
+program starts on this Mac for up to 20 minutes. Runtime removes a private copy
+with the program that ran from it, so it asks macOS for that check before the
+start (`elastos_common::first_check`). A start waits for it for at most 30
+seconds. When macOS has not answered by then, the start goes on and Runtime
+keeps the private copy until every question it asked has its answer. One
+process asks with at most 64 threads. It keeps at most 16 copies, and at most
+2 GiB of them unless one copy alone is larger. Home removes copies that an
+ended process left when it starts next.
 
 The digest check confirms the bytes that Runtime read. It does not make
 those bytes immutable. On Linux and macOS, another process with the same UID
@@ -608,7 +679,7 @@ still request it, subject to the usual checks.
    and the original failure is gone. Verify a fresh install on the affected
    channel. Post the replacement version, head CID and results on the release
    issue. A Home that was offline learns of the replacement on its next
-   successful check in System or with `elastos update --check`.
+   successful check in This Home or with `elastos update --check`.
 
 The current Runtime verifies the signed head and release, the target platform and
 version, and the artifact digests before it commits a rollback. When you start

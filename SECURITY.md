@@ -6,18 +6,37 @@ If you find a security vulnerability, please report it privately via [GitHub Sec
 
 Do not describe an unfixed issue in a public issue, pull request, commit message, or branch name.
 
+## Open today
+
+These points are open in this version. Each link says more.
+
+- [No independent security review](#this-homes-audit-record) of the source
+  exists yet.
+- Home can currently obtain every app's capability, so a compromised Home can
+  reach those apps' authority
+  ([isolation](#current-isolation-and-target-boundary)).
+- A passkey does not prove that the person saw the exact text that they approve:
+  Home draws it, not a display of its own
+  ([#178](https://github.com/elastos/elastos-runtime/issues/178)).
+- The Runtime account, other software of that account, root and a hosting
+  operator can read the files in the data folder, and an operator with access to
+  the memory can read keys during use
+  ([stored keys](#stored-keys-and-recovery)).
+- Some data stays plain on the disk also with a passphrase, such as Community
+  messages, notifications and the records of Wallet requests
+  ([the table](#stored-keys-and-recovery)).
+- Two findings are open:
+  [Runtime owns Carrier admission](#runtime-owns-carrier-admission) (Medium) and
+  [Contact requests by DID](#contact-requests-by-did) (Low).
+
 ## Current isolation and target boundary
 
 Agents are off until an owner turns them on in System > Agents. Helper, the
 agent that comes with Home, runs in a closed worker process like every Component
 app (below), and each of its plans waits for the owner's approval.
 
-The agent host under `examples/agent-host` is a fork experiment. The upstream is
-unreviewed. It is a test capsule for a disposable Home, and no installed Home has
-it. Crash containment is not security isolation.
-
-First-party apps run as web projections in the browser's opaque sandboxed
-frames. Runtime checks each app's signed launch token and actor before it performs an effect.
+Home draws sealed WebAssembly apps. Only Creator, Custody, Player, Reader and
+File Viewer use separate tabs. Runtime checks each app's signed launch token and actor.
 Home can currently obtain every app's capability, so a compromised Home can
 reach those apps' authority. The target limits Home to delegation and gives each
 app a separate, revocable capability.
@@ -57,7 +76,8 @@ native providers start through a `FencePlan`, which names the files, programs an
 connections each may use (`elastos/crates/elastos-provider-fence`).
 When a plan cannot be applied, that provider does not start. The Browser's
 virtual machine is the exception to listing rights: its box hides Home's private
-folders and keys, except the disks where Browser keeps people's sign-ins to websites,
+folders and keys, and the folder beside Home's own with one half of the key of a
+Home that opens by itself, except the disks where Browser keeps people's sign-ins to websites,
 and leaves the rest of the computer visible to it. On Linux that box covers what is
 there when Home starts. What Home makes or replaces while it runs is covered from the
 next start on. The files through which programs of this computer reach the running
@@ -85,9 +105,14 @@ before it accepts the start. Runtime refuses engine start if it cannot create
 and confirm this namespace. The refusal names an AppArmor user namespace
 restriction when applicable and points to the operator remedies in
 [Model provider](docs/MODEL_PROVIDER.md#linux-user-namespaces).
-The Linux model provider cannot open a connection of its own. Runtime opens
-those to its private engine sockets, no others, and hands them over. It starts
-in its own namespace too, where the host gives one.
+The Linux model provider starts in its own namespace too, where the host gives
+one. It cannot open a connection of its own, there or anywhere: Runtime opens
+those to its own private sockets, no others, and hands them over. One of these
+sockets is the way to an online model. Runtime makes that connection itself, to
+the address the owner approved, adds the key, and holds the limits on size, time
+and requests in a day. The key never enters the provider's box.
+[The way out for an online model](docs/MODEL_PROVIDER.md#the-way-out-for-an-online-model)
+lists the limits and the computers where Home refuses it.
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and
@@ -102,12 +127,23 @@ and the programs that providers start. The fingerprint and the publisher come
 from the signed release, or from an app publisher the owner approved. The ffmpeg
 and ffprobe that setup imported are held to a private record setup made of them,
 because the release signs only their archive.
-Two things about Browser are not compared. Its programs are checked at their
-installed path before the adapter starts, before each readiness question and
-before each launch, and then start from that path, so a process that already
-runs as the owner's own user could replace one in between. For node, python3,
-turnserver, debugfs and crosvm the program itself is compared, and the library
-files unpacked beside it are not.
+Browser's programs are checked at their installed path before the adapter
+starts, before each readiness question and before each launch, and then start
+from that path. So a process that already runs as the owner's own user could
+replace one in between. For node, python3, turnserver, debugfs, crosvm and
+vhost-device-vsock, every file unpacked with the program is compared, with a
+list whose digest the release signs: a changed, a missing and an added file each
+refuse Browser. Browser then names the part. Opening Browser again, or
+`elastos setup`, fetches it anew.
+One opening of Browser reads each of these files once. At its later checks Home
+compares the names again, and reads a file again when it sees that the file is
+another one or was changed. These checks find a damaged or exchanged file. They do
+not protect Browser from another program of the owner's own account, so install
+only what you trust there.
+
+An admin of a Home decides about the Home and never acts as another person on it:
+[what an admin can never do](docs/NO_SUPER_USER.md#what-an-admin-can-never-do) lists
+what Home refuses, what an admin can do, and what this does not cover.
 
 Stored data has a separate boundary. [Stored keys and recovery](#stored-keys-and-recovery)
 explains host access while Home is locked and what the Recovery Kit contains.
@@ -170,8 +206,9 @@ Home keeps, in its data folder:
 - `identity/credentials.json`: the public half of the passkey, encrypted.
 - `Users/<person>/.AppData/ElastOS/Profile/profile-authority.json`: the Profile.
 - `ElastOS/System/Auth/passkey-step-up`: after a guest removed their account, a
-  record that this passkey answer was used. It counts for minutes, and a later
-  passkey answer removes it.
+  record that this passkey answer was used. It counts for minutes. Home keeps the
+  latest 64 such records of everybody on this Home together for longer. Later
+  passkey answers push it out.
 - `capability_store`: random numbers of ended permissions. They name nobody.
 
 Audit records say when an app used guest storage. They do not hold
@@ -211,13 +248,42 @@ published apps are a second such meeting place, and your Home stays there after
 Leave Community. A Home stays out of both only when you choose `--isolated` for the
 installer or for `elastos setup` before its first start.
 
+## Answers to apps
+
+By default a person's yes to an app is a grant for the run of that app, and Home
+keeps nothing of it. The owner of a Home can choose, with a passkey, that answers
+last. Then Home keeps an answer about one folder or one file of the person who
+answered, to read or to write, for one installation of one publisher's app. All
+files, deleting, messages, identity, money and services are never kept.
+
+The kept answer is no grant. When the app asks in a later run, Runtime reads the
+list, issues a grant for that run, and records it as after a press in Inbox.
+Every use is checked against that grant. The answer ends when the person takes it
+back, when the app is removed, when an update asks for more, when nobody used it
+for 90 days, and with `elastos emergency rotate` or a request to revoke all
+grants. Taking it back removes the answer first and then the grants of the
+running app.
+
+Home keeps the list in `ElastOS/System/Auth/app-answers.json`, beside the list of
+installed apps, readable by the Home user only. Home trusts the other programs of
+that account with both lists, as with the rest of its data folder, so install only
+what you trust there. When Home cannot read it, the person is asked, as without a
+list. Taking back then ends the grants of the running app only, and the page says
+that a kept answer can count again.
+
+This Home > Permissions shows these answers, the grants of running apps, what
+contacts may use, and the owner's permissions for Home's own apps. It reads each
+from the record that decides about it, ends it there, and says so when a part
+could not be read.
+
 ## Browser internet consent
 
 A new or updated Home starts with Browser internet access off. The Home owner
 allows this computer's internet connection for Browser with a passkey. The
 request belongs to Inbox, whose own page Home shows over the Browser window. Runtime binds that approval to its request ID and expiry.
-Browser Settings offers Manage in Inbox. Inbox confirms Turn Off and requires
-a passkey. Runtime
+Browser Settings offers Manage in Inbox. Inbox confirms Turn Off. This Home >
+Permissions can turn it off too. Both require a passkey, and a yes is given in
+Inbox only. Runtime
 stores the consent decision separately from the capability token; the decision,
 Inbox and Browser responses contain no token bytes.
 
@@ -270,7 +336,7 @@ same server for updates, and for Community until you leave it.
 
 ## Stored keys and recovery
 
-Disk storage checked on 19 November 2026. Paths below are relative to the Home
+Paths below are relative to the Home
 data folder; `<person>` is that person's folder name. The table describes
 application encryption; file names and filesystem metadata stay readable.
 
@@ -283,10 +349,79 @@ and Runtime writes no readable copy. Before a person's data key exists,
 Assistant, direct messages, and People refuse saves. Documents, Library, and
 Home settings can instead write plain data.
 
+An owner can also let the key store of the computer that runs Home open it: the
+login Keychain of a Mac or the Secret Service of a Linux desktop. Home then keeps
+the key that the passphrase makes in `ElastOS/System/Auth/home-key-store.enc`,
+wrapped by a random key that only the store has. Any later copy of the Home
+folder, be it a backup or a moved folder, has the file without that key. In the
+same account of this computer the key store opens the copy as it opens this Home,
+for as long as it keeps that key. On another computer, or in another account, the
+copy needs the passphrase. A copy of the whole disk can also hold the key store
+itself, which the password of that account protects.
+Home asks the store only after the owner has signed in with a passkey, and the
+passphrase keeps working whatever the store does. On a Mac the Keychain gives the
+key to the program that saved it, so an updated Home may need the passphrase
+once. On Linux the key store trusts every program of the signed-in account. So
+with this choice the lock does not protect Home from somebody who can use that
+account while its key store is open. Turn it on only where nobody else uses your
+account, and lock the computer when you leave it. It is off until the owner turns
+it on, and turning it off removes both the file and the key.
+
 An updated Home whose owner answers "Later" keeps working as before with its
 existing `recovery-archive.key` and `wallet-key.hex`, without the protection of
 a passphrase. Setting the passphrase wraps both keys and keeps only the wrapped
 files.
+
+The lock of a Home with a passphrase also covers three things that no file key
+opens: the disk of each person's Browser with their sign-ins to websites, the
+keys for online AI, and the keys that sign a person's apps and shared links. Each
+kind has a key of its own, made with HKDF from the key in
+`recovery-archive.key.enc`, so no other key file exists for them, and a new
+passphrase leaves them as they are. The files keep their names. An earlier
+ElastOS refuses them and makes no new key in their place.
+
+- **Keys for online AI** are sealed with AES-256-GCM, each for its own file name.
+  A key that an operator wrote into `config.json` is sealed there.
+- **The publisher key and the key for shared links** are sealed twice in one
+  file: with the key above and with the passphrase. The second is for a person's
+  own copy of the folder, which has to open on another computer. A command such as
+  `elastos capsule sign` asks the running Home for the key while Home is open.
+  Otherwise it asks for the passphrase in the terminal, and without a terminal it
+  refuses. Only programs of the account that runs Home can ask, and they could
+  read the file itself before.
+- **The disk of Browser** is encrypted by Linux inside Browser's machine, with
+  dm-crypt (AES-256-XTS). The first MiB of the file holds a mark, a random salt and
+  a check value. Runtime gives the machine the key at each start, on the private
+  line that also brings its one-time password. The key is on no command line and in
+  no file or log of this computer. Encryption of a disk keeps its content secret;
+  it does not show that somebody changed it.
+
+At each unlock Home looks for what an earlier version, or this Home before it had
+a passphrase, left readable. It writes a sealed copy beside the old file, checks
+it, puts it in the old file's place in one step and overwrites the old bytes. After
+a stop at any moment the old file or the new one is whole, and the next unlock goes
+on. The disk of Browser needs its size once more as free space for that, usually 2
+GB. Without it Browser does not open and says what it needs. **System > Security**
+names what the lock does not cover yet. On a solid-state disk, or on a file system
+that copies on write, old blocks can outlast the overwriting.
+
+The disk of Browser is sealed while Home already works, about 10 seconds for 2 GB on
+a fast computer, and only when Browser is closed. A lock or a sign-out in that time
+does not end it: Home closes Browser, goes on with a key that opens only these disks,
+and forgets the key when it is done. Until then the locked Home says that your
+sign-ins to websites can still be read, and asks to be left running. It says so too when it
+cannot do it, for example without enough room. Then, and when Home is stopped before
+it is done, the disk stays readable until the next unlock.
+
+`identity/device.key` stays readable. A locked Home needs it to start, to answer
+its owner and to sign its security record. It opens no file, no Wallet account and
+nothing of the above.
+
+So do the keys with which the program itself works from its start: `signing_key`
+for the rights it gives to running apps, `ca.key` and `tls.key` for its certificate,
+and the key in `ipfs-repo/config` that names its file store to others. Each Home
+makes its own. They open nothing of a person's either, but whoever has them can pose
+as this computer, so protect a backup of the folder.
 
 After protection exists, Home encrypts a write only when the write goes through
 principal-root protection. Document titles and names in
@@ -343,51 +478,65 @@ Protect any other copy of an existing key file as a secret.
 
 After the passphrase is set, an older version cannot open private files or
 built-in Wallet accounts. If one ran anyway and left its own key files, Home
-names the file to move away before it unlocks.
+names the file to move away before it unlocks. While Home is open, its owner can
+set another passphrase. That takes a fresh passkey approval and the present
+passphrase. An owner who forgot it says so, and the passkey approval is enough.
+Home looks at the confirmation first and counts each try together with the tries
+at the lock. Both keys stay the same and are wrapped again: Runtime writes a
+record with both new files first, and `recovery-archive.key.enc` decides, so
+after a stop at any moment one of the two passphrases opens Home as a whole. A
+copy from before the change still opens with the old passphrase, with the same
+keys inside: a new passphrase does not help against somebody who has such a copy
+and knows its passphrase, and a disk that is not encrypted can still hold the
+blocks of a deleted file. Everybody stays signed in and Home stays open; the next
+unlock takes the new passphrase from every owner. A Recovery Kit does not depend
+on the passphrase.
 
-An owner changes the passphrase of an open Home in **System > Security**. Home
-asks for the present passphrase and a fresh confirmation with the passkey, looks
-at the confirmation first, and counts each try together with the tries at the
-lock. Both keys stay the same and are wrapped again. Runtime first writes the
-wallet key's new file beside the old one, then replaces
-`recovery-archive.key.enc`, and then puts the new wallet file in place. That
-file's name is made from the new `recovery-archive.key.enc`, so it counts only
-together with it: after a stop at any moment either the old passphrase or the new
-one opens Home, and never both. A stop between the last two steps leaves the
-wallet key's old file on the disk until the next unlock. After the change no file
-in Home's data folder opens with the old passphrase, but a disk that is not
-encrypted can still hold the blocks of a deleted file. A copy from before the
-change still opens with the old one, with the same keys inside: a new passphrase
-does not help against somebody who has such a copy and knows its passphrase.
-Everybody stays signed in and Home stays open, because a lock signs nobody out
-either; the next unlock takes the new passphrase from every owner. A Recovery Kit
-does not depend on the passphrase.
+The owner of a server can let Home open by itself after a restart, in **System >
+Security**. It is off until they choose it, with the passphrase and a fresh
+confirmation with the passkey. Home then keeps two halves: a random key in the
+folder `<data folder>-opens-by-itself` beside its data folder, and the key that the
+passphrase makes, sealed with it, in `ElastOS/System/Auth/opens-by-itself.enc`. One
+half opens nothing, so a copy of the data folder alone still needs the passphrase.
+Whoever has the whole disk, or a backup of all of it, has both and can open Home.
+That is the price of the choice, and the page says so before the owner chooses.
+While it is on, Home also stays open without a signed-in owner. **Lock Screen** of
+an owner locks it for everybody, until an owner unlocks it or Home starts again;
+a guest's does not. Each such start is in the security record. When the process
+that keeps the keys ends in an open Home, Home locks and opens by itself again. A new
+passphrase renews the half in the data folder. When the halves are missing, damaged
+or older than the passphrase, Home stays locked, says why, and the passphrase opens
+it. Turning the choice off removes both, and so does uninstalling with the data.
 
-A lost passphrase cannot be reset, and nobody can change it without knowing it.
-Stop Home and give its data folder and the program `~/.local/bin/elastos` other
-names ([where they are](docs/INSTALL.md#installed-files)). Then run the install
-command again and choose Recover account with a saved Recovery Kit. Home locks
-when its last signed-in owner signs out or uses Lock Screen. While Home is
-locked, files you share with your contacts wait until you unlock this Home.
+When Home is locked and the passphrase is lost, nobody can reset it. Stop Home
+and give its data folder and the program `~/.local/bin/elastos` other names
+([where they are](docs/INSTALL.md#installed-files)). Then run the install command
+again and choose Recover account with a saved Recovery Kit. Home locks when its
+last signed-in owner signs out or uses Lock Screen. While Home is locked, files
+you share with your contacts wait until you unlock this Home.
 
 | Data and storage path | Encrypted on disk? | Key location | Recovery Kit restores |
 |---|---|---|---|
 | Wallet sign-in authority: `ElastOS/System/Auth/wallet-signin.json` | Plain JSON | None | Wallet sign-in authority is cleared by account recovery; add the wallets again |
 | Home recovery authority: `ElastOS/System/Auth/auth-state.json` | Recovery material only; other auth state is plain | `recovery-archive.key.enc` in the same Auth folder | Home recovery authority and data key (not passkeys or sessions) |
 | Assistant conversations and drafts: `Users/<person>/.AppData/ElastOS/Assistant/workspace-v2.json` and legacy `workspace.json` | Yes; answers also appear in model run records | Person's data key | Data key; files separate |
-| Direct messages: `Users/<person>/.AppData/ElastOS/Chat/direct-messages.json` | Yes for a Chat service write. A copied plain file at this path stays plain, and Home still starts. | Person's data key | Data key; files separate |
+| Direct messages: `Users/<person>/.AppData/ElastOS/Chat/direct-messages.json` and `direct-messages-newer.json`; which wait, are unread or deleted, and the quiet hours in `direct-notes.json`; their photos and files in the folder `files` beside them | Yes for a Chat service write. A copied plain file at this path stays plain, and Home still starts. | Person's data key | Data key; files separate |
+| App messages: `Users/<person>/.AppData/ElastOS/Messages/app-messages.json`, until one of the person's apps is finished with them | Yes | Person's data key | Data key; files separate |
 | Community history: `collaboration/default-conversation/history-v1.json` and plain message envelopes in `state-v1.json` | No | None | Omitted |
 | Contacts and Profile: `Users/<person>/.AppData/ElastOS/People`, `Users/<person>/.AppData/ElastOS/Profile` | Yes for Home-written bodies; a copied plain file stays plain until re-written | Person's data key; Profile signing key inside the protected file | Profile identity and contacts present at export |
+| Exchanged keys of others: `Users/<person>/.AppData/ElastOS/People/identity-key-state.json`, and for Community and rooms `collaboration/known-identity-keys.json` | The first as Contacts and Profile; the second no, it holds only signed public keys | Person's data key; none | The first, and from it the second for this person and their contacts; other people's omitted |
 | Documents: `Users/<person>/Documents`; titles and file names in `ElastOS/Documents/<document>/document.json`; published bytes in `ipfs-repo` | Bodies Home writes after protection exists use principal-root protection; existing files stay plain if over 16 MiB or if the batch is over 64 files or 64 MiB until re-written; only plain files inside scanned roots for these reasons block Kit export; metadata and published bytes are plain | Person's data key for bodies | Data key; files separate |
 | Library files and records under `Users/<person>`; publication index under `ElastOS/SystemServices/Library`; published bytes in `ipfs-repo` | Private files and records Library writes after protection exists use principal-root protection; an earlier plain file stays plain if it is over 16 MiB, if its batch is over 64 files or 64 MiB, or if it is outside the migration folders; only plain files inside scanned roots block Kit export; files outside those roots remain unchecked and may stay plain; published bytes and shared index are plain | Person's data key for private files/records | Data key; files separate |
 | Spaces: `ElastOS/SystemServices/WebSpaces` | No | None | Omitted |
+| List for Search, with file names and the words of text files: `Users/<person>/.AppData/LocalHost/.Runtime/Library/search-list.bin` | Yes; files without protection have no list | Person's data key | Omitted; Home makes it again from the files |
 | Notifications: `Local/Shared/System/Notifications` | No | None | Omitted |
 | Built-in Wallet: `ElastOS/SystemServices/Wallet/wallet-state.json` | Signing keys only; account and approval records are plain | Derived in memory from the storage key supplied by Runtime and the person's principal ID | Active built-in Wallet account keys at export; export a key before removing an account |
-| Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4`; on Linux below `browser-profiles/`, with a link in the old place | No | None | Omitted |
+| Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4`; on Linux below `browser-profiles/`, with a link in the old place. The chosen display and way out are in `Users/<person>/BrowserProfiles/default/choice.json`, always plain | Yes, from the first unlock with a Home passphrase; until then plain, and until Home has sealed the disk that it finds | Made from the key in `recovery-archive.key.enc` and a salt in the disk's first MiB | Omitted |
 | Model run records: `providers/model-provider/journal` | No; retains answers, events, and a hash of the input under its retention policy | None | Omitted |
-| Model provider credentials: `providers/model-provider/secrets` | No; files restricted to the host account | None | Omitted |
-| Publisher key and app catalog: `publisher/` | No; files restricted to the host account | `signing.key` in the same folder | Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal |
-| Home settings: `Users/<person>/.AppData/ElastOS/Home` | Settings Home writes after protection exists use principal-root protection, including `preferences.json`; same in-place limits as Documents; the Browser profile disk stays plain | Person's data key | Data key; files separate |
+| Model provider credentials: `providers/model-provider/secrets` | Yes, from the first unlock with a Home passphrase; until then plain in files restricted to the host account | Made from the key in `recovery-archive.key.enc` | Omitted |
+| Publisher key and app catalog: `publisher/` | The key, from the first unlock with a Home passphrase; until then plain. The signed catalog is plain | `signing.key` in the same folder, sealed with a key made from the one in `recovery-archive.key.enc` and once more with the passphrase | Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal, and write down the passphrase of that day |
+| Key for shared links: `shares/signing.key` | From the first unlock with a Home passphrase; until then plain | As the publisher key | Omitted |
+| Home settings: `Users/<person>/.AppData/ElastOS/Home` | Settings Home writes after protection exists use principal-root protection, including `preferences.json`; same in-place limits as Documents; the Browser profile disk has a row of its own | Person's data key | Data key; files separate |
 
 Community history, notifications, document metadata, Spaces, and the Wallet file
 are shared Home files, outside each person's private folder. Everybody with an
@@ -408,15 +557,18 @@ belongs to [locked Home protection (#210)](https://github.com/elastos/elastos-ru
 The Recovery Kit restores the same Profile signing seed and the same built-in
 Wallet private keys that were in the export. A new passkey controls sign-in
 only; it does not replace those keys. If your device or a Recovery Kit copy was
-stolen, move funds to new wallet keys and create a new Profile before you treat
-the old identity as closed.
+stolen, move funds to new wallet keys and
+exchange your identity key in This Home > Security.
+If you made and confirmed a **renewal file** before the theft, you need that
+file now. If you never confirmed one, each contact must call you and enter
+your 24 digits. [A stolen identity key](#a-stolen-identity-key)
+says what that can and cannot do.
 
 A complete data-folder copy contains the keys needed to read the protected data.
 Once a Home passphrase is set, these keys are encrypted with it, and a copy made
-since then needs that passphrase to open the protected data. The passphrase does
-not protect the rest of the copy, such as your website sign-ins in Browser, your
-keys for online AI and the publisher key. The table above says which data stays
-plain. Protect that backup and your Recovery Kit as secrets. Use hosted accounts only for public
+since then needs that passphrase to open the protected data. That includes your
+website sign-ins in Browser, your keys for online AI and the publisher key. The
+table above says which data stays plain. Protect that backup and your Recovery Kit as secrets. Use hosted accounts only for public
 demos; keep wallets, private data, and recovery material on your own device until
 hosted protection passes its acceptance gate. Independent review and installed
 proof remain security gates.
@@ -427,6 +579,70 @@ the table before the disk is lost. [Backup and recovery (#567)](https://github.c
 and [replicas on your own devices (#498)](https://github.com/elastos/elastos-runtime/issues/498)
 own that work. The [target storage model](docs/STORAGE_AND_ACCESS.md) explains
 working copies, revisions, heads, keys, and replicas.
+
+### A stolen identity key
+
+Your ID is the name of your first identity key and never changes. The Recovery
+Kit holds the key itself, so whoever steals a Kit, or a device that is open, can
+write as you. In This Home > Security you exchange the key for a new one. Contacts,
+conversations, rooms, shares, wallet and apps stay with your ID.
+
+What proves that it is you and not the thief is a **renewal file**. Home makes it
+once, keeps no copy, and never puts it into a Kit; it counts only after you gave
+it back once. From then on an exchange needs the present key and this file
+together, so neither the Kit alone nor the file alone is enough. If you never
+confirmed a file, you can still exchange the key, and each contact then has to
+call you and type 24 digits. Each exchange names the file for the next one. An
+exchange takes a passkey; a wallet sign-in is not enough.
+
+| Who | What happens after an exchange |
+| --- | --- |
+| A contact whose Home knew your renewal file | takes the new key by itself |
+| A contact whose Home did not | is on hold: nothing goes to or comes from either key until that person calls you and types the 24 digits your Home shows |
+| A contact on an earlier version | keeps the old state until their Home is updated. On your same device you go on writing to each other; from a new device you do not until then. Call them: they should update, and until then not trust what arrives in your name |
+| A Home that meets you in Community or a room | takes nothing signed with the old key once it has seen your exchange. So exchange the key as soon as you notice a theft. If that Home holds to another exchange in your name, an admin there can confirm yours for a contact |
+
+Homes seal what they send you with the key that they know as yours. After an
+exchange your Home opens only what is sealed for the new key. Until the other
+Home has heard of the exchange, its messages do not arrive and it tries again.
+They are still sealed for the old key, so call people who write to you about
+private things, and ask them to wait until your new key has arrived.
+
+A later exchange counts over an earlier key because of its number. No clock and
+no revision changes that.
+
+What it cannot do:
+
+- Take back what the Kit or the device already held: messages, files, and the
+  wallet keys. Move your money to a new wallet.
+- Help when a thief has both the Kit and the renewal file. Keep them apart.
+- Help with a contact whose Home heard of another renewal file before yours.
+  That contact has to add you by your new ID. So make the file early, before
+  anything is stolen.
+- Shut out a copy of the device on which you make the exchange: whoever has its
+  whole data folder has the key of the device too. Then exchange the key on
+  another device: save a new Recovery Kit here, set up Home there with it, and
+  use your newest renewal file. After that the earlier device signs nothing for
+  you. A Kit from before your last exchange does not help: contacts refuse the
+  key in it.
+- Tell a false new ID of yours from the true one. So People asks that person to
+  call you first. Who adds a false one all the same waits for a key that never
+  comes, until they add your true ID. If you never exchanged your key, you have to
+  do it then.
+- Replace a lost renewal file. Contacts count on the first one.
+- Reach people who have only your old ID and never met you. After an exchange
+  the ID you hand out names the new key too, and nobody else can answer for it.
+- Bring the present key back without a Kit saved after the exchange. Home asks
+  for a new Kit until you saved one.
+
+A Home that goes back to an earlier version after its own exchange cannot open
+that Profile there, instead of going on with the stolen key. Community messages
+of somebody with a new key reach Homes of an earlier version not at all, and
+Homes that were away only live, not as part of the older messages they fetch.
+
+An agent keeps its identity too. Its owner exchanges its key with a passkey; an
+agent has no contacts outside this Home, so it needs no renewal file. Plans that
+the old key signed and that still wait are closed.
 
 ## This Home's audit record
 
@@ -481,7 +697,7 @@ verifies only when no Critical or High finding is listed below, and when the
 person who signed it accepted every listed finding by name. It covers six areas:
 admission, confinement, the embedded loader, the secure storage area, paid
 content, and sign-in with sessions, permissions and updates. It does not cover
-messages between Homes. It also leaves out 124 trusted files that the scope lists
+messages between Homes. It also leaves out 206 trusted files that the scope lists
 as `outside`, each with a reason; the largest group is what an app may do while
 it runs. The command shows these reasons before a person signs.
 
@@ -499,7 +715,19 @@ Runtime identifies each Carrier peer by its endpoint key. A key alone gives no
 authority. A Home serves a peer's `content/fetch` only for a CID that an active
 publication on it lists, and a Library publication only to a peer whose
 authenticated device belongs to an accepted contact of the person who
-published it, as receiving Homes take files only from contacts. A protected
+published it, as receiving Homes take files only from contacts. A file that a
+person shares with one contact has a record and a stored copy of its own, and
+only the authenticated device of that contact gets it. Everybody else, other
+contacts included, gets the answer for content that this Home does not have.
+Only Home's own sheet shares a file with one person, with Home's authority; an
+app can ask Home to open that sheet and learns no contact. The plain index of
+what is shared names such a contact only as a digest. Taking the file back
+ends the record first, before Home looks after the stored copy. A person whom
+the owner removes from their contacts gets nothing more. The check names the
+contact's Home, so other people on that same Home are kept apart by that Home,
+not by this one: share a file with one person only if you trust the Home that they
+use. A Home that serves publisher content cannot share with one person, because
+it serves without these checks. A protected
 listing's sealed payload is served to any peer; opening it needs the key
 release a purchase grants. A pin is only local storage: files received in
 Chat and models stay pinned. A pin alone does not permit peer reads.
@@ -515,7 +743,12 @@ sending it, so a read under way when the publication is withdrawn is refused
 on the same terms. Bytes already sent can't be recalled.
 Over HTTP, an ordinary Home's raw CID routes (`/content/<cid>`, `/ipfs/<cid>`,
 `/s/<cid>`) answer only its own Home and app sessions; a seed keeps its public
-CID gateway.
+CID gateway. A file that a person of this Home shares, or gets from a contact,
+is there for that person alone: for everybody else on this Home it is not here,
+also after the share has ended. Home notes that beside the index of what is
+shared, and notes that cannot be read let nobody read. Covers, listings and models
+are there for all people of this Home. So can files be that were shared or received
+with an earlier version: give an account here only to people who may see those.
 Only a node that serves publisher content (a seed) answers the raw
 `content_fetch` byte operation or serves without these checks. In this
 release a seed accepts no new replicas from other Homes; replicas it already holds
@@ -706,9 +939,8 @@ is admitted; from then on it has limits of its own. An answer has 30 seconds
 for each 64 KiB that the peer takes, and Home waits at most 30 seconds until
 the peer confirms it. A seed keeps the whole content of a `content_fetch` in
 memory for one request of each sender; the others wait. A peer that opens a
-one-way stream beside gossip loses its connection. These limits are for each
-sender. 3.0 has no limit for all senders together and none for the number of
-open connections.
+one-way stream beside gossip loses its connection. Once a Home works on 1,024
+Carrier requests of all senders together, each sender has one at a time.
 
 Replies are capped by what the request can return: a full gossip
 topic for a pull, one importable object for a provider call, update metadata
@@ -716,6 +948,43 @@ for an operator answer. Provider replies share a 256 MiB in-flight budget.
 Single-line content replies have a 128 KiB limit.
 Relays close after five minutes without bytes
 in either direction, and stream acknowledgements have deadlines.
+
+### Connections of everybody together
+
+**Files:** `elastos/crates/elastos-server/src/connection_places.rs`, `elastos/crates/elastos-server/src/api/browser_door.rs`, `elastos/crates/elastos-server/src/carrier/peer_door.rs`
+
+Home holds at most 2,048 connections of browsers open, and 2,048 of other
+Homes; a Community meeting point holds 8,192 of these. When Home may open fewer
+than 8,192 files, browsers get a quarter of that number. A quarter of the places
+is for connections that have not said yet who they are, a quarter for strangers,
+three eighths for people Home knows and an eighth for the owner. Nobody gets a
+place that belongs to another of these groups, so strangers cannot take the
+places of the others.
+
+- A browser belongs to somebody Home knows, or to the owner, when a request on
+  its connection carries a live sign-in. Guests of a Home that is run for
+  visitors are strangers. The browser front learns the rank from Home and a name
+  that says nothing about the person.
+- Another Home belongs to the owner when it has a permission from
+  `elastos node peer add`, and it is known when it is a contact of somebody here
+  or a Community meeting point. A handshake has 10 seconds. When many are under
+  way, a Home must first show that it is at the address it writes. When strangers
+  crowd in from one address, Home lets them in one after the other, and contacts
+  elsewhere need not wait for them. A contact who shares that address can wait
+  longer.
+- When a group is full, the newcomer comes in and another connection ends: of
+  those who hold most places in the group, the one not used for longest. An
+  address counts as one holder, and so does a whole IPv6 network of 64 bits.
+- What comes in over a connection module, over a second connection beside the
+  built-in one or through the pipe on the same computer is counted with the rest.
+- Connections that Home opens itself are not counted. While Home is locked it
+  cannot read its contacts and goes by those it knew before. After a restart it
+  knows them again when it is unlocked, so unlock it soon.
+- Behind a proxy on the same computer Home cannot tell the connections of
+  strangers apart by their address. Let the proxy limit how many connections one
+  visitor may open. A connection carries one request at a time, also with HTTP/2.
+
+These limits keep Home reachable. They do not help when the line itself is full.
 
 ## Architecture
 

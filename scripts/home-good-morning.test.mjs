@@ -10,7 +10,7 @@ const CASE = { timeout: 120_000 };
 // finger comes after the arrow, and both are still needed.
 const USED = { ...RESTARTED, locked: false, session: "auth:1", signIns: 1,
   layout: { taskbar: [], desktop: {}, desktopLabels: {}, desktopHidden: [], desktopIconsVisible: true } };
-const ready = (desktop) => desktop.locator('body[data-home-status="ready"]').waitFor();
+const ready = (desktop) => desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
 const greeting = (page) => page.locator("#home-unlock-greeting");
 const field = (page) => page.getByRole("textbox", { name: "Home passphrase", exact: true });
 const arrow = (page) => page.getByRole("button", { name: "Unlock Home", exact: true });

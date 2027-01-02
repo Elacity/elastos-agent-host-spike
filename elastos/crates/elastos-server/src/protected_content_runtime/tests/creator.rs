@@ -610,6 +610,57 @@ fn media_prerequisite_rejects_links_modes_paths_and_unknown_config_fields_withou
     assert_eq!(fs::read(race_path).unwrap(), b"preserved-race-winner");
 }
 
+/// An older setup gave a file its name with a link and then removed the first name.
+/// Stopped between the two, it left a file that Home refused for good.
+#[cfg(unix)]
+#[test]
+fn a_setup_that_was_stopped_between_two_names_is_finished() {
+    use std::os::unix::fs::MetadataExt as _;
+    let temp = safe_ancestor_tempdir();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("source");
+    owner_only_dir(&source);
+    for name in ["ffmpeg", "ffprobe"] {
+        write_media_prerequisite(&source.join(name), &runnable_tool(name.as_bytes()), 0o700);
+    }
+    let prepare = || {
+        prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+    };
+    prepare().unwrap();
+    let config = media_config_path(&data_dir);
+    let ffmpeg = data_dir.join("protected-content/media-provider/tools/ffmpeg");
+    let first_name = |path: &std::path::Path, name: &str| {
+        let first = path.with_file_name(format!(".{name}.tmp-0123456789abcdef"));
+        fs::hard_link(path, first).unwrap();
+    };
+    first_name(&config, "config");
+    first_name(&ffmpeg, "ffmpeg");
+    load_runtime_media_provider_bridge_config(&data_dir)
+        .unwrap()
+        .unwrap();
+    // The stop came before there were any settings, and setup runs once more.
+    first_name(&ffmpeg, "ffmpeg");
+    fs::remove_file(&config).unwrap();
+    prepare().unwrap();
+    for path in [&config, &ffmpeg] {
+        assert_eq!(fs::metadata(path).unwrap().nlink(), 1);
+    }
+    // Today's writers never give a file two names. No test can stop between two
+    // calls of the system, so this reads them.
+    for (file, text) in [
+        ("creator.rs", include_str!("../creator.rs")),
+        (
+            "collaboration_config.rs",
+            include_str!("../../collaboration_config.rs"),
+        ),
+    ] {
+        assert!(
+            !text.contains("hard_link("),
+            "{file} links a file into its place"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn media_prerequisite_conflict_cleans_only_files_created_by_that_attempt() {
@@ -1268,7 +1319,6 @@ async fn runtime_custody_purchase_reconstruction_rejects_mismatched_profile_did(
         .unwrap();
     let (_proof_binding_id, _profile_identity) =
         install_profile_authority_keeping_device_key(&harness.data_dir, principal_id);
-    let current_profile_did = load_profile_did_for_test(&harness.data_dir, principal_id);
     let purchase = persist_runtime_custody_purchase_for_mint(
         &harness.data_dir,
         &mint,
@@ -1282,7 +1332,7 @@ async fn runtime_custody_purchase_reconstruction_rejects_mismatched_profile_did(
             mint.content_availability().unwrap().clone(),
         ),
         &purchase,
-        &current_profile_did,
+        &super::super::load_runtime_custody_profile(&harness.data_dir, principal_id).unwrap(),
     );
     assert!(mismatch.is_err());
     assert!(mismatch

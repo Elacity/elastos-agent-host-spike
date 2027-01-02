@@ -20,10 +20,16 @@ use elastos_common::localhost::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
+mod older;
+#[cfg(unix)]
+pub(crate) use older::Settled;
 mod spare;
 use spare::require_update_space;
 pub(crate) use spare::{require_controller_update_space, volume_space};
 mod support;
+#[cfg(unix)]
+pub(crate) use support::copy_support_tree;
 pub(crate) use support::validate_support_path;
 
 const INSTALL_LOCK: &str = ".elastos.install.lock";
@@ -198,9 +204,11 @@ impl Journal {
                     .as_ref()
                     .is_some_and(|restart| restart.boot.is_some()) =>
             {
-                return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, restart this computer, then run `elastos home --browser`.".into()
+                return say!("cli.a_home_start_is_not_recorded_yet_if_the").into()
             }
-            Recovery::ByHand => return concat!("A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update. Ask for help at ", help_address!(), ".").into(),
+            Recovery::ByHand => {
+                return say!("cli.a_home_start_is_not_recorded_yet_if_the_2").into()
+            }
             Recovery::Home => self
                 .restart
                 .as_ref()
@@ -217,15 +225,18 @@ impl Journal {
                         &restart.plan.request_id,
                     )
                 })
-                .unwrap_or_else(|| {
-                    "Home restart recovery is pending. Run `elastos home --browser` to finish it."
-                        .into()
-                }),
-            Recovery::Installer => "An interrupted installation requires recovery. Run install.sh again before starting Home.".into(),
-            Recovery::CommandLine => "An interrupted command-line update requires recovery. Run `elastos update` again. It first finishes that update or puts the version from before back, also without a connection. Then run `elastos home --browser`.".into(),
+                .unwrap_or_else(|| say!("cli.home_restart_recovery_is_pending_run_elastos").into()),
+            Recovery::Installer => say!("cli.an_interrupted_installation_requires_recovery").into(),
+            Recovery::CommandLine => {
+                say!("cli.an_interrupted_command_line_update_requires_2").into()
+            }
         };
         match support::cleanup_obstacle(&self.data_dir, self) {
-            Some(path) => format!("First move \"{}\" to another place. {step}", path.display()),
+            Some(path) => format!(
+                say!("cli.first_move_path_to_another_place_step"),
+                path = path.display(),
+                step = step
+            ),
             None => step,
         }
     }
@@ -244,9 +255,7 @@ enum Recovery {
 pub(crate) fn recovery_instruction(binary: &Path) -> Option<String> {
     match read_journal_file(&binary.parent()?.join(JOURNAL)) {
         Ok(journal) => journal.map(|journal| journal.recovery_sentence()),
-        Err(_) => Some(
-            concat!("This version cannot read the record of an interrupted update. Keep all recovery files and ask for help at ", help_address!(), ".").into(),
-        ),
+        Err(_) => Some(say!("cli.this_version_cannot_read_the_record_of_an").into()),
     }
 }
 
@@ -393,7 +402,8 @@ impl std::fmt::Display for WriterUnavailable {
             Self::Busy => f.write_str("another writer owns the installation lock"),
             Self::PendingRecovery(instruction) => write!(
                 f,
-                "A signed update requires recovery; preserve its release files and support. {instruction}"
+                say!("cli.a_signed_update_requires_recovery_preserve"),
+                instruction = instruction
             ),
         }
     }
@@ -707,7 +717,7 @@ impl SupportActivation<'_> {
                 entry.original_sha256.as_deref(),
                 entry.original_mode,
             ) {
-                bail!("principal-root migration activation custody changed; retain recovery files");
+                bail!(say!("cli.principal_root_migration_activation_custody"));
             }
         }
         Ok(())
@@ -794,7 +804,7 @@ impl InstallTransaction {
             let destination = &self.destinations[&id];
             match fs::symlink_metadata(destination.parent().unwrap()) {
                 Ok(metadata) if metadata.mode() & 0o7777 != 0o700 => {
-                    bail!("Consumed release inputs require an owner-only directory.")
+                    bail!(say!("cli.consumed_release_inputs_require_an_owner_only"))
                 }
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error.into())
@@ -803,7 +813,7 @@ impl InstallTransaction {
             }
             match open_read(destination) {
                 Ok(file) if file.metadata()?.mode() & 0o7777 != 0o600 => {
-                    bail!("Consumed release inputs require owner-only files.")
+                    bail!(say!("cli.consumed_release_inputs_require_owner_only"))
                 }
                 Err(error)
                     if error
@@ -912,7 +922,7 @@ impl InstallTransaction {
             .collect()
     }
 
-    fn check_parent(&self, parent: &Path, create: bool) -> anyhow::Result<()> {
+    pub(crate) fn check_parent(&self, parent: &Path, create: bool) -> anyhow::Result<()> {
         if parent == self.binary.parent().unwrap() {
             return check_installation_root(parent);
         }
@@ -976,8 +986,8 @@ impl InstallTransaction {
                 self.check_metadata_custody(entry.id)?;
                 if file_state(&self.destinations[&entry.id])?.is_none() {
                     bail!(
-                        "release file {} is missing; retain journal for recovery",
-                        entry.id.name()
+                        say!("cli.release_file_name_is_missing_retain_journal"),
+                        name = entry.id.name()
                     );
                 }
             }
@@ -996,8 +1006,8 @@ impl InstallTransaction {
                     Some(entry.staged_mode),
                 ) {
                     bail!(
-                        "release file {} has foreign changes; retain the journal for recovery",
-                        entry.id.name()
+                        say!("cli.release_file_name_has_foreign_changes_retain"),
+                        name = entry.id.name()
                     );
                 }
                 if !state_matches(
@@ -1069,7 +1079,7 @@ impl InstallTransaction {
         previous_release: &[u8],
     ) -> anyhow::Result<()> {
         if !self.uses_consumed_layout() {
-            bail!("Legacy recovery must finish before preparing a new installed release.");
+            bail!(say!("cli.legacy_recovery_must_finish_before_preparing"));
         }
         self.require_empty_scratch()?;
         if files.len() != ReleaseFile::ALL.len()
@@ -1098,7 +1108,7 @@ impl InstallTransaction {
 
     pub(crate) fn prepare(&self, files: &[(ReleaseFile, &[u8])]) -> anyhow::Result<()> {
         if self.layout == ReleaseLayout::LegacyPublisher {
-            bail!("Legacy recovery must finish before preparing a new installed release.");
+            bail!(say!("cli.legacy_recovery_must_finish_before_preparing"));
         }
         self.require_empty_scratch()?;
         if !ReleaseFile::complete_set(files.iter().map(|item| item.0)) {
@@ -1276,7 +1286,7 @@ impl InstallTransaction {
 
     pub(crate) fn prepare_restart(&self, plan: RestartPlan) -> anyhow::Result<()> {
         if self.layout == ReleaseLayout::LegacyPublisher {
-            bail!("Legacy recovery must finish before preparing a new Home restart.");
+            bail!(say!("cli.legacy_recovery_must_finish_before_preparing_2"));
         }
         validate_restart_plan(&plan)?;
         let mut journal = self
@@ -1330,8 +1340,8 @@ impl InstallTransaction {
         }
         if !journal.before_restart() {
             bail!(
-                "Pending release has no controller restart receipt. {}",
-                journal.recovery_sentence()
+                say!("cli.pending_release_has_no_controller_restart"),
+                recovery_sentence = journal.recovery_sentence()
             );
         }
         self.recover()?;
@@ -1525,7 +1535,10 @@ impl InstallTransaction {
             if let Err(error) =
                 crate::update_controller::record_automatic_rollback(&self.data_dir, restart)
             {
-                eprintln!("Home returned to its previous version, but could not save a record of it: {error:#}");
+                tell_error!(
+                    "cli.home_returned_to_its_previous_version_but",
+                    error = format_args!("{:#}", error)
+                );
             }
         }
         // The release is final here: support verification is done and no
@@ -1603,7 +1616,7 @@ impl InstallTransaction {
             let candidate =
                 state_matches(&state, Some(&entry.staged_sha256), Some(entry.staged_mode));
             if !(original || journal.phase == Phase::Committing && candidate && !original_suffix) {
-                bail!("release activation prefix changed; retain journal for recovery");
+                bail!(say!("cli.release_activation_prefix_changed_retain"));
             }
             if original && !candidate {
                 original_suffix = true;
@@ -1833,7 +1846,7 @@ impl InstallTransaction {
                         };
                         if hash.is_none() || !state_matches(&file_state(&item.path())?, hash, mode)
                         {
-                            bail!("finalized installation scratch changed; retain journal for recovery");
+                            bail!(say!("cli.finalized_installation_scratch_changed_retain"));
                         }
                     } else if journal.phase == Phase::Staging
                         && journal
@@ -1941,8 +1954,8 @@ fn check_directory_mode(path: &Path, refused_mode: u32) -> anyhow::Result<()> {
     if metadata.uid() != unsafe { libc::geteuid() } {
         // Never advise changing a folder that belongs to the system or another person.
         bail!(
-            "installation directory is unsafe: {} is not owned by you. Choose a location you own",
-            path.display()
+            say!("cli.installation_directory_is_unsafe_path_is_not"),
+            path = path.display()
         );
     }
     let quoted = shell_quote_path(path);
@@ -2105,7 +2118,7 @@ fn file_state(path: &Path) -> anyhow::Result<Option<(String, u32, u64)>> {
         Err(error) => return Err(error),
     };
     let before = file.metadata()?;
-    let digest = crate::running_executable::sha256_of_all(&mut file)?;
+    let digest = crate::running_executable::sha256_of_file(&mut file)?;
     let after = file.metadata()?;
     if before.len() != after.len() || before.modified()? != after.modified()? {
         bail!("release file changed while reading");
@@ -2148,113 +2161,20 @@ fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(crate) fn validate_restart_plan(plan: &RestartPlan) -> anyhow::Result<()> {
-    if plan.request_id.len() != 32
-        || !plan.request_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || [
-            &plan.controller_sha256,
-            &plan.launch_plan_sha256,
-            &plan.support_sha256,
-            &plan.previous_binary_sha256,
-        ]
-        .iter()
-        .any(|hash| !valid_hash(hash))
-        || semver::Version::parse(&plan.previous_version).is_err()
-        || semver::Version::parse(&plan.candidate_version).is_err()
-    {
-        bail!("restart plan is invalid");
-    }
-    Ok(())
-}
+#[path = "install_transaction_restart_validation.rs"]
+mod restart_validation;
+use restart_validation::{validate_restart_plan, validate_restart_record};
 
-fn validate_restart_record(journal: &Journal) -> anyhow::Result<()> {
-    let Some(restart) = &journal.restart else {
-        return Ok(());
-    };
-    if !matches!(
-        journal.schema.as_str(),
-        "elastos.install-transaction/v2" | "elastos.install-transaction/v4"
-    ) || journal.transaction_id.len() != 32
-        || !journal
-            .transaction_id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-        || journal.entries.len() != ReleaseFile::ALL.len()
-        || journal
-            .entries
-            .iter()
-            .map(|entry| entry.id)
-            .collect::<BTreeSet<_>>()
-            != ReleaseFile::ALL.into_iter().collect()
-        || journal.entries.iter().any(|entry| {
-            !valid_hash(&entry.staged_sha256)
-                || entry
-                    .original_sha256
-                    .as_ref()
-                    .is_none_or(|hash| !valid_hash(hash))
-                || entry
-                    .original_mode
-                    .is_none_or(|mode| mode & !0o777 != 0 || mode & 0o022 != 0)
-                || entry.staged_mode & !0o777 != 0
-                || entry.staged_mode & 0o022 != 0
-        })
-    {
-        bail!("restart journal release entries are invalid");
+/// The process number of the Home that this code belongs to. The key keeper is a
+/// part of Home in a process of its own, which Home starts itself: there it is the
+/// parent. When that Home has gone, the parent is another process, which no update
+/// has claimed.
+fn home_process_id() -> u32 {
+    #[cfg(unix)]
+    if crate::key_keeper::keeping() {
+        return std::os::unix::process::parent_id();
     }
-    validate_restart_plan(&restart.plan)?;
-    let (claimed, running, outer_valid) = match restart.phase {
-        RestartPhase::CandidatePending => (
-            false,
-            false,
-            matches!(
-                journal.phase,
-                Phase::Prepared | Phase::Committing | Phase::Committed
-            ),
-        ),
-        RestartPhase::CandidateStartClaimed => (true, false, journal.phase == Phase::Committed),
-        RestartPhase::CandidateRunning
-        | RestartPhase::CandidateUndecided
-        | RestartPhase::CandidateReady => (true, true, journal.phase == Phase::Committed),
-        RestartPhase::Restoring | RestartPhase::Restored => {
-            (false, false, journal.phase == Phase::Recovering)
-        }
-        RestartPhase::PreviousStartClaimed => (true, false, journal.phase == Phase::Recovering),
-        RestartPhase::PreviousRunning | RestartPhase::PreviousReady => {
-            (true, true, journal.phase == Phase::Recovering)
-        }
-    };
-    let generation_valid = if claimed {
-        restart.generation.len() == 32 && restart.generation.bytes().all(|b| b.is_ascii_hexdigit())
-    } else {
-        restart.generation.is_empty()
-    };
-    if !outer_valid
-        || !generation_valid
-        || running != restart.pid.is_some()
-        || running != restart.process_start.is_some()
-        || restart.pid == Some(0)
-        || restart
-            .process_start
-            .as_ref()
-            .is_some_and(|start| start.is_empty() || start.len() > 128)
-        || restart
-            .boot
-            .as_ref()
-            .is_some_and(|boot| !claimed || running || boot.is_empty() || boot.len() > 128)
-        || journal
-            .entries
-            .iter()
-            .any(|entry| entry.original_sha256.is_none())
-        || journal
-            .entries
-            .iter()
-            .find(|entry| entry.id == ReleaseFile::RuntimeBinary)
-            .and_then(|entry| entry.original_sha256.as_deref())
-            != Some(&restart.plan.previous_binary_sha256)
-    {
-        bail!("restart journal identity or phase is invalid");
-    }
-    Ok(())
+    std::process::id()
 }
 
 /// A pending transaction admits only its controller's claimed host generation.
@@ -2264,7 +2184,7 @@ pub(crate) fn authorize_host_start(data_dir: &Path, binary: &Path) -> anyhow::Re
         data_dir,
         binary,
         std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
-        std::process::id(),
+        home_process_id(),
     )
 }
 
@@ -2274,7 +2194,7 @@ pub(crate) fn authorize_running_host_start(data_dir: &Path) -> anyhow::Result<()
         data_dir,
         &std::env::current_exe()?,
         std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
-        std::process::id(),
+        home_process_id(),
         Some(crate::running_executable::RunningExecutable::current),
     )
     .map(drop)
@@ -2323,7 +2243,7 @@ pub(crate) fn authorize_catalogue_probe(data_dir: &Path, binary: &Path) -> anyho
         )?,
         binary,
         std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
-        std::process::id(),
+        home_process_id(),
     )
     .map(drop)
 }
@@ -2372,7 +2292,10 @@ fn claim_host_start_journal(
         || generation != restart.generation
         || restart.pid.is_some_and(|pid| pid != process_id)
     {
-        bail!("Home start differs from the controller's claimed generation. {sentence}");
+        bail!(
+            say!("cli.home_start_differs_from_the_controllers"),
+            sentence = sentence
+        );
     }
     let previous = match restart.phase {
         RestartPhase::CandidateStartClaimed | RestartPhase::CandidateRunning => false,
@@ -2436,7 +2359,7 @@ const HELPERS_LANDLOCK: libc::c_long = 3;
 fn require_linux_for_new_release() -> anyhow::Result<()> {
     anyhow::ensure!(
         landlock_version() >= HELPERS_LANDLOCK,
-        "This version of ElastOS needs Linux 6.2 or newer, with Landlock switched on. The version before it starts again, and no file was moved. Update Linux on this computer, then update ElastOS again."
+        say!("cli.this_version_of_elastos_needs_linux_6_2_or")
     );
     Ok(())
 }
@@ -2491,7 +2414,7 @@ pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyho
 pub(crate) fn own_update_is_finishing(data_dir: &Path, binary: &Path) -> bool {
     matches!(
         read_host_start_journal_at(data_dir, binary),
-        Ok(Some(Journal { restart: Some(restart), .. })) if restart.pid == Some(std::process::id())
+        Ok(Some(Journal { restart: Some(restart), .. })) if restart.pid == Some(home_process_id())
     )
 }
 
@@ -2539,8 +2462,8 @@ fn read_host_start_journal(
                 || binary.file_name() != owner.file_name())
         {
             bail!(
-                "Home start differs from the installation retained for recovery. {}",
-                journal.recovery_sentence()
+                say!("cli.home_start_differs_from_the_installation"),
+                recovery_sentence = journal.recovery_sentence()
             );
         }
         return Ok(Some(HostStartJournal {
@@ -2566,11 +2489,7 @@ fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<
                 .context("host binary basename missing")?
                 .to_string_lossy()
     {
-        bail!(concat!(
-            "Installation recovery belongs to a different Home. Keep its files and ask for help at ",
-            help_address!(),
-            "."
-        ));
+        bail!(say!("cli.installation_recovery_belongs_to_a_different"));
     }
     anyhow::ensure!(
         matches!(
@@ -2580,11 +2499,7 @@ fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<
                 | "elastos.install-transaction/v3"
                 | "elastos.install-transaction/v4"
         ),
-        concat!(
-            "Installation recovery format is unknown. Keep its files and ask for help at ",
-            help_address!(),
-            "."
-        )
+        say!("cli.installation_recovery_format_is_unknown_keep_2")
     );
     Ok(Some(journal))
 }
@@ -2800,6 +2715,8 @@ pub(crate) mod tests {
         available: u128,
         partial: PathBuf,
         observed_prefix: Option<u64>,
+        /// The disk has room again when this is gone.
+        filled_by: Option<PathBuf>,
     }
 
     thread_local! {
@@ -2822,6 +2739,9 @@ pub(crate) mod tests {
             if path != failure.parent {
                 return None;
             }
+            if failure.filled_by.as_ref().is_some_and(|it| !it.exists()) {
+                return None;
+            }
             if failure.allowed_checks > 0 {
                 failure.allowed_checks -= 1;
                 return None;
@@ -2840,9 +2760,23 @@ pub(crate) mod tests {
                 available,
                 partial: path.to_owned(),
                 observed_prefix: None,
+                filled_by: None,
             });
         });
         LowDiskGuard
+    }
+
+    /// The same, but only for as long as `there` exists: it is what fills the disk.
+    pub(crate) fn hold_available_bytes_while(
+        there: &Path,
+        path: &Path,
+        available: u128,
+    ) -> LowDiskGuard {
+        let held = hold_available_bytes(path, available);
+        LOW_DISK.with(|state| {
+            state.borrow_mut().as_mut().unwrap().filled_by = Some(there.to_owned());
+        });
+        held
     }
 
     #[test]
@@ -2863,6 +2797,12 @@ pub(crate) mod tests {
         /// The writer of [`briefly_busy_binary`], until a start on this thread
         /// has met it.
         pub(super) static BUSY_WRITER: std::cell::Cell<Option<fs::File>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Closes `writer` when a start on this thread was refused for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hold_until_busy(writer: fs::File) {
+        BUSY_WRITER.set(Some(writer));
     }
 
     /// Writes a version script and holds a writable descriptor to it until a
@@ -2933,14 +2873,21 @@ pub(crate) mod tests {
     }
 
     struct Fixture {
-        _root: tempfile::TempDir,
+        _root: elastos_common::ProgramDir,
         data: PathBuf,
         binary: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
+            Self::in_folder(elastos_common::ProgramDir::scratch().unwrap())
+        }
+
+        fn for_start() -> Self {
+            Self::in_folder(elastos_common::ProgramDir::new().unwrap())
+        }
+
+        fn in_folder(root: elastos_common::ProgramDir) -> Self {
             let root_path = fs::canonicalize(root.path()).unwrap();
             let data = root_path.join("data");
             let binary = root_path.join("bin/elastos");
@@ -3639,7 +3586,7 @@ pub(crate) mod tests {
         let said = recovery_instruction(&dir.path().join("elastos")).unwrap();
         assert!(said.contains("Keep all recovery files"), "{said}");
         assert!(
-            said.ends_with(concat!("ask for help at ", help_address!(), ".")),
+            said.ends_with("ask for help at https://github.com/elastos/elastos-runtime/issues."),
             "{said}"
         );
     }
@@ -3838,7 +3785,7 @@ pub(crate) mod tests {
     #[test]
     fn next_writer_recovers_each_interrupted_activation_prefix() {
         for count in 0..=ReleaseFile::ALL.len() {
-            let fixture = Fixture::new();
+            let fixture = Fixture::for_start();
             let writer = fixture.writer();
             fixture.old_files(&writer, true);
             writer.prepare(&candidate()).unwrap();
@@ -3982,7 +3929,7 @@ pub(crate) mod tests {
     #[test]
     fn next_writer_recovers_partial_staging_and_prepared_release() {
         for partial_directory in [None, Some(STAGE), Some(ROLLBACK)] {
-            let fixture = Fixture::new();
+            let fixture = Fixture::for_start();
             let writer = fixture.writer();
             fixture.old_files(&writer, false);
             writer.prepare(&candidate()).unwrap();
@@ -4266,7 +4213,7 @@ pub(crate) mod tests {
 
     #[test]
     fn next_writer_resumes_interrupted_recovery_prefix() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::for_start();
         let writer = fixture.writer();
         fixture.old_files(&writer, false);
         writer.prepare(&candidate()).unwrap();
@@ -4355,7 +4302,7 @@ pub(crate) mod tests {
     }
 
     fn assert_low_disk_recovers(directory: Option<&str>) {
-        let fixture = Fixture::new();
+        let fixture = Fixture::for_start();
         let writer = fixture.writer();
         fixture.old_files(&writer, false);
         // Both streams need a second chunk, so refusal follows a real partial write.
@@ -4402,6 +4349,7 @@ pub(crate) mod tests {
                 available: u128::from(elastos_common::FREE_SPACE_RESERVE_BYTES) + needed - 1,
                 partial,
                 observed_prefix: None,
+                filled_by: None,
             });
         });
         let injection = LowDiskGuard;

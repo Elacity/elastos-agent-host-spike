@@ -10,6 +10,7 @@ import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+import { launchToken, openTarget, readyDesktop, smallScreen } from "./lib/home-place.mjs";
 
 const [base, saved = "[]", mode = "open"] = process.argv.slice(2);
 assert(base, "usage: idle-measure-home.mjs <Home URL> <saved passkeys> [unlock|week]");
@@ -59,9 +60,7 @@ async function openHome(credentials, keys) {
     ensured = ensure();
     await openInstalledHomeKeys(page, keys, 120000);
   }
-  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
-  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
+  const shell = await readyDesktop(page, { timeout: 120000 });
   assert((await ensured).running, "Home's app Runtime runs");
   return { context, page, shell, credentials: async () => (await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials };
 }
@@ -72,18 +71,8 @@ const home = (page, path, body) => page.evaluate(async ([path, body]) => {
 }, [path, body]);
 
 // As the icon does it: the desktop asks Home for a window with the app.
-async function openApp({ page, shell }, target, query = {}) {
-  const homeToken = await page.locator("#active-shell-frame").evaluate(frame =>
-    new URLSearchParams(new URL(frame.dataset.route || frame.src, location.href).hash.slice(1)).get("home_token"));
-  const answer = page.waitForResponse(r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target, { timeout: 120000 });
-  await shell.evaluate(message => parent.postMessage(message, "*"),
-    { type: "home:launch-target", requestId: `idle-${target}`, target, query, homeToken });
-  const reply = await answer;
-  assert.equal(reply.status(), 200, `${target} opens`);
-  return reply.json();
-}
-
-const appToken = reply => new URLSearchParams(new URL(reply.route, base).hash.slice(1)).get("home_token");
+const openApp = ({ page }, target, query = {}) => openTarget(page, target, query, { timeout: 120000 });
+const appToken = launchToken;
 const saveDocument = (context, token, uri, text) => context.request.post(`${base}/api/provider/object/write`, {
   headers: { "x-elastos-home-token": token, origin: "null", referer: `${base}/apps/library/` },
   data: { uri, data: Buffer.from(text).toString("base64") } });
@@ -96,8 +85,8 @@ async function leaveAppsOpen(opened) {
   await openApp(opened, "inbox");
   const documents = await openApp(opened, "documents", { uri });
   assert.equal(documents.attach_kind, "component", "Documents has a helper of its own");
-  await opened.page.waitForFunction(() => [...document.querySelectorAll('#home-v2-frame[data-app="documents"] button')]
-    .some(item => item.textContent.trim() === "Outline"), null, { timeout: 120000 });
+  await smallScreen(opened.shell, "documents").getByRole("button", { name: "Outline", exact: true })
+    .waitFor({ state: "attached", timeout: 120000 });
 }
 
 // A headless browser has no page in front of another one, so each document is told what a browser tells it then.

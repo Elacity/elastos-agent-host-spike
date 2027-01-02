@@ -132,10 +132,11 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
   });
 }
 
-// Restored Wallet connects directly from Wallets & signers. Its summary read
+// The former page of Wallet, which no release ships any more. Its summary read
 // rebuilds the view while a single native press is held on each Connect button.
+// Only the press is looked at here: Home opens no window for MetaMask or UniSat.
 for (const engine of ['chromium', 'webkit']) {
-  test(`Wallet signer Connect survives delayed refresh (${engine})`, windowTestOptions(engine,90000), async () => {
+  test(`A press on Connect in Wallet's former page survives delayed refresh (${engine})`, windowTestOptions(engine,90000), async () => {
     const fixture = await signinFixture();
     fixture.state.methods = []; fixture.state.connected = []; fixture.state.passkeyCount = 1;
     const counts = {engine, during:0, settled:0};
@@ -186,8 +187,10 @@ for (const engine of ['chromium', 'webkit']) {
           await waitForAccountRead(frame, before, 'wallet');
           if (!during) await page.mouse.down();
           await page.mouse.up();
-          await page.locator(`iframe[title=wallet-${method}]`).waitFor({state:'visible'});
-          await page.frameLocator(`iframe[title=wallet-${method}]`).getByRole('heading',{name,exact:true}).waitFor();
+          if (method === 'walletconnect') {
+            await page.locator(`iframe[title=wallet-${method}]`).waitFor({state:'visible'});
+            await page.frameLocator(`iframe[title=wallet-${method}]`).getByRole('heading',{name,exact:true}).waitFor();
+          } else await page.waitForFunction(target => window.fixtureRefusedConnection === target, `wallet-${method}`);
           counts[during ? 'during' : 'settled']++;
           console.log(`WALLET_CONNECT ${engine} ${method} ${during ? 'held' : 'settled'} PASS`);
           assert.deepEqual(errors, []);
@@ -200,7 +203,7 @@ for (const engine of ['chromium', 'webkit']) {
 }
 
 for (const engine of ['chromium', 'webkit']) {
-  test(`Wallet signer Connect survives a changed inventory (${engine})`, windowTestOptions(engine,90000), async () => {
+  test(`A press on Connect in Wallet's former page survives a changed inventory (${engine})`, windowTestOptions(engine,90000), async () => {
     const fixture = await signinFixture();
     fixture.state.methods = []; fixture.state.connected = []; fixture.state.passkeyCount = 1;
     let browser;
@@ -253,8 +256,7 @@ for (const engine of ['chromium', 'webkit']) {
         await waitForAccountRead(frame, before, 'wallet');
         await frame.getByText('Sign-in managed in System > Accounts',{exact:true}).waitFor();
         await page.mouse.up();
-        await page.locator('iframe[title=wallet-metamask]').waitFor({state:'visible'});
-        await page.frameLocator('iframe[title=wallet-metamask]').getByRole('heading',{name:'MetaMask',exact:true}).waitFor();
+        await page.waitForFunction(() => window.fixtureRefusedConnection === 'wallet-metamask');
         assert.deepEqual(errors, []);
       } finally {await leave(context, release);}
     } finally {await browser?.close(); await fixture.close();}

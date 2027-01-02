@@ -1,6 +1,9 @@
 #[path = "creator_publish/quorum_listing.rs"]
 mod quorum_listing;
 pub(crate) use quorum_listing::complete_runtime_custody_quorum_listing;
+#[path = "creator_publish/mint_source.rs"]
+mod mint_source;
+pub(in crate::api::gateway) use mint_source::resolve_runtime_custody_creator_mint_source;
 
 use super::*;
 use elastos_protected_content_contracts::{CanonicalContract, Digest32};
@@ -584,6 +587,10 @@ pub(super) async fn gateway_provider_proxy_inner(
     {
         return NOT_AUTHORIZED_FOR_VIEWER.into_response();
     }
+    // Each launch of a viewer is for one purchase. It opens, reads and closes
+    // that one, whatever its page asks for.
+    let own_mint =
+        is_protected_viewer_op.then(|| gateway_home_tab::mint_of_launch(&required.launch_id));
     let context = required.context.clone();
     let principal_id = context.principal_id().to_string();
     let session_id = context.session_id().to_string();
@@ -626,6 +633,12 @@ pub(super) async fn gateway_provider_proxy_inner(
             format!("provider request must not predeclare Runtime metadata field {field}"),
         )
             .into_response();
+    }
+    if let Some(own) = own_mint {
+        let asked = request.get("mint_id").and_then(serde_json::Value::as_str);
+        if own.is_none() || asked != own.as_deref() {
+            return NOT_AUTHORIZED_FOR_VIEWER.into_response();
+        }
     }
     let mut remote_model_grants = Vec::new();
     if scheme == "model" {
@@ -957,7 +970,7 @@ pub(super) async fn gateway_provider_proxy_inner(
         } else {
             None
         };
-        crate::library::handle_object_provider_runtime_request_with_gateway(
+        let answer = crate::library::handle_object_provider_runtime_request_with_gateway(
             crate::library::ObjectProviderRuntimeRequest {
                 data_dir: &state.data_dir,
                 registry: Arc::clone(&registry),
@@ -970,8 +983,8 @@ pub(super) async fn gateway_provider_proxy_inner(
                 // what makes the protected viewer operations admissible at all.
                 route: crate::library::LibraryRequestRoute::VerifiedGatewayLaunchToken,
             },
-        )
-        .await
+        );
+        crate::built_webspaces::asked_by(Some(&principal_id), None, answer).await
     } else {
         let answered = if scheme == "model" && op == "runs_create" {
             let runs = crate::model_runs::of_pages(&state.data_dir);
@@ -1082,7 +1095,7 @@ pub(super) async fn gateway_provider_proxy_inner(
         if completed && library_operation_emits_events(&op) {
             crate::library::library_event_notifier().notify_waiters();
         }
-        if completed && frees_room {
+        if frees_room {
             crate::disk_reserve::keep(&state.data_dir);
         }
         if let Err(err) = append_provider_effect_audit(
@@ -1239,37 +1252,6 @@ pub(super) async fn resolve_runtime_custody_creator_account(
         external_signer: !is_managed_wallet_proof_type(&account.proof_type),
         connector_id: account.connector_id.clone(),
     })
-}
-
-pub(in crate::api::gateway) async fn resolve_runtime_custody_creator_mint_source(
-    state: &GatewayState,
-) -> anyhow::Result<ResolvedProtectedContentCreatorMintSource> {
-    let response = wallet_chain_provider_data(
-        state,
-        serde_json::json!({
-            "op": "describe_protected_content_creator_mint_source",
-        }),
-    )
-    .await
-    .map_err(creator_mint_unavailable!())?;
-    let source: ResolvedProtectedContentCreatorMintSource =
-        serde_json::from_value(response).map_err(creator_mint_unavailable!())?;
-    if source.schema != "elastos.chain.protected-content-creator-mint-source/v1"
-        || source.abi != "elacity_mint_v1"
-        || source.function != "mint(string,uint16,bytes,bytes)"
-        || wallet_chain_namespace_network(&source.chain_namespace) != Some(source.network.as_str())
-    {
-        return Err(creator_mint_unavailable_missing!()());
-    }
-    // No channel to validate: the source describes a deployment, and a mint
-    // settles on the channel its creator chose. What it does offer is the set
-    // of tokens a sale may be priced in, and every one of those has to be an
-    // address this Runtime can encode.
-    for pay_token in &source.pay_tokens {
-        validate_wallet_evm_address(&pay_token.address, "creator pay token")
-            .map_err(creator_mint_unavailable!())?;
-    }
-    Ok(source)
 }
 
 /// Resolve the account a mint already under way recorded.
@@ -2998,6 +2980,12 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         RuntimeTransactionEffectProgress::StaleNonceRetired => {
             return Err(crate::protected_content_runtime::RuntimeCustodyAttemptConflict::transaction_cannot_land());
         }
+        RuntimeTransactionEffectProgress::Forgotten => {
+            return Err(super::creator_publish_reconcile::publication_ended_by(
+                super::gateway_transaction_effects::TRANSACTION_APPROVAL_HANDOFF_EXPIRED
+                    .to_string(),
+            ));
+        }
         RuntimeTransactionEffectProgress::Unknown
         | RuntimeTransactionEffectProgress::ClosedWithoutSignature => true,
         RuntimeTransactionEffectProgress::InConnector(_) => {
@@ -3036,9 +3024,17 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             "wallet_approval",
             &mint_ref,
         );
-        let approval = ensure_exact_runtime_transaction_approval(state, authority, request.clone())
-            .await
-            .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        // One of them may have been sent, and Wallet says so with this one.
+        let set_aside = crate::protected_content_runtime::set_aside_publications(
+            &state.data_dir,
+            &input.object_uri,
+        );
+        let approval =
+            ensure_exact_publication_approval(state, authority, request.clone(), &set_aside)
+                .await
+                .map_err(|(_, message)| {
+                    super::creator_publish_reconcile::publication_ended_by(message)
+                })?;
         step.ok();
         tracing::trace!(
             effect_id = %approval.effect_id,
@@ -3116,9 +3112,6 @@ async fn complete_runtime_custody_creator_finality(
     .await
     {
         Ok(completion) => completion,
-        // Finished, and not successfully. Neither outcome produced a
-        // signature, so no transaction can result and there is nothing left
-        // for either foreground or watcher completion to wait for.
         Err((status, message))
             if status == StatusCode::BAD_REQUEST
                 && message == "transaction approval is not completed" =>
@@ -3136,29 +3129,6 @@ async fn complete_runtime_custody_creator_finality(
                 ),
                 line!(),
             ));
-        }
-        Err((status, message))
-            if status == StatusCode::BAD_REQUEST
-                && (message
-                    == super::gateway_transaction_effects::TRANSACTION_APPROVAL_REJECTED
-                    || message
-                        == super::gateway_transaction_effects::TRANSACTION_APPROVAL_EXPIRED) =>
-        {
-            let closed = crate::protected_content_runtime::RuntimeCustodyApprovalClosed::new(
-                if message == super::gateway_transaction_effects::TRANSACTION_APPROVAL_REJECTED {
-                    crate::protected_content_runtime::RuntimeCustodyApprovalClosedReason::Rejected
-                } else {
-                    crate::protected_content_runtime::RuntimeCustodyApprovalClosedReason::Expired
-                },
-            );
-            tracing::warn!(
-                line = line!(),
-                reason = closed.reason_label(),
-                "runtime custody creator tail: wallet approval closed without completing"
-            );
-            return Err(
-                anyhow::Error::new(closed).context(RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE)
-            );
         }
         Err((status, message))
             if status == StatusCode::CONFLICT
@@ -3200,7 +3170,9 @@ async fn complete_runtime_custody_creator_finality(
                 %message,
                 "runtime custody creator tail: transaction effect completion failed"
             );
-            return Err(anyhow::anyhow!(message));
+            return Err(super::creator_publish_reconcile::publication_ended_by(
+                message,
+            ));
         }
     };
     // Approved, and the chain has not produced the evidence yet. Nobody needs
@@ -3562,6 +3534,7 @@ fn creator_finality_observed_state(
         RuntimeTransactionEffectProgress::AwaitingApproval
         | RuntimeTransactionEffectProgress::InConnector(_)
         | RuntimeTransactionEffectProgress::HandoffExpired
+        | RuntimeTransactionEffectProgress::Forgotten
         | RuntimeTransactionEffectProgress::Unknown => {
             crate::protected_content_runtime::CreatorFinalityObservedState::Awaiting
         }

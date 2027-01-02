@@ -11,6 +11,7 @@ tools/*/Cargo.lock
 !tools/browser-vm-guest-control-bridge/Cargo.lock
 !tools/browser-stream-bridge/Cargo.lock
 !tools/componentize/Cargo.lock
+!tools/browser-local-exit/Cargo.lock
 
 # Node.js
 node_modules/
@@ -33,6 +34,14 @@ Thumbs.db
 !tests/fixtures/components/asks-nothing/bundle/asks-nothing.component.wasm
 !tests/fixtures/components/a5-launch-probe/a5-launch-probe.component.wasm
 !tests/fixtures/components/bus-v2/bus-v2-core.wasm
+!tests/fixtures/components/starter/starter-core.wasm
+!tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm
+!tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm
+!tests/fixtures/components/bus-v2-witnessed/bus-v2-witnessed.component.wasm
+!tests/fixtures/components/handles/handles-conformance.component.wasm
+!tests/fixtures/components/owned-copy/four-seasons.component.wasm
+# Apps that were frozen with a release. They are never built again.
+!goods/*/*/bundle/**/*.wasm
 .last-published-cid
 /target-unsupported/
 

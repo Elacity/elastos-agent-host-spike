@@ -1,7 +1,6 @@
 //! macOS owner-pipe watcher. The Runtime reaps the watcher; the watcher reaps its child.
 use super::super::{checked_executable::PreparedExecutable, local_model_broker::process_birth};
 use super::*;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
     io::{Read, Write},
@@ -385,19 +384,9 @@ fn inherited_sweep_limit(fallback: i32) -> i32 {
 }
 
 fn watcher_pin(reader: &mut impl Read) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = match reader.read(&mut buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result.map_err(|error| error.to_string())?,
-        };
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(format!("sha256:{:x}", hash.finalize()))
+    let digest =
+        super::super::checked_executable::digest_of(reader).map_err(|error| error.to_string())?;
+    Ok(format!("sha256:{}", hex::encode(digest)))
 }
 #[cfg(not(test))]
 fn server_test_harness() -> bool {
@@ -417,6 +406,7 @@ fn server_test_harness_path(path: &Path) -> bool {
 #[cfg(test)]
 mod r24_tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     #[test]
     fn r24_server_prefix_only_selects_watcher_fixture_with_test_hooks() {
         assert_eq!(
@@ -505,7 +495,10 @@ mod r24_tests {
         };
         assert_eq!(
             watcher_pin(&mut image).unwrap(),
-            format!("sha256:{:x}", Sha256::digest(vec![0; 1024 * 1024]))
+            format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(vec![0; 1024 * 1024]))
+            )
         );
         assert!(image.reads > 1);
     }
@@ -803,6 +796,7 @@ pub(super) fn watch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastos_common::test_process::TestCommand as _;
 
     #[test]
     fn r9_symlinked_runtime_completes_checked_engine_start_stop_restart() {
@@ -815,7 +809,7 @@ mod tests {
                 "provider::engine_owner::tests::s3_j_owned_generation_stop_and_restart",
                 "--nocapture",
             ])
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -838,7 +832,7 @@ mod tests {
                 ])
                 .env("ELASTOS_TEST_START_REFUSAL", mode)
                 .process_group(0)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -1088,7 +1082,9 @@ mod tests {
         // A refused fence exits without reporting. Another parallel child may
         // inherit the raw pipe end before high_fd sets CLOEXEC, so EOF alone
         // cannot prove this watcher has finished.
+        let end = std::time::Instant::now() + elastos_common::test_process::LIMIT;
         let (reported, status) = loop {
+            assert!(std::time::Instant::now() < end, "watcher report timed out");
             let mut poll = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -1121,7 +1117,12 @@ mod tests {
         if reported > 0 {
             watcher.0.stdin.as_mut().unwrap().write_all(b"1").unwrap();
         }
-        let status = status.unwrap_or_else(|| watcher.0.wait().unwrap());
+        let status = status.unwrap_or_else(|| {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            elastos_common::test_process::finish_within(&mut watcher.0, None, left)
+                .unwrap()
+                .status
+        });
         assert!(!status.success());
         assert_eq!(reported, 0, "failed fence reported a runnable child");
         assert!(!marker.exists(), "failed fence released the child gate");
@@ -1333,7 +1334,7 @@ int main(int argc, char **argv) {
         let observed = Command::new(probe)
             .arg("--stderr-of")
             .arg(pid.to_string())
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             observed.status.success(),
@@ -1548,7 +1549,10 @@ int main(int argc, char **argv) {
         }
         let log = tempfile::NamedTempFile::new().unwrap();
         command.stderr(log.reopen().unwrap());
-        let output = command.output().unwrap();
+        command.stdin(std::process::Stdio::null());
+        command.stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let output = elastos_common::test_process::finish(&mut child, None).unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = std::fs::read_to_string(log.path()).unwrap();
         assert!(
@@ -1581,7 +1585,7 @@ int main(int argc, char **argv) {
         assert!(!engine);
         assert!(!both);
         assert!(!other);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = elastos_common::ProgramDir::new().unwrap();
         let source = temp.path().join("timing-probe.c");
         let probe = temp.path().join("timing-probe");
         std::fs::write(&source, TIMING_PROBE_C).unwrap();
@@ -1589,7 +1593,7 @@ int main(int argc, char **argv) {
             .arg(&source)
             .arg("-o")
             .arg(&probe)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             compiled.status.success(),

@@ -34,9 +34,6 @@ import sbx
 # lab/redteam/py/named_rights.py -> parents[3] is the repo root. Same rule as sbx.
 LIVE_MODEL_SB = Path(__file__).resolve().parents[3] / "capsules/model-provider/confine.sb"
 
-DECISIONS = "~/Sparks/office/DECISIONS.md"
-EVIDENCE = "~/Sparks/office/evidence/b3-m1a-rights/probe"
-
 FORK_ALLOW = "(allow process-fork)"
 URANDOM_READ = '(allow file-read* (literal "/dev/urandom"))'
 NULL_READ_WRITE_DATA = '(allow file-read* file-write-data (literal "/dev/null"))'
@@ -86,19 +83,19 @@ RIGHTS: dict[str, NamedRight] = {}
 
 ENGINE_EXEC = '(allow process-exec (literal (param "ENGINE_COPY")))'
 # These are source-profile contracts, separate from accepted provider probes.
-# The owner moved engine authority on 9 Dec; observed is unused by require_profile.
+# Engine authority belongs to Runtime; observed is unused by require_profile.
 ENGINE_RIGHTS = {
     fid: NamedRight(
         finding=fid, name=name, forms=forms, family=re.compile(family),
-        observed=re.compile(r"(?!)"), decision="owner-approved 9 Dec engine authority",
+        observed=re.compile(r"(?!)"), decision="engine authority belongs to Runtime",
         measurement="Runtime engine_plan::render_macos and rights_table")
     for fid, name, forms, family in (
-        ("CRITICAL-cc-model-confine-064", "model-gpu", (ENGINE_GPU_CLIENTS,),
+        ("CRITICAL-model-confine-064", "model-gpu", (ENGINE_GPU_CLIENTS,),
          r"^\(allow\b.*\biokit-open"),
-        ("CRITICAL-cc-model-confine-059", "model-device-reads",
+        ("CRITICAL-model-confine-059", "model-device-reads",
          (URANDOM_READ, NULL_READ_WRITE_DATA),
          r"^\(allow\b(?=.*\bfile-read)(?:.*/dev\b|[^()]*\)$)"),
-        ("CRITICAL-cc-model-confine-069", "model-null-write", (NULL_READ_WRITE_DATA,),
+        ("CRITICAL-model-confine-069", "model-null-write", (NULL_READ_WRITE_DATA,),
          r"^\(allow\b(?=.*\bfile-write)(?:.*/dev\b|[^()]*\)$)"),
         ("engine-exec", "engine-exec", (ENGINE_EXEC,),
          r"^\(allow\b.*\bprocess(?:-exec\b|\*)"),

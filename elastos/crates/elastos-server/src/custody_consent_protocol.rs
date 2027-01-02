@@ -20,7 +20,6 @@ use elastos_common::collaboration_protocol::{
 use elastos_protected_content_contracts::{
     CanonicalContract, SignedCustodyEpochV1, SignedCustodyPoolV1, ThresholdV1,
 };
-use elastos_runtime::signature::SigningKey;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -30,7 +29,7 @@ use crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument
 use crate::collaboration_protocol::{
     verify_stored_collaboration_message, VerifiedCollaborationMessage,
 };
-use crate::crypto::{domain_separated_sign, encode_signing_key_did};
+use crate::crypto::{sign_in_domain, DomainSigner};
 use crate::custody_node_card::{parse_node_card, NODE_CARD_PROVIDES};
 use crate::custody_pool_setup::POOL_TERM_DAYS;
 use crate::protected_content_config::validated_custody_node_label;
@@ -164,7 +163,7 @@ pub(crate) enum CustodyDeclineCode {
     Expired,
     /// Plan B T2.2 (S2-U1): this Home serves the most pools it can (8). An
     /// owner on an older build cannot decode it; its request waits to expiry
-    /// (known limit, lead 2026-11-11 17:55).
+    /// (known limit).
     TooManyPools,
 }
 
@@ -481,7 +480,7 @@ impl VerifiedCustodyMessage {
 /// lifetime. A refusal is returned as a [`CustodyMessageRefusal`] the caller
 /// can downcast, so a signer without the custody scope reads as one.
 pub(crate) fn prepare_custody_message(
-    signing_key: &SigningKey,
+    signing_key: &impl DomainSigner,
     network: &VerifiedCollaborationNetworkProfile,
     sender_profile: &VerifiedCollaborationProfileDocument,
     recipient_profile_did: &str,
@@ -490,7 +489,7 @@ pub(crate) fn prepare_custody_message(
     expires_at: u64,
 ) -> anyhow::Result<Vec<u8>> {
     let kind = payload.message_type();
-    let signer_did = encode_signing_key_did(signing_key);
+    let signer_did = signing_key.signer_did();
     authorize_signer(sender_profile, &signer_did, kind)?;
     validate_lifetime(now, expires_at, kind)?;
     crate::crypto::decode_did_key(recipient_profile_did)
@@ -518,11 +517,11 @@ pub(crate) fn prepare_custody_message(
         payload: value,
     };
     let payload_bytes = canonical_collaboration_message_bytes(&message)?;
-    let (signature, signer_did) = domain_separated_sign(
-        signing_key,
+    let (signature, signer_did) = sign_in_domain(
+        &signing_key.on_behalf_of(&message.sender_profile_did),
         COLLABORATION_MESSAGE_SIGNATURE_DOMAIN_V1,
         &payload_bytes,
-    );
+    )?;
     let envelope = canonical_signed_collaboration_message_bytes(&SignedCollaborationMessage {
         payload: message,
         signature,
@@ -901,7 +900,7 @@ mod tests {
     };
     use crate::crypto::{domain_separated_sign, encode_signing_key_did};
     use elastos_common::collaboration_protocol::MAX_COLLABORATION_MESSAGE_LIFETIME_SECS;
-    use elastos_runtime::signature::generate_keypair;
+    use elastos_runtime::signature::{generate_keypair, SigningKey};
 
     const NETWORK: &str = "elastos.community.test";
     const NOW: u64 = 1_800_000_000;

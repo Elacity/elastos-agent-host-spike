@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
-const source = readFileSync(new URL('../capsules/browser/browser/browser-remote-display.js', import.meta.url), 'utf8');
+import { spoken } from "./words.mjs";
+const source = spoken(readFileSync(new URL('../capsules/browser/browser/browser-remote-display.js', import.meta.url), 'utf8'));
+// The one that Home draws Browser with. The other belongs to Browser's former page.
+const homeSource = spoken(readFileSync(new URL('../capsules/home/browser/gui/screen/browser-remote-display.js', import.meta.url), 'utf8'));
 function declaration(name) {
   const start = source.search(new RegExp(`  (?:async )?function ${name}\\(`));
   const end = source.indexOf('\n  }', start) + 4;
@@ -58,7 +61,7 @@ const ice = label => ({ candidate: `candidate:${label} 1 udp 1 127.0.0.1 9000 ty
 
 // Execute the actual controller and its nested callbacks. Only browser/platform
 // objects are replaced; requests, candidate application and recovery use source.
-function controllerFixture({ audio = true, offerer = 'engine' } = {}) {
+function controllerFixture({ audio = true, offerer = 'engine', codecs = null, source: used = source } = {}) {
   class Events {
     listeners = new Map();
     addEventListener(type, callback) {
@@ -78,7 +81,7 @@ function controllerFixture({ audio = true, offerer = 'engine' } = {}) {
     getAudioTracks() { return this.tracks.filter(track => track.kind === 'audio'); }
     addTrack(track) { this.tracks.push(track); }
   }
-  const peers = [], calls = [], recovered = [], focused = [], timers = new Map();
+  const peers = [], calls = [], recovered = [], focused = [], silent = [], timers = new Map();
   const state = { supported: true, active: true, owner: 1, fetch: null, validation: async () => [], description: null };
   class Peer extends Events {
     connectionState = 'new'; iceConnectionState = 'new'; iceGatheringState = 'complete'; signalingState = 'stable';
@@ -112,7 +115,8 @@ function controllerFixture({ audio = true, offerer = 'engine' } = {}) {
     waitForLocalAnswerIce: async () => {},
     validateRuntimeLaunchTurn: (...args) => state.validation(...args),
   });
-  vm.runInContext(source.slice(source.indexOf('const WEBRTC_CONNECT_TIMEOUT_MS')).replace('export function createBrowserRemoteDisplay', 'function createBrowserRemoteDisplay'), context);
+  if (codecs) context.RTCRtpReceiver = class { static getCapabilities(kind) { return kind === 'video' ? { codecs: codecs.map(mimeType => ({ mimeType })) } : null; } };
+  vm.runInContext(used.slice(used.indexOf('const WEBRTC_CONNECT_TIMEOUT_MS')).replace('export function createBrowserRemoteDisplay', 'function createBrowserRemoteDisplay'), context);
   const ack = body => body.type === 'offer'
     ? { schema: 'elastos.browser.webrtc-answer/v1', type: 'answer', sdp: 'v=0\r\ns=remote\r\n', display_generation: body.display_generation }
     : { schema: 'elastos.browser.webrtc-signal-ack/v1', type: body.type, accepted: true, display_generation: body.display_generation, candidates: [] };
@@ -122,6 +126,7 @@ function controllerFixture({ audio = true, offerer = 'engine' } = {}) {
     getLastPageStatus: () => ({}), supportsDisplayGeneration: () => state.supported,
     captureViewerOwnerGuard: () => { const owner = state.owner; return () => state.active && state.owner === owner; },
     handleRemoteInputChannelMessage() {}, onRecoveryRequired: async (...args) => { recovered.push(args); },
+    onSoundLost() { silent.push(true); },
     remoteVideo, renderEmpty: {}, renderPanel: { focus() { focused.push(true); } },
     resetPageStatus() {}, setActiveBrowserPage() {}, setDisplayInput() {}, showStatus() {}, updateMetrics() {},
   });
@@ -131,9 +136,32 @@ function controllerFixture({ audio = true, offerer = 'engine' } = {}) {
     initial_offer: { schema: 'elastos.browser.webrtc-offer/v1', type: 'offer', sdp: 'v=0\r\nm=video\r\n' },
     audio_offer: { schema: 'elastos.browser.webrtc-offer/v1', type: 'offer', sdp: 'v=0\r\nm=audio\r\n' },
   }; }
-  return { controller, display, peers, calls, recovered, focused, timers, state, ack,
+  return { controller, display, peers, calls, recovered, focused, silent, timers, state, ack,
     pollIds: () => [...timers].filter(([, timer]) => timer.delay === 300).map(([id]) => id) };
 }
+
+test('Home hears of a sound that broke alone, and the picture stays', async () => {
+  const f = controllerFixture({ source: homeSource });
+  await f.controller.connect(f.display('a'), {}); await flush();
+  const [video, audio] = f.peers;
+  video.emit('track', { track: { kind: 'video', id: 'v', stop() {}, addEventListener() {} }, streams: [{ getTracks: () => [] }] });
+  const says = (peer, state) => {
+    peer.connectionState = peer.iceConnectionState = state;
+    peer.emit('connectionstatechange'); peer.emit('iceconnectionstatechange');
+  };
+  const timers = f.timers.size;
+  // An interrupted sound comes back by itself.
+  for (const state of ['connecting', 'connected', 'disconnected', 'connected']) says(audio, state);
+  assert.deepEqual([f.silent.length, f.recovered.length], [0, 0]);
+  says(audio, 'failed');
+  assert.deepEqual([f.silent.length, f.recovered.length], [1, 0]);
+  assert.equal(f.timers.size, timers, 'nothing waits to end the picture');
+  // The sound of the connection before says nothing about this one.
+  await f.controller.connect(f.display('b'), {}); await flush();
+  says(audio, 'failed');
+  assert.equal(f.silent.length, 1);
+  assert.equal(f.recovered.length, 0);
+});
 
 for (const channel of ['video', 'audio']) for (const outcome of ['success', 'failure']) {
   test(`actual ${channel} candidate ${outcome} after replacement leaves new peer and timers intact`, async () => {
@@ -389,5 +417,26 @@ for (const [place, address, reached, expected] of [
   peer.iceConnectionState = 'failed'; peer.emit('iceconnectionstatechange'); await flush();
   assert.equal(f.recovered.length, 1);
   assert.equal(f.recovered[0][1].failureKind, expected);
+  f.controller.close();
+});
+
+// Playwright's own Chromium, and that of some Linux systems, has no H.264. Browser
+// sends nothing else, so the reason has to be said, and nothing is negotiated.
+for (const [viewer, codecs, offered, shows, reason = 'viewer_no_h264', first = 'H264'] of [
+  ['without H.264', ['video/VP8', 'video/rtx', 'video/AV1'], 'H264', false],
+  ['with H.264', ['video/VP8', 'video/H264'], 'H264', true],
+  ['without H.264, for an Engine that sends VP8 too', ['video/VP8'], 'VP8', true],
+  ['that does not say what it knows', [], 'H264', true],
+  // H.264 is not what is missing here.
+  ['with H.264, for an Engine that sends AV1 only', ['video/H264'], 'AV1', false, 'viewer_no_picture_format', 'AV1'],
+]) test(`a web browser ${viewer} ${shows ? 'gets the picture' : 'is told why there is none'}`, async () => {
+  const f = controllerFixture({ audio: false, codecs });
+  const display = f.display('a');
+  display.initial_offer.sdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 VP8/90000\r\n' +
+    `m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=rtpmap:96 ${first}/90000\r\na=rtpmap:97 rtx/90000\r\na=rtpmap:98 ${offered}/90000\r\n`;
+  const connected = f.controller.connect(display, {});
+  if (shows) await connected;
+  else await assert.rejects(connected, { runtimeOwnedFailureKind: reason });
+  assert.equal(f.calls.length, shows ? 1 : 0);
   f.controller.close();
 });

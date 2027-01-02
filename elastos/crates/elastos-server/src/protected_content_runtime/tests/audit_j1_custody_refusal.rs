@@ -5,7 +5,7 @@
 /// (or has no maximum) answers a typed code. Creator must get that code as a
 /// specific, actionable error, not the bare "Runtime custody mint failed".
 ///
-/// Retargeted (STAB-33 ruling): this test now asserts at the Creator error
+/// STAB-33: this test asserts at the Creator error
 /// boundary. The node's failure goes through the same two steps the pool
 /// adapter (`invoke_pool_custody`) applies to it: it is recorded in the
 /// composition's diagnostics and classified. The aborted mint's error, and

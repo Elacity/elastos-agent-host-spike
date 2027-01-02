@@ -83,7 +83,7 @@ normally does not expose raw key material for encryption.
 
 ## Recovery Kit
 
-The recovery file saved by System's **Download Recovery Kit**. Keep it private,
+The file that **Download Recovery Kit** saves in **This Home > Security**. Keep it private,
 with its optional password. The [storage table](../SECURITY.md#stored-keys-and-recovery)
 defines its contents and the data that needs separate backups.
 
@@ -145,7 +145,7 @@ alone establishes neither isolation nor granted authority.
 
 ## Capsule Runtime (AppCapsule Runtime)
 
-The per-capsule execution contract. This is the common runtime surface that makes one capsule portable across substrates such as WASM and microVM. It is not the trusted node core and not Carrier. In the current repo, this concept spans `elastos-guest`, `elastos-compute`, `elastos-crosvm`, and the guest bridge protocols rather than one single crate. Also called the RTOS-Runtime. Despite that name it gives no real-time guarantee: each capsule sees one flat address space, and hard real-time control stays in the device provider or controller (PRINCIPLES.md §19). Licence and right checks belong to Runtime admission and effects, never to code inside the capsule.
+The per-capsule execution contract. This is the common runtime surface that makes one capsule portable across substrates such as WASM and microVM. It is not the trusted node core and not Carrier. In the current repo, this concept spans `elastos-guest`, `elastos-compute`, `elastos-crosvm`, and the guest bridge protocols rather than one single crate. Also called the RTOS-Runtime. Despite that name it gives no real-time guarantee: each capsule sees one flat address space, and hard real-time control stays in the device provider or controller (PRINCIPLES.md §19). Licence and right checks are made twice. Runtime checks at admission and before each effect, and a check inside a capsule never replaces that. A paid capsule can check again by itself, because neither of the two can be taken as legitimate: see [Paid apps that do not have to believe their Home](PAID_WITNESSES.md).
 
 ## Capsule Artifact
 
@@ -225,7 +225,7 @@ repairing, and unpublishing SmartWeb objects. It sits above low-level
 `ipfs-provider` and hides whether bytes are pinned locally, replicated through
 Elacity/supernodes, served by volunteer nodes, or later backed by paid storage
 markets. Normal app capsules should use `elastos://content/*`, not raw
-`elastos://ipfs/*`.
+`localhost://ipfs/*`.
 
 ## Protected Content Coordination
 

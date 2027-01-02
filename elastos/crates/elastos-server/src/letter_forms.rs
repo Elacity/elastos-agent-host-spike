@@ -115,7 +115,7 @@ fn join(first: char, second: char) -> Option<(char, bool)> {
 }
 
 /// The text with every letter written as one character where there is one.
-pub(crate) fn composed(text: &str) -> Cow<'_, str> {
+pub fn composed(text: &str) -> Cow<'_, str> {
     written(text, |_, nfc_apart| !nfc_apart)
 }
 
@@ -123,7 +123,7 @@ pub(crate) fn composed(text: &str) -> Cow<'_, str> {
 /// with every letter whole (NFC leaves some apart, such as the Bengali "ড়"), as
 /// Vietnamese keyboards do (the hat on the letter, the tone behind it), and with
 /// every mark apart. A secret from before Home kept NFC is found among them.
-pub(crate) fn keyboard_forms(typed: &str) -> Vec<Zeroizing<String>> {
+pub fn keyboard_forms(typed: &str) -> Vec<Zeroizing<String>> {
     let ways: [fn(char, bool) -> bool; 4] = [
         |_, nfc_apart| !nfc_apart,
         |_, _| true,
@@ -180,20 +180,39 @@ fn written(text: &str, joins: fn(char, bool) -> bool) -> Cow<'_, str> {
 
 /// The text for putting names in order: small letters without their marks, so
 /// "Émile" stands beside "Emil", however its letters are written.
-#[cfg(unix)]
-pub(crate) fn for_order(name: &str) -> String {
+pub fn for_order(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     let mut letters = Vec::with_capacity(name.len());
     name.chars()
         .for_each(|whole| take_apart(whole, &mut letters));
     let plain = letters.into_iter().filter(|(_, rank)| *rank == 0);
-    plain
+    let small = plain
         .map(|(letter, _)| letter)
         .collect::<String>()
-        .to_lowercase()
+        .to_lowercase();
+    // Letters that are written as others when names are put in order.
+    let mut order = String::with_capacity(small.len());
+    for letter in small.chars() {
+        match letter {
+            'ß' => order.push_str("ss"),
+            'æ' => order.push_str("ae"),
+            'œ' => order.push_str("oe"),
+            'ø' => order.push('o'),
+            'ł' => order.push('l'),
+            'đ' | 'ð' => order.push('d'),
+            'ı' => order.push('i'),
+            // The stretched line of Arabic.
+            '\u{640}' => {}
+            other => order.push(other),
+        }
+    }
+    order
 }
 
 /// Whether two texts have the same letters, however each is written.
-pub(crate) fn same_letters(one: &str, other: &str) -> bool {
+pub fn same_letters(one: &str, other: &str) -> bool {
     one == other || composed(one) == composed(other)
 }
 

@@ -17,6 +17,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(unix)]
+pub(crate) mod sealed_disk;
+
+#[cfg(unix)]
 const DISK_LEAF: &CStr = c"profile.ext4";
 #[cfg(unix)]
 const LOCK_LEAF: &CStr = c"profile.ext4.lifetime.lock";
@@ -44,14 +47,23 @@ impl fmt::Display for ProfileResetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(unix)]
-            Self::Busy => formatter
-                .write_str("Browser profile is in use; close its Browser pages before Reset"),
+            Self::Busy => {
+                formatter.write_str(say!("server.browser_profile_is_in_use_close_its_browser"))
+            }
             #[cfg(unix)]
-            Self::Unsafe(reason) => write!(formatter, "Browser profile reset refused: {reason}"),
+            Self::Unsafe(reason) => write!(
+                formatter,
+                say!("server.browser_profile_reset_refused_reason"),
+                reason = reason
+            ),
             Self::UnsupportedHost => {
                 formatter.write_str("Browser profile reset requires a supported local disk lease")
             }
-            Self::Io(error) => write!(formatter, "Browser profile reset failed: {error}"),
+            Self::Io(error) => write!(
+                formatter,
+                say!("server.browser_profile_reset_failed_error"),
+                error = error
+            ),
             #[cfg(unix)]
             Self::WorkerFailed => formatter.write_str("Browser profile reset worker failed"),
         }
@@ -103,6 +115,8 @@ pub(super) fn profile_disk(data_dir: &Path, uri: &str) -> anyhow::Result<PathBuf
 /// On Linux the box of Browser's machine covers `Users`. A person's Browser
 /// folder moves to where the machine may open it. A link stays in its old place,
 /// so that an earlier Home, after an update was undone, finds the same disk.
+/// When something of the person's is in that folder too, it stays theirs, and
+/// only Browser's files move. An earlier Home then begins with a new disk.
 #[cfg(target_os = "linux")]
 fn disk_beside_users(data_dir: &Path, disk: PathBuf) -> anyhow::Result<PathBuf> {
     use std::io::ErrorKind::{AlreadyExists, NotFound};
@@ -115,10 +129,36 @@ fn disk_beside_users(data_dir: &Path, disk: PathBuf) -> anyhow::Result<PathBuf> 
     let (Some(old), Some(new)) = (folder(&disk), folder(&beside)) else {
         anyhow::bail!("invalid Browser profile disk path");
     };
+    use crate::library::browsers_files::{holds_only_browsers, KEPT};
     let person = new.parent().unwrap_or(data_dir);
-    let mut private = std::fs::DirBuilder::new();
-    private.recursive(true).mode(0o700).create(person)?;
+    let private = |folder: &Path| {
+        let mut private = std::fs::DirBuilder::new();
+        private.recursive(true).mode(0o700).create(folder)
+    };
+    private(person)?;
     let is_folder = std::fs::symlink_metadata(&old).is_ok_and(|old| old.is_dir());
+    if is_folder && !holds_only_browsers(&old) {
+        // The folder is the person's too. Only Browser's files go, each by itself, and no link stays among theirs.
+        let (from, to) = (old.join("default"), new.join("default"));
+        let mut moved = false;
+        for name in KEPT {
+            let (from, to) = (from.join(name), to.join(name));
+            let is_file = std::fs::symlink_metadata(&from).is_ok_and(|it| it.is_file());
+            if is_file && !to.exists() {
+                private(to.parent().unwrap_or(person))?;
+                if let Err(error) = std::fs::rename(&from, &to) {
+                    // Another page of the same person can have moved it just now.
+                    anyhow::ensure!(to.exists(), "Browser profile did not move: {error}");
+                }
+                moved = true;
+            }
+        }
+        if moved {
+            // It stays when something of theirs is in it.
+            let _ = std::fs::remove_dir(from);
+        }
+        return Ok(beside);
+    }
     if is_folder && !new.exists() {
         if let Err(error) = std::fs::rename(&old, &new) {
             // Another page of the same person can have moved it just now.
@@ -126,7 +166,7 @@ fn disk_beside_users(data_dir: &Path, disk: PathBuf) -> anyhow::Result<PathBuf> 
         }
     }
     let up = place.components().skip(2).map(|_| "..");
-    let target: PathBuf = up.map(PathBuf::from).collect();
+    let target: PathBuf = up.collect();
     let target = target.join(new.strip_prefix(data_dir)?);
     match std::os::unix::fs::symlink(target, &old) {
         Err(error) if !matches!(error.kind(), AlreadyExists | NotFound) => {
@@ -249,6 +289,9 @@ impl ProfileResetGuard {
             before_remove();
             self.validate_directory_binding()?;
             validate_opened_identity(&self.lock_file, &self.profile_directory, LOCK_LEAF)?;
+            // Nor does a half-made sealed copy of it stay.
+            self.drop_copy()
+                .map_err(|error| ProfileResetError::Io(std::io::Error::other(error)))?;
             let current = inspect_disk(&self.profile_directory)?;
             if current.is_none() {
                 return Ok(false);

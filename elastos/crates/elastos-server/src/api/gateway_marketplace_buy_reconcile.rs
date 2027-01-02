@@ -189,6 +189,19 @@ pub(super) async fn preflight_existing_market_attempt(
         }
         return retire_runtime_market_attempt(state, attempt);
     }
+    close_changed_market_attempt(state, authority, attempt, &agreed.seller).await
+}
+
+/// Ends an attempt whose Wallet request still waits for a yes while the offer
+/// behind it is another one now: the chain would refuse that payment, and its fee
+/// would be gone. The caller holds `runtime_market_purchase_driver_lock`.
+/// `Ok(true)`: it is retired, and the person asked for another seller.
+pub(super) async fn close_changed_market_attempt(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    attempt: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
+    seller: &str,
+) -> anyhow::Result<bool> {
     if let crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
         confirmed_approval,
         confirmed_buy: None,
@@ -214,7 +227,7 @@ pub(super) async fn preflight_existing_market_attempt(
                     .await
                     .unwrap_or(false);
             if closed && retire_runtime_market_attempt(state, attempt)? {
-                if attempt.offer.seller.eq_ignore_ascii_case(&agreed.seller) {
+                if attempt.offer.seller.eq_ignore_ascii_case(seller) {
                     return Err(runtime_market_buy_refused(refusal, line!()));
                 }
                 return Ok(true);

@@ -1121,11 +1121,17 @@ function httpJsonUnix(socketPath, requestPath, { method = "GET", body = null, ti
 }
 
 async function waitForGuestControl({ controlSocketPath, crosvmChild, serialLog, crosvmLog }) {
+  // The guest writes the step of its start that failed on its console.
+  const nameFailedStartStep = () => {
+    const step = tailFile(serialLog).match(/browser-vm-init: start step ([a-z]+) failed/);
+    if (step) throw new Error(`Browser start step failed: ${step[1]}`);
+  };
   const timeoutMs = Number(process.env.ELASTOS_BROWSER_VM_CONTROL_READY_TIMEOUT_MS || "180000");
   const deadline = Date.now() + timeoutMs;
   let lastError = "";
   while (Date.now() < deadline) {
     if (crosvmChild.exitCode !== null || crosvmChild.signalCode !== null) {
+      nameFailedStartStep();
       throw new Error(`crosvm exited before Browser control became ready: ${crosvmChild.exitCode ?? crosvmChild.signalCode}\nserial:\n${tailFile(serialLog)}\ncrosvm:\n${tailFile(crosvmLog)}`);
     }
     try {
@@ -1139,6 +1145,7 @@ async function waitForGuestControl({ controlSocketPath, crosvmChild, serialLog, 
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
+  nameFailedStartStep();
   throw new Error(`Browser VM control did not become ready: ${lastError}\nserial:\n${tailFile(serialLog)}\ncrosvm:\n${tailFile(crosvmLog)}`);
 }
 

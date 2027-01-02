@@ -10,19 +10,13 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { spoken } from "./words.mjs";
 
-const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = (path) => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 const require = createRequire(import.meta.url);
 
-test("valid product data leaves Home isolation and Runtime projection evidence open", () => {
+test("the product data of this tree is valid", () => {
   assert(checkProductData().capsules > 0);
-  const result = spawnSync(process.execPath, [fileURLToPath(new URL("./home-shell-objective-audit.mjs", import.meta.url)), "--require-complete"], { encoding: "utf8" });
-  assert.equal(result.status, 1, result.stderr);
-  const audit = JSON.parse(result.stdout);
-  for (const id of ["home_gui_boundary", "capsule_interface_projection", "operator_browser_ux_manual"]) {
-    assert.equal(audit.criteria.find((entry) => entry.id === id).ok, false, id);
-  }
-  assert.match(audit.criteria.find((entry) => entry.id === "capsule_interface_projection").missing, /installed \/api\/capsules\/contracts\/audit/);
 });
 
 test("source defaults require accepted VM media and matching human evidence", () => {
@@ -109,26 +103,21 @@ test("hosted adapter generations differ between runs", { timeout: 2000 }, async 
   const second = await hostedAdapterFixture("success");
   assert.notEqual(first.generation, second.generation);
 });
-function fn(source, name) {
-  const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
-  assert(start >= 0, name);
-  return source.slice(start, source.indexOf("\n}", start) + 2);
-}
 test("product data refuses missing input and missing declared install assets", () => {
   const fixture = mkdtempSync(join(tmpdir(), "home-data-refusal-"));
   try {
     assert.throws(() => checkProductData(fixture), /ENOENT/);
-    const capsuleRoot = join(fixture, "capsules/assistant");
+    const capsuleRoot = join(fixture, "capsules/assistant/sealed");
     mkdirSync(join(capsuleRoot, "browser"), { recursive: true });
-    for(const name of ['home','system','wallet','wallet-metamask','wallet-unisat','wallet-walletconnect'])mkdirSync(join(fixture,'capsules',name,'browser'),{recursive:true});
-    mkdirSync(join(fixture, "elastos/capsules"), { recursive: true });
+    for(const name of ['home','system','wallet','wallet-walletconnect'])mkdirSync(join(fixture,'capsules',name,'browser'),{recursive:true});
+    for (const folder of ["elastos/capsules", "elastos/crates"]) mkdirSync(join(fixture, folder), { recursive: true });
     mkdirSync(join(fixture, "docs"));
     mkdirSync(join(fixture, "scripts/walletconnect"), { recursive: true });
     writeFileSync(join(fixture, "scripts/rejected-terms.txt"), read("scripts/rejected-terms.txt"));
     writeFileSync(join(fixture, "scripts/walletconnect/adapter.mjs"), "");
     writeFileSync(join(fixture, "elastos/CHANGELOG.md"), "");
     const manifestPath = join(capsuleRoot, "capsule.json");
-    writeFileSync(manifestPath, read("capsules/assistant/capsule.json"));
+    writeFileSync(manifestPath, read("scripts/fixtures/former-pages/assistant/capsule.json"));
     assert.throws(() => checkProductData(fixture), /missing entrypoint/);
     writeFileSync(join(capsuleRoot, "browser/index.html"), "");
     assert.throws(() => checkProductData(fixture), /missing 32px icon/);
@@ -137,34 +126,4 @@ test("product data refuses missing input and missing declared install assets", (
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
-});
-
-const lifecycle = read("scripts/home-browser-restored-lifecycle-headless-smoke.mjs");
-test("restored-lifecycle summary satisfies the actual Home appearance parser", () => {
-  const context = vm.createContext({ principalId: "fixture", browserContextId: "fixture-context", browserInstanceId: "fixture-browser" });
-  vm.runInContext(fn(lifecycle, "homeSummary"), context);
-  vm.runInContext(fn(read("capsules/home-gui/browser/home-gui.js"), "homeGuiUiPreferencesFromSummary"), context);
-  const summary = context.homeSummary();
-  assert.equal(context.homeGuiUiPreferencesFromSummary(summary).theme, "dark");
-  assert.throws(() => context.homeGuiUiPreferencesFromSummary({ ...summary, appearance: {} }), /rejected/);
-  assert.equal(summary.authority.session_id, "fixture-session");
-  for (const field of ["notifications", "desktop_objects", "capsule_catalog", "capsule_interfaces"]) assert(!Array.isArray(summary[field]), field);
-  assert.match(lifecycle, /ELASTOS_BROWSER_EXECUTABLE/);
-  assert.doesNotMatch(lifecycle, /collaboration\/presence/, "Home no longer announces Community presence");
-});
-test("bootstrap wait fails before polling after a captured page error", async () => {
-  const context = vm.createContext({
-    Date, pageErrors: ["fixture bootstrap exception"], state: { errors: [] },
-    assert: (condition, message, details) => assert(condition, `${message}: ${JSON.stringify(details)}`),
-    setTimeout: () => { throw new Error("must fail before retry delay"); },
-  });
-  vm.runInContext(fn(lifecycle, "waitFor"), context);
-  await assert.rejects(context.waitFor(() => false, 15_000, "Home bootstrap"), /fixture bootstrap exception/);
-});
-test("System fixture retains four tests and bootstrap assertions without temporary tracing", () => {
-  const source = read("scripts/system-window-policy-browser-smoke.mjs");
-  assert.equal((source.match(/await test\(/g) || []).length, 4);
-  assert(!/SYSTEM_WINDOW_TRACE|systemWindowDiagnostic|systemWindowTrace/.test(source));
-  assert(source.includes("System bootstrap must render verified recovery state"));
-  assert(source.includes("fixture finishes without page errors"));
 });

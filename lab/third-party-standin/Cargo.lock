@@ -804,6 +804,7 @@ dependencies = [
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-home-desk",
  "elastos-module-record",
  "serde_json",
  "tokio",
@@ -816,12 +817,23 @@ dependencies = [
 [[package]]
 name = "elastos-frame-rules"
 version = "3.0.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "elastos-guest"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "elastos-home-desk"
+version = "3.0.0"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -919,7 +931,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tar",
  "tempfile",
  "tokio",

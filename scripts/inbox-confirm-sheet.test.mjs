@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
 class FakeDialog {
   constructor() {
@@ -124,8 +125,8 @@ function inboxContext(dialogs) {
       },
     }),
   };
-  vm.runInNewContext(readFileSync(new URL("../capsules/inbox/browser/inbox.js", import.meta.url), "utf8"), context, {
-    filename: "capsules/inbox/browser/inbox.js",
+  vm.runInNewContext(spoken(readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/inbox.js", import.meta.url), "utf8")), context, {
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   return context;
 }

@@ -435,12 +435,13 @@ async fn system_update_cache_returns_pending_then_completed_without_duplicate_wo
         )
         .await;
     assert!(matches!(fresh, UpdateCheckSnapshot::Completed(Some(_))));
+    // Nobody asked for a minute and a half, so somebody opens System anew.
     let (finished, completion) = tokio::sync::oneshot::channel();
     assert!(matches!(
         cache
             .read(
                 key.clone(),
-                std::time::Instant::now() + std::time::Duration::from_secs(31),
+                std::time::Instant::now() + std::time::Duration::from_secs(121),
                 || async move {
                     finished.send(()).unwrap();
                     None
@@ -881,6 +882,17 @@ async fn system_names_the_install_command_when_the_source_has_no_server() {
         assert_eq!(summary[what], false, "{what}");
     }
     assert!(summary["background_checks"].is_null());
+    super::release_left_out::install_release_list(dir.path(), Some(json!(["updates"])));
+    let omitted = async || {
+        system_runtime_update_summary_with_cache(dir.path(), &context, &cache, |_, _, _| {
+            unexpected_check()
+        })
+        .await
+    };
+    assert_eq!(omitted().await.as_ref(), Some(&summary));
+    route("a ticket", "");
+    assert!(omitted().await.is_none());
+    super::release_left_out::install_release_list(dir.path(), None);
     for (ticket, node) in [("a ticket", ""), ("", "a node")] {
         route(ticket, node);
         let asked = system_runtime_update_summary_with_cache(
@@ -894,6 +906,38 @@ async fn system_names_the_install_command_when_the_source_has_no_server() {
         assert_ne!(asked["message"], summary["message"]);
         assert!(!asked["background_checks"].is_null());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn update_notice_skips_a_release_without_updates_and_checks_the_next_one() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    configure_update_summary(dir.path());
+    std::fs::create_dir(dir.path().join("capsules")).unwrap();
+    super::release_left_out::install_release_list(dir.path(), Some(json!(["updates"])));
+    let clock = Arc::new(AtomicU64::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let now = clock.clone();
+    let count = calls.clone();
+    let task = notice::start_with(
+        dir.path().into(),
+        Arc::new(tokio::sync::Mutex::new(UpdateCheckCache::default())),
+        move || now.load(Ordering::SeqCst),
+        || 0,
+        move |_, _, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { CheckOutcome::Unavailable }
+        },
+    );
+    tokio::task::yield_now().await;
+    notice_tick(&clock, 180).await;
+    notice_tick(&clock, 180 + 21600).await;
+    let skipped = calls.load(Ordering::SeqCst);
+    super::release_left_out::install_release_list(dir.path(), Some(json!(["people"])));
+    notice_tick(&clock, 180 + 2 * 21600).await;
+    task.shutdown().await;
+    assert_eq!(skipped, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1328,7 +1372,7 @@ async fn system_update_post_requires_system_launch_and_admin_role() {
         (
             owner.people_token.as_str(),
             StatusCode::UNAUTHORIZED,
-            Some("Open System from Home and sign in again."),
+            Some("Open This Home from Search and sign in again."),
         ),
         (
             member.system_token.as_str(),
@@ -1883,7 +1927,7 @@ async fn system_update_failures_explain_the_cause_without_private_error_details(
             anyhow::Error::from(crate::update::UpdateSourceUnavailable)
                 .context("private source endpoint"),
             StatusCode::FAILED_DEPENDENCY,
-            "Check that the computer that runs Home is online, then select Update again.",
+            "Check the connection of the computer that runs Home, then select Update again.",
         ),
         (
             anyhow::Error::from(crate::update::InvalidInstalledVersion)
@@ -3276,6 +3320,7 @@ async fn update_notice_settings_directory_reports_failed_repair_and_stays_off() 
 
 #[tokio::test]
 async fn update_repair_details_go_only_to_home_log() {
+    use elastos_common::test_process::TestCommand as _;
     use std::os::unix::fs::PermissionsExt;
 
     // Home installs one global subscriber. Give this check its own process so
@@ -3289,7 +3334,7 @@ async fn update_repair_details_go_only_to_home_log() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -3522,4 +3567,187 @@ async fn update_repair_details_go_only_to_home_log() {
     );
     assert!(!output.contains("private-path-sentinel"));
     assert!(!output.contains("private-content-sentinel"));
+}
+
+/// Home's page says that a window of System was closed. Only the window of
+/// that launch counts as closed, and the next window gets a new answer.
+#[tokio::test]
+async fn home_learns_that_a_system_window_was_closed() {
+    with_test_check_cache(async {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let app = gateway_router(state.clone());
+        configure_update_summary(dir.path());
+        let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+        let other = passkey_authority_with_name_role_credential(
+            dir.path(),
+            Some("other"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "other-passkey",
+        );
+        let launch = |token: &str| {
+            gateway_home_token::require_carried_home_launch_token(
+                dir.path(),
+                token,
+                &[SYSTEM_CAPSULE_ID],
+            )
+            .unwrap()
+        };
+        let person = launch(&owner.system_token).context;
+        let window = || {
+            issue_home_projection_launch_token_with_context(
+                dir.path(),
+                SYSTEM_CAPSULE_ID,
+                SYSTEM_CAPSULE_ID,
+                &person,
+            )
+            .unwrap()
+        };
+        let cache = update_check_cache();
+        notice_seed(dir.path(), CheckOutcome::from(Some(cached_offer()))).await;
+        cache.lock().await.age_response();
+        let reads = async |token: &str| {
+            let (status, summary) =
+                home_test_get_json(&app, UPDATE_APPLY_ROUTE, token, "null").await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+            summary["runtime_update"]["checking"] == true
+        };
+        let closes = async |home: &str, token: &str, run: &str, number: u32| {
+            let said = json!({"app": "system", "app_token": token, "run": run, "window": number});
+            let request = test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/window-closed")
+                .header("x-elastos-home-token", home)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(said.to_string()))
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap().status()
+        };
+
+        let first = window();
+        // The seeded answer is old, and no window is open: this one asks.
+        assert!(reads(&first).await);
+        UpdateCheckCache::cancel_for_home(&cache, dir.path()).await;
+        cache.lock().await.age_response();
+        assert!(!reads(&first).await, "the open window keeps its answer");
+
+        // Another sign-in cannot close it, and a further window is not it.
+        let refused = closes(&other.home_token, &first, "", 0).await;
+        assert_eq!(refused, StatusCode::FORBIDDEN);
+        closes(&owner.home_token, &first, "", 1).await;
+        let second = window();
+        assert!(!reads(&second).await, "the first window is still open");
+
+        // Each report closes its own window alone.
+        assert_eq!(
+            closes(&owner.home_token, &second, "", 0).await,
+            StatusCode::OK
+        );
+        let third = window();
+        assert!(!reads(&third).await, "the first window is still open");
+        assert_eq!(
+            closes(&owner.home_token, &first, "", 0).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            closes(&owner.home_token, &third, "", 0).await,
+            StatusCode::OK
+        );
+
+        // The System app reads for its run, and its screen closes that run.
+        let look = SystemCall::read("look", &json!({"home": null})).unwrap();
+        let picture = PictureParts::default();
+        let screen = window();
+        system_run_shown(SYSTEM_CAPSULE_ID, &launch(&screen).launch_id, "system-1").await;
+        let seen = answer_system(&state, &person, &picture, &look, "system-1").await;
+        assert_eq!(seen["status"], "ok", "{seen}");
+        assert!(cache.lock().await.is_checking(), "every window was closed");
+        UpdateCheckCache::cancel_for_home(&cache, dir.path()).await;
+        cache.lock().await.age_response();
+        let seen = answer_system(&state, &person, &picture, &look, "system-1").await;
+        assert_eq!(seen["status"], "ok", "{seen}");
+        assert!(
+            !cache.lock().await.is_checking(),
+            "the app's window is open"
+        );
+
+        // A page that names the app's run closes only its own window.
+        let stranger = window();
+        closes(&owner.home_token, &stranger, "system-1", 0).await;
+        let fourth = window();
+        assert!(!reads(&fourth).await, "the app's window is still open");
+        assert_eq!(
+            closes(&owner.home_token, &fourth, "", 0).await,
+            StatusCode::OK
+        );
+        closes(&owner.home_token, &screen, "system-1", 0).await;
+        assert!(reads(&window()).await, "the app's window was closed");
+        UpdateCheckCache::cancel_for_home(&cache, dir.path()).await;
+    })
+    .await;
+}
+
+/// The launch of a screen of the System app shows the run that reads for it,
+/// also when that run asks through the settings service.
+#[tokio::test]
+async fn a_launch_of_the_system_app_is_the_window_that_reads_for_it() {
+    use crate::api::home_door::{self, App, ServiceCall, ServiceStep};
+    use elastos_compute::providers::screen::words::Service;
+    with_test_check_cache(async {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
+        let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+        let _runtime = start_fake_runtime(dir.path(), bus, "system-peer").await;
+        let state = test_state(dir.path());
+        std::fs::remove_dir_all(dir.path().join("capsules/system")).unwrap();
+        write_test_sealed_capsule(
+            dir.path(),
+            SYSTEM_CAPSULE_ID,
+            include_str!("../../../../../../capsules/system/capsule.json"),
+        );
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        let _door = home_door::host(dir.path(), registry);
+        let app = gateway_router(state);
+        let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+        let (status, opened) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &owner.home_token,
+            "http://localhost:61180",
+            json!({ "target": "system", "query": { "view": "app" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(opened["app"], SYSTEM_CAPSULE_ID, "{opened}");
+        let run = opened["run"].as_str().unwrap();
+        let token = opened["app_token"].as_str().unwrap();
+        let launch = gateway_home_token::require_carried_home_launch_token(
+            dir.path(),
+            token,
+            &[SYSTEM_CAPSULE_ID],
+        )
+        .unwrap();
+
+        configure_update_summary(dir.path());
+        let cache = update_check_cache();
+        notice_seed(dir.path(), CheckOutcome::from(Some(cached_offer()))).await;
+        let services = home_door::services_of(dir.path()).expect("Home answers for its services");
+        let call = ServiceCall {
+            step: ServiceStep::Do,
+            service: Service::Settings,
+            operation: "read".into(),
+            params: json!({}),
+            consent: None,
+            sign_in: None,
+        };
+        let own = App::Release(SYSTEM_CAPSULE_ID.into());
+        let answer = services
+            .service((&launch.context, &own, run), &call, &|| false)
+            .await;
+        assert_eq!(answer["status"], "ok", "{answer}");
+        let (read, shown) = cache.lock().await.windows_beside(&launch.launch_id);
+        assert_eq!(shown, format!("run:{run}"));
+        assert_eq!(read, [shown]);
+    })
+    .await;
 }

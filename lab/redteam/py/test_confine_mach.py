@@ -67,12 +67,12 @@ int main(void) {
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-024.md",
     "did": "lab/redteam/findings/CRITICAL-confine-024.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-024.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-024.md",
 }
 IDS = {
     "wallet": "CRITICAL-confine-024",
     "did": "CRITICAL-confine-024",
-    "model": "CRITICAL-cc-model-confine-024",
+    "model": "CRITICAL-model-confine-024",
 }
 PROFILE_SPECS = (
     {"name": "wallet", "provider": "wallet-provider"},

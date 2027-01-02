@@ -2,6 +2,7 @@
 // them in is not the reading order, so the pages are sorted the way a person
 // numbers them: page2 before page10.
 
+import "./words.js";
 import { listEntries, readEntry } from "./zip.js";
 
 const PAGE_TYPES = new Map([
@@ -14,8 +15,8 @@ const PAGE_TYPES = new Map([
   ["webp", "image/webp"],
 ]);
 
-const NO_PAGES = "This comic has no pages.";
-const NO_SUCH_PAGE = "This comic does not have that page.";
+const NO_PAGES = say("elacity-reader.this_comic_has_no_pages");
+const NO_SUCH_PAGE = say("elacity-reader.this_comic_does_not_have_that_page");
 
 function fail(message) {
   throw new Error(message);

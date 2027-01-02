@@ -490,6 +490,42 @@ fn only_an_active_home_grant_with_its_own_owner_proof_keeps_custody() {
     assert!(!owner_session_remains(&root));
 }
 
+/// A Recovery Kit gives the owner another person and another sign-in in one step.
+/// Whoever looks in that moment sees the one or the other, never nobody: Home
+/// would lock while it brings the Kit back.
+#[test]
+fn an_owner_whose_person_changes_never_looks_gone() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, root) = home();
+    let _owner = super::passkey_authority(&root);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..150 {
+                crate::auth::mutate_auth_state_for_test(&root, |state| {
+                    let person = format!("person:local:{round:032x}");
+                    state.principals[0].principal_id = person.clone();
+                    let mut next = state.sessions.last().unwrap().clone();
+                    state.sessions.clear();
+                    next.grant.principal_id = person;
+                    next.grant.session_id = format!("auth:{round:032x}");
+                    state.sessions.push(next);
+                });
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut looked = 0;
+        while !done.load(Ordering::Acquire) {
+            assert!(
+                crate::home_key_custody::active_session(&root, &root),
+                "the owner looked gone at look {looked}"
+            );
+            looked += 1;
+        }
+        assert!(looked > 0);
+    });
+}
+
 #[tokio::test]
 async fn sign_out_of_last_owner_locks_even_with_a_live_guest() {
     let (_dir, root) = home();
@@ -774,6 +810,41 @@ async fn audit_failures_leave_the_vault_and_provider_locked() {
         "Home locked, but its audit record could not be saved"
     );
     assert!(!crate::HomeKeyVault::is_unlocked(&root));
+}
+
+/// On a full disk the owner's passphrase opens Home, because Home gives up what
+/// it kept for that. A wrong one costs nothing. With room again an unlock keeps
+/// some for the next time.
+#[tokio::test]
+async fn a_full_disk_lets_the_owner_unlock_and_a_wrong_passphrase_costs_nothing() {
+    use crate::disk_reserve::tests::{full, kept};
+    let (_dir, root) = home();
+    let root = root.canonicalize().unwrap();
+    wrap_home(&root, PHRASE);
+    let reserve = kept(&root);
+    for (phrase, opens, no_room) in [
+        ("some other passphrase", false, true),
+        (PHRASE, true, true),
+        (PHRASE, true, false),
+    ] {
+        crate::HomeKeyVault::lock(&root);
+        let gate = crate::wallet_key_custody::operation(&root);
+        let gate = gate.lock_owned().await;
+        let dir = root.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let _full = no_room.then(|| full(&dir));
+            let phrase = zeroize::Zeroizing::new(phrase.to_owned());
+            let owner = || Ok(("owner".to_owned(), "session".to_owned()));
+            crate::wallet_key_custody::open_home_wallet(&dir, None, phrase, None, &|| Ok(()), owner)
+        })
+        .await
+        .unwrap();
+        assert_eq!(opened.is_ok(), opens, "{phrase}: {opened:?}");
+        assert_eq!(reserve.exists(), !(opens && no_room), "{phrase}");
+    }
+    assert!(crate::HomeKeyVault::is_unlocked(&root));
+    crate::HomeKeyVault::lock(&root);
 }
 
 #[tokio::test]
@@ -1098,6 +1169,7 @@ mod confined {
     // Use a confined child with a fixed protocol transcript. Its exit watch
     // belongs to this bridge, even when other wallets run in parallel.
     fn stalled_wallet(data: &Path, prior_cycle: bool) -> CheckedExecutable {
+        use elastos_common::test_process::TestCommand as _;
         let source = data.join("stalled.rs");
         let binary = data.join("stalled");
         let replies = if prior_cycle { "4" } else { "2" };
@@ -1132,7 +1204,7 @@ mod confined {
             .arg(&source)
             .arg("-o")
             .arg(&binary)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             built.status.success(),
@@ -2454,7 +2526,11 @@ async fn a_lock_the_wallet_does_not_confirm_still_stops_the_apps() {
 async fn cli_wrap_refuses_an_unconfirmed_wallet_lock_before_writing() {
     let (_dir, root) = home();
     let owner = super::passkey_authority(&root);
-    let token = super::owner_cli_home_launch_grant(&root, &owner);
+    let command = super::KeyCommand::WrapKeys {
+        without_recovery_kit: true,
+        recovery_kit_saved: false,
+    };
+    let token = super::owner_key_command_grant(&root, &owner, command);
     let plain = archive_enc(&root).with_extension("");
     // An updated Home. The production writer accepts only a wrapped key.
     std::io::Write::write_all(
@@ -2637,7 +2713,8 @@ fn a_sign_out_says_nothing_of_a_slow_wallet_that_has_just_stopped() {
         let done = StatusCode::NO_CONTENT;
         let (go, held) = tokio::sync::watch::channel(false);
         let calls = super::home_lock::managed_runtime_that_waits(&root, done, done, held).await;
-        let sign_out = crate::wallet_key_custody::lock_for_sign_out(&root, Some(registry), None);
+        let sign_out =
+            crate::wallet_key_custody::lock_for_sign_out(&root, Some(registry), None, false);
         let look = async {
             while calls.lock.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2667,7 +2744,7 @@ fn a_sign_out_after_a_new_unlock_says_what_may_run() {
     let gate = crate::wallet_key_custody::operation(&root);
     runtime.block_on(async {
         let other = gate.lock().await;
-        let sign_out = crate::wallet_key_custody::lock_for_sign_out(&root, None, None);
+        let sign_out = crate::wallet_key_custody::lock_for_sign_out(&root, None, None, false);
         // It has the one worker before the sign-out has waited long enough.
         let change = async {
             let dir = root.clone();
@@ -2867,7 +2944,7 @@ async fn walk(root: &Path, order: &Order) {
         }
     };
     let sign_out = async {
-        let answer = custody::lock_for_sign_out(root, Some(registry.clone()), None);
+        let answer = custody::lock_for_sign_out(root, Some(registry.clone()), None, false);
         assert_eq!(answer.await.unwrap(), order.says, "the answer");
         assert_eq!(says(), order.says, "the lock status");
         if order.other == Other::Unlock {

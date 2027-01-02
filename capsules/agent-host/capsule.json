@@ -1,0 +1,57 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "agent-host",
+  "version": "0.2.0",
+  "description": "An agent that does a written task and shows you its plan first",
+  "author": "elastos",
+  "role": "app",
+  "agent": {"kind": "agent"},
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.2": "22a057ab77e0e97813e41d865f99f3220ae433ac1f3a804e09a9dc929f05c235"
+  },
+  "execution": "component",
+  "entrypoint": "agent-host.component.wasm",
+  "asks": [
+    {
+      "resource": "localhost://UsersAI/self/.AppData/Agents/agent-host/*",
+      "actions": ["write", "read"]
+    },
+    {
+      "resource": "localhost://inspect/submit_agent_plan",
+      "actions": ["write"]
+    },
+    {
+      "resource": "localhost://UsersAI/self/Documents/*",
+      "actions": ["write"]
+    },
+    {
+      "resource": "localhost://UsersAI/self/Documents/task.txt",
+      "actions": ["read"]
+    },
+    {
+      "resource": "localhost://model/offers",
+      "actions": ["read"]
+    },
+    {
+      "resource": "localhost://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs",
+      "actions": ["execute"]
+    },
+    {
+      "resource": "localhost://model/runs/sha256/*",
+      "actions": ["read"]
+    },
+    {
+      "resource": "localhost://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs",
+      "actions": ["execute"]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "cpu_shares": 10,
+    "gpu": false,
+    "model_tokens": 100352
+  }
+}

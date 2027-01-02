@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use elastos_common::{AffordanceApprovalMode, AffordanceRisk, CapsuleAffordanceDescriptor};
 use serde::{Deserialize, Serialize};
@@ -17,17 +17,38 @@ use bindings::{
 };
 pub(super) use read_model::{
     capsule_catalog_summary, capsule_catalog_summary_async, capsule_interface_registry_summary,
-    capsule_interface_registry_summary_from_catalog, CapsuleCatalogResponse,
+    capsule_interface_registry_summary_from_catalog, launch_catalog, CapsuleCatalogResponse,
     CapsuleInterfaceRegistryResponse,
 };
 
 const CAPSULE_INTERFACE_INVOKE_RESULT_SCHEMA: &str = "elastos.capsules.invoke-result/v1";
 
 #[cfg(unix)]
-pub(super) type ModelPreparationOwner =
-    Arc<crate::api::capsule_inventory::preparation::PreparationOwner>;
+type PreparationWorker = crate::api::capsule_inventory::preparation::PreparationOwner;
 #[cfg(not(unix))]
-pub(super) type ModelPreparationOwner = Arc<()>;
+type PreparationWorker = ();
+pub(super) type ModelPreparationOwner = Arc<PreparationWorker>;
+
+type PreparationOwners = BTreeMap<PathBuf, std::sync::Weak<PreparationWorker>>;
+
+fn preparation_owners() -> std::sync::MutexGuard<'static, PreparationOwners> {
+    static OWNERS: std::sync::Mutex<PreparationOwners> = std::sync::Mutex::new(BTreeMap::new());
+    OWNERS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The one that prepares models for the Home in this folder. Its route keeps
+/// it, and Home's own services ask the same one.
+pub(super) fn new_preparation_owner(data_dir: &std::path::Path) -> ModelPreparationOwner {
+    let owner = ModelPreparationOwner::default();
+    let mut owners = preparation_owners();
+    owners.retain(|_, owner| owner.strong_count() > 0);
+    owners.insert(data_dir.to_path_buf(), Arc::downgrade(&owner));
+    owner
+}
+
+pub(super) fn preparation_owner(data_dir: &std::path::Path) -> Option<ModelPreparationOwner> {
+    preparation_owners().get(data_dir)?.upgrade()
+}
 
 pub(super) async fn capsule_catalog(
     State(state): State<GatewayState>,
@@ -39,6 +60,8 @@ pub(super) async fn capsule_catalog(
             let headers = headers.clone();
             blocking_capsule_inventory(move || require_capsule_catalog_token(&data, &headers)).await
         }?;
+        // Read before the apps are, so a change meanwhile is told as one.
+        let lists = gateway_marketplace_capsules::version(&state).await;
         let catalog = caller_capsule_catalog_summary(&state, &context).await;
         anyhow::ensure!(
             {
@@ -55,6 +78,7 @@ pub(super) async fn capsule_catalog(
             .is_ok()
         {
             name_custody_degradation(&state.data_dir, &mut catalog);
+            catalog["lists"] = lists.into();
         }
         Ok::<_, anyhow::Error>(catalog)
     }
@@ -93,17 +117,17 @@ fn marketplace_catalog_custody_degradation(
     let configured = configured
         .map(str::trim)
         .filter(|value| !value.is_empty())?;
-    let remediation = "Open Custody and repair or add the configured pool setup.";
+    let remediation = say!("server.open_custody_and_repair_or_add_the_configured");
     if crate::custody_pool_descriptor::parse_pool_address(configured).is_err() {
         return Some((
-            "The configured default Custody pool address is invalid.".to_string(),
+            say!("server.the_configured_default_custody_pool_address").to_string(),
             remediation,
         ));
     }
     match crate::protected_content_config::custom_custody_pool_configured(data_dir) {
         Ok(true) => None,
         Ok(false) => Some((
-            "The configured default Custody pool is not pinned.".to_string(),
+            say!("server.the_configured_default_custody_pool_is_not").to_string(),
             remediation,
         )),
         Err(error) => {
@@ -112,7 +136,7 @@ fn marketplace_catalog_custody_degradation(
                 "Custody state cannot be read while building the Marketplace catalog"
             );
             Some((
-                "Custody pool state cannot be read.".to_string(),
+                say!("server.custody_pool_state_cannot_be_read").to_string(),
                 remediation,
             ))
         }
@@ -205,29 +229,29 @@ async fn caller_capsule_catalog_rows(
     }
     #[cfg(unix)]
     {
-        // Catalog trust may be revoked while the provider is answering. Rebuild
-        // its signed rows while retaining ordinary installed app inventory.
+        // Catalog trust may be revoked while the provider is answering. So the
+        // signed entries only say here which models to ask about, and the rows
+        // are built after the answers.
         // Each signed model CID keeps its own admission and offer projection.
-        let initial = capsule_catalog_summary_async(&state.data_dir).await;
+        let data_dir = state.data_dir.clone();
+        let entries = blocking_capsule_inventory(move || {
+            crate::api::capsule_inventory::model_catalog_entries(&data_dir)
+        });
         let mut projections = Vec::new();
-        for row in &initial.capsules {
-            if row.model_content.is_some() {
-                if let Some(cid) = row.cid.clone() {
-                    projections.push((
-                        cid.clone(),
-                        crate::api::capsule_inventory::preparation::model_runtime_projection(
-                            &state.data_dir,
-                            state.provider_registry.as_deref(),
-                            context,
-                            &cid,
-                            None,
-                        )
-                        .await,
-                    ));
-                }
-            }
+        for entry in entries.await.ok().flatten().unwrap_or_default() {
+            projections.push((
+                entry.cid.clone(),
+                crate::api::capsule_inventory::preparation::model_runtime_projection(
+                    &state.data_dir,
+                    state.provider_registry.as_deref(),
+                    context,
+                    &entry.cid,
+                    None,
+                )
+                .await,
+            ));
         }
-        let mut catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let mut catalog = launch_catalog(state).await;
         project_model_memory_fit(
             &mut catalog,
             elastos_common::host_memory::observe_host_memory(std::env::consts::OS).ok(),
@@ -254,11 +278,14 @@ async fn caller_capsule_catalog_rows(
                     .into();
                     row.cid_state = "admission-verified".into();
                     row.trust_state = "publisher-verified-admitted".into();
-                    row.projection.audit_mirror.note = Some(if current["dispatch_ready"] == true {
-                        "Content admitted; a matching current model offer is available for dispatch."
-                    } else {
-                        "Content admitted; a matching current model offer is unavailable."
-                    }.into());
+                    row.projection.audit_mirror.note = Some(
+                        if current["dispatch_ready"] == true {
+                            say!("server.content_admitted_a_matching_current_model")
+                        } else {
+                            say!("server.content_admitted_a_matching_current_model_2")
+                        }
+                        .into(),
+                    );
                 }
             }
         }
@@ -267,7 +294,7 @@ async fn caller_capsule_catalog_rows(
     #[cfg(not(unix))]
     {
         let _ = context;
-        capsule_catalog_summary_async(&state.data_dir).await
+        launch_catalog(state).await
     }
 }
 
@@ -281,19 +308,64 @@ pub(super) async fn capsule_interfaces(
         blocking_capsule_inventory(move || require_capsule_catalog_token(&data, &headers)).await
     };
     match inventory_result {
-        Ok(_) => Json(
-            capsule_interface_registry_summary_with_bindings(
+        Ok(context) => {
+            let own = capsule_interface_registry_summary_with_bindings(
                 &state.data_dir,
                 state.provider_registry.as_deref(),
-            )
-            .await,
-        )
-        .into_response(),
+            );
+            let mut answer = serde_json::json!(own.await);
+            answer["from_other_makers"] = from_other_makers(&state.data_dir, context).await;
+            Json(answer).into_response()
+        }
         Err(err) => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": gateway_error_text("catalog", &err) })),
         )
             .into_response(),
+    }
+}
+
+/// What the services and WebSpaces of other makers on this Home can do, in the
+/// form that each maker signed. What is here is for those who manage this Home.
+/// Reading it allows nothing: a call names the resource, and the person decides.
+async fn from_other_makers(
+    data_dir: &std::path::Path,
+    context: HomeLaunchTokenContext,
+) -> serde_json::Value {
+    let home = home_launch_auth_data_dir(data_dir);
+    let read = blocking_capsule_inventory(move || {
+        if gateway_home_system::require_admin_principal(&home, &context).is_err() {
+            return anyhow::Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for (name, bundles) in crate::outside_services::kept::here(&home)? {
+            let Some(cid) = &bundles.active else { continue };
+            let service = crate::outside_services::stored(&home, cid, &bundles.publisher_did);
+            // One that cannot be read, or says nothing, is not told as able to do nothing.
+            if let Some(service) = service?.filter(|service| !service.methods.is_empty()) {
+                found.push(serde_json::json!({
+                    "kind": "service", "name": name, "publisher_did": bundles.publisher_did,
+                    "interface": service.interface(),
+                }));
+            }
+        }
+        for space in crate::built_webspaces::offer::shown(&home)? {
+            if let Some(interface) = &space.interface {
+                found.push(serde_json::json!({
+                    "kind": "webspace", "name": space.name, "publisher_did": space.publisher_did,
+                    "interface": interface,
+                }));
+            }
+        }
+        Ok(found)
+    });
+    match read.await {
+        Ok(found) => serde_json::json!(found),
+        Err(error) => {
+            tracing::warn!("what other makers offer here cannot be read: {error:#}");
+            // Not an empty list: Home does not know.
+            serde_json::Value::Null
+        }
     }
 }
 
@@ -539,7 +611,7 @@ pub(super) async fn capsule_interface_invoke(
                 request_id,
                 StatusCode::FORBIDDEN,
                 "authority_changed",
-                "This action is no longer available.",
+                say!("server.this_action_is_no_longer_available"),
             );
         }
     }
@@ -582,26 +654,29 @@ pub(super) fn require_capsule_catalog_token(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
-    let allowed_apps = capsule_catalog_allowed_apps(data_dir);
+    let mut allowed_apps = HOMES_OWN_CATALOG_APPS.map(String::from).to_vec();
+    let own = require_home_launch_token_for_any_context(data_dir, headers, &HOMES_OWN_CATALOG_APPS);
+    if own.is_ok() {
+        return own;
+    }
+    // Only another shell needs the whole catalog to find out who may read it.
+    for capsule in capsule_catalog_summary(data_dir).capsules {
+        if capsule.role == CapsuleRole::Shell && capsule.launchable {
+            allowed_apps.push(capsule.name);
+        }
+    }
     let allowed_refs = allowed_apps.iter().map(String::as_str).collect::<Vec<_>>();
     require_home_launch_token_for_any_context(data_dir, headers, &allowed_refs)
 }
 
-fn capsule_catalog_allowed_apps(data_dir: &std::path::Path) -> Vec<String> {
-    let mut allowed = BTreeSet::from([
-        HOME_CAPSULE_ID.to_string(),
-        MARKETPLACE_CAPSULE_ID.to_string(),
-        SYSTEM_CAPSULE_ID.to_string(),
-        "assistant".to_string(),
-        "home-agent".to_string(),
-    ]);
-    for capsule in capsule_catalog_summary(data_dir).capsules {
-        if capsule.role == CapsuleRole::Shell && capsule.launchable {
-            allowed.insert(capsule.name);
-        }
-    }
-    allowed.into_iter().collect()
-}
+/// Home's own apps that read the catalog.
+const HOMES_OWN_CATALOG_APPS: [&str; 5] = [
+    HOME_CAPSULE_ID,
+    MARKETPLACE_CAPSULE_ID,
+    SYSTEM_CAPSULE_ID,
+    "assistant",
+    "home-agent",
+];
 
 fn resolve_capsule_affordance(
     data_dir: &std::path::Path,
@@ -814,7 +889,7 @@ async fn dispatch_capsule_affordance(
                 Err((
                     StatusCode::NOT_IMPLEMENTED,
                     "preparation_unavailable",
-                    "Model preparation is unavailable.".into(),
+                    say!("server.model_preparation_is_unavailable").into(),
                 ))
             }
         }
@@ -839,6 +914,14 @@ fn preparation_invoke_error(error: anyhow::Error) -> (StatusCode, &'static str, 
             StatusCode::CONFLICT,
             ModelKeptByOthers::CODE,
             ModelKeptByOthers::MESSAGE.into(),
+        );
+    }
+    use crate::api::capsule_inventory::preparation::ModelBusy;
+    if error.is::<ModelBusy>() {
+        return (
+            StatusCode::CONFLICT,
+            ModelBusy::CODE,
+            ModelBusy::MESSAGE.into(),
         );
     }
     if let Some(memory) =
@@ -867,14 +950,17 @@ fn preparation_invoke_error(error: anyhow::Error) -> (StatusCode, &'static str, 
         return (
             StatusCode::INSUFFICIENT_STORAGE,
             "not_enough_free_space",
-            format!("Not enough free disk space on this Home: {reason}. Free some space, then select Get again."),
+            format!(
+                say!("server.not_enough_free_disk_space_on_this_home"),
+                reason = reason
+            ),
         );
     }
     tracing::debug!(error = ?error, "private model preparation invocation failed");
     (
         StatusCode::CONFLICT,
         "preparation_unavailable",
-        "Model preparation is unavailable.".into(),
+        say!("server.model_preparation_is_unavailable").into(),
     )
 }
 
@@ -897,7 +983,7 @@ async fn dispatch_capsule_launch_affordance(
         ));
     }
 
-    let catalog = capsule_catalog_summary_async(&state.data_dir).await;
+    let catalog = launch_catalog(state).await;
     let catalog_target = catalog
         .capsules
         .iter()
@@ -946,6 +1032,9 @@ async fn dispatch_capsule_launch_affordance(
             "Home launch target not found".to_string(),
         )
     })?;
+    if let Some((code, why)) = no_page_to_open(&target_summary) {
+        return Err((StatusCode::CONFLICT, code, why));
+    }
     if let Some(viewer) = target_summary.viewer.as_deref() {
         ensure_home_target_package(&state.data_dir, viewer, false)
             .await
@@ -964,6 +1053,7 @@ async fn dispatch_capsule_launch_affordance(
         context,
         None,
         active_cid,
+        false,
         None,
     ))
     .await?
@@ -1012,7 +1102,42 @@ fn catalog_launch_output(
         )
     })?;
 
-    Ok(serde_json::json!({
+    let run = launch
+        .as_ref()
+        .and_then(|summary| summary.capsule_id.clone())
+        .filter(|_| target_summary.attach_kind == SCREEN);
+    let drawn = match run {
+        None => None,
+        // Home's page draws it. It has a run and a right, and no address.
+        Some(run) => {
+            let app = target_summary
+                .viewer
+                .as_deref()
+                .unwrap_or(target_summary.target.as_str());
+            let token = issue_home_projection_launch_token_with_context(
+                data_dir,
+                &target_summary.target,
+                app,
+                context,
+            )
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "launch_token_failed",
+                    err.to_string(),
+                )
+            })?;
+            Some(HomeLaunchDrawn {
+                app: app.to_string(),
+                run: Some(run),
+                window: 0,
+                app_token: token,
+                query: None,
+            })
+        }
+    };
+
+    let mut opened = serde_json::json!({
         "target": target_summary.target,
         "title": target_summary.title,
         "route": route,
@@ -1022,7 +1147,13 @@ fn catalog_launch_output(
         "launch_status": launch.as_ref().map(|summary| summary.status.clone()),
         "launch_detail": launch.as_ref().and_then(|summary| summary.detail.clone()),
         "capsule_id": launch.and_then(|summary| summary.capsule_id),
-    }))
+    });
+    if let (Some(drawn), Some(opened)) = (drawn, opened.as_object_mut()) {
+        if let Ok(serde_json::Value::Object(drawn)) = serde_json::to_value(drawn) {
+            opened.extend(drawn);
+        }
+    }
+    Ok(opened)
 }
 
 fn runtime_launch_refusal(
@@ -1060,7 +1191,7 @@ fn runtime_launch_refusal(
             launch
                 .detail
                 .clone()
-                .unwrap_or_else(|| "Runtime launch failed".to_string()),
+                .unwrap_or_else(|| say!("server.runtime_launch_failed").to_string()),
         )),
     }
 }
@@ -1144,6 +1275,7 @@ struct ResolvedCapsuleAffordance {
 mod tests {
     use super::*;
     use elastos_common::CapsuleExecution;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1152,7 +1284,7 @@ mod tests {
     async fn launch_affordance_refuses_unadmitted_viewer_without_signing_a_token() {
         use super::super::gateway_home_token::home_launch_signature_calls_for_test;
 
-        let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
+        let home = crate::setup::release_closure_tests::signed_gba_home(|_| None).await;
         fs::write(
             home.data.join("capsules/object-provider/payload.bin"),
             b"tampered",
@@ -1237,6 +1369,7 @@ mod tests {
                 |data, platform| {
                     crate::setup::linux_host_setup_message_with_kvm(data, platform, true)
                 },
+                None,
             )
             .capsules
             .into_iter()
@@ -1248,6 +1381,9 @@ mod tests {
         let ready_catalogue = || {
             use std::time::{Duration, Instant};
 
+            // A check of files from this very second is not kept, for a later
+            // change in it would leave no trace. The counts are about the others.
+            crate::setup::wait_until_browser_stamps_are_stable(data);
             // A successful release check can still be followed by a native
             // host probe timeout (two seconds) under load. Wait for the ready
             // row; the verification counts below still prove cache behavior.
@@ -1479,6 +1615,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn model_remove_says_that_the_model_is_busy() {
+        let busy = crate::api::capsule_inventory::preparation::ModelBusy;
+        let refused = preparation_invoke_error(anyhow::Error::new(busy).context("private"));
+        assert_eq!(
+            refused,
+            (
+                StatusCode::CONFLICT,
+                "model_busy",
+                "The model is busy with another answer. Ask again when it is done.".into()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn model_get_disk_refusal_keeps_the_reason_and_size() {
         let refused = anyhow::Error::new(elastos_common::NotEnoughFreeSpace { needed: 3 << 30 })
             .context("model preparation reservation");
@@ -1611,7 +1762,7 @@ mod tests {
                 continue;
             }
             activate_test_capsule(data_dir, &manifest.name);
-            let source = repo.join("capsules").join(&manifest.name);
+            let source = crate::api::capsule_inventory::development_capsule_dir(&manifest.name);
             let target = data_dir.join("capsules").join(&manifest.name);
             copy_test_tree(&source.join("capsule.json"), &target.join("capsule.json"));
             if source.join("browser").is_dir() {
@@ -1622,6 +1773,11 @@ mod tests {
                     &source.join(&manifest.entrypoint),
                     &target.join(&manifest.entrypoint),
                 );
+            } else if manifest.is_component_capsule()
+                && matches!(manifest.role, CapsuleRole::Viewer | CapsuleRole::App)
+            {
+                // A release builds this program. Nothing runs it here.
+                fs::write(target.join(&manifest.entrypoint), b"\0asm").unwrap();
             }
         }
     }
@@ -1730,9 +1886,15 @@ mod tests {
     fn capsule_catalog_lists_roles_and_launchable_capsules() {
         let data_dir = tempfile::tempdir().unwrap();
         write_capsule(data_dir.path(), "home", "app", "wasm");
-        write_capsule(data_dir.path(), "home-gui", "shell", "wasm");
         write_view(data_dir.path());
-        write_capsule(data_dir.path(), "marketplace", "app", "wasm");
+        let mut market: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../capsules/marketplace/sealed/capsule.json"
+        ))
+        .unwrap();
+        market["signature"] = serde_json::json!("test-signature");
+        write_capsule_json(data_dir.path(), "marketplace", market);
+        let folder = data_dir.path().join("capsules/marketplace");
+        fs::write(folder.join("marketplace.component.wasm"), b"\0asm").unwrap();
         write_capsule(data_dir.path(), "documents", "viewer", "wasm");
         write_capsule(data_dir.path(), "object-provider", "provider", "microvm");
 
@@ -1764,13 +1926,18 @@ mod tests {
             .map(|capsule| capsule.name.as_str())
             .collect::<Vec<_>>();
         // Terminal is a sealed app and needs no developer mode.
-        assert_eq!(launchable_shells, vec!["home-cli", "home-gui"]);
+        assert_eq!(launchable_shells, vec!["home-cli"]);
         let marketplace = catalog
             .capsules
             .iter()
             .find(|capsule| capsule.name == "marketplace")
             .unwrap();
         assert!(marketplace.launchable);
+        assert_eq!(
+            marketplace.route.as_deref(),
+            Some(""),
+            "Home draws it, without an address"
+        );
         assert_eq!(marketplace.trust_state, "local-manifest-signature");
         assert_eq!(marketplace.projection.web.state, "available");
         let provider = catalog
@@ -1889,6 +2056,36 @@ mod tests {
         assert_eq!(registry.policy.invocation_state, "runtime-gated");
     }
 
+    /// A Home of the 2.1.0-rc.5 candidate that listed or made an item and
+    /// bought nothing keeps the apps of protected content.
+    #[cfg(unix)]
+    #[test]
+    fn an_rc5_home_that_listed_and_never_bought_keeps_its_surface() {
+        use crate::home_of_2_1_fixture::HomeOf21;
+        let listed = HomeOf21::open_rc5("buyer-v3");
+        let root = listed.dir.join("protected-content");
+        for store in ["runtime-purchases", "market-purchases"] {
+            fs::remove_dir_all(root.join(store)).unwrap();
+        }
+        fs::remove_file(root.join("custody-resolved-pools.json")).unwrap();
+        let made = HomeOf21::open_rc5("share-owner");
+        fs::write(made.dir.join("config.toml"), "").unwrap();
+        for home in [&listed, &made] {
+            install_active_first_party_capsules(&home.dir);
+            let shown = || {
+                let catalog = read_model::capsule_catalog_summary_for(&home.dir, "darwin-arm64");
+                let creator = catalog
+                    .capsules
+                    .iter()
+                    .any(|capsule| capsule.name == CREATOR_CAPSULE_ID);
+                (catalog.policy.protected_content, creator)
+            };
+            assert_eq!(shown(), (true, true));
+            fs::write(home.dir.join("config.toml"), "protected_content = false\n").unwrap();
+            assert_eq!(shown(), (false, false));
+        }
+    }
+
     #[test]
     fn first_party_capsules_have_complete_projection_contract() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1935,13 +2132,12 @@ mod tests {
             })
             // WalletConnect stays out until an operator pins its config.
             .filter(|name| *name != WALLET_WALLETCONNECT_CAPSULE_ID)
-            // Services is hidden until sharing moves into People.
-            .filter(|name| *name != SERVICES_CAPSULE_ID)
             .collect::<BTreeSet<_>>();
         assert_eq!(catalog_names, expected);
         assert!(active_names.contains(WALLET_WALLETCONNECT_CAPSULE_ID));
         assert!(!catalog_names.contains(WALLET_WALLETCONNECT_CAPSULE_ID));
-        assert!(active_names.contains(SERVICES_CAPSULE_ID));
+        assert!(active_names.contains(SYSTEM_CAPSULE_ID));
+        assert!(!active_names.contains(SERVICES_CAPSULE_ID));
         assert!(!catalog_names.contains(SERVICES_CAPSULE_ID));
         // Nobody has set anything in this Home, so nothing about paid content is shown.
         assert!(!catalog.policy.protected_content);
@@ -1967,13 +2163,15 @@ mod tests {
 
         for required in [
             HOME_CAPSULE_ID,
-            "home-gui",
+            "home-desk",
             "home-cli",
             "browser",
             "wallet",
             "inbox",
             SYSTEM_CAPSULE_ID,
             "library",
+            "marketplace",
+            "assistant",
             "documents",
             "object-provider",
             "wallet-provider",
@@ -1991,17 +2189,14 @@ mod tests {
             .filter(|capsule| capsule.role == CapsuleRole::Shell && capsule.launchable)
             .map(|capsule| capsule.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(launchable_shells, vec!["home-gui"]);
-        let home_gui = catalog
+        assert!(launchable_shells.is_empty(), "their programs are not here");
+        let desktop = catalog
             .capsules
             .iter()
-            .find(|capsule| capsule.name == "home-gui")
-            .expect("home-gui must remain a first-party shell identity");
-        assert_eq!(home_gui.execution, Some(CapsuleExecution::WebProjection));
-        assert_eq!(
-            home_gui.bus_contract.as_deref(),
-            Some("elastos.runtime-projection/v1")
-        );
+            .find(|capsule| capsule.name == "home-desk")
+            .expect("the desktop must remain a first-party shell identity");
+        assert_eq!(desktop.execution, Some(CapsuleExecution::Component));
+        assert!(!catalog_names.contains("home-gui"));
         let gba = catalog
             .capsules
             .iter()
@@ -2010,22 +2205,26 @@ mod tests {
         assert_eq!(gba.role, CapsuleRole::Viewer);
         assert!(gba.installed);
         assert!(gba.launchable);
+        // Home draws a sealed viewer, and its games too. Neither has an address.
+        let page = Some("");
+        assert_eq!(gba.route.as_deref(), page);
         assert_eq!(
             gba.accepted_content
                 .iter()
                 .map(|content| content.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["gba-nonogram", "gba-ucity"]
+            vec!["gba-nonogram"]
         );
-        let ucity = catalog
+        let nonogram = catalog
             .capsules
             .iter()
-            .find(|capsule| capsule.name == "gba-ucity")
-            .expect("installed active uCity demo must remain in the product catalog");
-        assert_eq!(ucity.role, CapsuleRole::Content);
-        assert_eq!(ucity.viewer.as_deref(), Some("gba-emulator"));
-        assert!(ucity.launchable);
-        assert_eq!(ucity.launch_target.as_deref(), Some("gba-ucity"));
+            .find(|capsule| capsule.name == "gba-nonogram")
+            .expect("installed active Nonogram must remain in the product catalog");
+        assert_eq!(nonogram.role, CapsuleRole::Content);
+        assert_eq!(nonogram.viewer.as_deref(), Some("gba-emulator"));
+        assert!(nonogram.launchable);
+        assert_eq!(nonogram.launch_target.as_deref(), Some("gba-nonogram"));
+        assert_eq!(nonogram.route.as_deref(), page);
 
         let by_name = catalog
             .capsules
@@ -2038,8 +2237,9 @@ mod tests {
             ("wallet", CapsuleRole::App),
             ("documents", CapsuleRole::Viewer),
             ("archive-manager", CapsuleRole::Viewer),
+            ("file-viewer", CapsuleRole::Viewer),
             ("home-cli", CapsuleRole::Shell),
-            ("home-gui", CapsuleRole::Shell),
+            ("home-desk", CapsuleRole::Shell),
             ("object-provider", CapsuleRole::Provider),
             ("wallet-provider", CapsuleRole::Provider),
             ("net-provider", CapsuleRole::Provider),
@@ -2061,13 +2261,32 @@ mod tests {
             ])
         );
         assert_eq!(
-            by_name["gba-emulator"]
+            by_name["file-viewer"]
                 .requires
                 .iter()
                 .map(|requirement| requirement.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["object-provider"]
         );
+        for name in ["library", "marketplace", "assistant"] {
+            let app = by_name[name];
+            assert_eq!(app.role, CapsuleRole::App, "{name}");
+            assert_eq!(app.execution, Some(CapsuleExecution::Component), "{name}");
+            assert!(app.installed && app.launchable, "{name}");
+            assert_eq!(app.route.as_deref(), Some(""), "{name}");
+            assert!(app.requires.is_empty(), "{name}");
+        }
+        // A sealed app says what it may reach in its asks, and Home finds the
+        // files it opens. It names no part of Home that it needs.
+        for sealed in [
+            "archive-manager",
+            "gba-emulator",
+            "media-viewer",
+            "documents",
+            "library",
+        ] {
+            assert!(by_name[sealed].requires.is_empty(), "{sealed}");
+        }
         assert!(!by_name.contains_key("chat"));
         assert_eq!(by_name["chat-room"].projection.cli.state, "facts-only");
         assert_eq!(by_name["browser"].projection.cli.state, "facts-only");
@@ -2090,7 +2309,12 @@ mod tests {
             let capsule = by_name[target.target.as_str()];
             assert_eq!(target.title, capsule.title);
             assert_eq!(target.description, capsule.description);
-            assert_eq!(target.route.as_str(), capsule.route.as_deref().unwrap());
+            // Home's page draws the larger screen, whichever app has it.
+            let app = capsule.viewer.as_deref().unwrap_or(&capsule.name);
+            let larger =
+                crate::api::browser_capsules::has_larger_screen(&by_name[app].wit_interfaces);
+            assert_eq!(target.attach_kind == "screen", larger, "{}", capsule.name);
+            assert_eq!(Some(target.route.as_str()), capsule.route.as_deref());
             assert_eq!(target.role, capsule.role);
             assert_eq!(target.viewer, capsule.viewer);
             assert_eq!(target.viewer_title, capsule.viewer_title);
@@ -2220,6 +2444,8 @@ mod tests {
             ("gba-emulator", ".gba"),
             ("documents", ".md"),
             ("archive-manager", ".zip"),
+            ("media-viewer", ".epub"),
+            ("file-viewer", ".pdf"),
         ] {
             assert!(registry
                 .interfaces
@@ -2281,7 +2507,7 @@ mod tests {
     fn preparation_caller_method_revalidation_preserves_current_membership_and_descriptor() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let original: serde_json::Value = serde_json::from_slice(
-            &fs::read(repo.join("capsules/marketplace/capsule.json")).unwrap(),
+            &fs::read(repo.join("capsules/marketplace/sealed/capsule.json")).unwrap(),
         )
         .unwrap();
         let request = CapsuleInterfaceInvokeRequest {
@@ -2523,6 +2749,7 @@ mod tests {
 
     fn catalog_target_summary() -> HomeTargetSummary {
         HomeTargetSummary {
+            destination: None,
             target: "documents".to_string(),
             window_policy: None,
             title: "Documents".to_string(),
@@ -2534,6 +2761,37 @@ mod tests {
             viewer: None,
             viewer_title: None,
             icon: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn method_examples_catalog_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = bind_device_session_grant(dir.path(), &[HOME_CAPSULE_ID]).unwrap();
+        let mut target = catalog_target_summary();
+        // A route-less target keeps this check local to the result builder.
+        target.route.clear();
+        let launch = GatewayRuntimeLaunchOutcome {
+            status: "launched".into(),
+            capsule_id: Some(target.target.clone()),
+            detail: None,
+        };
+        let mut screen = target.clone();
+        screen.attach_kind = SCREEN.into();
+        let replies = [
+            (&target, None),
+            (&target, Some(launch.clone())),
+            (&screen, Some(launch)),
+        ]
+        .map(|(target, outcome)| {
+            catalog_launch_output(dir.path(), target, &context, outcome).unwrap()
+        });
+        assert_eq!(replies[2]["app"], "documents");
+        assert_eq!(replies[2]["run"], "documents");
+        assert!(!replies[2]["app_token"].as_str().unwrap().is_empty());
+        assert!(replies[1].get("app_token").is_none());
+        for app in ["home-cli", "home-desk"] {
+            crate::api::method_examples::check_output(&format!("{app}/capsule.open"), &replies);
         }
     }
 
@@ -2568,6 +2826,7 @@ mod tests {
             (AccessDenial::PrincipalRequired, StatusCode::FORBIDDEN),
             (AccessDenial::NoVerifiedWallet, StatusCode::FORBIDDEN),
             (AccessDenial::OwnershipDenied, StatusCode::FORBIDDEN),
+            (AccessDenial::NoCopy, StatusCode::FORBIDDEN),
             (AccessDenial::NotConfigured, StatusCode::SERVICE_UNAVAILABLE),
             (
                 AccessDenial::Unavailable("try again".into()),

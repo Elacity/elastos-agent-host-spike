@@ -136,7 +136,7 @@ pub(crate) const CUSTODY_PROVIDER_FIX: &str = "setup --with custody-provider";
 pub(crate) const DECRYPT_PROVIDER_FIX: &str = "setup --with protected-content-decrypt-provider";
 pub(crate) const CONTENT_STORAGE_FIX: &str = "setup --with kubo,ipfs-provider";
 pub(crate) const SERVED_POOLS_FIX: &str =
-    "Open Inbox on this Home and approve the pool hosting request.";
+    say!("server.open_inbox_on_this_home_and_approve_the_pool");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PreflightCheck {
@@ -361,7 +361,7 @@ pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
             "custody_provider",
             "custody_provider_missing",
             None,
-            "Ask this peer's operator to advertise both the custody and chain roles on its node card.",
+            say!("server.ask_this_peers_operator_to_advertise_both_the"),
         )
     }];
     checks.push(if has("ipfs") {
@@ -371,7 +371,7 @@ pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
             "content_storage",
             "content_storage_missing",
             None,
-            "Ask this peer's operator to advertise the ipfs role on its node card.",
+            say!("server.ask_this_peers_operator_to_advertise_the_ipfs"),
         )
     });
     CustodyPreflight {
@@ -407,8 +407,7 @@ pub(crate) struct CustodySummary {
     /// Plan B T2.3: every pool this Home serves a custody node for.
     pub(crate) serving: Vec<ServingView>,
     /// The served pools from before the served-pools map with no matching
-    /// consent, by pool fingerprint; left on disk untouched (user decision
-    /// 2026-11-12 10:35).
+    /// consent, by pool fingerprint; left on disk untouched.
     pub(crate) serving_needs_attention: Vec<String>,
     /// This Home's own pool, when it has an own root (S2-R3-F1): Hosting
     /// asks to confirm its publisher while none is kept.
@@ -826,6 +825,9 @@ pub(crate) async fn summary(
     // Plan B T2.3: every served pool.
     let nodes = served_nodes_or_warn(data_dir);
     // This Home's node address, from the first served node's route.
+    if let (Some(_), Some(endpoint)) = (nodes.first(), carrier) {
+        crate::carrier::wait_for_startup_relay(endpoint).await;
+    }
     let address = nodes.first().and_then(|node| node_address(node, carrier));
     let mut serving = Vec::new();
     for node in nodes {
@@ -1112,9 +1114,7 @@ pub(crate) fn local_node_removable(data_dir: &Path) -> anyhow::Result<()> {
         return Err(CustodyRefusal::new("pool_installed").into());
     }
     let node_file = path_present(&local_node_path(data_dir))?;
-    let own_did = elastos_identity::load_existing_did(data_dir)
-        .map(|(_, did)| did)
-        .ok();
+    let own_did = elastos_identity::existing_runtime_did(data_dir).ok();
     let refused =
         |code: &'static str| -> anyhow::Result<()> { Err(CustodyRefusal::new(code).into()) };
     // Plan B T2.2: only this Home's own root is Remove's; a served pool's
@@ -1183,9 +1183,7 @@ pub async fn finish_interrupted_local_node_changes(data_dir: &Path) {
 /// Whether the custody root at `root_path` trusts this Home's own Runtime,
 /// as Include leaves it.
 fn root_trusts_this_home_at(data_dir: &Path, root_path: &str) -> anyhow::Result<bool> {
-    let own_did = elastos_identity::load_existing_did(data_dir)
-        .map(|(_, did)| did)
-        .ok();
+    let own_did = elastos_identity::existing_runtime_did(data_dir).ok();
     Ok(matches!(
         crate::custody_consent::custody_root_trust_at(data_dir, root_path)?,
         crate::custody_consent::RootTrust::Trusts(owner) if Some(&owner) == own_did.as_ref()
@@ -1248,7 +1246,7 @@ fn own_root_path_for_include(data_dir: &Path) -> anyhow::Result<String> {
     reserve_custody_root_for_new_pool(data_dir, &fingerprint.full)
 }
 
-/// Plan B T2.2 (user decision 2026-11-12 10:35): the root a new pool takes,
+/// Plan B T2.2: the root a new pool takes,
 /// and reserves it. `inactive` goes only to the first pool this Home ever
 /// holds and is never handed out again; every later pool takes
 /// `pools/<hex>`, `<hex>` being its pool fingerprint. The `pools` folder,
@@ -1285,7 +1283,7 @@ pub(crate) fn reserve_custody_root_for_new_pool(
     Ok(path)
 }
 
-/// Plan B T2.2 (user decision 2026-11-12 10:35): the roots this Home holds or
+/// Plan B T2.2: the roots this Home holds or
 /// has given out: every root on disk, and every root an approving request
 /// holds (`approving_roots`). Include and approving roots count.
 pub(crate) fn custody_roots_in_use(
@@ -2472,8 +2470,7 @@ fn read_local_node_or_warn(data_dir: &Path) -> Option<LocalNode> {
 
 fn own_home(data_dir: &Path, local: Option<&LocalNode>) -> OwnHome {
     OwnHome {
-        did: elastos_identity::load_existing_did(data_dir)
-            .map(|(_, did)| did)
+        did: elastos_identity::existing_runtime_did(data_dir)
             .inspect_err(|error| tracing::debug!(%error, "this Home has no DID yet"))
             .ok(),
         local_node_bytes: local.map(|node| node.bytes.clone()),
@@ -2976,7 +2973,7 @@ fn read_members_record(data_dir: &Path, config_sha256: &str) -> Option<PoolMembe
 /// Item 10 (Plan B T4.3): the connect ticket for each member of this Home's
 /// installed pool, by the member's Carrier peer DID, chosen as pool health
 /// chooses it: the operator's peer entry first, then the member card this
-/// Home kept (lead ruling C1). Pool descriptors carry no tickets; every
+/// Home kept. Pool descriptors carry no tickets; every
 /// other route goes through Carrier discovery. Only the owner that formed
 /// the pool from cards keeps them, so any other Home gets an empty map.
 pub(crate) fn kept_card_tickets(data_dir: &Path) -> BTreeMap<String, String> {
@@ -3534,7 +3531,7 @@ pub(crate) mod tests {
             );
         }
 
-        // Lead ruling C1: the operator's peer entry comes before the kept
+        // The operator's peer entry comes before the kept
         // card, as in pool health.
         let alice = peer_did(&texts[0]);
         let entry_ticket = parse_node_card(&labelled_card("Dave", "Rome", STORAGE))
@@ -3598,9 +3595,9 @@ pub(crate) mod tests {
         let dir = safe_ancestor_tempdir();
         let data_dir = data_dir(&dir);
         let cards = [
-            remote(&labelled_card("Anders", "Panama", STORAGE)),
-            remote(&labelled_card("Anders", "Panama", STORAGE)),
-            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Sample", "Region", STORAGE)),
+            remote(&labelled_card("Sample", "Region", STORAGE)),
+            remote(&labelled_card("Sample", "Region", STORAGE)),
         ];
         let error = install(&data_dir, &cards, 365).await.unwrap_err();
         assert_eq!(refusal(&error).code(), "no_signing_key");
@@ -3612,7 +3609,7 @@ pub(crate) mod tests {
         assert!(record
             .members
             .iter()
-            .all(|member| member.run_by == "Anders" && member.location == "Panama"));
+            .all(|member| member.run_by == "Sample" && member.location == "Region"));
     }
 
     #[tokio::test]
@@ -4242,7 +4239,7 @@ pub(crate) mod tests {
         assert!(local_node_path(&data_dir).exists());
 
         std::fs::remove_file(&pool).unwrap();
-        // Plan B T2.2 (removal approved 2026-11-12 10:35): a served node no
+        // Plan B T2.2: a served node no
         // longer blocks Remove of this Home's own node; the served node stays.
         let served = crate::protected_content_config::custody_node_descriptor_path(&data_dir);
         create_owner_only_file(&served, b"{}", "test served node").unwrap();
@@ -4286,7 +4283,7 @@ pub(crate) mod tests {
             .exists());
     }
 
-    /// Lead ruling 2026-11-13: the node-file case of `own_root_path` never
+    /// The node-file case of `own_root_path` never
     /// applies to a root that names another owner.
     #[test]
     fn a_root_naming_another_owner_beside_the_node_file_is_not_this_homes_own() {

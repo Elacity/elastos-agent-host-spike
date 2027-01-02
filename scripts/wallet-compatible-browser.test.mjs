@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { connectionView, viewText } from '../capsules/_shared/wallet-connection-view.mjs';
+import { spoken } from "./words.mjs";
 
 if (!vm.SourceTextModule) {
   test('compatible browser wallet host checks', (t) => {
@@ -27,7 +28,7 @@ async function hostWithProviders(announcements, fetchJson = async () => { throw 
     };
     providers.set(index, provider);
   }
-  const source = await readFile(new URL('../capsules/home/browser/home-wallet-connector-host.js', import.meta.url), 'utf8');
+  const source = spoken(await readFile(new URL('../capsules/home/browser/home-wallet-connector-host.js', import.meta.url), 'utf8'));
   const windowListeners = new Map();
   const window = {
     addEventListener(name, cb) { windowListeners.set(name, cb); },

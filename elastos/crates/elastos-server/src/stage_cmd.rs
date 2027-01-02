@@ -237,6 +237,14 @@ async fn stage_bundle_observed(
     let _lifecycle = crate::app_install::wait_for_signature_lock(data_dir)
         .await
         .map_err(|e| BundleRefusal::Store(e.to_string()))?;
+    if let Some(provider) = &provider {
+        let service = crate::outside_services::Service::of(&bundle, provider, &accepted.signer_did)?;
+        if let Some(service) = service {
+            service.program_here()?;
+            crate::outside_services::kept::may_come(data_dir, &service, &cid.to_string())
+                .map_err(|e| BundleRefusal::ServiceRefused(e.to_string()))?;
+        }
+    }
     let _no_update = hold_off_updates(data_dir)?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
@@ -1110,6 +1118,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_walk_at_staging_is_under_the_four_limits() {
+        use elastos_common::test_process::TestCommand as _;
         let home = Home::trusting(&[&key(1)], false).await;
         let nested = |folder: &Path, levels: usize| {
             let mut dir = folder.to_path_buf();
@@ -1138,7 +1147,7 @@ mod tests {
             let made = std::process::Command::new("sh")
                 .current_dir(folder)
                 .args(["-c", &format!("{steps}: > {}", "n".repeat(left))])
-                .status()
+                .test_status()
                 .unwrap();
             assert!(made.success());
         };
@@ -1237,7 +1246,14 @@ mod tests {
         assert!(guide.contains("Empty folders are not part of a bundle's name or its stored bytes"));
         let cli = include_str!("main.rs");
         assert!(cli.contains("\"empty_folders\": staged.empty_folders"));
-        assert!(cli.contains("Empty folders are not part of a bundle's name or its stored bytes"));
+        // The sentence stands in words/, and the command names it.
+        let key = "\"cli.empty_folders_are_not_part_of_a_bundles_name\"";
+        assert!(cli.contains(key));
+        assert!(
+            include_str!("../../../../words/en/cli.json").contains(&format!(
+                "{key}: \"Empty folders are not part of a bundle's name or its stored bytes"
+            ))
+        );
     }
 
     #[test]
@@ -1332,7 +1348,9 @@ mod tests {
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
         // folder_or_archive_cid uses the release budget for admission.
-        // Legacy pin recovery walks each installed slot under what is left.
+        // Legacy pin recovery walks each installed slot under what is left, and
+        // an install walks each part that the app pins in the same way: both
+        // through `walk_under`, which has the one call.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());

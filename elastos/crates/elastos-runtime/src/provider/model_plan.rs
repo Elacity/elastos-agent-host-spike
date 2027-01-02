@@ -1,4 +1,6 @@
 //! The model provider owns its journal and reads a metadata projection only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::bridge::BridgeError;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use super::bridge::ProviderConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -21,6 +23,48 @@ pub(super) struct ModelInputs {
     #[cfg(target_os = "linux")]
     pub connections: std::os::fd::OwnedFd,
 }
+/// The longest name of the helper's sockets.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) const HOSTED_SOCKET: &str = "hosted.sock";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn can_name_a_socket(path: &Path) -> bool {
+    // Only the macOS box writes this path into a profile.
+    let any = cfg!(target_os = "linux");
+    let plain = |byte: u8| any || byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+    path.to_str()
+        .is_some_and(|path| path.len() < 104 && path.bytes().all(plain))
+}
+
+/// Where the helper's sockets go: `usual`, or `short` when they cannot be named
+/// there. The engine's own socket is in the short one always.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn broker_ipc_root(usual: &Path, short: &Path) -> Result<PathBuf, BridgeError> {
+    let usual = fs::canonicalize(usual).map_err(BridgeError::Spawn)?;
+    if can_name_a_socket(&usual.join("em-123456").join(HOSTED_SOCKET)) {
+        return Ok(usual);
+    }
+    let short = fs::canonicalize(short).map_err(BridgeError::Spawn)?;
+    if super::engine_plan::keeps_an_owned_child(&short) == Ok(true) {
+        return Ok(short);
+    }
+    let why = "model start refused: no safe folder for its sockets";
+    Err(BridgeError::Refused(why.into()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn broker_ipc_dir() -> Result<(tempfile::TempDir, fs::File), BridgeError> {
+    let root = broker_ipc_root(&std::env::temp_dir(), Path::new("/tmp"))?;
+    let ipc_dir = tempfile::Builder::new()
+        .prefix("em-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .map_err(BridgeError::Spawn)?;
+    let ipc_lock = super::checked_executable::create_ipc_liveness_lock(ipc_dir.path())
+        .map_err(|error| BridgeError::Refused(format!("model start refused: {error}")))?;
+    Ok((ipc_dir, ipc_lock))
+}
+
 /// Starts the model provider, on a host that gives no private namespace without
 /// one. Such a host refuses the engine as well, and this provider is the one that
 /// tells the person why.
@@ -125,7 +169,7 @@ impl ModelInputs {
             if value["schema"] != "elastos.model-offer-projection/v1"
                 || value.as_object().is_none_or(|object| object.len() != 4)
                 || entry.file_name().to_str()
-                    != Some(format!("{:x}.json", Sha256::digest(id.as_bytes())).as_str())
+                    != Some(format!("{}.json", hex::encode(Sha256::digest(id.as_bytes()))).as_str())
             {
                 return Err("model start refused: invalid projection binding".into());
             }
@@ -205,9 +249,50 @@ impl ModelInputs {
 mod tests {
     use super::*;
 
+    /// The usual folder as long as every socket can have a name there, then the
+    /// short one, and that one only when nobody else can change what lies in it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_sockets_of_the_ai_helper_go_where_they_can_be_named() {
+        // Closed, whatever the person's umask is.
+        let closed = fs::Permissions::from_mode(0o700);
+        let mut top = tempfile::Builder::new();
+        let top = top.permissions(closed).tempdir_in("/tmp").unwrap();
+        let top = top.path().canonicalize().unwrap();
+        let make = |name: &str| {
+            let folder = top.join(name);
+            fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+            folder
+        };
+        let short = make("s");
+        let root = |usual: &Path| broker_ipc_root(usual, &short);
+        let longest = "/em-123456/hosted.sock";
+        let of_length = |length: usize| make(&"t".repeat(length - top.as_os_str().len() - 1));
+        let fits = of_length(103 - longest.len());
+        assert_eq!(root(&fits).unwrap(), fits);
+        let long = of_length(104 - longest.len());
+        assert_eq!(root(&long).unwrap(), short);
+        // Only the box of the Mac cannot write this one down.
+        let spaced = make("a b");
+        let there = if cfg!(target_os = "linux") {
+            &spaced
+        } else {
+            &short
+        };
+        assert_eq!(&root(&spaced).unwrap(), there);
+        // What is not there is not taken for a folder that is too long.
+        let missing = root(&top.join("missing")).unwrap_err();
+        assert!(matches!(missing, BridgeError::Spawn(_)), "{missing}");
+        fs::set_permissions(&short, fs::Permissions::from_mode(0o777)).unwrap();
+        let open = root(&long).unwrap_err().to_string();
+        assert!(open.contains("no safe folder for its sockets"), "{open}");
+        assert_eq!(root(&fits).unwrap(), fits);
+    }
+
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
     fn model_profile_denies_fork_at_runtime() {
+        use elastos_common::test_process::TestCommand as _;
         use std::process::Command;
         let home = tempfile::tempdir_in("/private/tmp").unwrap();
         let base = home.path().canonicalize().unwrap();
@@ -235,10 +320,10 @@ int main(void) {
             .arg(&source)
             .arg("-o")
             .arg(&binary)
-            .output()
+            .test_output()
             .unwrap();
         assert!(compiled.status.success(), "{compiled:?}");
-        let control = Command::new(&binary).output().unwrap();
+        let control = Command::new(&binary).test_output().unwrap();
         assert!(control.status.success(), "{control:?}");
         assert_eq!(control.stdout, b"fork=1 errno=0\n");
         let config = ProviderConfig {
@@ -264,7 +349,7 @@ int main(void) {
                 .arg("-f")
                 .arg(&policy)
                 .arg(&binary)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(result.status.success(), "{result:?}");
             assert!(result.stderr.is_empty(), "{result:?}");

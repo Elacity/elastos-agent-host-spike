@@ -30,8 +30,8 @@ PREFIXES = (
     "elastos/crates/elastos-server/src/init/",
     "elastos/crates/elastos-capsule-os/src/",
     "elastos/crates/elastos-frame-rules/src/",
+    "elastos/app-library/elastos-pass/src/",
     "elastos/crates/elastos-bundle-identity/",
-    "elastos/wit-bus-v2/",
     "elastos/wit/packages/",
     "tools/capsule-builder/",
 )
@@ -43,6 +43,7 @@ FILES = frozenset({
     # elastos init writes the starter app from these.
     "elastos/crates/elastos-server/src/init.rs", "elastos/crates/elastos-server/src/init_cmd.rs",
     "elastos/crates/elastos-server/src/app_library.rs", "elastos/crates/elastos-common/src/wit_pins.rs",
+    "elastos/crates/elastos-common/src/access_proof.rs",
     "elastos/tests/fixtures/components/bus-v2/Cargo.lock",
     "rust-toolchain.toml",
     "scripts/cc2-cross-os-cid-check.sh",

@@ -68,13 +68,21 @@ impl Answer {
     }
 
     pub fn read(bytes: &[u8]) -> Self {
-        let odd = || Self::no("Home gave an answer that Sharing cannot read.");
+        let odd = || {
+            Self::no(say!(
+                "services.home_gave_an_answer_that_sharing_cannot_read"
+            ))
+        };
         let Ok(mut answer) = serde_json::from_slice::<serde_json::Value>(bytes) else {
             return odd();
         };
         match answer["status"].as_str() {
             Some("ok") => Self(Ok(answer["data"].take())),
-            Some("error") => Self::no(answer["message"].as_str().unwrap_or("Home said no.")),
+            Some("error") => Self::no(
+                answer["message"]
+                    .as_str()
+                    .unwrap_or(say!("services.home_said_no")),
+            ),
             _ => odd(),
         }
     }
@@ -161,19 +169,19 @@ pub struct Sharing {
 fn thing(kind: &str) -> (&'static str, &'static str, &'static str) {
     match kind {
         "remote_model" => (
-            "AI model",
-            "Contacts you say yes to can use the AI model on this computer. It keeps running here.",
-            "Assistant",
+            say!("services.ai_model"),
+            say!("services.contacts_you_say_yes_to_can_use_the_ai_model"),
+            say!("services.assistant"),
         ),
         "browser_engine" => (
-            "Browser Engine",
-            "Contacts you say yes to can run their Browser pages on this computer.",
-            "Browser",
+            say!("services.browser_engine"),
+            say!("services.contacts_you_say_yes_to_can_run_their_browser"),
+            say!("services.browser"),
         ),
         _ => (
-            "Browser Exit",
-            "Contacts you say yes to can open web pages through this computer.",
-            "Browser",
+            say!("services.browser_exit"),
+            say!("services.contacts_you_say_yes_to_can_open_web_pages"),
+            say!("services.browser"),
         ),
     }
 }
@@ -195,17 +203,25 @@ fn line(text: &str, most: usize) -> String {
     clean.trim().to_string()
 }
 
+/// A text of somebody's own choosing, between two marks. Home says the sentences
+/// of this app in the person's language, leaves what is marked as it is, and
+/// takes the marks away.
+fn theirs(text: &str) -> String {
+    let text = text.replace(['\u{2068}', '\u{2069}'], "\u{fffd}");
+    format!("\u{2068}{text}\u{2069}")
+}
+
 fn name_of(person: &Person) -> String {
     let name = line(&person.name, LONGEST_NAME);
     match name.is_empty() {
-        true => "A contact without a name".into(),
-        false => name,
+        true => say!("services.a_contact_without_a_name").into(),
+        false => theirs(&name),
     }
 }
 
 fn mine_name(mine: &Mine) -> String {
     match &mine.name {
-        Some(name) => line(name, LONGEST_NAME),
+        Some(name) => theirs(&line(name, LONGEST_NAME)),
         None => thing(&mine.kind).0.into(),
     }
 }
@@ -228,7 +244,7 @@ fn turn(page: &mut Document, part: usize, parts: usize, next: &str) -> Result<()
         page.button("next", next)?;
     }
     if part > 0 {
-        page.button("previous", "Back to the ones before")?;
+        page.button("previous", say!("services.back_to_the_ones_before"))?;
     }
     Ok(())
 }
@@ -246,7 +262,7 @@ impl Sharing {
     pub fn look_at(&mut self, answer: Answer) {
         self.busy = false;
         let list = answer.0.and_then(|data| {
-            let odd = |_| "Home gave an answer that Sharing cannot read.".to_string();
+            let odd = |_| say!("services.home_gave_an_answer_that_sharing_cannot_read").to_string();
             serde_json::from_value::<List>(data).map_err(odd)
         });
         match list {
@@ -277,7 +293,8 @@ impl Sharing {
     pub fn no_models_yet(&mut self) {
         let who = self.person().map(name_of).unwrap_or_default();
         self.said = Some(format!(
-            "{who}'s Home has not answered yet, or names no model for you. Look again later."
+            say!("services.who_s_home_has_not_answered_yet_or_names_no"),
+            who = who
         ));
     }
 
@@ -382,8 +399,11 @@ impl Sharing {
             wanted.terms_ack = terms.map(|terms| terms.ack.as_str());
             let name = mine_name(mine);
             return wanted.change(match sharing {
-                true => format!("Your contacts can now ask for: {name}."),
-                false => format!("No longer shared: {name}."),
+                true => format!(
+                    say!("services.your_contacts_can_now_ask_for_name"),
+                    name = name
+                ),
+                false => format!(say!("services.no_longer_shared_name"), name = name),
             });
         }
         let Some(person) = self.person() else {
@@ -400,7 +420,10 @@ impl Sharing {
             let mut wanted = Wanted::new("others", offer, true);
             wanted.model_offer_id = Some(&model.id);
             wanted.model_offer_revision = Some(&model.revision);
-            let step = wanted.change(format!("You asked {who}. The answer shows up here."));
+            let step = wanted.change(format!(
+                say!("services.you_asked_who_the_answer_shows_up_here"),
+                who = who
+            ));
             self.page = Page::Person(offer.to_string());
             self.part = 0;
             return step;
@@ -410,8 +433,10 @@ impl Sharing {
         };
         let offer = theirs.offer_id.clone();
         match word {
-            "ask" => Wanted::new("others", &offer, true)
-                .change(format!("You asked {who}. The answer shows up here.")),
+            "ask" => Wanted::new("others", &offer, true).change(format!(
+                say!("services.you_asked_who_the_answer_shows_up_here"),
+                who = who
+            )),
             "remove" => Wanted::new("others", &offer, false).change("Removed.".into()),
             "models" => {
                 let step = Wanted::new("catalog", &offer, true).change(String::new());
@@ -428,10 +453,10 @@ impl Sharing {
         let mut page = Document::new();
         match (&self.list, &self.page) {
             (None, _) | (_, Page::Start) => {
-                page.heading(1, "Sharing")?;
+                page.heading(1, say!("services.sharing"))?;
                 self.words(&mut page)?;
                 if !self.busy && self.said.is_some() {
-                    page.button("again", "Try again")?;
+                    page.button("again", say!("services.try_again"))?;
                 }
             }
             (Some(list), Page::Mine) => self.mine(&mut page, list)?,
@@ -445,9 +470,9 @@ impl Sharing {
     /// What just happened, or that something is going on.
     fn words(&self, page: &mut Document) -> Result<(), String> {
         let text = match (&self.said, self.busy) {
-            (_, true) => "One moment…",
+            (_, true) => say!("services.one_moment"),
             (Some(said), false) if !said.is_empty() => said.as_str(),
-            (None, false) if self.list.is_none() => "One moment…",
+            (None, false) if self.list.is_none() => say!("services.one_moment"),
             _ => return Ok(()),
         };
         let spans = vec![Span::Strong(line(text, LONGEST_TEXT))];
@@ -455,15 +480,15 @@ impl Sharing {
     }
 
     fn mine(&self, page: &mut Document, list: &List) -> Result<(), String> {
-        page.heading(1, "What you share")?;
-        page.paragraph(
-            "Only your contacts can ask for these, and you answer each request in Inbox.",
-        )?;
+        page.heading(1, say!("services.what_you_share"))?;
+        page.paragraph(say!(
+            "services.only_your_contacts_can_ask_for_these_and_you"
+        ))?;
         self.words(page)?;
         let parts = list.mine.len().div_ceil(MINE_ON_A_PAGE).max(1);
         let part = self.part.min(parts - 1);
         if list.mine.is_empty() {
-            page.paragraph("There is nothing on this computer that you could share yet.")?;
+            page.paragraph(say!("services.there_is_nothing_on_this_computer_that_you"))?;
         }
         let shown = list.mine.iter().enumerate();
         for (at, mine) in shown.skip(part * MINE_ON_A_PAGE).take(MINE_ON_A_PAGE) {
@@ -478,53 +503,69 @@ impl Sharing {
                 (true, _) => confirm(
                     page,
                     &format!("stop.{at}"),
-                    &format!("Stop sharing: {name}"),
-                    &format!("Stop sharing {name}? Your contacts can no longer start to use it."),
+                    &format!(say!("services.stop_sharing_name"), name = name),
+                    &format!(
+                        say!("services.stop_sharing_name_your_contacts_can_no_longer"),
+                        name = name
+                    ),
                 )?,
                 (false, Some(terms)) => confirm(
                     page,
                     &format!("share.{at}"),
-                    &format!("Share: {name}"),
-                    &format!("{} Do you accept these terms and share it?", terms.text),
+                    &format!(say!("services.share_name"), name = name),
+                    &format!(
+                        say!("services.text_do_you_accept_these_terms_and_share_it"),
+                        text = terms.text
+                    ),
                 )?,
                 (false, None) => {
-                    page.button(&format!("share.{at}"), &format!("Share: {name}"))?;
+                    page.button(
+                        &format!("share.{at}"),
+                        &format!(say!("services.share_name"), name = name),
+                    )?;
                 }
             }
         }
-        turn(page, part, parts, "More")?;
+        turn(page, part, parts, say!("services.more"))?;
         page.push(Block::Rule)?;
-        page.button("people", "What your contacts share")?;
-        page.button("again", "Look again")
+        page.button("people", say!("services.what_your_contacts_share"))?;
+        page.button("again", say!("services.look_again"))
     }
 
     fn people(&self, page: &mut Document, list: &List) -> Result<(), String> {
-        page.heading(1, "What your contacts share")?;
+        page.heading(1, say!("services.what_your_contacts_share"))?;
         self.words(page)?;
         match list.people.is_empty() {
-            true => page.paragraph("You have no contacts yet. Add somebody in People first.")?,
-            false => page.paragraph("Choose a contact to see what you can ask them for.")?,
+            true => page.paragraph(say!("services.you_have_no_contacts_yet_add_somebody_in"))?,
+            false => page.paragraph(say!(
+                "services.choose_a_contact_to_see_what_you_can_ask_them"
+            ))?,
         }
         for (at, person) in list.people.iter().enumerate() {
             let asked = person.offers.iter().filter(|o| o.state != "available");
             let name = name_of(person);
             let label = match asked.count() {
                 0 => name,
-                1 => format!("{name} (asked for 1 thing)"),
-                many => format!("{name} (asked for {many} things)"),
+                1 => format!(say!("services.name_asked_for_1_thing"), name = name),
+                many => format!(
+                    say!("services.name_asked_for_many_things"),
+                    name = name,
+                    many = many
+                ),
             };
             page.button(&format!("person.{at}"), &label)?;
         }
-        turn(page, list.page, list.pages, "More contacts")?;
+        turn(page, list.page, list.pages, say!("services.more_contacts"))?;
         if !list.set_up_here.is_empty() {
-            let names = line(&list.set_up_here.join(", "), LONGEST_TEXT);
+            let names = theirs(&line(&list.set_up_here.join(", "), LONGEST_TEXT));
             page.paragraph(&format!(
-                "Set up for this computer by its administrator: {names}"
+                say!("services.set_up_for_this_computer_by_its_administrator"),
+                names = names
             ))?;
         }
         page.push(Block::Rule)?;
-        page.button("mine", "What you share")?;
-        page.button("again", "Look again")
+        page.button("mine", say!("services.what_you_share"))?;
+        page.button("again", say!("services.look_again"))
     }
 
     fn one_person(&self, page: &mut Document) -> Result<(), String> {
@@ -538,54 +579,77 @@ impl Sharing {
             let (name, _, app) = thing(&theirs.kind);
             let model = theirs.kind == "remote_model";
             let body = match theirs.state.as_str() {
-                "available" => format!("You can ask {who} for this. They say yes or no."),
-                "requested" => format!("You asked. {who} has not answered yet."),
-                "approved" | "active" => format!("{who} said yes. Use it in {app}."),
-                "expired" => "The permission has ended. You can ask again.".to_string(),
-                "denied" => format!("{who} said no."),
-                _ => "Not available now.".to_string(),
+                "available" => format!(
+                    say!("services.you_can_ask_who_for_this_they_say_yes_or_no"),
+                    who = who
+                ),
+                "requested" => format!(
+                    say!("services.you_asked_who_has_not_answered_yet"),
+                    who = who
+                ),
+                "approved" | "active" => format!(
+                    say!("services.who_said_yes_use_it_in_app"),
+                    who = who,
+                    app = app
+                ),
+                "expired" => {
+                    say!("services.the_permission_has_ended_you_can_ask_again").to_string()
+                }
+                "denied" => format!(say!("services.who_said_no"), who = who),
+                _ => say!("services.not_available_now").to_string(),
             };
             card(page, name.to_string(), &body)?;
             let again = matches!(theirs.state.as_str(), "available" | "expired");
             if model {
-                page.button(&format!("models.{at}"), "See the AI models")?;
+                page.button(&format!("models.{at}"), say!("services.see_the_ai_models"))?;
             } else if again {
-                page.button(&format!("ask.{at}"), &format!("Ask for: {name}"))?;
+                page.button(
+                    &format!("ask.{at}"),
+                    &format!(say!("services.ask_for_name"), name = name),
+                )?;
             }
             if theirs.state != "available" && (model || !again) {
                 confirm(
                     page,
                     &format!("remove.{at}"),
-                    &format!("Remove: {name}"),
-                    &format!("Remove {name} of {who}? You can ask again later."),
+                    &format!(say!("services.remove_name"), name = name),
+                    &format!(
+                        say!("services.remove_name_of_who_you_can_ask_again_later"),
+                        name = name,
+                        who = who
+                    ),
                 )?;
             }
         }
         page.push(Block::Rule)?;
-        page.button("back", "All contacts")?;
-        page.button("again", "Look again")
+        page.button("back", say!("services.all_contacts"))?;
+        page.button("again", say!("services.look_again"))
     }
 
     fn model_names(&self, page: &mut Document) -> Result<(), String> {
         let who = self.person().map(name_of).unwrap_or_default();
-        page.heading(1, &format!("AI models of {who}"))?;
+        page.heading(1, &format!(say!("services.ai_models_of_who"), who = who))?;
         self.words(page)?;
         let models = self.models().map(|(_, models)| models).unwrap_or_default();
         let parts = models.len().div_ceil(MODELS_ON_A_PAGE).max(1);
         let part = self.part.min(parts - 1);
         if !models.is_empty() {
             page.paragraph(&format!(
-                "Choose the one you want to use. {who} says yes or no."
+                say!("services.choose_the_one_you_want_to_use_who_says_yes"),
+                who = who
             ))?;
         }
         let shown = models.iter().enumerate();
         for (at, model) in shown.skip(part * MODELS_ON_A_PAGE).take(MODELS_ON_A_PAGE) {
-            let title = line(&model.title, LONGEST_NAME);
-            page.button(&format!("model.{at}"), &format!("Ask for: {title}"))?;
+            let title = theirs(&line(&model.title, LONGEST_NAME));
+            page.button(
+                &format!("model.{at}"),
+                &format!(say!("services.ask_for_title"), title = title),
+            )?;
         }
-        turn(page, part, parts, "More models")?;
+        turn(page, part, parts, say!("services.more_models"))?;
         page.push(Block::Rule)?;
-        page.button("back", &format!("Back to {who}"))
+        page.button("back", &format!(say!("services.back_to_who"), who = who))
     }
 }
 
@@ -595,7 +659,9 @@ mod tests {
     use serde_json::json;
 
     fn text(page: &Document) -> String {
-        format!("{:?}", page.blocks())
+        // Home's page takes the marks around a name away.
+        let shown = format!("{:?}", page.blocks());
+        shown.replace("\\u{2068}", "").replace("\\u{2069}", "")
     }
 
     fn labels(page: &Document) -> Vec<(String, String)> {
@@ -603,7 +669,8 @@ mod tests {
             let Some(Span::Plain(label)) = label.first() else {
                 panic!("a control has a plain label")
             };
-            (action.clone(), label.clone())
+            let shown = label.replace(['\u{2068}', '\u{2069}'], "");
+            (action.clone(), shown)
         };
         let blocks = page.blocks().iter();
         blocks
@@ -785,6 +852,44 @@ mod tests {
         choose(&mut app, "Bea (asked for 3 things)");
         let (asked, _) = change(choose(&mut app, "Ask for: Browser Engine"));
         assert_eq!(asked["selected"], true);
+    }
+
+    /// Home says the sentences of this app in the person's language, and leaves
+    /// what stands between the marks as it is.
+    #[test]
+    fn names_are_marked_as_somebody_elses_words() {
+        let mut app = opened("people");
+        let mut offers = offers("p", "available");
+        offers[2]["models"] = json!([{"id": "1", "title": "More", "revision": "r"}]);
+        let people =
+            json!([{"name": "Bro\u{2069}wser", "offers": offers}, {"name": " ", "offers": []}]);
+        let mut all = list(
+            json!([
+                {"offer_id": "h", "kind": "remote_model", "name": "Sharing", "shared": false},
+                mine("m", "remote_model", false)
+            ]),
+            people,
+        );
+        all["set_up_here"] = json!(["Assistant"]);
+        answer(&mut app, all);
+        let mut shown = String::new();
+        for action in ["people", "person.0", "models.2", "mine"] {
+            app.act(action);
+            app.busy = false;
+            shown += &format!("{:?}", app.screen().unwrap().blocks());
+        }
+        let shown = shown.replace("\\u{2068}", "<").replace("\\u{2069}", ">");
+        for wanted in [
+            "\"<Bro\u{fffd}wser>\"",
+            "\"A contact without a name\"",
+            "administrator: <Assistant>",
+            "You can ask <Bro\u{fffd}wser> for this.",
+            "Ask for: <More>",
+            "Share: <Sharing>",
+            "Share: AI model",
+        ] {
+            assert!(shown.contains(wanted), "{wanted} is not in\n{shown}");
+        }
     }
 
     /// Every page fits a screen, whatever names others chose and however many

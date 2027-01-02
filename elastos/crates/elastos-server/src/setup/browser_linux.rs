@@ -4,10 +4,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub(super) const ENABLE_COMMAND: &str = "elastos setup --browser";
-pub(crate) const SETUP_MESSAGE: &str =
-    "Browser is available on this computer. To turn it on, run: elastos setup --browser. Then close Home and start it again with elastos home --browser.";
-pub(crate) const KVM_MESSAGE: &str =
-    "Browser needs KVM on this computer. After KVM is available, run: elastos setup --browser. Then close Home and start it again with elastos home --browser.";
+pub(crate) const SETUP_MESSAGE: &str = say!("cli.browser_is_available_on_this_computer_to_turn");
+pub(crate) const KVM_MESSAGE: &str = say!("cli.browser_needs_kvm_on_this_computer_after_kvm");
 const ROOT_BOOTSTRAP: &str = include_str!("browser_linux_root.py");
 const MAX_HELPER_BYTES: u64 = 1024 * 1024;
 const ROOT_HELPER: &str = "/usr/local/lib/elastos/browser-vm-linux-network.py";
@@ -26,37 +24,43 @@ pub(super) async fn enable(data: &Path, platform: &str) -> anyhow::Result<()> {
     let manifest = super::load_manifest_from_path(&data.join("components.json"))?;
     anyhow::ensure!(
         super::browser_config::local_vm_selected(data, platform)?,
-        "Browser uses the selected remote Engine. Select the local Engine before running {ENABLE_COMMAND}"
+        say!("cli.browser_uses_the_selected_remote_engine"),
+        ENABLE_COMMAND = ENABLE_COMMAND
     );
     retire_rootfs_pool(data)?;
-    println!("Preparing Browser Engine helpers...");
+    tell!("cli.preparing_browser_engine_helpers");
     super::browser_config::ensure_host_components(
         data,
         &manifest,
         platform,
         super::FirstPartyCarrierContext::Setup,
+        &Default::default(),
     )
     .await?;
     let (checksum, payload) = read_admitted_helper(data, platform)?;
     let user = Command::new("/usr/bin/id").arg("-un").output()?;
-    anyhow::ensure!(user.status.success(), "Could not identify the Home user");
+    anyhow::ensure!(
+        user.status.success(),
+        say!("cli.could_not_identify_the_home_user")
+    );
     let user = String::from_utf8(user.stdout)?;
     enable_with(
         || setup_host_with(data, user.trim(), &checksum, &payload, run_host_command),
         || async {
             super::browser_config::require_linux_host(data)?;
-            println!("Preparing Browser Engine image...");
+            tell!("cli.preparing_browser_engine_image");
             super::ensure_browser_vm_image_in_context(data, super::FirstPartyCarrierContext::Setup)
                 .await
         },
     )
     .await?;
-    println!("To remove Browser host access after closing Browser:");
-    println!(
-        "  sudo /usr/bin/python3 -I {ROOT_HELPER} remove --user {}",
-        user.trim()
+    tell!("cli.to_remove_browser_host_access_after_closing");
+    tell!(
+        "cli.sudo_usr_bin_python3_i_root_helper_remove",
+        ROOT_HELPER = ROOT_HELPER,
+        user = user.trim()
     );
-    println!("Browser is ready. Close Home, then start it again with elastos home --browser.");
+    tell!("cli.browser_is_ready_close_home_then_start_it");
     Ok(())
 }
 
@@ -77,12 +81,12 @@ fn retire_rootfs_pool_for_owner(data: &Path, owner: u32) -> anyhow::Result<()> {
         };
         anyhow::ensure!(
             metadata.uid() == owner,
-            "Browser pool cleanup requires the Home user's files"
+            say!("cli.browser_pool_cleanup_requires_the_home_users")
         );
         if name != relative {
             anyhow::ensure!(
                 metadata.is_dir() && !metadata.is_symlink(),
-                "Browser pool cleanup requires plain parent directories"
+                say!("cli.browser_pool_cleanup_requires_plain_parent")
             );
         } else {
             if !metadata.is_dir() && !metadata.is_symlink() {
@@ -92,9 +96,9 @@ fn retire_rootfs_pool_for_owner(data: &Path, owner: u32) -> anyhow::Result<()> {
         }
     }
     if elastos_common::owned_removal::remove_owned(data, relative, expected)? {
-        println!(
-            "Removed retired Browser rootfs pool: {}",
-            data.join("browser-vm/rootfs-pool").display()
+        tell!(
+            "cli.removed_retired_browser_rootfs_pool_data",
+            data = data.join("browser-vm/rootfs-pool").display()
         );
     }
     Ok(())
@@ -128,20 +132,20 @@ where
 /// user-owned helper. Capture bounded bytes once, before sudo can prompt.
 fn read_admitted_helper(data: &Path, platform: &str) -> anyhow::Result<(String, Vec<u8>)> {
     let admitted = super::admit_installed_components(data, super::FirstPartyCarrierContext::Setup)?
-        .ok_or_else(|| {
-            anyhow::anyhow!("Browser administrator setup requires an installed signed release")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.browser_administrator_setup_requires_an")))?;
     let name = "browser-vm-linux-network";
-    let component =
-        admitted.manifest.external.get(name).ok_or_else(|| {
-            anyhow::anyhow!("Signed release is missing the Browser network helper")
-        })?;
+    let component = admitted.manifest.external.get(name).ok_or_else(|| {
+        anyhow::anyhow!(say!("cli.signed_release_is_missing_the_browser_network"))
+    })?;
     let info = super::resolve_platform_info(component, platform).ok_or_else(|| {
-        anyhow::anyhow!("Signed release has no Browser network helper for {platform}")
+        anyhow::anyhow!(
+            say!("cli.signed_release_has_no_browser_network_helper"),
+            platform = platform
+        )
     })?;
     anyhow::ensure!(
         info.extract_path.is_none(),
-        "Browser network helper requires a signed plain file"
+        say!("cli.browser_network_helper_requires_a_signed")
     );
     let row = admitted.admission.row(name, info)?;
     let checksum = row
@@ -149,14 +153,14 @@ fn read_admitted_helper(data: &Path, platform: &str) -> anyhow::Result<(String, 
         .checksum
         .as_deref()
         .and_then(|checksum| checksum.strip_prefix("sha256:"))
-        .ok_or_else(|| anyhow::anyhow!("Browser network helper requires an admitted SHA-256"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.browser_network_helper_requires_an_admitted")))?;
     let mut payload = Vec::new();
     std::fs::File::open(data.join("scripts/browser-vm-linux-network.py"))?
         .take(MAX_HELPER_BYTES + 1)
         .read_to_end(&mut payload)?;
     anyhow::ensure!(
         payload.len() as u64 <= MAX_HELPER_BYTES,
-        "Browser network helper exceeds its size limit"
+        say!("cli.browser_network_helper_exceeds_its_size_limit")
     );
     super::verify_checksum(name, &payload, row.info())?;
     Ok((checksum.to_owned(), payload))
@@ -211,10 +215,8 @@ fn setup_host_with(
     ];
     let needs_setup = !run("/usr/bin/python3", &check, None, true)?;
     if needs_setup {
-        println!(
-            "Browser needs one-time administrator setup for KVM and its private network devices."
-        );
-        println!("The setup shows its changes and asks for confirmation. Runtime then runs as your user.");
+        tell!("cli.browser_needs_one_time_administrator_setup");
+        tell!("cli.the_setup_shows_its_changes_and_asks_for");
     }
     // Always replace/verify the root copy, including an already prepared host:
     // the printed removal command and boot service use only this owned file.
@@ -230,13 +232,15 @@ fn setup_host_with(
     ];
     anyhow::ensure!(
         run("/usr/bin/sudo", &install, Some(payload), false)?,
-        "Browser administrator setup stopped. Retry with {ENABLE_COMMAND}"
+        say!("cli.browser_administrator_setup_stopped_retry"),
+        ENABLE_COMMAND = ENABLE_COMMAND
     );
     // The helper returns success when confirmation is declined. Prove access
     // before downloading an image, including that declined case.
     anyhow::ensure!(
         run("/usr/bin/python3", &check, None, true)?,
-        "Browser host access still needs setup. Run {ENABLE_COMMAND} and confirm its changes"
+        say!("cli.browser_host_access_still_needs_setup_run"),
+        ENABLE_COMMAND = ENABLE_COMMAND
     );
     Ok(())
 }

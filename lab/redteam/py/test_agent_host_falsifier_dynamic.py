@@ -12,7 +12,7 @@ fresh temporary directory. Cargo runs there, offline and locked, with one
 target directory inside that temporary directory. The falsifier document is
 read from that export through ``falsifier_data``, and checked against the
 blob at the same commit. Edits apply only through ``falsifier_data.apply_edits``.
-Nothing in this module imports or runs ``examples/agent-host/falsify.py``.
+Nothing in this module imports or runs ``capsules/agent-host/falsify.py``.
 
 A clean run says only that these six host falsifiers are dynamically caught
 as claimed, and that every named host test exists, on that commit. A skipped
@@ -49,9 +49,9 @@ _GIT_ENV_SPEC = importlib.util.spec_from_file_location(
 fixture_git = importlib.util.module_from_spec(_GIT_ENV_SPEC)
 _GIT_ENV_SPEC.loader.exec_module(fixture_git)
 FINDINGS = REPO / "lab" / "redteam" / "findings"
-FALSIFIERS = "examples/agent-host/falsifiers.json"
-LIB = "examples/agent-host/src/lib.rs"
-HOST_ROOT = PurePosixPath("examples/agent-host")
+FALSIFIERS = "capsules/agent-host/falsifiers.json"
+LIB = "capsules/agent-host/src/lib.rs"
+HOST_ROOT = PurePosixPath("capsules/agent-host")
 GRADE_IDS = ("FC10", "FE01", "FS64", "FS01", "FS02", "FS03")
 CLEAN = (
     "these six host falsifiers are dynamically caught as claimed, "
@@ -456,7 +456,7 @@ def apply_entry(export_root, entry):
     A count other than one raises ``StaleAnchor`` before any write. A missing
     file or a path that leaves the export raises, and is not a stale anchor.
     """
-    host = Path(export_root) / "examples" / "agent-host"
+    host = Path(export_root) / "capsules" / "agent-host"
     grouped = collections.OrderedDict()
     for index, edit in enumerate(entry["edits"]):
         grouped.setdefault(edit["file"], []).append((index, edit))
@@ -520,17 +520,17 @@ def referenced_repo_paths(lib_text):
             found.append(path)
 
     for match in _INCLUDE.finditer(lib_text):
-        add(_repo_path("examples/agent-host/src", match.group(1)))
+        add(_repo_path("capsules/agent-host/src", match.group(1)))
     for match in _PATH.finditer(lib_text):
-        add(_repo_path("examples/agent-host", match.group(1)))
+        add(_repo_path("capsules/agent-host", match.group(1)))
     return found
 
 
 def export_paths(lib_text):
     """The archive paths. The crate directory covers paths inside it."""
-    paths = ["examples/agent-host", "rust-toolchain.toml"]
+    paths = ["capsules/agent-host", "rust-toolchain.toml"]
     for path in referenced_repo_paths(lib_text):
-        if path == "examples/agent-host" or path.startswith("examples/agent-host/"):
+        if path == "capsules/agent-host" or path.startswith("capsules/agent-host/"):
             continue
         if path not in paths:
             paths.append(path)
@@ -563,7 +563,7 @@ def read_export_bytes(export_root, name="falsifiers.json"):
     that root.
     """
     snapshot = falsifier_data.Snapshot(export_root)
-    return snapshot.read_relative(snapshot.root / "examples" / "agent-host", name)
+    return snapshot.read_relative(snapshot.root / "capsules" / "agent-host", name)
 
 
 def pinned_document(export_root, commit, run):
@@ -624,7 +624,7 @@ def require_export_build(output, export_root, target_dir):
 
 
 def cargo_test(export_root, target_dir, args, timeout):
-    manifest = Path(export_root) / "examples" / "agent-host" / "Cargo.toml"
+    manifest = Path(export_root) / "capsules" / "agent-host" / "Cargo.toml"
     if not manifest.is_file():
         raise ExportError(f"the export has no {manifest.name}")
     argv = [
@@ -938,12 +938,12 @@ class AgentHostDynamicChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
-            _commit_file(repo, "examples/agent-host/Cargo.toml", b"[package]\nname = \"t\"\n")
+            _commit_file(repo, "capsules/agent-host/Cargo.toml", b"[package]\nname = \"t\"\n")
             commit = _rev_parse(repo)
             dest = Path(tmp) / "export"
             dest.mkdir()
             with self.assertRaises(ExportError) as refused:
-                archive(repo, commit, dest, ["examples/agent-host/missing.rs"])
+                archive(repo, commit, dest, ["capsules/agent-host/missing.rs"])
             self.assertIn("missing.rs", str(refused.exception))
 
     def test_partial_skip_is_not_clean(self):
@@ -979,12 +979,12 @@ class AgentHostDynamicChecks(unittest.TestCase):
             target = repo / FALSIFIERS
             target.write_bytes(dirty)
             checkout = falsifier_data.Snapshot(repo).read_relative(
-                repo / "examples" / "agent-host", "falsifiers.json")
+                repo / "capsules" / "agent-host", "falsifiers.json")
             self.assertEqual(checkout, dirty)
             self.assertNotEqual(checkout, pinned)
             export = Path(tmp) / "export"
             export.mkdir()
-            archive(repo, commit, export, ["examples/agent-host"])
+            archive(repo, commit, export, ["capsules/agent-host"])
             run = falsifier_data.Snapshot(repo).run
             document, data = pinned_document(export, commit, run)
             self.assertEqual(data, pinned)
@@ -1002,17 +1002,17 @@ class AgentHostDynamicChecks(unittest.TestCase):
             'include_str!("lib.rs");\n'
         )
         self.assertEqual(referenced_repo_paths(text), [
-            "examples/agent-host/" + sidecar,
+            "capsules/agent-host/" + sidecar,
             "capsules/model-provider/src/local_llama.rs",
-            "examples/agent-host/src/lib.rs",
+            "capsules/agent-host/src/lib.rs",
             "elastos/wit",
         ])
         exported = export_paths(text)
-        self.assertEqual(exported[0], "examples/agent-host")
+        self.assertEqual(exported[0], "capsules/agent-host")
         self.assertIn("rust-toolchain.toml", exported)
         self.assertIn("elastos/wit", exported)
         self.assertIn("capsules/model-provider/src/local_llama.rs", exported)
-        self.assertNotIn("examples/agent-host/" + sidecar, exported)
+        self.assertNotIn("capsules/agent-host/" + sidecar, exported)
         with self.assertRaises(ExportError):
             referenced_repo_paths('include_str!("../../../../outside");')
 
@@ -1316,9 +1316,9 @@ class AgentHostDynamicProbe(unittest.TestCase):
         if STATE is None or STATE.owner_lib is None:
             return
         if (REPO / LIB).read_bytes() != STATE.owner_lib:
-            raise AssertionError("the probe wrote examples/agent-host/src/lib.rs")
+            raise AssertionError("the probe wrote capsules/agent-host/src/lib.rs")
         if (REPO / FALSIFIERS).read_bytes() != STATE.owner_json:
-            raise AssertionError("the probe wrote examples/agent-host/falsifiers.json")
+            raise AssertionError("the probe wrote capsules/agent-host/falsifiers.json")
 
     def grade_entries(self):
         return STATE.grade

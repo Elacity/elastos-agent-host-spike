@@ -151,6 +151,7 @@ class Person:
         self.home = copy.copy(home)
         self.home.jar, self.home.token, self.name = http.cookiejar.CookieJar(), "", name
         self.home.enrol(name)
+        self.library = None
 
     def for_browser(self):
         """This person's passkey, for the browser's own authenticator."""
@@ -164,7 +165,7 @@ class Person:
         """The same person signs in once more, from another browser."""
         other = copy.copy(self)
         other.home = copy.copy(self.home)
-        other.home.jar, other.home.token = http.cookiejar.CookieJar(), ""
+        other.home.jar, other.home.token, other.library = http.cookiejar.CookieJar(), "", None
         begin = other.home.ok("/api/auth/passkey/authenticate/begin", {}, token="",
                               headers={"x-elastos-passkey-secret": os.urandom(32).hex()})
         done = other.home.ok("/api/auth/passkey/authenticate/complete", {
@@ -174,11 +175,13 @@ class Person:
         return other
 
     def keep(self, folder, name, data):
-        """Save a file as Library does."""
-        home, library = self.home, self.home.open_app("library")
+        """Save a file as Library does. One window is enough: each opened one is an app that runs, and a person has
+        room for a limited number of them."""
+        home = self.home
+        self.library = self.library or home.open_app("library")
         root = home.ok("/api/apps/home/summary")["browser_state"]["localhost_root"]
         reply = home.app("/api/provider/object/write", {"uri": f"{root}/{folder}/{name}",
-                                                        "data": base64.b64encode(data).decode()}, token=library)
+                                                        "data": base64.b64encode(data).decode()}, token=self.library)
         assert reply.status == 200 and reply.json.get("status") == "ok", f"{self.name} cannot save {name}: {reply}"
 
     def launch(self, app):
@@ -373,7 +376,8 @@ with Case("KIT-1") as case:
         kit = home.folder / "kit"
         kit.mkdir()
         kit_journey.journey(program(home, lambda what: home.record(home.installed(), what)), kit, home.data)
-        if home.no_builder:
+        if home.no_builder:  # the apps were built with the ordinary command, and every step until here passed
+            home.no_builder.args = f"{home.no_builder}. Without it, every step of this check but the pinned builds works here",
             raise home.no_builder
         sealed_part(home)
         proven("the apps came out of the pinned builder with the content ID that they have on every system, and so did an app with "

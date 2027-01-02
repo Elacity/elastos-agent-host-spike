@@ -1,7 +1,8 @@
-// Modular package for the parts an app brings along, each one named by its
-// signature. It says the same as the modules interface in
-// elastos/wit-bus-v2/elastos-bus-v2.wit until ElastOS 3.0 is released. After
-// that release it is frozen: a change gets a new version beside it.
+// The parts that an app brings along, each one named by its signature. An app
+// without parts does not name this package.
+//
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
 
 package elastos:modules@0.1.0;
 

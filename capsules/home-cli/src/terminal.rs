@@ -289,7 +289,7 @@ pub(crate) fn read_stdin_byte() -> Result<u8> {
 }
 
 pub(crate) fn wait_for_enter() -> Result<()> {
-    print!("Press Enter to continue...");
+    print!("{}", said!("terminal.press_enter_to_continue"));
     io::stdout().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;

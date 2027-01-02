@@ -10,15 +10,17 @@ import { createWalletCreateAccountFlow } from "../capsules/wallet/browser/wallet
 import { createWalletSendFlow } from "../capsules/wallet/browser/wallet-send-flow.js";
 import { createWalletRequests } from "../capsules/wallet/browser/wallet-requests.js";
 import { createWalletRender } from "../capsules/wallet/browser/wallet-render.js";
+import { spoken } from "./words.mjs";
 
 const capsules = new URL("../capsules/", import.meta.url);
-const read = (path) => readFileSync(new URL(path, capsules), "utf8");
+const former = new URL("./fixtures/former-pages/", import.meta.url);
+const read = (path) => spoken(readFileSync(new URL(path, /^(inbox|chat-room|library|assistant|marketplace)\//.test(path) ? former : capsules), "utf8"));
 const RLO = "‮";
 const SPOOF = `invoice_${RLO}fdp.exe`;
 const SHOWN = "invoice_�fdp.exe";
 
-const pageFiles = readdirSync(capsules, { recursive: true }).map(String).filter((path) =>
-  /^[a-z-]+\/browser\/.*\.m?js$/.test(path) && !/\.test\.|\/vendor\/|\/yes-no-sheet\.js$|\/mgba\.js$/.test(path));
+const pageFiles = [capsules, former].flatMap((root) => readdirSync(root, { recursive: true })).map(String).filter((path) =>
+  /^[a-z-]+\/browser\/.*\.m?js$/.test(path) && !/\.test\.|\/vendor\/|\/yes-no-sheet\.js$|\/words\.js$|\/mgba\.js$/.test(path));
 
 // What the page code of a sheet with an answer looks like.
 const SHEET = /showModal\(|openFlowModal\(|data-dialog-confirm|modal-footer-actions|person-confirm|service-confirm-actions|wallet-request-actions|"entry-actions"|"Trust publisher"|home-cli-mint-approve|(?:open|allow)Button\.addEventListener|"confirm-delete"/;
@@ -26,11 +28,16 @@ const USES = /\belastosSheet\.|\bcurrentSheet\b/;
 // Sheets that show no word from outside and start nothing Escape must end.
 const NO_OUTSIDE_WORDS = new Map([
   ["assistant/browser/assistant.js", "asks about the person's own conversation"],
+  ["chat-room/browser/friend-chat.js", "Home takes the direction marks out of the name of a file before Chat has it"],
+  ["custody/browser/main.js", "Custody's own words before it leaves its tab; Escape and Stay change nothing"],
   ["home/browser/documents-open-refusal.js", "one OK button and Home's own words"],
   ["home/browser/home-clipboard-host.js", "Home's own words for each app"],
   ["home/browser/home-frame.js", "the app draws the whole document, question and all"],
+  ["home/browser/home-shell-host.js", "the question before Lock Screen and Sign Out, in Home's own words"],
+  ["home/browser/tab-client.js", "Home's own words over an app in a tab: where to go on, or that it has ended"],
   ["home/browser/web-access-confirm.js", "addresses are held to plain letters before they show"],
-  ["system/browser/agents-section.js", "a settings switch with Home's own words"],
+  ["home/browser/settings/agents-section.js", "a settings switch with Home's own words"],
+  ["home/browser/settings/notices.mjs", "no question: the list of licences that comes with Home"],
 ]);
 
 const withoutHelper = (files) => files.filter(([, source]) => SHEET.test(source) && !USES.test(source)).map(([path]) => path);
@@ -44,8 +51,9 @@ test("every page that asks yes or no uses the shared sheet helper", () => {
 
 test("only the shared helper decides what a direction mark looks like", () => {
   const own = pageFiles.filter((path) => /\\u202A-\\u202E/i.test(read(path)));
-  // These two remove the marks from a name before any page shows it.
-  assert.deepEqual(own.sort(), ["custody/browser/src/model.js", "wallet-walletconnect/browser/walletconnect-window-state.mjs"]);
+  // The first and the last remove the marks from a name before any page shows it. Home's frame only compares: whether a
+  // field is given back what a person sent, which the app shows with a sign of its own for each mark.
+  assert.deepEqual(own.sort(), ["custody/browser/src/model.js", "home/browser/home-frame.js", "wallet-walletconnect/browser/walletconnect-window-state.mjs"]);
 });
 
 test("every page that uses the helper loads it, at one version", () => {
@@ -55,8 +63,10 @@ test("every page that uses the helper loads it, at one version", () => {
   const pins = new Set();
   for (const path of users) {
     const app = path.split("/")[0];
-    const loads = [read(path), read(`${app}/browser/index.html`)]
-      .map((text) => /(?:import |src=)["']\.\.?\/yes-no-sheet\.js(\?v=[\w-]+)["']/.exec(text)).find(Boolean);
+    // Home's own page for System is a page of its own in Home's package.
+    const folder = path.startsWith("home/browser/settings/") ? "home/browser/settings" : `${app}/browser`;
+    const loads = [read(path), read(`${folder}/index.html`)]
+      .map((text) => /(?:import |src=)["'](?:\.\.?\/)+yes-no-sheet\.js(\?v=[\w-]+)["']/.exec(text)).find(Boolean);
     // Home's host page gets it from the sign-in module it always loads.
     if (path === "home/browser/home-shell-host.js") assert.match(read(path), /from "\.\/shell-auth\.js/);
     // Library modules get it from the model they all share.
@@ -65,7 +75,7 @@ test("every page that uses the helper loads it, at one version", () => {
       assert.ok(loads, `${path} loads the helper`);
       pins.add(loads[1]);
     }
-    assert.equal(read(`${app}/browser/yes-no-sheet.js`), source, `${app} has the current copy`);
+    assert.equal(read(`${folder}/yes-no-sheet.js`), source, `${folder} has the current copy`);
   }
   assert.equal(pins.size, 1, "one version of the helper");
 });
@@ -75,7 +85,7 @@ test("nothing loads a second copy of Home's sheet modules", () => {
   const texts = [
     ...pageFiles.filter((path) => path.startsWith("home/")).map(read), read("home/browser/index.html"),
     ...["home-shell-auth-gate-smoke.mjs", "home-wallpaper-headless-smoke.mjs"].map((name) => {
-      const text = readFileSync(new URL(name, scripts), "utf8");
+      const text = spoken(readFileSync(new URL(name, scripts), "utf8"));
       const version = /const moduleVersion = "([^"]+)"/.exec(text)?.[1];
       return version ? text.replace(/home-shell-host\.js\?v=\$\{moduleVersion\}/g, "").replaceAll("${moduleVersion}", version) : text;
     }),
@@ -91,8 +101,10 @@ test("Home can end every passkey question it asks a signed-in person", () => {
   const asked = [...source.matchAll(/navigator\.credentials\.(?:get|create)\(([\s\S]{0,140}?)\);/g)].map((match) => match[1]);
   assert.equal(asked.length, 6);
   const noEnd = asked.filter((options) => !options.includes("signal"));
-  // These two make a new account on the sign-in page: nobody is signed in.
-  assert.deepEqual(noEnd, ["toCreationOptions(begin.options)", "toCreationOptions(begin.options)"]);
+  assert.deepEqual(noEnd, []);
+  // One of them has it only for a recovery. Otherwise it makes a new account on the sign-in page: nobody is signed in.
+  const sometimes = asked.filter((options) => options.includes("&&"));
+  assert.deepEqual(sometimes, ["{ ...toCreationOptions(begin.options), ...(recovers && { signal: homeLockSignal() }) }"]);
 });
 
 class Node {
@@ -376,7 +388,8 @@ test("one sheet that fails to close does not keep another open", () => {
 });
 
 test("the shared helper ships with every app that names it", () => {
-  for (const app of ["home", "wallet", "library", "inbox", "system", "marketplace", "creator"]) {
-    assert.equal(existsSync(new URL(`${app}/browser/yes-no-sheet.js`, capsules)), true, app);
+  for (const app of ["home", "wallet", "library", "inbox", "home/browser/settings", "marketplace", "creator"]) {
+    const folder = app.includes("/") ? app : `${app}/browser`;
+    assert.equal(existsSync(new URL(`${folder}/yes-no-sheet.js`, ["inbox", "library", "marketplace"].includes(app) ? former : capsules)), true, app);
   }
 });

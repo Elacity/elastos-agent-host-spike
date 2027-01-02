@@ -125,6 +125,26 @@ fn a_command_finds_an_app_and_only_a_press_opens_it() {
     assert!(type_in(&mut terminal, "launch-the-moon").contains("Type help"));
 }
 
+/// The names of `elastos home` in the computer's own terminal window.
+#[test]
+fn a_command_that_people_know_from_elastos_home_has_an_answer() {
+    let commands: serde_json::Value =
+        serde_json::from_str(include_str!("../commands.json")).unwrap();
+    for command in commands["commands"].as_array().unwrap() {
+        let name = std::iter::once(&command["name"]);
+        for name in name.chain(command["aliases"].as_array().unwrap()) {
+            let mut terminal = terminal();
+            let page = type_in(&mut terminal, name.as_str().unwrap());
+            // This Home has no app called Wallet.
+            let missing = page.contains("Nothing here is called");
+            assert_eq!(missing, command["name"] == "wallet", "{name}: {page}");
+        }
+    }
+    let mut terminal = terminal();
+    let page = type_in(&mut terminal, "invoke list");
+    assert!(page.contains("Type elastos home there."), "{page}");
+}
+
 #[test]
 fn the_apps_come_five_at_a_time_and_start_again() {
     let mut terminal = terminal();

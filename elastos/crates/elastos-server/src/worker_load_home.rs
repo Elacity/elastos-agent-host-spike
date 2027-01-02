@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use crate::running_executable::sha256_of;
 use crate::worker_resident::StartFailure;
 #[cfg(test)]
 use crate::worker_resident::TestStop;
@@ -31,13 +32,15 @@ use elastos_runtime::provider::{
 };
 use futures_util::future::Either;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
     time::{timeout_at, Instant},
 };
+
+mod stored;
+pub(super) use stored::StoredProgram;
 
 #[cfg(all(
     test,
@@ -78,18 +81,32 @@ pub(super) fn resident_result(result: Completion) -> std::result::Result<Outcome
 
 const WORKER: &str = "elastos-component-worker";
 
+mod answers;
 mod begun;
+pub(crate) use answers::{Answered, Answers, Kind as AnswerKind};
 
 /// The provider each of this Home's Runtimes uses for its apps.
 pub fn app_provider(home: &Path) -> ComponentProvider {
     Arc::new(Workers::new(home)).provider()
 }
 
+/// The workers that programs of other people run in which answer questions: the
+/// rules of WebSpaces, and parts that describe themselves.
+/// With `preview` a developer's own worker may do it, as for a preview.
+pub(crate) fn answering_workers(home: &Path, preview: bool) -> Arc<Workers> {
+    Arc::new(match preview {
+        true => Workers::for_preview(home),
+        false => Workers::new(home),
+    })
+}
+
 /// The provider a preview uses. An installed Home keeps the signed worker.
 /// A developer with no trusted source runs the worker that belongs to this
 /// program, and those bytes are the ones the start checks.
-pub fn preview_provider(home: &Path) -> ComponentProvider {
-    Arc::new(Workers::for_preview(home)).provider()
+pub fn preview_provider(home: &Path, store: &Path) -> ComponentProvider {
+    let mut workers = Workers::for_preview(home);
+    workers.preview_store = Some(store.to_owned());
+    Arc::new(workers).provider()
 }
 
 /// A program compiled from one app, as its worker handed it over.
@@ -100,21 +117,22 @@ pub(super) struct Made {
     worker: String,
     /// Noted when it arrived. The app's worker checks it before it loads.
     pub digest: [u8; 32],
-    pub program: Vec<u8>,
+    pub program: StoredProgram,
     /// It is kept like any other, so that each press is refused at once.
     too_large: bool,
 }
 
-/// Prepared programs are held in memory only, up to these limits. What does
-/// not fit is compiled when its app is opened.
+/// Prepared programs are held for this run of Home only, up to these limits.
+/// What does not fit is compiled when its app is opened.
 pub(super) const KEPT_APPS: usize = 32;
 pub(super) const KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The workers of one Home, and the programs prepared for its apps. Home holds
-/// those programs as plain bytes. It never loads or runs one.
-pub(super) struct Workers {
+/// those programs as plain bytes (`stored`). It never loads or runs one.
+pub(crate) struct Workers {
     home: PathBuf,
     preview: bool,
+    preview_store: Option<PathBuf>,
     /// Each with the folder it was prepared for, or none yet after a press that
     /// came before the preparing.
     pub kept: Mutex<Vec<(Option<PathBuf>, Arc<Made>)>>,
@@ -162,6 +180,7 @@ impl Workers {
         Self {
             home: home.to_path_buf(),
             preview: false,
+            preview_store: None,
             kept: Mutex::default(),
             begun: Arc::default(),
             #[cfg(target_os = "macos")]
@@ -173,6 +192,7 @@ impl Workers {
         Self {
             home: home.to_path_buf(),
             preview: true,
+            preview_store: None,
             kept: Mutex::default(),
             begun: Arc::default(),
             #[cfg(target_os = "macos")]
@@ -204,6 +224,11 @@ impl Workers {
             let mut provided = LINKED_INTERFACES.to_vec();
             // The worker gives the proof only to an app that names a paid item.
             provided.extend(manifest.access.as_ref().map(|_| PAID_INTERFACE));
+            // And the command set only to one that pins it.
+            use elastos_common::command_set;
+            if manifest.wit_interfaces.contains_key(command_set::PIN) {
+                provided.extend(command_set::INTERFACES);
+            }
             let missing = crate::component::interface_outside(app, &provided);
             Box::pin(async move {
                 if let Some(name) = missing {
@@ -240,9 +265,10 @@ impl Workers {
     async fn worker(&self) -> std::result::Result<(CheckedExecutable, String), String> {
         let home = self.home.clone();
         let preview = self.preview;
+        let store = self.preview_store.clone();
         let pinned = tokio::task::spawn_blocking(move || {
             if preview {
-                pinned_preview_worker(&home)
+                Self::pinned_preview_worker(&home, store.as_deref(), PREVIEW_WORKER)
             } else {
                 pinned_worker(&home)
             }
@@ -269,6 +295,22 @@ impl Workers {
             *place = folder.map(Path::to_owned);
         }
         Some(made.clone())
+    }
+
+    /// The bytes of a kept program. One that cannot be read is kept no longer.
+    async fn read(&self, made: Arc<Made>) -> Option<(Arc<Made>, Vec<u8>)> {
+        let program = made.program.clone();
+        let read = tokio::task::spawn_blocking(move || program.read()).await;
+        match read {
+            Ok(Ok(program)) => Some((made, program)),
+            why => {
+                let why = why.map(|read| read.err());
+                tracing::warn!(?why, "a prepared app cannot be read and is compiled again");
+                let mut kept = self.kept.lock().expect("prepared apps");
+                kept.retain(|(_, other)| !Arc::ptr_eq(other, &made));
+                None
+            }
+        }
     }
 
     /// Whether one more program may be kept, as far as is known before it is
@@ -298,10 +340,13 @@ impl Workers {
     ) -> Completion {
         let start_by = Instant::now() + EXCHANGE;
         let name = digest_of(&app);
-        let found = self.find(&name, &worker.1, None);
-        let made_now = found.is_none();
-        let made = match found {
-            Some(made) => made,
+        let kept = match self.find(&name, &worker.1, None) {
+            Some(made) => self.read(made).await,
+            None => None,
+        };
+        let made_now = kept.is_none();
+        let (made, program) = match kept {
+            Some(kept) => kept,
             None => {
                 let manifest = resident.manifest.clone();
                 let bus = resident.bus.as_ref().context("an app has a bus")?;
@@ -311,18 +356,21 @@ impl Workers {
                     _ = &mut resident.stop => return Err(resident.stopped_before_run()),
                     made = compile(&self.home, worker, &name, source, &manifest, start_by) => made?,
                 };
-                let made = match made {
-                    Either::Left(made) => Arc::new(made),
+                let (made, program) = match made {
+                    Either::Left((made, program)) => (Arc::new(made), program),
                     Either::Right(outcome) => return Ok(Either::Right(outcome)),
                 };
                 if manifest.agent.is_none() {
                     // The app was opened too early. Preparing it takes this one.
                     self.hold(None, made.clone());
                 }
-                made
+                (made, program)
             }
         };
         drop(app);
+        if let Some(bus) = &resident.bus {
+            crate::speed::note_compiled(&bus.opening_id(), made_now);
+        }
         ensure!(
             !made.too_large,
             "app_too_large: this app is too large to open; its program is over {} MiB",
@@ -331,7 +379,6 @@ impl Workers {
         let digest = made.digest;
         resident.made = Some((made.app.clone(), digest));
         resident.start_by = Some(start_by);
-        let program = made.program.clone();
         drop(made);
         let work = Work::Run(Box::new(resident));
         let begun = begun.map(|begun| (begun, worker.1.as_str()));
@@ -373,7 +420,7 @@ impl AppPreparer for Workers {
             }
             let end = Instant::now() + EXCHANGE;
             let made = compile(&self.home, &worker, &app, source, &manifest, end).await;
-            let Either::Left(made) = made.map_err(|err| format!("{err:#}"))? else {
+            let Either::Left((made, _)) = made.map_err(|err| format!("{err:#}"))? else {
                 return Err("no compiler takes it".into());
             };
             self.hold(Some(folder), Arc::new(made));
@@ -397,7 +444,7 @@ impl AppPreparer for Workers {
 }
 
 fn digest_of(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(sha256_of(bytes))
 }
 
 /// Has one worker compile one app with its parts. It ends with its answer.
@@ -408,7 +455,7 @@ async fn compile(
     source: Vec<u8>,
     manifest: &CapsuleManifest,
     end: Instant,
-) -> Result<Either<Made, Outcome>> {
+) -> Result<Either<(Made, Vec<u8>), Outcome>> {
     let (answer, program) = oneshot::channel();
     let work = Work::Compile(Box::new(manifest.clone()), answer, end);
     let done = spawn(home, &worker.0, source, work).await;
@@ -424,16 +471,23 @@ async fn compile(
         Either::Right(outcome) => Ok(Either::Right(outcome)),
         Either::Left(_) => {
             let program = program.await?;
-            let (made, _): (Program, _) = unpack(program.clone())?;
+            // Only its head is read here. A copy of all of it would be as
+            // large as the app.
+            let size = program
+                .first_chunk::<4>()
+                .map_or(0, |size| u32::from_be_bytes(*size));
+            let head = program.len().min((size as usize).saturating_add(4));
+            let (made, _): (Program, _) = unpack(program[..head].to_vec())?;
             let (app, too_large) = (made.made, made.too_large);
             ensure!(app.app == wanted, "a program was compiled from another app");
-            Ok(Either::Left(Made {
+            let made = Made {
                 app,
                 worker: worker.1.clone(),
-                digest: Sha256::digest(&program).into(),
-                program,
+                digest: sha256_of(&program),
+                program: StoredProgram::keep(home, &program),
                 too_large,
-            }))
+            };
+            Ok(Either::Left((made, program)))
         }
     }
 }
@@ -465,38 +519,109 @@ pub(super) fn pinned_worker(home: &Path) -> Result<(CheckedExecutable, String)> 
 
 /// Installed native files are read up to this many bytes.
 const PREVIEW_WORKER_MAX_BYTES: u64 = 512 << 20;
+// Packed by build.rs, and empty in a source build. One place in the program
+// for all who use it. A constant this large is copied into each use.
+static PREVIEW_WORKER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preview-worker"));
 
 struct HeldPreviewWorker {
     path: PathBuf,
     bytes: Vec<u8>,
 }
 
-/// Preview worker: an installed Home still uses [`pinned_worker`]. With no
-/// trusted source, the worker beside this program, or the copy in the data
-/// folder, is read once. The start runs a private copy of exactly those bytes,
-/// so a later write to the file does not reach the process.
-pub(super) fn pinned_preview_worker(home: &Path) -> Result<(CheckedExecutable, String)> {
-    if crate::setup::installed_release_source(home)?.is_some() {
-        return pinned_worker(home);
+impl Workers {
+    /// An installed Home keeps its signed worker. A standalone preview can
+    /// use the worker embedded in elastos before setup installs components,
+    /// or when no trusted source and no external copy exist.
+    /// Every start checks the selected bytes and runs a private copy.
+    fn pinned_preview_worker(
+        home: &Path,
+        store: Option<&Path>,
+        packed: &[u8],
+    ) -> Result<(CheckedExecutable, String)> {
+        let installed = home.join("bin").join(WORKER);
+        if crate::setup::installed_release_source(home)?.is_some() {
+            if let Some(store) = store.filter(|_| !packed.is_empty()) {
+                if path_absent(&home.join("components.json"))? && path_absent(&installed)? {
+                    return embedded_preview_worker(home, store, packed);
+                }
+            }
+            return pinned_worker(home);
+        }
+        let beside = worker_beside_program()?;
+        let held = match (beside, held_preview_worker(&installed)?) {
+            (Some(beside), Some(installed)) => {
+                ensure!(
+                    beside.bytes == installed.bytes,
+                    "the app worker beside this program differs from the copy in the data folder"
+                );
+                installed
+            }
+            (Some(beside), None) => beside,
+            (None, Some(installed)) => installed,
+            (None, None) => {
+                // Only a standalone app preview owns a store. Its normal stop
+                // and crash recovery both remove the extracted worker with it.
+                let Some(store) = store.filter(|_| !packed.is_empty()) else {
+                    anyhow::bail!(
+                        "{WORKER} is not beside this program and is not in the data folder"
+                    )
+                };
+                return embedded_preview_worker(home, store, packed);
+            }
+        };
+        preview_pin(home, &held.path, &held.bytes)
     }
-    let installed = home.join("bin").join(WORKER);
-    let beside = worker_beside_program()?;
-    let held = match (beside, held_preview_worker(&installed)?) {
-        (Some(beside), Some(installed)) => {
-            ensure!(
-                beside.bytes == installed.bytes,
-                "the app worker beside this program differs from the copy in the data folder"
-            );
-            installed
+}
+
+fn path_absent(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn embedded_preview_worker(
+    home: &Path,
+    store: &Path,
+    packed: &[u8],
+) -> Result<(CheckedExecutable, String)> {
+    let mut bytes = Vec::new();
+    let unpacked = flate2::read::GzDecoder::new(packed);
+    std::io::Read::take(unpacked, PREVIEW_WORKER_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= PREVIEW_WORKER_MAX_BYTES,
+        "{WORKER} is larger than an installed file may be"
+    );
+    let path = store.join(WORKER);
+    // Publish complete bytes once. Replacing a concurrent winner
+    // would change its inode during verification at spawn.
+    if !path.try_exists()? {
+        let mut file = tempfile::NamedTempFile::new_in(store)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.as_file().sync_all()?;
+        if let Err(err) = file.persist_noclobber(&path) {
+            if err.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err.error.into());
+            }
         }
-        (Some(beside), None) => beside,
-        (None, Some(installed)) => installed,
-        (None, None) => {
-            anyhow::bail!("{WORKER} is not beside this program and is not in the data folder")
-        }
-    };
-    let pin = format!("sha256:{}", digest_of(&held.bytes));
-    let checked = CheckedExecutable::pinned(&held.path, &pin).map_err(anyhow::Error::msg)?;
+    }
+    preview_pin(home, &path, &bytes)
+}
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn pinned_preview_worker(home: &Path) -> Result<(CheckedExecutable, String)> {
+    Workers::pinned_preview_worker(home, None, PREVIEW_WORKER)
+}
+
+fn preview_pin(home: &Path, path: &Path, bytes: &[u8]) -> Result<(CheckedExecutable, String)> {
+    let pin = format!("sha256:{}", digest_of(bytes));
+    let checked = CheckedExecutable::pinned(path, &pin).map_err(anyhow::Error::msg)?;
     let checked = checked.with_home_data_dir(home).require_private_copy();
     Ok((checked, pin))
 }
@@ -621,6 +746,12 @@ pub(super) enum Work {
     /// Compile the load for this manifest and send the program here.
     Compile(Box<CapsuleManifest>, oneshot::Sender<Vec<u8>>, Instant),
     Run(Box<Resident>),
+    /// Answer these questions, after the word that the program is ready.
+    Answer(
+        AnswerKind,
+        tokio::sync::mpsc::Receiver<answers::Question>,
+        oneshot::Sender<()>,
+    ),
 }
 
 #[cfg(test)]
@@ -681,6 +812,7 @@ async fn spawn_in(
     let bare = match &work {
         Work::Run(resident) => resident.made.is_none(),
         Work::Compile(..) => false,
+        Work::Answer(..) => true,
         #[cfg(test)]
         Work::LoadOnly => true,
     };
@@ -716,7 +848,12 @@ async fn spawn_in(
     // pool and hand a successful transfer directly to its independent owner.
     let cleanup = tokio::task::spawn_blocking(move || {
         let exit = exit.context("missing worker reaper")?;
-        let channel = confined.into_worker_channel()?;
+        let mut channel = confined.into_worker_channel()?;
+        if let Work::Run(request) = &work {
+            if let Some(bus) = &request.bus {
+                crate::speed::note_worker(&bus.opening_id(), channel.worker_pid());
+            }
+        }
         let kill = WorkerChannel::signal_kill;
         let owner = tokio::spawn(exchange(channel, exit, bytes, work, done, kill));
         Ok::<_, anyhow::Error>(owner)
@@ -787,6 +924,13 @@ async fn exchange<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     return Ok(Either::Right(Outcome::Trapped));
                 };
                 let _ = answer.send(program);
+                Ok(Either::Left(receipt))
+            }
+            Work::Answer(kind, questions, ready) => {
+                let receipt = send_app(&mut channel, bytes, None, end).await?;
+                let asked = (kind, questions, ready);
+                answers::answering(&mut channel, &mut exit, &receipt, asked, end).await?;
+                close_worker(&mut channel, &mut exit, Instant::now() + FRAME).await?;
                 Ok(Either::Left(receipt))
             }
             #[cfg(test)]
@@ -875,7 +1019,7 @@ async fn send_app(
         activation: hex::encode(random),
         generation: 1,
         total: bytes.len() as u64,
-        digest: noted.unwrap_or_else(|| Sha256::digest(&bytes).into()),
+        digest: noted.unwrap_or_else(|| sha256_of(&bytes)),
     };
     for (index, chunk) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
         bounded(end, async {

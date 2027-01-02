@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Asking for permissions | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html" aria-current="page">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Asking for permissions</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#the-three-steps">The three steps</a></li><li><a href="#write-the-list">Write the list</a></li><li><a href="#ask-well">Ask well</a></li><li><a href="#when-nobody-answers">When nobody answers</a></li><li><a href="#try-a-no">Try a no</a></li><li><a href="#who-answers">Who answers</a></li><li><a href="#what-nobody-can-allow">What nobody can allow</a></li></ul></nav>
+<p>An app begins with nothing. It says in advance what it may ever ask for, it asks when it needs it, and the person decides each time.</p>
+<h2 id="the-three-steps"><a href="#the-three-steps">The three steps</a></h2>
+<ol><li><strong>The list.</strong> <code>asks</code> in <code>capsule.json</code> names each place and what the app wants to do there. Home shows the list, in plain words, before somebody installs the app. An app cannot ask for anything else later.</li><li><strong>The question.</strong> <code>request_grant</code> names one place, one action and a reason. The question appears in Inbox in Home's own words, and the app waits up to 30 seconds. Then it hears <code>timeout</code> and goes on, and the question stays until the person has answered it.</li><li><strong>The call.</strong> The <code>id</code> of the grant goes along with each call. Home compares place and action with the grant every time.</li></ol>
+<p>Asking is not getting. The list gives the app no right at all, and neither does an update that has a longer list.</p>
+<h2 id="write-the-list"><a href="#write-the-list">Write the list</a></h2>
+<figure class="from"><pre tabindex="0"><code>{
+  "asks": [
+    {
+      "resource": "localhost://Users/self/.AppData/diary/page.txt",
+      "actions": ["read", "write"]
+    }
+  ]
+}</code></pre></figure>
+<ul><li>One entry for each place, with all its actions.</li><li>As narrow as you can: a file, not its folder; a folder, not everything above it. <code>/*</code> at the end means everything below. A whole kind, such as <code>localhost://*</code>, is refused.</li><li><code>self</code> for the person, never the name of somebody.</li></ul>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Place</th><th scope="col">What it is</th><th scope="col">Actions</th></tr></thead><tbody>
+<tr><td><code>localhost://Users/self/.AppData/&lt;your app&gt;/*</code></td><td>The app's own folder</td><td><code>read</code>, <code>write</code></td></tr>
+<tr><td><code>localhost://Users/self/Documents/*</code></td><td>From here the person may hand over a file</td><td><code>read</code></td></tr>
+<tr><td><code>localhost://people/self/identity</code></td><td>The person's public name</td><td><code>read</code></td></tr>
+<tr><td><code>elastos://messaging/inbox/send</code></td><td>Send messages</td><td><code>message</code></td></tr>
+<tr><td><code>elastos://messaging/inbox/next_event</code></td><td>Receive messages, and hear what became of the app's own</td><td><code>message</code></td></tr>
+<tr><td><code>elastos://messaging/inbox/shown</code></td><td>Tell a sender that the person was shown their message</td><td><code>message</code></td></tr>
+</tbody></table></div>
+<p><code>elastos capsule install</code> and Marketplace turn the list into sentences. Look at yours before you publish:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init reader
+cd reader</code></pre></figure>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "asks": [
+    { "resource": "localhost://Users/self/.AppData/reader/*", "actions": ["read", "write"] },
+    { "resource": "localhost://Users/self/Documents/*", "actions": ["read"] },
+    { "resource": "elastos://messaging/inbox/send", "actions": ["message"] }
+  ]
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;reader-id&gt;</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos stage-bundle dist/bundle --signature dist/bundle.sig.json</code></pre></figure>
+<figure class="owner"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule install &lt;reader-id&gt;</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>reader 0.1.0 may ask you for these permissions:
+  Read and write its own folder.
+  Read personal files in self's Documents folder and below.
+  Message the messaging/inbox/send service.</code></pre></figure>
+<h2 id="ask-well"><a href="#ask-well">Ask well</a></h2>
+<ul><li><strong>Ask when the person does something that needs it.</strong> Not at the start, when nobody knows why.</li><li><strong>Say why in your app, just before you ask.</strong> Inbox says which app asks, with your key, and for what. It does not show your reason yet. So a line on your screen, or a button named "Save my diary", has to do it. Give <code>request_grant</code> an honest reason all the same: it goes along to Home with the question.</li><li><strong>Ask for one thing.</strong> Reading and writing are two questions.</li><li><strong>Ask once.</strong> After an answer, <code>request_grant</code> for the same thing is a new question, also when the person allowed it a minute ago. Keep the grant while the app runs, and ask again only after <code>GrantRevoked</code>.</li><li><strong><code>timeout</code> is not a no.</strong> See <a href="#when-nobody-answers">When nobody answers</a>.</li><li><strong>Take a no.</strong> Show what works without it, and offer the button again. A no is not an error of the app.</li><li><strong>Expect the end.</strong> The person can take a permission back at any time. The app hears <code>GrantRevoked</code>, and its next call is refused.</li><li><strong>Ask again at the next start.</strong> A permission is good for this start of the app, until its person signs out.</li></ul>
+<h2 id="when-nobody-answers"><a href="#when-nobody-answers">When nobody answers</a></h2>
+<p>Somebody may be in another room when your app asks. So a question has no end of its own, and only your call has one:</p>
+<ul><li>After 30 seconds <code>request_grant</code> gives <code>HostError::Timeout</code>, and your app goes on. Nobody said no, so do not write that somebody did. Say that the question waits in Inbox, and keep what the person typed.</li><li>The question stays in Inbox, with the name of your app and the time when it asked. It says there that the app did not wait.</li><li>Call <code>request_grant</code> for the same place and action again, for example when the person presses the button again. That is no second question: your app waits for the first one again, or gets the answer at once when it came meanwhile. It gets each answer once.</li><li>A yes gives what the question says, for this start of the app, and nothing else. It counts from the moment of the yes, and the person can take it back in System before your app has fetched it. Then your app hears a no.</li><li>The question goes when your app ends, or when your app drops the call before the 30 seconds are over: so an app takes a question back.</li><li>At most 32 questions of one app wait at the same time. One more gives <code>unavailable</code>, and nobody sees it.</li></ul>
+<p>The same holds for <code>choose_person</code>.</p>
+<h2 id="try-a-no"><a href="#try-a-no">Try a no</a></h2>
+<p><a href="examples.html#facts">Facts</a> is an app that asks who you are.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd ..
+elastos capsule init facts
+cd facts</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;facts-id&gt;</code></pre></figure>
+<p>Install it in your Home, press <strong>Who am I?</strong>, and say no in Inbox. The app says what it knows without your name, and goes on:</p>
+<figure class="from"><pre tabindex="0"><code>/// Home gives the person's public name only after the person allowed it.
+async fn who&lt;B: Bus&gt;(home: &amp;mut B) -&gt; String {
+    let asked = home.request_grant(WHO, &amp;["read"], "greet you by your name");
+    match asked.await {
+        // Nobody said no. The question waits in Inbox, and the next press asks for the answer.
+        Err(HostError::Timeout(why)) =&gt; format!("{why} Then press the button again."),
+        Err(why) =&gt; format!("You did not tell me: {why}"),
+        Ok(_) =&gt; match home.identity_context().principal_did {
+            Some(name) =&gt; format!("You are {name}"),
+            None =&gt; "You have no profile in this Home yet.".into(),
+        },
+    }
+}</code></pre></figure>
+<p>Press it again and say yes. Now it is another answer:</p>
+<h2 id="who-answers"><a href="#who-answers">Who answers</a></h2>
+<p>What is about the person, such as their files, their name and their messages, is asked of the person who opened the app. What touches the Home itself is asked of its owner.</p>
+<h2 id="what-nobody-can-allow"><a href="#what-nobody-can-allow">What nobody can allow</a></h2>
+<p>Another app's folder, the files of another person, the keys of the wallet, and the few names that belong to one app of Home, such as its own list of conversations.</p>
+<p>An app that names another app's folder or a whole kind of place in its <code>asks</code> is not installed: see <a href="refusals.html#the-checks-at-install-and-at-every-start">the checks at install</a>. For the rest, Home refuses the question itself, and nobody is asked.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="interface-access.html">The proof of a paid item</a><a class="next" href="manifest.html">capsule.json</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

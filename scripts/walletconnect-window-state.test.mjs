@@ -6,6 +6,7 @@ import {dirname} from 'node:path';
 import {walletConnectFixtureRequire} from './lib/walletconnect-relay-fixture.mjs';
 import {windowPresentation, walletConnectView, errorStage} from '../capsules/wallet-walletconnect/browser/walletconnect-window-state.mjs';
 import {walletConnectMessages as messages} from '../capsules/wallet-walletconnect/browser/walletconnect-client.mjs';
+import {spoken} from './words.mjs';
 const now=1800000000,address='0x'+'12'.repeat(20);
 const account={address,chain_namespace:'eip155:8453'};
 const session={address,chain:'eip155:8453',name:'Scripted wallet'};
@@ -46,7 +47,7 @@ test('wallet changed account is shown as unlinked, never silently adopted',()=>{
  assert.equal(p.input.stage,'saved-unlinked');assert.equal(p.input.account.accounts[0].address,'0x'+'34'.repeat(20));
  assert.equal(initial.accounts.length,1);
 });
-test('unsupported current wallet network is named',()=>{assert.match(windowPresentation({...initial,connection:{session:{...session,chain:'eip155:137'}}},now).input.account.accounts[0].networks[0],/Unsupported network.*137/);});
+test('unsupported current wallet network is named',()=>{assert.match(windowPresentation({...initial,connection:{session:{...session,chain:'eip155:137'}}},now).input.account.accounts[0].networks[0],/Unsupported chain.*137/);});
 for(const [key,stage,kind] of [['proposalDeclined','connection-declined','link'],['ownershipDeclined','link-declined','link'],['linkTimeout','link-timeout','link'],['signatureDeclined','request-declined','approve'],['signatureTimeout','request-timeout','approve'],['transactionDeclined','transaction-declined','approve'],['transactionTimeout','transaction-timeout','approve']])test(`real client ${key} maps to ${stage}`,()=>assert.equal(errorStage(new Error(messages[key]),{kind},'signature'),stage));
 
 for(const key of ['signatureError','consumed'])test(`consumed ${key} keeps Home uncertainty separate from wallet refusal`,()=>assert.equal(errorStage(new Error(messages[key]),{kind:'approve'},'signature'),'request-unavailable'));
@@ -210,7 +211,7 @@ test('safe account retry uses explicit false safety and the supported-actions in
 test('final window request titles agree with the checked-out Wallet and Runtime sources',async()=>{
  const {assertTitleSources,rustTitlePath,walletTitlePath}=await import('./lib/wallet-connection-title-oracle.mjs');
  const {reduceSummary}=await import('../capsules/wallet-walletconnect/browser/wallet-connection-view.mjs');
- const sources=Object.fromEntries(await Promise.all([rustTitlePath,walletTitlePath].map(async path=>[path,{source:await readFile(new URL('../'+path,import.meta.url),'utf8')}])));
+ const sources=Object.fromEntries(await Promise.all([rustTitlePath,walletTitlePath].map(async path=>[path,{source:spoken(await readFile(new URL('../'+path,import.meta.url),'utf8'))}])));
  await assertTitleSources(intent=>reduceSummary({...request,intent},{connector:'wallet-walletconnect'}).title,sources);
 });
 
@@ -241,5 +242,5 @@ for(const requests of [[],[request]])test(`owner-only recovery with ${requests.l
 test('a network-only change uses the supported shared account-confirmation screen',()=>{
  const view=walletConnectView(windowPresentation({...initial,connection:{session:{...session,chain:'eip155:1'}},walletChanged:true,walletChange:'network-changed'},now));
  assert.equal(view.stage,'saved-unlinked');
- assert.equal(view.connectionNotice.map(part=>part.text).join(''),'Your wallet is using a different network.');
+ assert.equal(view.connectionNotice.map(part=>part.text).join(''),'Your wallet is using a different chain.');
 });

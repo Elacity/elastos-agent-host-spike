@@ -1,0 +1,457 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "browser",
+  "version": "0.3.0",
+  "description": "Browse websites with your chosen Browser Engine and Exit Node",
+  "author": "elastos",
+  "role": "app",
+  "window_policy": "single",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "execution": "component",
+  "entrypoint": "browser.component.wasm",
+  "icon": "icons",
+  "asks": [
+    {
+      "resource": "localhost://Users/self/*",
+      "actions": [
+        "read"
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.browser.page",
+      "version": "0.5.0",
+      "description": "Open and control web pages",
+      "methods": [
+        {
+          "id": "page.open",
+          "description": "Open a website or return a way to check progress. Home sends the address to the selected services. This call is free and deletes nothing.",
+          "risk": "launch",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://browser/page",
+          "operation": "open",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {"type": "string", "examples": ["https://example.org/"]},
+              "reason": {"type": ["string", "null"]},
+              "remote_exit_id": {"type": ["string", "null"]},
+              "adapter_id": {"type": ["string", "null"]},
+              "browser_instance": {"type": ["string", "null"]},
+              "viewport": {
+                "type": ["object", "null"],
+                "properties": {
+                  "width": {"type": "integer", "minimum": 320, "maximum": 3840},
+                  "height": {"type": "integer", "minimum": 240, "maximum": 2160}
+                },
+                "required": ["width", "height"],
+                "additionalProperties": false
+              },
+              "viewer": {
+                "type": ["object", "null"],
+                "properties": {
+                  "time_zone": {"type": ["string", "null"]},
+                  "languages": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": false
+              },
+              "display_mode": {"type": "string", "enum": ["webrtc_remote_display"]},
+              "guarantee_level": {"type": "string", "enum": ["mechanism_microvm"]},
+              "async_open": {"type": "boolean"}
+            },
+            "required": ["url", "display_mode", "guarantee_level"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "schema": {"type": "string"},
+                  "status": {"type": "string"},
+                  "open_id": {"type": "string"},
+                  "status_url": {"type": "string"}
+                },
+                "required": ["schema", "status", "open_id", "status_url"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "schema": {"type": "string"},
+                  "url": {"type": "string"},
+                  "target": {"type": "string"},
+                  "guarantee_level": {"type": "string"},
+                  "stream_session": {"type": "object"},
+                  "engine_page": {"type": "object"},
+                  "runtime_cleanup": {
+                    "type": "object",
+                    "properties": {"schema": {"type": "string"}, "id": {"type": "string"}},
+                    "required": ["schema", "id"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "schema",
+                  "url",
+                  "target",
+                  "guarantee_level",
+                  "stream_session",
+                  "engine_page",
+                  "runtime_cleanup"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        {
+          "id": "page.navigate",
+          "description": "Go to the address in the chosen tab. Home sends the address to the selected services. This call is free and deletes nothing.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://browser/page",
+          "operation": "navigate",
+          "input_schema": {
+            "type": "object",
+            "properties": {"address": {"type": "string"}, "tab": {"type": ["string", "null"]}},
+            "required": ["address"],
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "object", "properties": {}, "additionalProperties": false}
+        },
+        {
+          "id": "page.input",
+          "description": "Send an action to the page. Input is free. Actions on a site can cost money, share data or delete items.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://browser/page",
+          "operation": "input",
+          "input_schema": {
+            "type": "object",
+            "properties": {"event": {"type": "object", "examples": [{"type": "resize", "width": 800, "height": 600}]}},
+            "required": ["event"],
+            "additionalProperties": false,
+            "description": "Use the page ID in the path. The selected engine reads the event."
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "page_id": {"type": "string"},
+              "accepted": {"type": "boolean"},
+              "code": {"type": "string"},
+              "reason": {"type": "string"},
+              "width": {"type": "integer", "minimum": 0},
+              "height": {"type": "integer", "minimum": 0},
+              "tab": {"type": "string"},
+              "tabs": {"type": "object"},
+              "actual_url": {"type": ["string", "null"]},
+              "title": {"type": "string"},
+              "can_go_back": {"type": "boolean"},
+              "can_go_forward": {"type": "boolean"},
+              "download": {"type": "object"},
+              "direct_network": {"type": "boolean"}
+            },
+            "required": ["schema", "page_id", "accepted"],
+            "additionalProperties": true,
+            "description": "The engine can include page details specific to the event."
+          }
+        },
+        {
+          "id": "page.close",
+          "description": "Tell the engine to close this page. Unsaved changes can be discarded. No charge.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://browser/page",
+          "operation": "close",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string", "enum": ["elastos.browser.close-request/v2"]},
+              "cleanup_id": {"type": "string", "pattern": "^[A-Za-z0-9:_-]{1,128}$"},
+              "browser_instance": {"type": ["string", "null"]}
+            },
+            "required": ["schema", "cleanup_id"],
+            "additionalProperties": false,
+            "description": "Use the page ID in the path and the cleanup ID from open."
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "page_id": {"type": "string"},
+              "cleanup_id": {"type": "string"},
+              "closed": {"type": "boolean"},
+              "already_closed": {"type": "boolean"},
+              "terminal_effects": {"type": "object"},
+              "cleanup": {"type": "object"},
+              "browser_instance": {"type": "string"},
+              "profile_durability": {"type": "string"},
+              "transport_proof": {"type": "object"}
+            },
+            "required": ["schema", "page_id", "cleanup_id", "closed", "terminal_effects", "cleanup"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "id": "display.attach",
+          "description": "Send connection details to the engine to attach sound and picture. No charge or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://browser/display",
+          "operation": "attach",
+          "input_schema": {
+            "description": "Use the page ID in the path. Send one signal at a time.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {"type": "string", "enum": ["display_attach"]},
+                  "request_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{32}$",
+                    "examples": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                  },
+                  "display_generation": {
+                    "type": "string",
+                    "pattern": "^display:[a-f0-9]{32}$",
+                    "examples": ["display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                  }
+                },
+                "required": ["type", "request_id", "display_generation"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {"type": "string", "enum": ["offer"]},
+                  "display_generation": {
+                    "type": ["string", "null"],
+                    "pattern": "^display:[a-f0-9]{32}$",
+                    "examples": ["display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                  },
+                  "channel": {"type": "string", "enum": ["video", "audio"]},
+                  "sdp": {"type": "string", "examples": ["v=0\r\n"]}
+                },
+                "required": ["type", "sdp"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {"type": "string", "enum": ["answer"]},
+                  "display_generation": {
+                    "type": ["string", "null"],
+                    "pattern": "^display:[a-f0-9]{32}$",
+                    "examples": ["display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                  },
+                  "channel": {"type": "string", "enum": ["video", "audio"]},
+                  "sdp": {"type": "string", "examples": ["v=0\r\n"]}
+                },
+                "required": ["type", "sdp"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {"type": "string", "enum": ["candidate"]},
+                  "display_generation": {
+                    "type": ["string", "null"],
+                    "pattern": "^display:[a-f0-9]{32}$",
+                    "examples": ["display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                  },
+                  "channel": {"type": "string", "enum": ["video", "audio"]},
+                  "candidate": {"type": "object", "examples": [{"candidate": "candidate:1 1 udp 1 127.0.0.1 4000 typ host"}]}
+                },
+                "required": ["type", "candidate"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {"type": "string", "enum": ["end_of_candidates"]},
+                  "display_generation": {
+                    "type": ["string", "null"],
+                    "pattern": "^display:[a-f0-9]{32}$",
+                    "examples": ["display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+                  },
+                  "channel": {"type": "string", "enum": ["video", "audio"]}
+                },
+                "required": ["type"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "page_id": {"type": "string"},
+              "request_id": {"type": "string"},
+              "previous_display_generation": {"type": "string"},
+              "display_generation": {"type": "string"},
+              "initial_offer": {"type": "object"},
+              "audio_offer": {"type": "object"},
+              "type": {"type": "string"},
+              "sdp": {"type": "string"},
+              "accepted": {"type": "boolean"}
+            },
+            "required": ["schema"],
+            "additionalProperties": true
+          }
+        },
+        {
+          "id": "exit.select",
+          "description": "Replace the display or connection choice. Home can send the current address again. No charge.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://browser/exit",
+          "operation": "select",
+          "input_schema": {
+            "type": "object",
+            "properties": {"display": {"type": ["string", "null"]}, "way_out": {"type": ["string", "null"]}},
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "object", "properties": {}, "additionalProperties": false}
+        },
+        {
+          "id": "profile.reset",
+          "description": "Delete the saved browser profile and cookies on this Home. This is free and sends nothing.",
+          "risk": "write",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://browser/profile",
+          "operation": "reset",
+          "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "status": {"type": "string"},
+              "profile": {
+                "type": "object",
+                "properties": {
+                  "schema": {"type": "string"},
+                  "scope": {"type": "string"},
+                  "storage": {"type": "string"},
+                  "storage_posture": {"type": "string"},
+                  "protected_storage": {"type": "boolean"},
+                  "encrypted": {"type": "boolean"},
+                  "recoverable": {"type": "boolean"},
+                  "recovery": {"type": "string"},
+                  "uri": {"type": "string"},
+                  "reset": {"type": "string"}
+                },
+                "required": [
+                  "schema",
+                  "scope",
+                  "storage",
+                  "storage_posture",
+                  "protected_storage",
+                  "encrypted",
+                  "recoverable",
+                  "recovery",
+                  "uri",
+                  "reset"
+                ],
+                "additionalProperties": false
+              },
+              "removed_profile_disk": {"type": "boolean"}
+            },
+            "required": ["schema", "status", "profile", "removed_profile_disk"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "id": "wallet.request",
+          "description": "Send a website signing request to Wallet and Inbox",
+          "risk": "payment",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://browser/wallet-bridge",
+          "operation": "request"
+        },
+        {
+          "id": "tab.open",
+          "description": "Open, show or close a tab. The service can receive the address. Closing can discard unsaved changes. No charge.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://browser/page",
+          "operation": "tab",
+          "input_schema": {
+            "type": "object",
+            "properties": {"address": {"type": ["string", "null"]}, "tab": {"type": ["string", "null"]}},
+            "additionalProperties": false,
+            "description": "For new-tab give an optional address. For show-tab or close-tab give the tab ID."
+          },
+          "output_schema": {"type": "object", "properties": {"tab": {"type": "string"}}, "additionalProperties": false}
+        },
+        {
+          "id": "download.read",
+          "description": "Request part of a completed download from the engine. No charge or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://browser/download",
+          "operation": "read",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string"},
+              "from": {"type": "integer", "minimum": 0},
+              "max": {"type": "integer", "minimum": 1}
+            },
+            "required": ["id", "from", "max"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "size": {"type": "integer", "minimum": 0},
+              "from": {"type": "integer", "minimum": 0},
+              "part": {"type": "string"}
+            },
+            "required": ["size", "from", "part"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ],
+  "requires": [
+    {
+      "name": "browser-engine-adapter",
+      "kind": "capsule"
+    },
+    {
+      "name": "exit-provider",
+      "kind": "capsule"
+    },
+    {
+      "name": "net-provider",
+      "kind": "capsule"
+    },
+    {
+      "name": "wallet-provider",
+      "kind": "capsule"
+    }
+  ],
+  "resources": {
+    "memory_mb": 128,
+    "gpu": false
+  }
+}

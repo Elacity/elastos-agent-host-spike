@@ -22,7 +22,7 @@ READ_FAILURE_ARM = (
     '        | BusError::Internal(why) => format!("could not be read: {why}"),\n'
 )
 GUEST = HERE / "bus2" / "guests" / "docs" / "src" / "lib.rs"
-V2_WIT = HERE.parent / "bus2-proof" / "wit" / "bus2.wit"
+V2_WIT = HERE.parent.parent / "elastos" / "wit" / "packages" / "core-0.1" / "package.wit"
 V1_WIT = HERE.parent.parent / "elastos" / "wit" / "elastos-bus-v1.wit"
 
 

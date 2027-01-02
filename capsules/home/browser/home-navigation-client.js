@@ -1,5 +1,6 @@
 // Home renews registered frame authority; Runtime authorizes each launch.
 // Navigation hints carry bounded presentation state.
+import "./words-client.js";
 export function createHomeNavigationClient({ homeToken, homeOrigin, enabled = true, target = "", onHomeToken = null, windowRef = window }) {
   const documentNonce = windowRef.crypto.randomUUID();
   let requestId = "";
@@ -9,7 +10,7 @@ export function createHomeNavigationClient({ homeToken, homeOrigin, enabled = tr
   let pendingRenewal = null;
   function renewAuthority() {
     if (pendingRenewal) return pendingRenewal.promise;
-    if (!attached() || !target || unloading) return Promise.reject(new Error("Open this app from Home to reconnect."));
+    if (!attached() || !target || unloading) return Promise.reject(new Error(say.english("home.open_this_app_from_home_to_reconnect")));
     const id = windowRef.crypto.randomUUID();
     let resolve, reject;
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -26,20 +27,20 @@ export function createHomeNavigationClient({ homeToken, homeOrigin, enabled = tr
           data?.type !== "home:shell-response" || data.requestId !== id) return;
       if (data.error) {
         const error = new Error(data.status === 401 || data.status === 403
-          ? "Sign in to Home. Text you have not saved or sent may be lost." : "Home could not reconnect this app. Try again.");
+          ? say.english("home.sign_in_to_home_text_you_have_not_saved_or") : say.english("home.home_could_not_reconnect_this_app_try_again"));
         error.status = data.status;
         finish(error);
         return;
       }
       const launched = data.result;
       let route;
-      try { route = new URL(launched?.route, homeOrigin); } catch { finish(new Error("Home returned an invalid app launch.")); return; }
+      try { route = new URL(launched?.route, homeOrigin); } catch { finish(new Error(say.english("home.home_returned_an_invalid_app_launch"))); return; }
       const token = new URLSearchParams(route.hash.slice(1)).get("home_token") || "";
       if (launched?.target !== target || launched.attach_kind !== "iframe" ||
           (launched.launch_status && launched.launch_status !== "launched") ||
           route.origin !== homeOrigin || route.pathname !== `/apps/${target}/` ||
           route.username || route.password || !token || token === homeToken || token !== token.trim()) {
-        finish(new Error("Home returned an invalid app launch.")); return;
+        finish(new Error(say.english("home.home_returned_an_invalid_app_launch"))); return;
       }
       try {
         onHomeToken?.(token);
@@ -47,8 +48,8 @@ export function createHomeNavigationClient({ homeToken, homeOrigin, enabled = tr
         finish(null, token);
       } catch (error) { finish(error); }
     };
-    record.cancel = () => finish(new Error("App closed."));
-    record.timer = windowRef.setTimeout(() => finish(new Error("Home did not answer. Try reconnecting again.")), 30000);
+    record.cancel = () => finish(new Error(say.english("home.app_closed")));
+    record.timer = windowRef.setTimeout(() => finish(new Error(say.english("home.home_did_not_answer_try_reconnecting_again"))), 30000);
     pendingRenewal = record;
     windowRef.addEventListener("message", receive);
     try {

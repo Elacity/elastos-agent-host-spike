@@ -9,11 +9,13 @@ import http.cookiejar
 import json
 import os
 import re
+import types
 import urllib.error
 import urllib.request
 
 import grants
 import v3home
+from large_screen import Page
 from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "inbox", "wallet", "wallet-walletconnect")))
@@ -271,22 +273,32 @@ def owners_records_stay(case):
 NO_ID = "this is not an id that an app was given"
 
 
+CONNECTOR = "wallet-walletconnect"
+SAID = json.loads((ROOT / f"words/en/{CONNECTOR}.json").read_text())
+STARTING, OFF, READY = (SAID[f"{CONNECTOR}.screen_{name}"] for name in ("starting", "off", "none"))
+
+
 def with_connector(home):
-    """The settings that a release brings for WalletConnect. The project's name is this test's own: nothing connects."""
-    pinned = json.loads((ROOT / "capsules/wallet-walletconnect/vendor/adapter.json").read_text())
-    (home.data / "capsules/wallet-walletconnect/vendor/connector.json").write_text(json.dumps({
-        "schema": "elastos.walletconnect.connector/v1", "project_id": "acceptance-test",
-        **{key: pinned[key] for key in ("sdk_package", "sdk_version", "sdk_sha256")}}))
+    """The release's WalletConnect, with the settings that a release brings. The project's name is this test's own:
+    nothing connects."""
+    folder = home.data / "capsules" / CONNECTOR
+    card = json.loads((folder / "capsule.json").read_text())
+    assert card["execution"] == "component" and not (folder / "browser").exists(), "WalletConnect is no sealed app"
+    pinned = json.loads((ROOT / f"capsules/{CONNECTOR}/vendor/adapter.json").read_text())
+    kept = json.loads((folder / "vendor/connector.json").read_text())
+    assert kept == {"schema": "elastos.walletconnect.connector/v1", "project_id": "acceptance-test",
+                    **{key: pinned[key] for key in ("sdk_package", "sdk_version", "sdk_sha256")}}, \
+        "the release brings other settings for WalletConnect"
 
 
 class LastingPermission:
     """The owner's yes in Inbox that WalletConnect may be used on this Home. Home keeps the grant itself, signed with its
-    permission key, over every restart, and checks it again at each use. The use here saves one value of the connector on
-    this Home: it asks for exactly this permission and connects to nothing."""
-    PAGE = "/api/apps/wallet-walletconnect"
+    permission key, over every restart, and checks it again at each use. The use here opens the screen of the connector,
+    which asks Home for its state: that needs exactly this permission and connects to nothing."""
+    PAGE = f"/api/apps/{CONNECTOR}"
 
     def __init__(self, home):
-        self.home = home
+        self.home, self.runs = home, set()
 
     def sign_in(self):
         """After a restart the owner signs in again; the test's Home has the same passkey."""
@@ -295,6 +307,7 @@ class LastingPermission:
             "ceremony_id": begin["ceremony_id"],
             "response": self.home.passkey.sign(begin["options"]["publicKey"], self.home.origin)}, token="")
         self.home.token, self.home.system_token = done["home_token"], done["system_token"]
+        self.runs.clear()
         if self.home.opener:  # the next start opens the keys with the session that is good now
             self.home.opener = self.home.token, self.home.jar
 
@@ -318,16 +331,28 @@ class LastingPermission:
 
     def works(self):
         """Whether Home allows it now. Anything else than its yes or its own no is neither."""
-        page = self.home.open_app("wallet-walletconnect")
-        config = self.home.app(f"{self.PAGE}/wallet/config", token=page)
-        assert config.status == 200, f"the connector's page gets no settings: {config}"
-        # The page reads this number first and sends it along; each clearing of the connector's store raises it.
-        number = config.json["walletconnect"]["storage_revision"]
-        reply = self.home.app(f"{self.PAGE}/storage", {"key": "acceptance", "value": "test"}, token=page,
-                              headers={"If-Match": number})
-        off = reply.status == 403 and "walletconnect_internet_off" in reply.text
-        assert off or reply.status == 200, f"the connector's page answers something else: {reply}"
-        return not off
+        opened = self.home.ok("/api/apps/home/launch", {"target": CONNECTOR, "query": {"home_origin": self.home.origin}})
+        assert opened.get("launch_status") in (None, "", "launched"), f"WalletConnect does not open: {opened}"
+        page = Page(types.SimpleNamespace(home=self.home), CONNECTOR, opened)
+        assert page.run not in self.runs, "WalletConnect shows a screen from before"
+        self.runs.add(page.run)
+
+        def state():
+            page.look()
+            kind, says = page.body("state")
+            return says["text"] if kind == "status" else None
+        # The first look of a page begins it, so it comes before the window is shown.
+        if not self.home.until(lambda: state() is not None):
+            raise NoResult(f"WalletConnect's screen never opened: {page.last_words()}")
+        page.does({"window_shown": "wide"})
+        if not self.home.until(lambda: state() not in (None, STARTING)):
+            raise NoResult(f"WalletConnect's screen never said its state: {page.last_words()}")
+        shown = state()
+        assert shown in (OFF, READY), f"WalletConnect's screen says something else: {shown}"
+        page.does("window_closed")
+        assert self.home.until(lambda: page.ask("view", after=page.revision, now="true").status == 410, 60), \
+            "WalletConnect goes on after its window was closed"
+        return shown == READY
 
 
 def lasting_permission(home):
@@ -502,7 +527,8 @@ def changed_review(home):
 
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
-        home = case.home().install(with_connector)
+        home = case.home().install()
+        with_connector(home)
         if not home.has_command("security", "verify-audit"):
             raise NotConnected("the installed program has no `elastos security verify-audit`, so nobody can check the "
                                "signed audit record")

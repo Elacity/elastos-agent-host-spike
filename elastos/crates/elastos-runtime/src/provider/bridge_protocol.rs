@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::registry::ProviderError;
+use super::registry::{ProviderError, ProviderTransfer};
 
 // === Wire protocol types (mirror capsules/localhost-provider/src/main.rs) ===
 
@@ -41,6 +41,16 @@ pub enum ObjectLifecycle {
 pub struct ObjectLine {
     pub wire: Box<dyn std::ops::Deref<Target = String> + Send>,
     pub lifecycle: ObjectLifecycle,
+}
+
+impl ProviderTransfer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderTransfer::Json => "json",
+            ProviderTransfer::Bytes => "bytes",
+            ProviderTransfer::Stream => "stream",
+        }
+    }
 }
 
 /// Request from runtime to provider capsule
@@ -289,6 +299,7 @@ mod scheme_tests {
     use super::*;
     #[test]
     fn schemes_are_reused_and_bounded() {
+        use elastos_common::test_process::TestCommand as _;
         const MARKER: &str = "ELASTOS_INTERNER_LIMIT_TEST";
         if std::env::var_os(MARKER).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -297,7 +308,7 @@ mod scheme_tests {
                     "provider::bridge_protocol::scheme_tests::schemes_are_reused_and_bounded",
                 ])
                 .env(MARKER, "1")
-                .status()
+                .test_status()
                 .unwrap();
             assert!(status.success());
             return;

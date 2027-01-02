@@ -135,6 +135,23 @@ assert.equal(
   address,
   "same-origin reload keeps the reviewed grant",
 );
+// The clock went back by an hour after the site asked. The twelve hours count from
+// when it asked, here as at Home, and one second more is too long all the same.
+// A clock that was further ahead would make the grant last for that time too.
+for (const [asked, more, fits] of [[now + 3600, 0, true], [now + 3600, 1, false], [now + 3660, 0, false], [now + 86400, 0, false], [undefined, 0, true], [undefined, 5, false]]) {
+  const other = { ...runtime, accountPermissions: new Map(), pendingAccountAccess: new Map(), revokedAccountAccess: new Set() };
+  other.pendingAccountAccess.set("wallet-approval:clock", { executionContextId: context.executionContextId, origin: context.pageOrigin,
+    requestedChainNamespace: "eip155:20", chainNamespaces: ["eip155:20", "eip155:8453"], accountId, address });
+  const record = () => walletRuntimeRecordAccountAccess(other, context, "wallet-approval:clock", {
+    permission: "eth_accounts", principal_id: runtime.wallet.principal_id, session_id: runtime.wallet.session_id,
+    launch_id: runtime.wallet.launch_id, origin: context.pageOrigin, requested_chain_namespace: "eip155:20",
+    chain_namespaces: ["eip155:20", "eip155:8453"], account_id: accountId, address, asked_at: asked,
+    grant_expires_at: (asked ?? Math.floor(Date.now() / 1000)) + 12 * 60 * 60 + more,
+  });
+  if (fits) record();
+  else assert.throws(record, /did not match this Browser context/);
+  assert.equal(walletRuntimeGrantedAccount(other, context, "eip155:20", { required: false })?.address, fits ? address : undefined);
+}
 assert.equal(
   walletRuntimeGrantedAccount(
     runtime,

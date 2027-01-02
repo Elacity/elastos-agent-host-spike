@@ -23,8 +23,10 @@ trap cleanup EXIT
 
 cd "$repo_root"
 
-cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml
-cargo build --quiet --manifest-path elastos/tools/browser-native-proxy-engine/Cargo.toml
+local_exit_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-local-exit/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml --target-dir "$local_exit_target"
+native_proxy_engine_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-native-proxy-engine/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-native-proxy-engine/Cargo.toml --target-dir "$native_proxy_engine_target"
 
 browser_program="${BROWSER_NATIVE_BROWSER_PROGRAM:-}"
 if [[ -z "$browser_program" ]]; then
@@ -62,7 +64,7 @@ if (process.env.BROWSER_SMOKE_UPSTREAM_HTTP_PROXY) {
 console.log(JSON.stringify(config));
 NODE
 )" \
-  elastos/tools/browser-local-exit/target/debug/browser-local-exit \
+  "$local_exit_target/debug/browser-local-exit" \
   >"$tmp_dir/local-exit.out" 2>"$tmp_dir/local-exit.err" &
 local_exit_pid="$!"
 
@@ -104,7 +106,7 @@ NODE
 ELASTOS_BROWSER_NATIVE_PROXY_ENGINE_CONFIG="$engine_config" \
 ELASTOS_BROWSER_ENGINE_URL="about:blank" \
 ELASTOS_BROWSER_ENGINE_STREAM_ID="stream:native-youtube-smoke" \
-  elastos/tools/browser-native-proxy-engine/target/debug/browser-native-proxy-engine \
+  "$native_proxy_engine_target/debug/browser-native-proxy-engine" \
   >"$tmp_dir/native-engine.out" 2>"$tmp_dir/native-engine.err" &
 engine_pid="$!"
 

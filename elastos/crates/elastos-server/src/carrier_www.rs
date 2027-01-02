@@ -15,6 +15,9 @@ use nix::unistd::{unlinkat, UnlinkatFlags};
 use tokio::sync::watch;
 use url::Url;
 
+use crate::host_lock::FileLock;
+use crate::sources::{load_trusted_sources, TrustedSourcesConfig};
+
 const SCHEMA: &str = "elastos.carrier.www-policy/v1";
 const FILE: &str = "www-policy.json";
 pub(crate) const LIMIT: u64 = 64 * 1024;
@@ -94,8 +97,8 @@ fn private(file: &File) -> anyhow::Result<()> {
     let meta = file.metadata()?;
     ensure!(
         meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0,
-        "Only the Home user can own and access the web settings {}.",
-        if meta.is_dir() { "folder" } else { "file" }
+        say!("server.only_the_home_user_can_own_and_access_the_web"),
+        is_dir = if meta.is_dir() { "folder" } else { "file" }
     );
     Ok(())
 }
@@ -113,14 +116,14 @@ pub(crate) fn read_policy_bytes(dir: &Path, name: &str) -> anyhow::Result<Option
     };
     ensure!(
         file.metadata()?.is_file(),
-        "Web settings require a regular file."
+        say!("server.web_settings_require_a_regular_file")
     );
     private(&file)?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= LIMIT,
-        "Web access settings exceed 64 KiB."
+        say!("server.web_access_settings_exceed_64_kib")
     );
     Ok(Some(bytes))
 }
@@ -219,13 +222,18 @@ pub fn set_policy(
     set_policy_if(home, enabled, allowed_hosts, || Ok(true)).map(|_| ())
 }
 
+pub(crate) struct SavedPolicy {
+    pub policy: Policy,
+    pub publisher_list_skipped: bool,
+}
+
 pub(crate) fn set_policy_if(
     home: &Path,
     enabled: bool,
     allowed_hosts: Option<Vec<String>>,
     approve: impl FnOnce() -> anyhow::Result<bool>,
-) -> anyhow::Result<Option<Policy>> {
-    change_policy(home, |_| (enabled, allowed_hosts), approve)
+) -> anyhow::Result<Option<SavedPolicy>> {
+    change_policy(home, |_| (enabled, allowed_hosts), &[], approve)
 }
 
 /// Adds these hosts to what the owner allows. When access was off, only these
@@ -244,16 +252,16 @@ pub(crate) fn allow_hosts_if(
             allowed_hosts: Some(mut list),
             ..
         }) => {
-            for host in hosts {
-                if !list.contains(&host) {
-                    list.push(host);
+            for host in &hosts {
+                if !list.contains(host) {
+                    list.push(host.clone());
                 }
             }
             (true, Some(list))
         }
-        None => (true, Some(hosts)),
+        None => (true, Some(hosts.clone())),
     };
-    change_policy(home, add, approve)
+    Ok(change_policy(home, add, &hosts, approve)?.map(|saved| saved.policy))
 }
 
 fn open_folder(dir: &Path) -> anyhow::Result<File> {
@@ -263,41 +271,68 @@ fn open_folder(dir: &Path) -> anyhow::Result<File> {
     Ok(folder)
 }
 
-fn policy_lock(home: &Path) -> &'static Mutex<()> {
-    static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
-    crate::auth_state_files::home_mutex(&LOCKS, home)
+// Home and the CLI replace the files, so lock their stable private folder.
+fn policy_lock(home: &Path) -> anyhow::Result<FileLock> {
+    let dir = home.join("carrier");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    Ok(FileLock::exclusive(open_folder(&dir)?)?)
 }
 
-/// The list, still to be signed, of the trusted gateways on hosts this policy
-/// allows. `None` when Home already has it, or has a list it cannot read: that
-/// one is left alone and stays refused.
-fn gateways_to_sign(home: &Path, policy: &Policy) -> anyhow::Result<Option<Vec<u8>>> {
+enum GatewayUpdate {
+    Unchanged,
+    Replace(Vec<u8>),
+    Skipped,
+}
+
+/// A source change requires a usable list. Home can still change Web access
+/// when the saved list is unreadable, leaving that list refused.
+fn gateways_to_sign(
+    home: &Path,
+    policy: &Policy,
+    candidate: Option<&TrustedSourcesConfig>,
+) -> anyhow::Result<GatewayUpdate> {
     use crate::carrier::web_gateway_policy::{with_trusted_gateways, TooManyGateways};
     if !policy.enabled {
-        return Ok(None);
+        return Ok(GatewayUpdate::Unchanged);
     }
     let hosts = policy.allowed_hosts.as_deref();
     let allows = |host: &str| hosts.is_none_or(|list| list.iter().any(|h| h == host));
-    match with_trusted_gateways(home, allows) {
-        Err(error) if !error.is::<TooManyGateways>() => {
+    let update = match candidate {
+        Some(sources) => with_trusted_gateways(home, sources, allows),
+        None => load_trusted_sources(home)
+            .and_then(|sources| with_trusted_gateways(home, &sources, allows)),
+    };
+    match update {
+        Ok(Some(list)) => Ok(GatewayUpdate::Replace(list)),
+        Ok(None) => Ok(GatewayUpdate::Unchanged),
+        Err(error) if candidate.is_none() && !error.is::<TooManyGateways>() => {
             tracing::warn!(%error, "the web gateway list was not updated");
-            Ok(None)
+            Ok(GatewayUpdate::Skipped)
         }
-        list => list,
+        Err(error) => Err(error),
     }
 }
 
-/// The same for the list the owner saved before. It allows no new host.
+/// At startup, sign only the gateways the owner already allows.
 pub(crate) fn sign_allowed_gateways(home: &Path) -> anyhow::Result<()> {
-    let _guard = policy_lock(home).lock().unwrap_or_else(|e| e.into_inner());
-    let dir = home.join("carrier");
-    let Some(policy) = read_policy(&dir)? else {
-        return Ok(());
-    };
-    match gateways_to_sign(home, &policy)? {
-        Some(list) => save_gateways(home, &open_folder(&dir)?, &list),
-        None => Ok(()),
+    sign_gateways(home, None).map(drop)
+}
+
+/// Keep the lock through publication of the sources that name these gateways.
+pub(crate) fn sign_gateways(
+    home: &Path,
+    candidate: Option<&TrustedSourcesConfig>,
+) -> anyhow::Result<FileLock> {
+    let folder = policy_lock(home)?;
+    if let Some(policy) = read_policy(&home.join("carrier"))? {
+        if let GatewayUpdate::Replace(list) = gateways_to_sign(home, &policy, candidate)? {
+            save_gateways(home, &folder, &list)?;
+        }
     }
+    Ok(folder)
 }
 
 fn save_gateways(home: &Path, folder: &File, list: &[u8]) -> anyhow::Result<()> {
@@ -308,9 +343,10 @@ fn save_gateways(home: &Path, folder: &File, list: &[u8]) -> anyhow::Result<()> 
 fn change_policy(
     home: &Path,
     change: impl FnOnce(Option<Policy>) -> (bool, Option<Vec<String>>),
+    app_hosts: &[String],
     approve: impl FnOnce() -> anyhow::Result<bool>,
-) -> anyhow::Result<Option<Policy>> {
-    let _guard = policy_lock(home).lock().unwrap_or_else(|e| e.into_inner());
+) -> anyhow::Result<Option<SavedPolicy>> {
+    let folder = policy_lock(home)?;
     let current = read_policy(&home.join("carrier")).ok().flatten();
     let (enabled, allowed_hosts) = change(current);
     let mut policy = Policy {
@@ -320,24 +356,31 @@ fn change_policy(
     };
     policy.normalize().context(InvalidPolicy)?;
     // Before the approval, so that a list with no room costs no passkey.
-    let gateways = gateways_to_sign(home, &policy)?;
+    let gateways = gateways_to_sign(home, &policy, None)?;
+    // System can report a partial save. An app's Allow promises every
+    // requested publisher is usable, so leave both lists alone on failure.
+    if matches!(gateways, GatewayUpdate::Skipped) {
+        for host in app_hosts {
+            ensure!(
+                !crate::carrier::web_gateway_policy::gateways_on(home, host).usable,
+                "the web gateway list was not updated"
+            );
+        }
+    }
     if !approve()? {
         return Ok(None);
     }
-    let dir = home.join("carrier");
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        other => other?,
-    }
-    let folder = open_folder(&dir)?;
     // Name the gateways first: without the host permission below they stay
     // unused.
-    if let Some(list) = gateways {
-        save_gateways(home, &folder, &list)?;
+    if let GatewayUpdate::Replace(list) = &gateways {
+        save_gateways(home, &folder, list)?;
     }
     replace_policy(&folder, &policy)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-    Ok(Some(policy))
+    Ok(Some(SavedPolicy {
+        policy,
+        publisher_list_skipped: matches!(gateways, GatewayUpdate::Skipped),
+    }))
 }
 
 fn replace_policy(folder: &File, policy: &Policy) -> anyhow::Result<()> {
@@ -409,8 +452,8 @@ pub(crate) async fn until_withdrawn(home: &Path, urls: &[Url]) -> Url {
 /// What a person reads when an address is not on the owner's list.
 pub(crate) fn refusal_text(url: &Url) -> String {
     format!(
-        "This Home does not allow web access to {}. A Home owner can allow it in System > Models > Web access.",
-        url.host_str().unwrap_or("this address")
+        say!("server.this_home_does_not_allow_web_access_to_host"),
+        host_str = url.host_str().unwrap_or("this address")
     )
 }
 
@@ -621,6 +664,20 @@ mod tests {
             fs::write(&file, policy.to_string())?;
             assert!(check_allowed(home.path(), &url).is_err(), "{policy}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_policy_reports_a_skipped_publisher_list_only_for_that_save() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let sources = crate::sources::trusted_sources_path(home);
+        let save = || set_policy_if(home, true, None, || Ok(true));
+        fs::write(&sources, "{")?;
+        assert!(save()?.unwrap().publisher_list_skipped);
+        assert!(get_policy(home)?.enabled);
+        fs::write(&sources, "{}")?;
+        assert!(!save()?.unwrap().publisher_list_skipped);
         Ok(())
     }
 

@@ -3,7 +3,7 @@
 use crate::{
     api::{gateway::*, server::tests::test_server},
     app_catalog::{publish_catalog_app, publish_catalog_revocation, CatalogAppEntry},
-    app_catalog_sync::{refresh_publisher_catalog, watch_withdrawals, RefreshError},
+    app_catalog_sync::{refresh_publisher_catalog, watch_withdrawals, RefreshError, Waits},
     app_install::*,
     auth,
     bundle_admission::BundleRefusal,
@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 use std::{fs, future::Future, path::Path, sync::Arc};
 use tower::ServiceExt;
 
-fn publish(dir: &Path, version: &str, wide: bool) -> Result<CatalogAppEntry> {
+mod update_news;
+
+pub(crate) fn publish(dir: &Path, version: &str, wide: bool) -> Result<CatalogAppEntry> {
     let folder = dir.join(version);
     write_component(&folder, "notes-app", version, wide, None)?;
     Ok(publish_catalog_app(dir, &folder)?.entries.pop().unwrap())
@@ -74,7 +76,7 @@ fn publish_without_record(dir: &Path, version: &str) -> Result<CatalogAppEntry> 
     Ok(entry)
 }
 
-fn write_component(
+pub(crate) fn write_component(
     folder: &Path,
     name: &str,
     version: &str,
@@ -88,8 +90,7 @@ fn write_component(
         manifest["requires"] = json!([{"name":child, "kind":"capsule", "cid":cid}]);
     }
     manifest["version"] = version.into();
-    manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
-    manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+    elastos_common::name_app_interfaces_in(&mut manifest);
     if wide {
         manifest["asks"] =
             json!([{"resource":"localhost://Users/self/Documents/*","actions":["write"]}]);
@@ -103,7 +104,7 @@ fn write_component(
     Ok(())
 }
 
-async fn runtime(data: &Path) -> Result<Arc<Runtime>> {
+pub(crate) async fn runtime(data: &Path) -> Result<Arc<Runtime>> {
     let storage = elastos_storage::providers::LocalFSProvider::new(data.join("storage")).await?;
     let rt = Runtime::with_providers_and_component(
         Arc::new(storage),
@@ -198,14 +199,14 @@ fn gateway_state(data: &Path) -> GatewayState {
 async fn open(data: &Path) -> Result<Value> {
     let router = gateway_router(gateway_state(data));
     let grant = &auth::load_auth_state(data)?.sessions[0].grant;
-    let body = json!({"request_id":"open","capsule":"home-gui","interface":"elastos.shell.gui",
+    let body = json!({"request_id":"open","capsule":"home-desk","interface":"elastos.shell.gui",
         "method":"capsule.open","input":{"target":"notes-app"}});
     let request = Request::post("/api/capsules/interfaces/invoke")
         .header("host", "localhost")
         .header("origin", "null")
         .header(
             "x-elastos-home-token",
-            test_app_token(data, "home-gui", grant)?,
+            test_app_token(data, "home-desk", grant)?,
         )
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))?;
@@ -221,20 +222,24 @@ async fn install(data: &Path, rt: &Runtime, remote: &Path, old: &CatalogAppEntry
     let staged = stage_bundle(rt, data, &remote.join("0.1.0"), &sig).await?;
     provider_lifecycle_for_start_test(data, "apps/install", json!({"cid":staged.cid})).await;
     let mut grant = auth::load_auth_state(data)?.sessions.remove(0).grant;
-    grant.apps.push("home-gui".into());
+    grant.apps.push("home-desk".into());
     auth::store_session_grant(data, grant)?;
     write_desktop(data)
 }
 
 fn write_desktop(data: &Path) -> Result<()> {
-    fs::create_dir_all(data.join("capsules/home-gui"))?;
+    fs::create_dir_all(data.join("capsules/home-desk"))?;
     fs::write(
-        data.join("capsules/home-gui/capsule.json"),
-        include_bytes!("../../../../capsules/home-gui/capsule.json"),
+        data.join("capsules/home-desk/capsule.json"),
+        include_bytes!("../../../../capsules/home-desk/capsule.json"),
+    )?;
+    fs::write(
+        data.join("capsules/home-desk/home-desk.component.wasm"),
+        b"\0asm",
     )?;
     fs::write(
         data.join("components.json"),
-        r#"{"external":{"home-gui":{"install_path":"capsules/home-gui","platforms":{}}},"capsules":{},"profiles":{}}"#,
+        r#"{"external":{"home-desk":{"install_path":"capsules/home-desk","platforms":{}}},"capsules":{},"profiles":{}}"#,
     )?;
     Ok(())
 }
@@ -302,7 +307,7 @@ fn prove_restarted_home(data: &Path, cid: &str) -> Result<()> {
     Ok(())
 }
 
-async fn homes(
+pub(crate) async fn homes(
     remote: &Path,
     data: &Path,
 ) -> Result<(
@@ -505,7 +510,13 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     assert!(cards
         .iter()
         .any(|(id, _, body)| id == &format!("app-update-request:{wide}")
-            && body.contains("Write personal files in self's Documents folder")));
+            && body.contains("Write personal files in self's Documents folder")
+            // Only the new wish decides, so it comes first. This app asked for
+            // nothing before, and the card does not say that it did.
+            && body.starts_with(
+                "This version asks for something new\nWrite personal files in self's Documents"
+            )
+            && !body.contains("You allowed it before")));
     // A declined update stays declined. The next refresh does not ask again,
     // and the owner can still ask for it.
     clear_pending_app_update(data, &wide)?;
@@ -623,6 +634,32 @@ async fn a_withdrawn_update_is_no_longer_offered() -> Result<()> {
     refresh().await?;
     assert_eq!(asked().await, [format!("app-update-request:{next}")]);
     assert_eq!(row()["update_pending"], true);
+    Ok(())
+}
+
+/// A publisher can hand out one list in many places. All of them say the same,
+/// and Home learns it however many answer.
+#[tokio::test]
+async fn a_withdrawal_arrives_from_any_number_of_places() -> Result<()> {
+    const WITHDRAWN: u64 = 40;
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let (remote, data) = (publisher.path(), home.path());
+    let (rt, key, _, source) = homes(remote, data).await?;
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    for number in 1..WITHDRAWN {
+        publish_catalog_revocation(remote, &lab_cid_for(number), "Withdrawn")?;
+    }
+    publish_catalog_revocation(remote, &old.bundle_cid, "Withdrawn")?;
+    let places = crate::bundle_revocation::MAX_REVOCATIONS / WITHDRAWN as usize + 1;
+    let refresh = refresh_publisher_catalog(&rt, data, key.did(), vec![&source; places]);
+    CATALOG_LOOPBACK
+        .scope(remote.into(), Box::pin(refresh))
+        .await?;
+    let known = crate::bundle_revocation::load_revocations(data)?;
+    assert_eq!(known.len(), WITHDRAWN as usize);
+    assert!(known.contains_key(&(key.did().into(), old.bundle_cid)));
     Ok(())
 }
 
@@ -809,8 +846,12 @@ async fn home_learns_of_a_withdrawal_by_itself() -> Result<()> {
         withdrawn.contains_key(&(key.did().into(), cid.into()))
     };
     let watch = |every: Duration, until: std::pin::Pin<Box<dyn Future<Output = ()>>>| {
+        let waits = Waits {
+            again: every,
+            every,
+        };
         let home =
-            CATALOG_LOOPBACK.scope(remote.into(), watch_withdrawals(data.into(), None, every));
+            CATALOG_LOOPBACK.scope(remote.into(), watch_withdrawals(data.into(), None, waits));
         async move {
             tokio::select! {
                 () = home => unreachable!("Home stopped asking"),
@@ -2265,5 +2306,172 @@ async fn a_detached_recheck_names_a_changed_publisher() -> Result<()> {
         Some("revocation store unreadable")
     );
     assert_eq!(rows[0].status, crate::runtime::CAPSULE_STOPPED);
+    Ok(())
+}
+
+/// A service of another maker comes only when the owner installs it. After that
+/// a refresh brings its updates and its withdrawal, as it does for apps.
+#[tokio::test]
+async fn a_refresh_updates_and_withdraws_a_service() -> Result<()> {
+    use crate::outside_services::{self as services, kept, tests::fake_program, tests::settle};
+    use crate::service_kit::tests::bundle;
+    let (publisher, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (remote, data) = (publisher.path(), home.path());
+    let (rt, key, _, source) = homes(remote, data).await?;
+    let refresh = || {
+        Box::pin(CATALOG_LOOPBACK.scope(
+            remote.into(),
+            refresh_publisher_catalog(&rt, data, key.did(), [&source]),
+        ))
+    };
+    let folder = |version: &str| remote.join(format!("weather-{version}"));
+    let publish = |version: &str, operations: Value| -> Result<CatalogAppEntry> {
+        let program = fake_program();
+        bundle(
+            &folder(version),
+            key.did(),
+            ("weather", version),
+            &program,
+            |it| {
+                // What it says of itself has each operation, by its name.
+                let methods = it["interfaces"][0]["methods"].as_array_mut().unwrap();
+                for name in operations.as_array().unwrap() {
+                    if methods.iter().all(|method| method["id"] != *name) {
+                        let mut method = methods[0].clone();
+                        let resource = method["resource"].as_str().unwrap();
+                        let service = resource.rsplit_once('/').unwrap().0;
+                        method["resource"] = format!("{service}/{}", name.as_str().unwrap()).into();
+                        (method["id"], method["operation"]) = (name.clone(), name.clone());
+                        methods.push(method);
+                    }
+                }
+                methods.sort_by_key(|method| method["id"].to_string());
+                it["authority"]["capabilities"][0]["operations"] = operations;
+            },
+        );
+        Ok(publish_catalog_app(remote, &folder(version))?
+            .entries
+            .pop()
+            .unwrap())
+    };
+    let name = services::full_name(key.did(), "weather")?;
+    let here = || kept::here(data).map(|mut here| here.remove(&name).unwrap_or_default());
+    let state = || services::shown(data, |_| false).map(|mut rows| rows.remove(0).state);
+
+    let first = publish("0.1.0", json!(["recall"]))?;
+    assert!(first.is_service(), "{}", first.archive_path);
+    refresh().await?;
+    assert_eq!(
+        here()?,
+        kept::Bundles::default(),
+        "a refresh brought a new service"
+    );
+    // An app cannot take the place of the service in the catalog, nor the other way.
+    let app = remote.join("app-of-that-name");
+    write_component(&app, "weather", "0.9.0", false, None)?;
+    let refused = publish_catalog_app(remote, &app).unwrap_err().to_string();
+    assert!(refused.contains("under one name"), "{refused}");
+
+    let signature = data.join("signature.json");
+    fs::write(&signature, &first.bundle_signature_json)?;
+    // A terminal stores it when a refresh knows where to ask its maker, and Home
+    // goes on knowing that when the owner's list of sources no longer says it.
+    let ask = || services::may_come_from_terminal(data, &folder("0.1.0"), &signature);
+    let refused = ask().unwrap_err().to_string();
+    assert!(
+        refused.ends_with("Nothing was stored. Install this service from Marketplace."),
+        "{refused}"
+    );
+    let sources = crate::sources::trusted_sources_path(data);
+    let mut named = json!({"sources": [source]});
+    fs::write(&sources, named.to_string())?;
+    assert!(ask().is_err(), "a source without an address");
+    named["sources"][0]["connect_ticket"] = json!("ticket");
+    fs::write(&sources, named.to_string())?;
+    ask()?;
+    stage_bundle(&rt, data, &folder("0.1.0"), &signature).await?;
+    assert_eq!(
+        services::stored_from_terminal(data, &first.bundle_cid)?,
+        Some("This is a service. Home asks you in Inbox if you want to use it.")
+    );
+    fs::remove_file(&sources)?;
+    let known = refresh_source(data, key.did())?.expect("no address for updates");
+    assert_eq!(known.connect_ticket, "ticket");
+    approve_bundle_for_start_test(data, &first.bundle_cid).await;
+
+    // The same rights: no new yes. More rights: the owner decides.
+    let second = publish("0.2.0", json!(["recall"]))?;
+    refresh().await?;
+    let now = here()?;
+    assert_eq!(
+        (now.active, now.waiting),
+        (Some(second.bundle_cid.clone()), None)
+    );
+    settle(data);
+    let third = publish("0.3.0", json!(["recall", "list_all"]))?;
+    refresh().await?;
+    assert_eq!(here()?.waiting, Some(third.bundle_cid.clone()));
+    let card = bundle_card_for_start_test(data).await;
+    assert_eq!(card["title"], "Update the service \"weather\" to 0.3.0");
+    let body = card["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("New in this version: list all.\nThe version you have goes on"),
+        "{body}"
+    );
+    assert!(
+        body.contains("it cannot open your files or your keys"),
+        "{body}"
+    );
+    assert!(
+        body.ends_with(&format!("Its publisher has the key {}.", key.fingerprint())),
+        "{body}"
+    );
+    for word in ["scheme", "rights", "did:key", "bafy", "Bundle"] {
+        assert!(!body.contains(word), "{word}: {body}");
+    }
+    decide_bundle_for_start_test(data, &third.bundle_cid, false).await;
+    assert!(!data
+        .join("capsules/by-cid")
+        .join(&third.bundle_cid)
+        .exists());
+    refresh().await?;
+    let now = here()?;
+    assert_eq!(
+        (now.active, now.waiting),
+        (Some(second.bundle_cid.clone()), None),
+        "asked again"
+    );
+
+    // A newer request takes the place of one that still waits.
+    let fourth = publish("0.4.0", json!(["recall", "list_all"]))?;
+    refresh().await?;
+    assert_eq!(here()?.waiting, Some(fourth.bundle_cid.clone()));
+    let fifth = publish("0.5.0", json!(["recall", "list_all", "count"]))?;
+    refresh().await?;
+    assert_eq!(here()?.waiting, Some(fifth.bundle_cid.clone()));
+    assert!(!data
+        .join("capsules/by-cid")
+        .join(&fourth.bundle_cid)
+        .exists());
+
+    // The version in use is withdrawn, and a repaired one follows.
+    assert_eq!(state()?, "stopped");
+    publish_catalog_revocation(remote, &second.bundle_cid, "It has a fault")?;
+    refresh().await?;
+    assert_eq!(state()?, "withdrawn");
+    let sixth = publish("0.6.0", json!(["recall"]))?;
+    refresh().await?;
+    assert_eq!(here()?.active, Some(sixth.bundle_cid.clone()));
+    assert_eq!(state()?, "stopped");
+    let (code, _) = home_apps(
+        data,
+        "remove",
+        json!({"publisher_did": key.did(),
+        "app_name": "weather", "install_number": 0}),
+    )
+    .await?;
+    assert_eq!(code, 404, "a service is no app");
+    services::remove(data, &name).await?;
+    assert_eq!(here()?, kept::Bundles::default());
     Ok(())
 }

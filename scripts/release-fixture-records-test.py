@@ -191,6 +191,35 @@ class FixtureRecordsTests(unittest.TestCase):
             function(*args)
         self.assertFalse(staged.parent.exists())
 
+    def test_cargo_status_on_stdout_still_finds_the_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "bundle-cid"
+            source.write_bytes(b"helper")
+            source.chmod(0o700)
+            stdout = "\n".join([
+                json.dumps({"reason": "compiler-artifact",
+                            "target": {"name": "bundle-cid"},
+                            "executable": str(source)}),
+                "    Finished `dev` profile [unoptimized] target(s) in 0.10s",
+            ])
+            result = subprocess.CompletedProcess([], 0, stdout)
+            with mock.patch.object(fixture.subprocess, "run", return_value=result):
+                staged = fixture.bundle_helper(cleanup=self.addCleanup)
+            self.assertTrue(staged.is_file())
+            self.assertEqual(staged.read_bytes(), b"helper")
+
+    def test_unexpected_cargo_output_is_not_a_status_line(self):
+        artifact = json.dumps({"reason": "compiler-artifact", "target": {"name": "bundle-cid"},
+                               "executable": "bundle-cid"})
+        for line in ["broken record", "Finished reading a file", "{truncated"]:
+            with self.subTest(line=line):
+                result = subprocess.CompletedProcess([], 0, artifact + "\n" + line)
+                with mock.patch.object(fixture.subprocess, "run", return_value=result), \
+                     mock.patch.object(fixture, "stage_bundle_helper") as stage:
+                    with self.assertRaises(json.JSONDecodeError):
+                        fixture.bundle_helper(cleanup=self.addCleanup)
+                    stage.assert_not_called()
+
     def test_staging_failure_removes_private_directory(self):
         source = self.real_helper()
         folders = []

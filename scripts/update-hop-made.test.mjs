@@ -176,6 +176,6 @@ for (const [lose, said] of Object.entries({
 test("the large file is over the size up to which Home encrypts an old file in place, and goes in Library's own pieces", () => {
   const [, count, kib] = /MAX_MIGRATION_OBJECT_BYTES: u64 = (\d+) \* (\d+) \* 1024;/.exec(source("elastos/crates/elastos-server/src/auth.rs"));
   assert(LARGE_FILE_BYTES > count * kib * 1024);
-  assert.match(source("capsules/library/browser/src/api.js"), /CHUNKED_UPLOAD_BYTES = 512 \* 1024;/);
+  assert.match(source("scripts/fixtures/former-pages/library/browser/src/api.js"), /CHUNKED_UPLOAD_BYTES = 512 \* 1024;/);
   assert.equal(largeFile().length, LARGE_FILE_BYTES);
 });

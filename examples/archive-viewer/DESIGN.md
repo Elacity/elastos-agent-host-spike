@@ -11,7 +11,7 @@ The next app from the capsule kit: wave B, roadmap 2.6 ("move apps one at a time
 entries on Bus v2). It is read-only. It never extracts anything to disk; extraction becomes a Runtime operation
 the person approves, outside this app.
 
-Branch `claude/photo-archive-design`, from `spike/photo-viewer` `cf4eab03`. The
+At `cf4eab03` the
 parsers and the fuel ceiling above are the code. The Runtime is unchanged by
 this example.
 
@@ -28,7 +28,7 @@ not opened.
 
 ## Contents
 
-1. [Rong's four layers](#rongs-four-layers)
+1. [The four layers](#the-four-layers)
 2. [What it does and does not do](#what-it-does-and-does-not-do)
 3. [The shape of the app](#the-shape-of-the-app)
 4. [Formats](#formats)
@@ -42,21 +42,21 @@ not opened.
 12. [Decisions](#decisions)
 13. [Ready-PR note: the old routes](#ready-pr-note-the-old-routes)
 
-## Rong's four layers
+## The four layers
 
-The layers as `examples/capsule-kit/PATTERNS.md` gives them after Rong's answer (22 Oct 2026), and how this
+The layers as `examples/capsule-kit/PATTERNS.md` gives them, and how this
 app meets each one.
 
 | Layer | How the archive viewer meets it |
 |---|---|
-| **Own RTOS** | All archive parsing runs inside a fuel-metered component. Today the Runtime parses archives in its own process (`elastos-server/src/library.rs`, `zip` and `tar` crates); this app moves that work into the sandbox, which is the reason the roadmap gives for this app ("archive parsing is a classic attack surface"). On Bus v1 the run has the fixed 100,000,000 fuel, and the fuel gate fails a rise of a third above the largest shape measured within the caps. On Bus v2 the guest runs under fuel slices and the epoch deadline. There is no file system, clock or socket for the parser to reach. Rong's POSIX-compatible WASM inside the capsule (Wasmer as a proof of concept) is an open engine question; this app stays on Wasmtime. |
+| **Own RTOS** | All archive parsing runs inside a fuel-metered component. Today the Runtime parses archives in its own process (`elastos-server/src/library.rs`, `zip` and `tar` crates); this app moves that work into the sandbox, which is the reason the roadmap gives for this app ("archive parsing is a classic attack surface"). On Bus v1 the run has the fixed 100,000,000 fuel, and the fuel gate fails a rise of a third above the largest shape measured within the caps. On Bus v2 the guest runs under fuel slices and the epoch deadline. There is no file system, clock or socket for the parser to reach. POSIX-compatible WASM inside the capsule (Wasmer as a proof of concept) is an open engine question; this app stays on Wasmtime. |
 | **Trap down** | Every byte of the archive comes through `providers.invoke` with a grant for that one archive object, asked for with one action (`read`). The only write is the app's own view object, under its own grant and storage prefix. There is no extract operation: the capsule has no grant on Documents or Library to write to, and asks for none. A content failure skips one entry; an authority failure stops the run with a `bus-error` that names the resource. |
 | **Component Model** | The core imports only `elastos:bus` (`types`, `runtime`, `capabilities`, `providers`), and admission checks it. The archive crates were built for `wasm32-unknown-unknown` and checked to add no import at all ([Crates](#crates)). |
 | **Double-checking** | The core trusts no part of the archive. The end record, the central directory, each local header and the bytes that come out of the decompressor are each checked against the others: sizes, offsets, names, methods and CRC. A declared size is shown as declared, never used to size a buffer or to skip a check. The page checks the view's schema; Runtime checks every grant. The entitlement token check (pattern 7) is not needed: this is a free first-party viewer (below). |
 
 ### Capability and entitlement
 
-Rong separates two checks (PATTERNS, "Two checks"). For this app:
+The kit separates two checks (PATTERNS, "Two checks"). For this app:
 
 | Check | Here |
 |---|---|
@@ -303,7 +303,7 @@ not carried over.
 | M2 | The text checks as a kit item | text entries are checked exactly as documents are | **Done in #35:** `capsule_kit_guest::text` (`check_head`, `check_whole`). The typed blocks are still `docs-model` (markdown to blocks), not the kit |
 | M3 | The image header checks as a kit item | image previews on Bus v2 need the same checks, on bytes from the decompressor instead of the object | **Done in #35:** `capsule_kit_guest::image` (`sniff`, `header_dimensions`, `jpeg_dimensions`, `HEADER_BYTES`); the dimension caps stay the photo viewer's constants |
 | M4 | Hostile-archive fixtures: a builder for ZIPs that lie (wrong counts, overlapping ranges, local and directory names that differ) | none of the kit's fixtures are archives, and real tools refuse to write these | test support in this app, then the kit if a second format needs it |
-| M5 | A way to present bytes the guest produced as an image on Bus v2 | `ui.present` takes images by granted handle only | the draft Bus v2 WIT (Anders) |
+| M5 | A way to present bytes the guest produced as an image on Bus v2 | `ui.present` takes images by granted handle only | the draft Bus v2 WIT |
 | M6 | The launch binding: which archive was opened, in the signed launch context, and the generic viewer route | the core reads a fixed request object today; the page has only the stand-in server | Runtime and Home (kit "missing" 1, 2 and 6); a capability check, not pattern 7 |
 | M7 | Deleting the native listing and preview routes for `archive-manager`, and making extraction a Runtime operation the person approves | "Move" means the old version goes in the same change | the real move PR after 0.8.0 ([ready-PR note](#ready-pr-note-the-old-routes)) |
 
@@ -456,20 +456,17 @@ Build them in these groups; each group shares fixtures and a test helper, and la
 ### Gaps that stay open
 
 - M4 (lying-archive fixtures) is this app's to build; M5 (image bytes on Bus v2), M6 (launch binding, generic
-  viewer route) and M7 (old routes, extraction as a Runtime operation) are not the lane's: they need Anders,
-  the Runtime or the real move PR.
+  viewer route) and M7 (old routes, extraction as a Runtime operation) require Runtime changes.
 - Pattern 7 (entitlement) does not apply: a free first-party viewer.
 - Native builds differ by checkout path; record the pinned-container hash only (`CRATE-REPORT.md`,
   "Reproducible build"). A shared `examples/` workspace that would fix it is a proposed slice, not built.
 
 ## Decisions
 
-Sasha, 22 Oct 2026, on #34:
-
 1. **Extraction stays, but not in this app.** It writes to the person's storage, so it becomes a Runtime
    operation that the person approves, which the capsule cannot reach. The viewer stays read-only.
 2. **The old routes** are deleted in the real move PR after 0.8.0, in the same change. In the spike they are a
-   ready-PR note (below).
+   proposal (below).
 3. **Look-alike names: no `unicode-normalization` in the viewer.** Read-only means look-alikes cannot overwrite
    anything; the collision check belongs to the extraction operation. Both names are listed (P6, P7).
 4. **Images on Bus v1: text first.** Image previews wait for Bus v2 and the typed UI document.

@@ -67,7 +67,8 @@ def prepare(platform, cache, output, llama_arm64_bundle=None, llama_amd64_bundle
         # CI still builds the engine from `source`, and tests that.
         package = upstream.published_package if "published" in recipe else upstream.package
         receipt = package(recipe, cache, output)
-        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
+        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum",
+                  "files_checksum")
         info = {key: receipt[key] for key in fields if key in receipt}
         metadata = receipt["capsule_metadata"]
         external[recipe["component"]] = {

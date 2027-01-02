@@ -2,6 +2,13 @@
 use crate::open_browser;
 #[cfg(test)]
 use tests::record_open as open_browser;
+#[cfg(all(test, unix))]
+use tests::the_program_that_keeps_the_keys;
+
+#[cfg(all(not(test), unix))]
+fn the_program_that_keeps_the_keys() -> anyhow::Result<elastos_server::key_keeper::Program> {
+    elastos_server::key_keeper::Program::this()
+}
 
 pub async fn run_gateway(
     addr: String,
@@ -9,6 +16,23 @@ pub async fn run_gateway(
     cache_dir: Option<std::path::PathBuf>,
     publish: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if elastos_server::household::is_home_of_one_person() {
+        anyhow::ensure!(!public, "the Home of one person is not a public gateway");
+        let served = elastos_server::gateway_cmd::run_gateway_direct(
+            addr,
+            public,
+            cache_dir,
+            publish,
+            setup_gateway_control_plane,
+            |data_dir| prepare(data_dir, true),
+            // The page of the household tells the person.
+            Some(|_| {}),
+        )
+        .await;
+        elastos_server::key_keeper::stop(&elastos_server::sources::default_data_dir());
+        return served;
+    }
     elastos_server::gateway_cmd::run_gateway_direct(
         addr,
         public,
@@ -16,8 +40,23 @@ pub async fn run_gateway(
         publish,
         setup_gateway_control_plane,
         crate::localhost_file_migration::prepare_localhost_files,
+        None,
     )
     .await
+}
+
+/// This runs once Home has the lock of its folder. The keys of this Home are in a
+/// process of their own from here on, which makes the key of a new Home, so a Home
+/// that the lock refuses starts none. The old way, with all of them in this process,
+/// is still there for a Home that asks for it.
+fn prepare(data_dir: &std::path::Path, keeper: bool) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if keeper {
+        elastos_server::key_keeper::start(the_program_that_keeps_the_keys()?, data_dir)?;
+    }
+    #[cfg(not(unix))]
+    let _ = keeper;
+    crate::localhost_file_migration::prepare_localhost_files(data_dir)
 }
 
 pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
@@ -61,16 +100,25 @@ async fn open_home(no_open: bool, port: u16) -> anyhow::Result<()> {
             port,
         )?;
     }
+    #[cfg(unix)]
+    let keeper = std::env::var("ELASTOS_KEY_KEEPER").as_deref() != Ok("off");
+    #[cfg(not(unix))]
+    let keeper = false;
+    let prepare = |data_dir: &std::path::Path| prepare(data_dir, keeper);
     let served = elastos_server::gateway_cmd::run_gateway_direct_with_ready(
         format!("localhost:{port}"),
         false,
         None,
         None,
         setup_control_plane,
-        crate::localhost_file_migration::prepare_localhost_files,
+        prepare,
         Some(browser_home_ready_callback(no_open)),
     )
     .await;
+    #[cfg(unix)]
+    if keeper {
+        elastos_server::key_keeper::stop(&elastos_server::sources::default_data_dir());
+    }
     if served.is_ok() {
         elastos_server::update_controller::restart_home_after_signed_archive_repair()?;
     }
@@ -100,8 +148,8 @@ fn report_browser_home_ready(url: &str, no_open: bool) {
     if std::env::var("ELASTOS_UPDATE_RESTART").as_deref() == Ok("1") {
         return;
     }
-    eprintln!("Home: {url}");
-    eprintln!("Keep this terminal open. Press Ctrl+C to stop Home.");
+    tell_error!("cli.home_url", url = url);
+    tell_error!("cli.keep_this_terminal_open_press_ctrl_c_to_stop");
     if !no_open {
         open_browser(url);
     }
@@ -137,6 +185,37 @@ mod tests {
 
     thread_local! {
         static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const KEEPER_LANES: &str = "ELASTOS_TEST_KEY_KEEPER";
+
+    /// These tests open a Home in the test program, which has no `main` of
+    /// `elastos`. It becomes the keeper in the test below instead.
+    #[cfg(unix)]
+    pub(super) fn the_program_that_keeps_the_keys(
+    ) -> anyhow::Result<elastos_server::key_keeper::Program> {
+        Ok(elastos_server::key_keeper::Program {
+            path: std::env::current_exe()?,
+            tell: |command, lanes| {
+                command
+                    .args([
+                        "--exact",
+                        "gateway_entry::tests::the_test_program_as_keeper",
+                    ])
+                    .arg("--nocapture")
+                    .env(KEEPER_LANES, lanes.join(" ".as_ref()));
+            },
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_test_program_as_keeper() {
+        if let Ok(lanes) = std::env::var(KEEPER_LANES) {
+            let starts = std::sync::Arc::new(crate::server_infra::kept::Starts);
+            let lanes = lanes.split(' ').map(std::ffi::OsString::from);
+            elastos_server::key_keeper::be_the_keeper(lanes, starts).unwrap();
+        }
     }
 
     pub(super) fn record_open(url: &str) {
@@ -184,6 +263,7 @@ mod tests {
 
     #[test]
     fn home_browser_no_open_ready_callback() {
+        use elastos_common::test_process::TestCommand as _;
         for no_open in [false, true] {
             for restarting in [false, true] {
                 for service in ["0", "1"] {
@@ -197,7 +277,7 @@ mod tests {
                         .env("ELASTOS_SERVICE", service)
                         .env("ELASTOS_UPDATE_RESTART", if restarting { "1" } else { "0" })
                         .env("QUIET_START_TEST_NO_OPEN", if no_open { "1" } else { "0" })
-                        .output()
+                        .test_output()
                         .unwrap();
                     assert!(output.status.success(), "{output:?}");
                     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -257,7 +337,7 @@ mod tests {
         }
 
         fn run_object_cutover(held_copy: bool) {
-            let root = tempfile::tempdir().unwrap();
+            let root = elastos_common::ProgramDir::new().unwrap();
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let root_path = fs::canonicalize(root.path()).unwrap();
             let runtime = root_path.join("runtime-under-test");
@@ -676,6 +756,7 @@ mod tests {
         }
 
         fn compile_object_probe(data: &Path) -> PathBuf {
+            use elastos_common::test_process::TestCommand as _;
             let source = data.join("object-probe.rs");
             let probe = data.join("bin/object-provider");
             fs::create_dir_all(probe.parent().unwrap()).unwrap();
@@ -684,7 +765,7 @@ mod tests {
                 .args(["--edition", "2021", "-o"])
                 .arg(&probe)
                 .arg(&source)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 built.status.success(),

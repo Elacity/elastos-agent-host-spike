@@ -5,19 +5,32 @@ use elastos_server::{api::gateway::AppChange, app_install};
 use serde_json::Value;
 
 pub async fn install(cid: &str) -> anyhow::Result<()> {
+    if let Some(answer) = installed(cid).await? {
+        println!("{answer}");
+    }
+    Ok(())
+}
+
+/// Installs the app, and gives Home's record of it for a program to read.
+/// `None` when Home keeps the version it has until the owner looked at Inbox.
+pub async fn installed(cid: &str) -> anyhow::Result<Option<Value>> {
     let dir = elastos_server::sources::default_data_dir();
     // Say what the app wants before anyone approves.
-    eprintln!("{}", app_install::describe_staged_app(&dir, cid)?);
+    eprintln!(
+        "{}",
+        elastos_server::words::again(app_install::describe_staged_app(&dir, cid)?)
+    );
     let change = AppChange::Install {
         cid: cid.into(),
         number: app_install::list_number(&dir)?,
     };
     let (status, answer) = ask_home("/api/home/apps/install", change).await?;
     if answer["code"] == "app_update_pending" {
-        println!("This version asks for more. Review it in Inbox. The version you have stays.");
-        return Ok(());
+        tell!("cli.this_version_asks_for_more_review_it_in_inbox");
+        return Ok(None);
     }
-    finish(status, &answer)
+    accepted(status, &answer)?;
+    Ok(Some(answer))
 }
 
 pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()> {
@@ -31,10 +44,10 @@ pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()>
                 .is_none_or(|did| *did == app.publisher_did)
         })
         .collect();
-    let app = found.pop().context("This app is not installed.")?;
+    let app = found.pop().context(say!("cli.this_app_is_not_installed"))?;
     anyhow::ensure!(
         found.is_empty(),
-        "Two publishers have an app of this name. Choose one with --publisher."
+        say!("cli.two_publishers_have_an_app_of_this_name")
     );
     let change = AppChange::Remove {
         publisher_did: app.publisher_did,
@@ -49,28 +62,33 @@ pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()>
 pub async fn remove_service(cid: &str) -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     elastos_server::provider_install::service_name(&dir, cid)?;
-    let change = AppChange::RemoveService { cid: cid.into() };
+    let change = AppChange::RemoveServiceBundle { cid: cid.into() };
     let (status, answer) = ask_home("/api/home/provider-bundles/uninstall", change).await?;
     finish(status, &answer)
 }
 
-fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        status == 200,
-        "Home declined. {}",
-        answer["error"]
-            .as_str()
-            .unwrap_or("Check the approval in Home.")
-    );
-    if let Some(message) = answer["message"].as_str() {
-        eprintln!("{message}");
-    }
+pub(crate) fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
+    accepted(status, answer)?;
     println!("{answer}");
     Ok(())
 }
 
+fn accepted(status: u16, answer: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        status == 200,
+        say!("cli.home_declined_error"),
+        error = answer["error"]
+            .as_str()
+            .unwrap_or(say!("cli.check_the_approval_in_home"))
+    );
+    if let Some(message) = answer["message"].as_str() {
+        eprintln!("{}", elastos_server::words::again(message));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-async fn ask_home(path: &str, change: AppChange) -> anyhow::Result<(u16, Value)> {
+pub(crate) async fn ask_home(path: &str, change: AppChange) -> anyhow::Result<(u16, Value)> {
     use elastos_server::api::gateway::request_app_change_grant;
     let (base, client) = crate::security_cmd::running_home().await?;
     let url = base.join(path)?;
@@ -91,8 +109,8 @@ async fn ask_home(path: &str, change: AppChange) -> anyhow::Result<(u16, Value)>
 }
 
 #[cfg(not(unix))]
-async fn ask_home(_: &str, _: AppChange) -> anyhow::Result<(u16, Value)> {
-    anyhow::bail!("Installed app storage unsupported")
+pub(crate) async fn ask_home(_: &str, _: AppChange) -> anyhow::Result<(u16, Value)> {
+    anyhow::bail!(say!("cli.installed_app_storage_unsupported"))
 }
 
 #[cfg(test)]
@@ -104,7 +122,7 @@ mod tests {
             "error": "Home cannot install a paid app yet."
         });
         assert_eq!(
-            super::finish(403, &answer).unwrap_err().to_string(),
+            super::accepted(403, &answer).unwrap_err().to_string(),
             "Home declined. Home cannot install a paid app yet."
         );
     }

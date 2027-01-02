@@ -43,8 +43,8 @@ impl std::fmt::Display for CommunitySendRateLimited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Slow down. You can send another message in {} seconds.",
-            self.retry_after_secs
+            say!("server.slow_down_you_can_send_another_message_in"),
+            retry_after_secs = self.retry_after_secs
         )
     }
 }

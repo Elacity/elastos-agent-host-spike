@@ -25,9 +25,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"
 
-# Resolve cargo target-dir
-source "$SCRIPT_DIR/resolve-binary.sh"
-
 # ── Help ──────────────────────────────────────────────────────────────
 
 show_help() {
@@ -46,7 +43,7 @@ show_help() {
     echo -e "${BOLD}Capsule locations:${NC}"
     echo "  Core capsules:    elastos/capsules/ + provider capsules"
     echo "  Provider capsules: capsules/         (did-provider, chain-provider, wallet-provider, object-provider, content-block-graph-provider, availability-provider, ipfs-provider, site-provider, tunnel-provider)"
-    echo "  Data capsules:    capsules/         (gba-emulator, gba-ucity)"
+    echo "  Data capsules:    capsules/         (gba-nonogram)"
     echo "  Data capsules don't need building — they're static assets."
     echo ""
     echo -e "${BOLD}Component setup:${NC}"
@@ -63,36 +60,23 @@ show() { echo -e "  ${CYAN}▶${NC} $*"; }
 ok()   { echo -e "  ${GREEN}✓${NC} $*"; }
 err()  { echo -e "  ${RED}✗${NC} $*"; }
 
-needs_build() {
-    local bin="$1"
-    local src_dir="$2"
-    if [ ! -f "$bin" ]; then return 0; fi
-    if [ "$(find "$src_dir" -name '*.rs' -newer "$bin" 2>/dev/null | sed -n 1p)" ]; then return 0; fi
-    return 1
-}
-
+# Cargo checks the manifest, lockfile and local dependencies as well as Rust sources.
 build_capsule() {
     local name="$1"
     local dir="$2"
-    local bin="$dir/target/release/$name"
 
     if [ ! -d "$dir" ]; then
         err "Capsule not found: $dir"
         return 1
     fi
 
-    if needs_build "$bin" "$dir/src/"; then
-        show "Building $name..."
-        (cd "$dir" && cargo build --release 2>&1 | tail -1)
-        ok "$name"
-    else
-        echo -e "  ${DIM}$name — up to date${NC}"
-    fi
+    show "Building $name..."
+    (cd "$dir" && cargo build --release 2>&1 | tail -1)
+    ok "$name"
 }
 
 # All buildable capsules (name:path)
 CORE_CAPSULES=(
-    "shell:elastos/capsules/shell"
     "localhost-provider:elastos/capsules/localhost-provider"
     "site-provider:capsules/site-provider"
     "tunnel-provider:capsules/tunnel-provider"
@@ -137,7 +121,7 @@ list_capsules() {
         fi
     done
     echo ""
-    echo -e "  ${DIM}Data capsules (gba-emulator, gba-ucity) are static — no build needed.${NC}"
+    echo -e "  ${DIM}Data capsules (gba-nonogram) are static — no build needed.${NC}"
     echo ""
     exit 0
 }
@@ -234,14 +218,9 @@ if [ -n "$BUILD_SPECIFIC" ]; then
 fi
 
 # Runtime
-ELASTOS="$REPO_ELASTOS_BIN"
-if needs_build "$ELASTOS" "elastos/crates/"; then
-    show "Building runtime (elastos-server)..."
-    (cd elastos && cargo build -p elastos-server --release 2>&1 | tail -1)
-    ok "Runtime"
-else
-    echo -e "  ${DIM}Runtime — up to date${NC}"
-fi
+show "Building runtime (elastos-server)..."
+(cd elastos && cargo build -p elastos-server --release 2>&1 | tail -1)
+ok "Runtime"
 
 if [ "$BUILD_RUNTIME_ONLY" = true ]; then
     echo ""

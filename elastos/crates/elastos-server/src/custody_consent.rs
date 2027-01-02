@@ -1,6 +1,7 @@
 //! Custody consent, node side: People contacts, owner requests, served pools
 //! (max 8 per Home, issuer verified from signed request), and member copy accounting.
 
+mod member_copy_staging;
 pub(crate) mod prelisting_gc;
 
 use std::collections::BTreeMap;
@@ -47,9 +48,8 @@ const MAX_REQUESTS_FILE_BYTES: usize = 512 * 1024;
 const TERMINAL_RETENTION_SECS: u64 = 7 * 86_400;
 const DECISION_OUTBOX_PREFIX: &str = "custody-decision:";
 /// The v1 consent file (one served owner). Plan B T2.2 reads it once into the
-/// served-pools map and then leaves it on disk, unused (user decision
-/// 2026-11-12 10:35: kept for rollback; removed only by a later approved
-/// cleanup).
+/// served-pools map and then leaves it on disk, unused (kept for rollback;
+/// removed only by a later approved cleanup).
 const SERVED_CONSENT_FILE: &str = "custody-served-consent.json";
 const SERVED_CONSENT_SCHEMA_V1: &str = "elastos.protected-content.custody-served-consent/v1";
 const MAX_SERVED_CONSENT_FILE_BYTES: usize = 1024;
@@ -332,7 +332,25 @@ pub(crate) struct NodeHost<'a> {
 }
 
 /// This Home's Carrier connect ticket, read when a card is built.
-pub(crate) type NodeTicket = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub(crate) enum NodeTicket {
+    Carrier(Option<iroh::Endpoint>),
+    #[cfg(all(test, unix))]
+    Fixed(String),
+}
+
+impl NodeTicket {
+    pub(crate) async fn read(&self) -> Option<String> {
+        match self {
+            Self::Carrier(endpoint) => {
+                let endpoint = endpoint.as_ref()?;
+                crate::carrier::wait_for_startup_relay(endpoint).await;
+                Some(crate::carrier::local_carrier_connect_ticket(endpoint))
+            }
+            #[cfg(all(test, unix))]
+            Self::Fixed(ticket) => Some(ticket.clone()),
+        }
+    }
+}
 
 /// This Home's custody consent on the message plane: the node side, and the
 /// decisions that answer the requests it sent as a pool owner.
@@ -409,6 +427,7 @@ impl NodeConsentHandler {
     }
 }
 
+#[async_trait::async_trait]
 impl CustodyMessageHandler for NodeConsentHandler {
     fn on_offer_query(
         &self,
@@ -417,12 +436,13 @@ impl CustodyMessageHandler for NodeConsentHandler {
         offer_for_contact(inbound.data_dir, inbound.principal_id)
     }
 
-    fn on_request(
+    async fn on_request(
         &self,
         inbound: &CustodyInbound<'_>,
         request: &CustodyNodeRequestPayload,
     ) -> Result<(), WireRefusal> {
-        receive_request(inbound, request, self.outbox.as_ref(), (self.ticket)())
+        let ticket = self.ticket.read().await;
+        receive_request(inbound, request, self.outbox.as_ref(), ticket)
     }
 
     fn on_decision(
@@ -616,7 +636,7 @@ pub(crate) fn custody_messages_enabled(profile: &VerifiedCollaborationProfileDoc
     })
 }
 
-fn principal_is_admin(data_dir: &Path, principal_id: &str) -> anyhow::Result<bool> {
+pub(crate) fn principal_is_admin(data_dir: &Path, principal_id: &str) -> anyhow::Result<bool> {
     Ok(crate::auth::active_passkey_principals(data_dir)?
         .iter()
         .any(|principal| {
@@ -1117,7 +1137,7 @@ pub(crate) struct ServedPoolEntryV2 {
     pub(crate) root_path: String,
     /// The admin profile that approved serving (S7-U3); T7.5 publishes sealed
     /// packages under it. None for an entry read from the v1 files until an
-    /// admin confirms it in Hosting (user decision 2026-11-12 10:35): no
+    /// admin confirms it in Hosting: no
     /// sealed publishing until then.
     #[serde(default)]
     pub(crate) admin_profile_did: Option<String>,
@@ -1450,7 +1470,7 @@ fn forget_pool_decisions(
     })
 }
 
-/// OPEN-LOOP F1 (user rule 2026-11-13 14:44): joining a pool is one consent
+/// OPEN-LOOP F1: joining a pool is one consent
 /// to its duties: a key share, and a copy of the pool's files kept and served
 /// to other Homes. Once the custody root `root_path` trusts `owner_home`,
 /// that owner may send this node its copies (`content.replica`). The owner is
@@ -1567,7 +1587,7 @@ pub(crate) fn withdraw_served_owner_replicas(
     })
 }
 
-/// MC-F6 (user ruling; lead ruling M0R1-F2): a member that accepted a
+/// MC-F6: a member that accepted a
 /// minting Home's share for a served pool admits that Home for the copy
 /// handoff alone: `admission`, `status` and a `carrier_replica` `ensure` of
 /// its own listing's set. It gets no `content.replica` grant, so every other
@@ -2011,159 +2031,9 @@ pub(crate) async fn reconcile_member_copy_pins(registry: &ProviderRegistry, data
     }
 }
 
-const MEMBER_COPY_STAGING_CHARGE: &str = "staging-bytes";
-const MEMBER_COPY_STAGING_PAYLOAD: &str = "payload";
-
-fn member_copy_staging_parent(data_dir: &Path) -> PathBuf {
-    protected_content_root(data_dir).join("member-copies")
-}
-
-/// One copy's staging folder and its charge to the host storage account.
-/// The charge is written under the host-wide share lock before any payload
-/// byte, as the remote seal's spool is, so concurrent copies, shares and
-/// seals all see it. It is removed only after the payload is gone: a payload
-/// that cannot be removed stays charged, and the next start removes it.
-pub(crate) struct MemberCopyStaging {
-    root: PathBuf,
-    payload: PathBuf,
-    bytes: u64,
-}
-
-impl MemberCopyStaging {
-    /// Charges `bytes` and creates the empty payload folder. A copy this
-    /// host already keeps (`held`, asked under the lock) is not checked
-    /// against the maximum, since its bytes are already counted, but is still
-    /// charged while it is staged. `Err(Some)` is the host storage refusal;
-    /// `Err(None)` a folder that cannot be made.
-    pub(crate) async fn reserve(
-        data_dir: &Path,
-        bytes: u64,
-        held: impl FnOnce() -> bool,
-    ) -> Result<Self, Option<serde_json::Value>> {
-        let _commits = crate::protected_content_runtime::lock_host_share_writes().await;
-        if !held() {
-            if let Some(refusal) =
-                crate::protected_content_runtime::host_storage_refusal(data_dir, bytes)
-            {
-                return Err(Some(refusal));
-            }
-        }
-        let staged = (|| {
-            ensure_owner_only_dir(&protected_content_root(data_dir), "protected-content root")?;
-            let parent = member_copy_staging_parent(data_dir);
-            ensure_owner_only_dir(&parent, "member copies")?;
-            let mut builder = tempfile::Builder::new();
-            builder.prefix("staging-");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                builder.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            let dir = builder.tempdir_in(parent)?;
-            write_owner_only_bytes(
-                &dir.path().join(MEMBER_COPY_STAGING_CHARGE),
-                bytes.to_string().as_bytes(),
-            )?;
-            std::fs::create_dir(dir.path().join(MEMBER_COPY_STAGING_PAYLOAD))?;
-            anyhow::Ok(dir.keep())
-        })();
-        match staged {
-            Ok(root) => Ok(Self {
-                payload: root.join(MEMBER_COPY_STAGING_PAYLOAD),
-                root,
-                bytes,
-            }),
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "a copy cannot be staged");
-                Err(None)
-            }
-        }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.payload
-    }
-
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-}
-
-impl Drop for MemberCopyStaging {
-    fn drop(&mut self) {
-        match std::fs::remove_dir_all(&self.payload) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(%error, "a copy's staging remains charged after cleanup failed");
-                return;
-            }
-        }
-        if std::fs::remove_file(self.root.join(MEMBER_COPY_STAGING_CHARGE)).is_ok() {
-            let _ = std::fs::remove_dir(&self.root);
-        }
-    }
-}
-
-/// The bytes charged by copies being staged. A staging folder that holds
-/// anything but no charge cannot be counted, so the host refuses storage
-/// until the next start removes it.
-pub(crate) fn member_copy_staging_bytes(data_dir: &Path) -> anyhow::Result<u64> {
-    let entries = match std::fs::read_dir(member_copy_staging_parent(data_dir)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
-    };
-    let mut total = 0_u64;
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with("staging-")
-            || !entry.file_type()?.is_dir()
-        {
-            continue;
-        }
-        let charge = crate::custody_pool_seal::storage::read_charge(
-            &entry.path().join(MEMBER_COPY_STAGING_CHARGE),
-        )?;
-        match charge {
-            Some(bytes) => total = total.saturating_add(bytes),
-            None => anyhow::ensure!(
-                std::fs::read_dir(entry.path())?.next().is_none(),
-                "a copy's staging folder has no charge"
-            ),
-        }
-    }
-    Ok(total)
-}
-
-/// STAB-50 (J5-7): removes the staging folders of copies a kill cut short.
-/// Run once at start, before Carrier starts, so no copy is being staged; a
-/// folder that cannot be removed is logged and left for the next start. It
-/// stays charged, or, without its charge, keeps the host refusing storage.
-pub(crate) fn remove_stale_member_copy_staging(data_dir: &Path) {
-    let parent = member_copy_staging_parent(data_dir);
-    let entries = match std::fs::read_dir(&parent) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            tracing::warn!(%error, "member copy staging is unreadable");
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let stale = entry.file_name().to_string_lossy().starts_with("staging-")
-            && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if !stale {
-            continue;
-        }
-        match std::fs::remove_dir_all(entry.path()) {
-            Ok(()) => tracing::debug!("a stale member copy staging folder was removed"),
-            Err(error) => {
-                tracing::warn!(%error, "a stale member copy staging folder was not removed")
-            }
-        }
-    }
-}
+pub(crate) use member_copy_staging::{
+    member_copy_staging_bytes, remove_stale_member_copy_staging, MemberCopyStaging,
+};
 
 /// The recorded duty for this exact pool, including an admitted prelisting copy.
 pub(crate) fn member_copy_for_pool(data_dir: &Path, cid: &str, pool: &str) -> Option<MemberCopyV1> {
@@ -2238,9 +2108,7 @@ pub(crate) fn member_copy_pool(
 /// holder does; they go through the one host admission, charged to its host
 /// storage maximum like a served pool's.
 pub(crate) fn own_copy_pool(data_dir: &Path) -> Option<(String, String)> {
-    let own_did = elastos_identity::load_existing_did(data_dir)
-        .map(|(_, did)| did)
-        .ok()?;
+    let own_did = elastos_identity::existing_runtime_did(data_dir).ok()?;
     let root_path = crate::protected_content_runtime::custody_provider_root_paths(data_dir)
         .ok()?
         .into_iter()
@@ -2264,7 +2132,7 @@ pub(crate) fn may_ask_for_copies(data_dir: &Path, requester: &str) -> bool {
     replica_grant_held(data_dir, requester) || minter_copy_admitted(data_dir, requester)
 }
 
-/// MC-F6 (user ruling, option A): the served pool a minting Home may ask
+/// MC-F6: the served pool a minting Home may ask
 /// this member to keep its listing's copies for. The listing carries the
 /// minter's signed `pool-mint-share-statement/v1`, already verified for the
 /// listing's key envelope and KID; it must name `requester` as its minter,
@@ -2669,7 +2537,7 @@ pub(crate) async fn approve(
     // under `CustodyWriteGuard`; a failed provisioning releases it only on
     // `RootTrust::NoRoot`.
     let owner_issuer = runtime_issuer_for_did(&record.owner_home)?;
-    let (_, own_did) = elastos_identity::load_existing_did(data_dir)?;
+    let own_did = elastos_identity::existing_runtime_did(data_dir)?;
     let _reserved = reserve_served_pool_entry(data_dir, &record, &root, local_profile_did)?;
     let provisioned = match provision_served_node(
         data_dir,
@@ -2973,7 +2841,7 @@ pub(crate) enum RootTrust {
     NamesNobody,
 }
 
-/// Plan B T2.2 (user decision 2026-11-12 10:35): who the custody root at
+/// Plan B T2.2: who the custody root at
 /// `root_path` serves, from its own trusted issuer.
 pub(crate) fn custody_root_trust_at(data_dir: &Path, root_path: &str) -> anyhow::Result<RootTrust> {
     #[cfg(not(feature = "product-bundle"))]
@@ -3569,8 +3437,10 @@ fn show_pool_active(inbound: &CustodyInbound<'_>, notice: &CustodyPoolActivePayl
         &kept,
         POOL_ACTIVE_TITLE,
         &format!(
-            "{owner}'s pool is active. This Home holds share {} of {}.",
-            notice.share, notice.threshold.total
+            say!("server.owner_s_pool_is_active_this_home_holds_share"),
+            owner = owner,
+            share = notice.share,
+            total = notice.threshold.total
         ),
         inbound.now,
     ) {

@@ -7,12 +7,9 @@ admission allows, drops exactly the named keys, and adds exactly one `requires`
 pin supplied on the command line. Anything else in the product manifest is
 refused by name: the mapping is an allowlist and it fails closed.
 
-Allowlist source: `BUNDLE_MANIFEST_KEYS` at
-elastos/crates/elastos-server/src/bundle_admission.rs:451-491, copied literally.
-Dropped keys source: the same file's doc comment (:441-448 names `interfaces`,
-`permissions` and `viewer` as off the list on purpose) and ruling r2 section 1
-(page drops `interfaces` and `permissions`; content drops `viewer`,
-`interfaces` and `permissions`).
+The page keeps its projection contract. The core is staged as built, with
+its own package digests. The field names follow BUNDLE_MANIFEST_KEYS in
+elastos/crates/elastos-server/src/bundle_admission.rs.
 CID form source: `cid_form` at elastos/crates/elastos-common/src/cid_form.rs:21-26.
 Plain requirement name source: `plain` at
 elastos/crates/elastos-server/src/bundle_admission.rs:659-663 and the pin shape at
@@ -27,7 +24,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
 
-# elastos/crates/elastos-server/src/bundle_admission.rs:451-491, in its order.
+# Fields carried into a derived bundle.
 ALLOWED_KEYS = (
     "schema",
     "name",
@@ -39,7 +36,7 @@ ALLOWED_KEYS = (
     "execution",
     "runtime_abi",
     "bus_contract",
-    "wit_world_sha256",
+    "wit_interfaces",
     "entrypoint",
     "projections",
     "window_policy",
@@ -49,7 +46,7 @@ ALLOWED_KEYS = (
     "asks",
 )
 
-# ruling r2 section 1, per role. A key on neither list is refused by name.
+# Per role. A key on neither list is refused by name.
 DROPPED_KEYS = {
     "page": ("interfaces", "permissions"),
     "content": ("viewer", "interfaces", "permissions"),
@@ -178,7 +175,7 @@ def main(argv):
     source = pathlib.Path(os.path.abspath(args.capsule))
     # Every component of the manifest's absolute path, from the filesystem
     # root down, is lstat-checked: a symlinked parent cannot lead the read
-    # elsewhere (#1670 Codex r2 Medium).
+    # elsewhere.
     refuse_symlink_below(source.anchor, source, "derive_manifest_manifest_symlink")
     try:
         manifest = json.loads(source.read_bytes())
@@ -195,8 +192,8 @@ def main(argv):
     out = pathlib.Path(os.path.abspath(args.out))
     target = out / "capsule.json"
     # Every component of the output's absolute path, from the filesystem root
-    # down to the file, is lstat-checked before mkdir and the write (#1670
-    # Codex r3 Medium: a symlinked parent of --out).
+    # down to the file, is lstat-checked before mkdir and the write. This includes
+    # every parent of --out.
     refuse_symlink_below(out.anchor, out, "derive_manifest_output_symlink")
     if target.is_symlink():
         refuse(f"derive_manifest_output_symlink: {target}")

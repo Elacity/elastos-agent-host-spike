@@ -334,6 +334,9 @@ pub async fn flush_deferred_boot_pool_closes(registry: &Arc<ProviderRegistry>) {
 
 fn cached_pool_descriptors(data_dir: &Path, now: u64) -> Vec<SignedPoolDescriptorAnyV1> {
     let mut descriptors = crate::custody_pool_resolver::known_pool_descriptors(data_dir);
+    descriptors.extend(crate::custody_pool_resolver::resolved_pool_descriptors(
+        data_dir,
+    ));
     if let Ok(Some(owned)) = crate::custody_pool_descriptor::owner_descriptor(data_dir, now) {
         descriptors.push(owned.into());
     }

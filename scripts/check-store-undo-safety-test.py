@@ -112,6 +112,30 @@ class StoreUndoSafetyTest(unittest.TestCase):
             }
             self.assertEqual(checker.scan(root, allowlist=moved_allowlist), [])
 
+    def test_a_type_answers_for_its_own_attributes_only(self):
+        """Also for those that stand far above it, behind its own words."""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "elastos/crates/elastos-server/src/kept.rs"
+            target.parent.mkdir(parents=True)
+            words = "".join(f"/// Line {number} of what it is.\n" for number in range(30))
+            target.write_text(
+                'const PATH: &str = "kept.json";\n'
+                "#[derive(Serialize, Deserialize)]\n#[serde(deny_unknown_fields)]\n" + words + "struct Strict {\n    id: String,\n}\n"
+                "#[derive(Serialize, Deserialize)]\nstruct Open {\n    id: String,\n}\n"
+                "struct NotKept(String);\n"
+            )
+            hits = checker.scan(Path(tmp), allowlist={})
+            self.assertEqual(len(hits), 1, hits)
+            self.assertIn("Strict", hits[0])
+
+    def test_every_strict_type_of_3_0_is_one_that_exists(self):
+        """A name that is gone would let a new type of that name in without a look."""
+        there = checker._parse_serde_types(checker.ROOT)
+        for why, types in checker.STRICT_SINCE_3_0.items():
+            for key, fields in types.items():
+                self.assertTrue(there[key]["deny"], f"{key}: {why}")
+                self.assertEqual(there[key]["fields"], fields, key)
+
     def test_allows_deserialize_only_dto_and_json_in_comments_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

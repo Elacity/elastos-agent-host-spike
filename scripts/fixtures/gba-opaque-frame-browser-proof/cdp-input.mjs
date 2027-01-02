@@ -85,6 +85,18 @@ if (!(await evaluate("document.querySelector('#gba-frame')?.focus(); document.ac
   throw new Error("opaque GBA frame lost focus before trusted input");
 }
 
+// Nonogram writes its saved game when a setting has changed: Select opens the settings, A switches the sounds of the
+// keys off and Start closes them.
+for (const type of ["keyDown", "keyUp"]) {
+  await send("Input.dispatchKeyEvent", {
+    type,
+    key: "Backspace",
+    code: "Backspace",
+    windowsVirtualKeyCode: 8,
+    nativeVirtualKeyCode: 8,
+  });
+  await new Promise((resolve) => setTimeout(resolve, type === "keyDown" ? 150 : 1_000));
+}
 await send("Input.dispatchKeyEvent", {
   type: "keyDown",
   key: "x",
@@ -98,6 +110,7 @@ while (!(trustedInput.keydown_trusted && trustedInput.pressed) && Date.now() < p
   await new Promise((resolve) => setTimeout(resolve, 10));
   trustedInput = await readTrustedInput();
 }
+await new Promise((resolve) => setTimeout(resolve, 150));
 await send("Input.dispatchKeyEvent", {
   type: "keyUp",
   key: "x",

@@ -282,7 +282,7 @@ def linux_children(parent, proc=Path("/proc")):
 
 
 LINUX_FACTS = {"started by the Runtime", "no child process", "the installed program", "no new privileges",
-               "system-call filter", "no capabilities", "root folder", "no core dump", "environment", "open files"}
+               "system-call filter", "no capabilities", "working folder", "no core dump", "environment", "open files"}
 
 
 def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/proc")):
@@ -302,7 +302,6 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
         for name in ("net", "user"):
             fact(f"own {name} namespace", os.readlink(directory / "ns" / name) != os.readlink(
                 proc / str(runtime) / "ns" / name), f"shares the Runtime's {name} namespace")
-    fact("root folder", os.readlink(directory / "cwd") == "/", "runs outside the root folder")
 
     def core_limit(number):
         return next(line for line in (proc / str(number) / "limits").read_text().splitlines()
@@ -315,6 +314,11 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
     require(any(entry.startswith("HOME=") for entry in own), "a live process environment is not readable here", Unsure)
     check_environment(given, role, data, own)
     facts["environment"] = RIGHT
+    # The engine works in the one folder that its environment names, its private library copies: there it
+    # looks for the library that fits this processor. The provider works in the root folder.
+    libraries = [entry.partition("=")[2] for entry in given if entry.startswith("LD_LIBRARY_PATH=")]
+    fact("working folder", [os.readlink(directory / "cwd")] == (libraries if role == ENGINE else ["/"]),
+         "runs in another folder")
     # A Unix socket is in the table of the network namespace that made it. The
     # listener's is the engine's own; a connection the Runtime opened to it is in
     # the Runtime's. Reading both sides of the descriptors covers a new one.
@@ -840,13 +844,19 @@ def refused_paths(data, weight, role, complete):
     return refused, absent
 
 
+def is_key_keeper(pid):
+    """Home's key keeper lets no other program read it, also not one of the same person. Its command says what it is."""
+    return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:2] == [b"__key-keeper"]
+
+
 def find_boxed(runtime, engine_sha, provider_sha):
     """Return {role: pid}, the engine's weight and its socket.
 
     A process is known by the digest of the file the kernel runs, not its name. One
     that cannot be identified could be a second engine, so then nothing was seen.
+    Only the key keeper cannot be, and a Home has one.
     """
-    wanted, found, command = {engine_sha: ENGINE, provider_sha: PROVIDER}, {}, None
+    wanted, found, command, keepers = {engine_sha: ENGINE, provider_sha: PROVIDER}, {}, None, 0
     # On macOS the Runtime's watcher stands between.
     candidates = linux_children(runtime) if LINUX else [
         pid for watcher in macos_children(runtime) for pid in macos_children(watcher)]
@@ -857,6 +867,11 @@ def find_boxed(runtime, engine_sha, provider_sha):
                 command = (Path(f"/proc/{pid}/cmdline").read_bytes().decode().replace("\0", " ") if LINUX
                            else macos_command(pid))
         except ENDED:
+            continue
+        except PermissionError:
+            if not (LINUX and keepers == 0 and is_key_keeper(pid)):
+                raise
+            keepers += 1
             continue
         if role:
             require(role not in found, f"two {role} processes run")
@@ -1034,7 +1049,9 @@ STAGE = "a15r-installed-journey.py"
 PLATFORMS = {("Darwin", "arm64"): "darwin-arm64", ("Linux", "x86_64"): "linux-amd64",
              ("Linux", "aarch64"): "linux-arm64"}
 OFFER = "model:engine-box"
-PAGES = ("home", "system", "inbox", "home-gui", "assistant")
+WORKER = "elastos-component-worker"  # each app runs in one of its own
+# Home's own page, and the app that asks the model, each from the folder that a release takes it from.
+APPS = {"home": "capsules/home", "assistant": "capsules/assistant/sealed"}
 
 
 def install_engine(archive, bundle, recipe):
@@ -1136,16 +1153,30 @@ def plant_manifest(data):
     return undo
 
 
+def lay_out(source, place):
+    """As a release packs it: a page whole, and a program with its manifest and its pictures."""
+    card = json.loads((source / "capsule.json").read_text())
+    if card.get("execution") != "component":
+        shutil.copytree(source, place)
+        return
+    require((source / card["entrypoint"]).is_file(),
+            f"{card['name']} is not built: run scripts/build-component-capsule.sh {source.relative_to(ROOT)}")
+    place.mkdir(parents=True)
+    for part in ("capsule.json", card["entrypoint"]):
+        shutil.copy2(source / part, place / part)
+    shutil.copytree(source / card["icon"], place / card["icon"])
+
+
 def stage(arguments, home, data):
     helper = runpy.run_path(str(ROOT / "scripts" / STAGE))
     key_platform = PLATFORMS[(platform.system(), platform.machine())]
     data.mkdir(parents=True, mode=0o700)
     (data / "bin").mkdir()
-    for name in ("elastos", "localhost-provider", "did-provider", "shell", PROVIDER):
+    for name in ("elastos", WORKER, "localhost-provider", "did-provider", PROVIDER):
         shutil.copy2(arguments.binaries / name, data / "bin" / name)
         (data / "bin" / name).chmod(0o755)
-    for page in PAGES:
-        shutil.copytree(ROOT / "capsules" / page, data / "capsules" / page)
+    for app, folder in APPS.items():
+        lay_out(ROOT / folder, data / "capsules" / app)
     (data / "capsules/did-provider").mkdir()
     shutil.copy2(ROOT / "capsules/did-provider/capsule.json", data / "capsules/did-provider/capsule.json")
     llama_server, installed = add_engine(data, arguments.engine, arguments.model, arguments.unpinned_engine)
@@ -1162,18 +1193,18 @@ def stage(arguments, home, data):
                                          "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider"}
         return entry
 
-    external = {"localhost-provider": component("localhost-provider", "localhost://*"),
-                "did-provider": component("did-provider", "localhost://did/*"), "shell": component("shell"),
+    external = {WORKER: component(WORKER), "localhost-provider": component("localhost-provider", "localhost://*"),
+                "did-provider": component("did-provider", "localhost://did/*"),
                 PROVIDER: component(PROVIDER, "localhost://model/*")}
-    for page in PAGES:
-        external[page] = {"version": "0.1.0", "install_path": f"capsules/{page}", "description": page,
-                          "platforms": {key_platform: {"install_path": f"capsules/{page}"}}}
+    for app in APPS:
+        external[app] = {"version": "0.1.0", "install_path": f"capsules/{app}", "description": app,
+                         "platforms": {key_platform: {"install_path": f"capsules/{app}"}}}
     external["llama-server"] = llama_server
     manifest = data / "components.json"
     manifest.write_text(json.dumps({"schema": "elastos.components/v1", "external": external,
                                     "capsules": {}, "profiles": {}}, sort_keys=True) + "\n")
 
-    # The fixture signer packages the pages, signs one release and forgets its key.
+    # The fixture signer packages the apps, signs one release and forgets its key.
     signer = runpy.run_path(str(ROOT / "scripts/holder-canary-fixture.py"))
     records = signer["fixture_records_module"]()
     runtime, environment = data / "bin/elastos", helper["home_env"](home)
@@ -1267,9 +1298,9 @@ class Home:
                          "response": {"clientDataJson": b64(client), "attestationObject": b64(attestation)}}})
         require(status == 200 and done.get("home_token"), f"passkey setup did not finish: {status}: {done}")
         status, launched = self.call("POST", "/api/apps/home/launch", {"target": "assistant"}, done["home_token"])
-        match = re.search(r"home_token=([^&]+)", str(launched.get("route")) if isinstance(launched, dict) else "")
-        require(status == 200 and match, f"Assistant did not open: {status}: {launched}")
-        self.token = urllib.request.unquote(match[1])
+        # Home draws Assistant itself, so its right to ask has no address around it.
+        self.token = launched.get("app_token") if isinstance(launched, dict) else None
+        require(status == 200 and self.token, f"Assistant did not open: {status}: {launched}")
 
     @staticmethod
     def request():
@@ -1336,7 +1367,7 @@ def wait_until(condition, message):
 def engine_processes(data):
     """Any engine of this Home, boxed or not, by the bundle or private copy it runs."""
     data = Path(os.path.realpath(data))
-    output = subprocess.check_output(["ps", "-axwwo", "pid=,command="], text=True, timeout=10)
+    output = subprocess.check_output(["ps", "-axwwo", "pid=,command="], text=True, errors="replace", timeout=10)
     rows = dict(line.split(None, 1) for line in output.splitlines() if len(line.split(None, 1)) == 2)
     require(str(os.getpid()) in rows, "the process list is incomplete", Unsure)
     return [line for line in rows.values()
@@ -1607,7 +1638,7 @@ STOCK_PROFILE = ("aa-exec", "-p", "unprivileged_userns", "--")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binaries", type=Path, required=True, help="folder with the five built release binaries")
+    parser.add_argument("--binaries", type=Path, required=True, help="folder with the built release binaries")
     parser.add_argument("--engine", type=Path, required=True, help="llama-server archive already on this machine")
     parser.add_argument("--unpinned-engine", action="store_true", help="accept another build of the pinned version")
     parser.add_argument("--model", type=Path, required=True, help="GGUF file already on this machine")

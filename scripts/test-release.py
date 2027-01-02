@@ -6,7 +6,7 @@
   test-release.py no-browser FILE
       prepare-release-platform.sh wants a Browser image on Mac and ARM Linux. A test release ships none, so this makes
       a package that only says so. Pack leaves it out with the rest of Browser.
-  test-release.py pack --version V --key FILE --program ELASTOS --bundle-cid HELPER --address URL --output DIR PLATFORM=INPUT...
+  test-release.py pack [--connections] --version V --key FILE --program ELASTOS --bundle-cid HELPER --address URL --output DIR PLATFORM=INPUT...
       Sign the prepared inputs of prepare-release-platform.sh and write the files that go to URL.
 
 What people run is `curl -fsSL URL/install.sh | bash`. The official installer asks the publisher's own server for the
@@ -175,8 +175,8 @@ def installer(template, own, did, address, left, sizes):
             *UNINSTALL,
             ('    if [[ "$(uname -s)" == Linux ]]; then\n        info "If you turned Browser on,', '    if false; then\n        info "If you turned Browser on,'),
             ('[[ -e "${INSTALL_DIR}/elastos" || -e "${DATA_DIR}/sources.json" ]]', '[[ -e "${INSTALL_DIR}/elastos" ]]'),
-            ('"${PG}/artifacts/elastos-${PLATFORM}" \\\n', '"${PG}/elastos-${PLATFORM}" \\\n'),
-            ('binary from ${PG}/artifacts/elastos-${PLATFORM}"\n', 'binary from ${PG}/elastos-${PLATFORM}"\n'),
+            ('"${PG}/artifacts/${PROGRAM_FILE}" \\\n', '"${PG}/${PROGRAM_FILE}" \\\n'),
+            ('binary from ${PG}/artifacts/${PROGRAM_FILE}"\n', 'binary from ${PG}/${PROGRAM_FILE}"\n'),
             ("signed web bootstrap, then Carrier-backed updates/setup\n", "a test release: every file comes from one address\n"),
             ("# Runtime setup fetches component metadata over Carrier.\n", "# The parts of Home come in one more file from the same address.\n"),
             ("stamped Carrier source in one", "stamped source in one"),
@@ -186,8 +186,8 @@ def installer(template, own, did, address, left, sizes):
             ('    step 5 "Set up Home"\n', '    step 6 "Set up Home"\n'),
             ("        printf '    Browser is available on this computer. To turn it on, run: %s setup --browser\\n' \"$command\"\n", "        :\n"),
             ('"Update" "$NC" "${command} update"\n', '"Update" "$NC" "$(test_release_command)"\n'),
-            ('step 3 "Download ElastOS Runtime"\nrequire_install_space "$INSTALL_SCRATCH" "$BINARY_SIZE"\n',
-             'step 3 "Download ElastOS Runtime"\ntest_release_require_space\n'),
+            ('download_program() {\n    require_install_space "$INSTALL_SCRATCH" "$BINARY_SIZE"\n',
+             'download_program() {\n    test_release_require_space\n'),
             # Setup starts programs of Home that go on running. They do not keep the turn of this run.
             ('    "$runtime_bin" "${setup_args[@]}" </dev/null || status=$?\n', '    "$runtime_bin" "${setup_args[@]}" </dev/null 9<&- || status=$?\n    exec 9<&-\n'),
             # Setup alone cannot bring a part that is not there: the install command brings all of them.
@@ -264,7 +264,15 @@ def pack(args):
         # Nobody asks for a part of this release by its CID, so it names the whole file and needs no store.
         cids = {name: signer.cid_from_hash(info["sha256"]) for name, info in record["files"].items()}
         os.environ["ELASTOS_BUNDLE_CID_BIN"] = str(args.bundle_cid.resolve(strict=True))
-        left = LEFT_OUT if walletconnect_connects(artifacts) else {**LEFT_OUT, **NO_WALLETCONNECT}
+        left = LEFT_OUT.copy()
+        if args.connections:
+            for platform in record["platforms"]:
+                if platform in inputs.GLIBC_TARGETS:
+                    signer.require(f"elastos-{platform}-glibc" in record["files"],
+                                   f"prepare {platform} with --glibc-runtime for the connection test")
+            del left["people"]
+        if not walletconnect_connects(artifacts):
+            left.update(NO_WALLETCONNECT)
         manifest = lists_without_a_server(json.loads(inputs.prepared_components_bytes(stage, record, cids)), left)
         components = (json.dumps(manifest, indent=2) + "\n").encode()
         listed = {"cid": signer.raw_cid(components), "sha256": signer.sha256(components), "size": len(components)}
@@ -281,11 +289,19 @@ def pack(args):
         release = {"schema": "elastos.release/v1", "version": args.version, "channel": CHANNEL, "released_at": now,
                    "source": {name: record["source"][name] for name in ("commit", "tree")}, "prev_release_cid": None,
                    "installer_sha256": signer.sha256(text.encode()), "platforms": {}}
+
+        def program(name):
+            info = record["files"][name]
+            (artifacts / name).rename(made / name)
+            return {"cid": cids[name], "sha256": info["sha256"], "size": info["size"]}
+
         for platform in record["platforms"]:
-            program = record["files"][f"elastos-{platform}"]
-            release["platforms"][platform] = {"components": listed, "binary": {
-                "cid": cids[f"elastos-{platform}"], "sha256": program["sha256"], "size": program["size"]}}
-            (artifacts / f"elastos-{platform}").rename(made / f"elastos-{platform}")
+            entry = {"components": listed, "binary": program(f"elastos-{platform}")}
+            second = f"elastos-{platform}-glibc"
+            if second in record["files"]:
+                minimum = inputs.glibc_gate().oldest_system(inputs.regular_file(artifacts, second).read_bytes(), platform)
+                entry["glibc"] = {"min_version": minimum, "binary": program(second)}
+            release["platforms"][platform] = entry
         release["changes"] = [NOTICE, left_out_words(left), *inputs.changelog_changes(args.version.partition("-")[0])]
         signer.check_release_changes(release["changes"])
         records = signer.capsule_record_payloads(manifest, key.did, args.version)
@@ -315,6 +331,7 @@ def main():
     for name in ("key", "no-browser"):
         commands.add_parser(name).add_argument("file", type=Path)
     packing = commands.add_parser("pack")
+    packing.add_argument("--connections", action="store_true", help="include People for testing connection modules")
     packing.add_argument("--version", required=True)
     packing.add_argument("--address", required=True)
     for name in ("key", "program", "bundle-cid", "output"):

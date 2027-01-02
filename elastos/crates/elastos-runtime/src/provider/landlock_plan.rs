@@ -14,7 +14,8 @@ use std::{
 
 // STORAGE is the file-write row (confine.rs). BINARY is execute plus read.
 // `handled_fs` is the filesystem mask that ABI defines. ABI 4's TCP rights and
-// ABI 6's scope stay in other ruleset fields, which this plan leaves unset.
+// ABI 6's scope stay in other ruleset fields. Only the model provider's start
+// sets them (`closed_reach`); every other plan leaves them unset.
 const STORAGE: u64 = 0x41be;
 pub(super) const BINARY: u64 = 0x5;
 /// `LANDLOCK_ACCESS_FS_READ_FILE` (1 << 2). A resolver file is not a storage root.
@@ -823,6 +824,14 @@ pub(super) struct Bindings {
     pub storage_ino: u64,
 }
 
+/// What a newer kernel closes once more for a program that opens no connection
+/// of its own: TCP from ABI 4; signals and sockets without a file name from ABI 6.
+/// The filter refuses all of it on every kernel, so an older one is as closed.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn closed_reach(abi: u32) -> (u64, u64) {
+    (3 * u64::from(abi >= 4), 3 * u64::from(abi >= 6))
+}
+
 /// Filesystem rights defined at `abi`. Bit 13 is refer (ABI 2), bit 14 is
 /// truncate (ABI 3), bit 15 is ioctl on devices (ABI 5).
 pub(super) fn handled_fs(abi: u32) -> u64 {
@@ -1598,6 +1607,20 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_kernel_closes_connections_a_second_time() {
+        // bind and connect TCP; sockets without a file name and signals.
+        for (abi, reach) in [
+            (3, (0, 0)),
+            (4, (3, 0)),
+            (5, (3, 0)),
+            (6, (3, 3)),
+            (7, (3, 3)),
+        ] {
+            assert_eq!(closed_reach(abi), reach, "abi {abi}");
+        }
+    }
+
+    #[test]
     fn ioctl_in_a_seccomp_list_requires_abi_5() {
         use super::super::seccomp_list::AuditArch;
         for provider in [Did, Wallet, Model, Localhost, Object, Chain] {
@@ -1648,10 +1671,7 @@ mod tests {
     #[rustfmt::skip]
     #[test]
     fn landlock_tables_match_pin_d0dd5693() {
-        let spec = "d0dd5693:capsules/wallet-provider/tests/confine.rs";
-        let out = crate::provider::rights::git_show(spec);
-        assert!(out.status.success(), "pin {spec} missing: {}", String::from_utf8_lossy(&out.stderr));
-        let pinned = String::from_utf8(out.stdout).expect("pin d0dd5693");
+        let pinned = crate::provider::rights::pinned("confine-tables.txt");
         assert_eq!(landlock_blocks(LAB), landlock_blocks(&pinned), "moved Landlock tables at pin d0dd5693");
     }
 

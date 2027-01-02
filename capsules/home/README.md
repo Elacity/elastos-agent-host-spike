@@ -2,7 +2,8 @@
 
 `home` owns sign-in, recovery, root-shell lifecycle, and validated child
 messages. It is not a selectable shell and does not implement the desktop or
-terminal. Those projections belong to `home-gui` and `home-cli`.
+terminal: `home-desk` and `home-cli` decide what these show. `browser/gui` has the
+files that draw the desktop.
 
 The manifest declares `role=app` and `execution=web-projection`. Both
 `runtime_abi` and `bus_contract` are `elastos.runtime-projection/v1`. Its entry

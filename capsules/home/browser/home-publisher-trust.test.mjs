@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js";
+import { spoken } from "../../../scripts/words.mjs";
 
 const row = { request_id: "request-1", did: "did:key:full-key", fingerprint: "0123-4567-89ab-cdef", app_name: "<img src=x>" };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -125,11 +126,11 @@ test("an expired request gives the person a next step that also fits Marketplace
 });
 
 test("the card names the key as Marketplace does and needs no terminal", () => {
-  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const read = (path) => spoken(readFileSync(new URL(path, import.meta.url), "utf8"));
   const [, instructions] = read("./index.html").match(/<p id="home-publisher-trust-instructions">([^<]*)<\/p>/);
   assert.match(instructions, /Compare the publisher key with the one the publisher gave you\. Cancel installs nothing\./);
   assert.doesNotMatch(instructions, /terminal|fingerprint/i);
-  assert.match(read("../../marketplace/browser/marketplace.js"), /`Publisher key \$\{app\.fingerprint\}`/);
+  assert.match(read("../../marketplace/sealed/src/view/sheets.rs"), /"Publisher key \{\}", offer\.key/);
 });
 
 test("saved approvals stay quiet on load and can be reopened after Close for Undo", async () => {
@@ -330,6 +331,8 @@ test("approve presents the Home token captured before the passkey ceremony", asy
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     setInterval: () => 7,
     clearInterval() {},
+    setTimeout,
+    clearTimeout,
     // Home's wallet sign-in modules listen for wallet announcements when they load.
     addEventListener() {},
     removeEventListener() {},

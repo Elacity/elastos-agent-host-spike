@@ -23,8 +23,19 @@ impl TransferPermit {
     }
 }
 
+/// Whatever follows `elastos recovery-kit` gets the same answer here.
+#[derive(clap::Subcommand)]
+pub enum Command {
+    #[command(external_subcommand)]
+    Any(Vec<String>),
+}
+
 fn refused() -> anyhow::Error {
     anyhow::anyhow!("Home keeps no Recovery Kit archives on Windows")
+}
+
+pub fn run(_command: Command, _data_dir: &Path) -> anyhow::Result<()> {
+    Err(refused())
 }
 
 pub(crate) fn is_reference(value: &Value) -> bool {

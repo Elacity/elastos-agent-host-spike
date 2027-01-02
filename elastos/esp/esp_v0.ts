@@ -350,6 +350,7 @@ export interface CapsuleSummary {
   runtime_abi?: CapsuleRuntimeAbi | null;
   bus_contract?: string | null;
   wit_world_sha256?: string | null;
+  wit_interfaces?: Record<string, string>;
   execution?: CapsuleExecution | null;
   projections?: CapsuleProjection[];
   category: string;
@@ -422,6 +423,7 @@ export interface CapsuleInterfaceSummary {
   runtime_abi?: CapsuleRuntimeAbi | null;
   bus_contract?: string | null;
   wit_world_sha256?: string | null;
+  wit_interfaces?: Record<string, string>;
   execution?: CapsuleExecution | null;
   projections?: CapsuleProjection[];
   cid?: string | null;

@@ -10,7 +10,7 @@ use elastos_common::worker_load::{
     app::{pack, unpack, Program, Source},
     MadeFor, Outcome, MAX_TOTAL_BYTES,
 };
-use elastos_common::ElastosError;
+use elastos_common::{ElastosError, Form};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{
@@ -27,8 +27,8 @@ std::thread_local! {
 }
 
 /// Admitted bytes that carry this marker sleep for the v2 stop grace after
-/// GuestReady. The confined worker test measures that wait. A normal build
-/// leaves `test-hooks` off, so this scan is absent.
+/// GuestReady. The worker measures that wait and ends with `StopDeadline` when
+/// it was whole. A normal build leaves `test-hooks` off, so this scan is absent.
 #[cfg(feature = "test-hooks")]
 pub const STOP_GRACE_MARKER: &[u8] = b"elastos-worker-stop-grace";
 
@@ -41,26 +41,34 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "elastos:bus/identity@1.0.0",
     "elastos:bus/capabilities@1.0.0",
     "elastos:bus/providers@1.0.0",
-    "elastos:bus/types@2.0.0",
-    "elastos:bus/runtime@2.0.0",
-    "elastos:bus/identity@2.0.0",
-    "elastos:bus/capabilities@2.0.0",
-    "elastos:bus/providers@2.0.0",
-    "elastos:bus/clock@2.0.0",
-    "elastos:bus/random@2.0.0",
-    "elastos:bus/ui@2.0.0",
-    "elastos:bus/modules@2.0.0",
     "elastos:core/types@0.1.0",
     "elastos:core/runtime@0.1.0",
     "elastos:core/identity@0.1.0",
+    "elastos:core/handles@0.1.0",
+    // Only for the earlier form, see `elastos_common::Form`.
     "elastos:core/capabilities@0.1.0",
     "elastos:core/providers@0.1.0",
     "elastos:core/clock@0.1.0",
     "elastos:core/random@0.1.0",
     "elastos:ui/ui@0.2.0",
+    "elastos:ui/types@0.3.0",
+    "elastos:ui/elements@0.3.0",
+    "elastos:ui/screen@0.3.0",
+    "elastos:ui/texts@0.3.0",
+    "elastos:ui/pictures@0.3.0",
+    "elastos:ui/files@0.3.0",
+    "elastos:ui/tasks@0.3.0",
+    "elastos:ui/home@0.3.0",
+    "elastos:ui/desk@0.3.0",
+    "elastos:ui/media@0.3.0",
     "elastos:modules/modules@0.1.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
+    // Only for the agreed form.
+    "elastos:messaging/people@0.1.0",
+    "elastos:home-view/desk@0.1.0",
+    "elastos:webspace/files@0.1.0",
+    "elastos:carrier/call@0.1.0",
 ];
 /// Given beside them to an app whose signed manifest names a paid item.
 pub const PAID_INTERFACE: &str = "elastos:access/proof@0.1.0";
@@ -68,7 +76,7 @@ pub const PAID_INTERFACE: &str = "elastos:access/proof@0.1.0";
 struct V2Task {
     abort: tokio::task::AbortHandle,
     // Installed at the Ready decision, before the guest can enter run.
-    events: Option<mpsc::UnboundedSender<super::v2::elastos::bus::types::Event>>,
+    events: Option<mpsc::UnboundedSender<super::Told>>,
 }
 
 #[derive(Default)]
@@ -80,9 +88,33 @@ pub struct WorkerStop {
     task: Mutex<Option<V2Task>>,
     /// Set for an app whose calls Home answers. Stop ends the open ones.
     port: OnceLock<Arc<AppPort>>,
+    /// Set for an app that has to get all that a release gives it. The test
+    /// build of the worker gives the others less, so that a spin ends soon.
+    #[cfg(any(test, feature = "test-hooks"))]
+    as_released: bool,
 }
 
 impl WorkerStop {
+    /// For an app that runs with the limits of a release, in a test build too.
+    #[cfg(any(test, feature = "test-release-limits"))]
+    pub fn as_released() -> Self {
+        Self {
+            #[cfg(any(test, feature = "test-hooks"))]
+            as_released: true,
+            ..Self::default()
+        }
+    }
+
+    /// The ticks and the fuel of one run.
+    fn limits(&self) -> (u64, u64) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !self.as_released {
+            return (super::V2_TEST_EPOCH_TICKS, super::V2_TEST_FUEL);
+        }
+        let fuel = crate::providers::fuel_bucket::V2_BUCKET_CAPACITY;
+        (super::V2_EPOCH_TICKS, fuel)
+    }
+
     /// A guest that fails after Stop took its call away was stopped. Any other
     /// failure is its own.
     fn failed(&self) -> Outcome {
@@ -111,7 +143,8 @@ impl WorkerStop {
             return Ok(());
         };
         let grace = std::time::Instant::now() + super::V2_STOP_GRACE;
-        let _ = events.send(super::v2::elastos::bus::types::Event::Closed);
+        let form = self.port.get().map_or(Form::Earlier, |port| port.form());
+        let _ = events.send(super::last_event(form).into());
         drop(events);
         // Neither guest execution nor the pipe reader owns the grace wait.
         let stop = self.clone();
@@ -223,7 +256,7 @@ fn run_with_state(
     // The other bus's lifecycle export is a protocol mismatch. The process
     // exits without an Ended record. Any other failed start still sends Ended.
     if component
-        .get_export_index(None, "elastos:bus/lifecycle@2.0.0")
+        .get_export_index(None, "elastos:core/lifecycle@0.1.0")
         .is_some()
     {
         return Err(io::ErrorKind::InvalidData.into());
@@ -315,43 +348,33 @@ fn run_v2(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut linker = Linker::new(&engine);
     let mut state = state;
     // Every part has its program or its refusal, so nothing compiles here.
     let compiler = Arc::new(Semaphore::new(0));
     compiler.close();
     state.modules = parts.map(|parts| (parts, compiler));
-    let linked = match &state.port {
-        Some(port) => match port.pins() {
-            Some(pins) => {
-                super::modular::prepare(&component, |id| pins.iter().any(|pin| pin == id))
-                    .map(|pinned| state.modular = Some(pinned))
-            }
-            None => super::link_v2(&mut linker).and_then(|()| match state.paid {
-                true => super::link_access(&mut linker),
-                false => Ok(()),
-            }),
-        },
-        None => linker.instance("elastos:bus/types@2.0.0").map(drop),
+    // Without a port nobody answers, so the guest gets no call at all. Its last
+    // event has the form in which a stop tells it.
+    let (pins, form) = match &state.port {
+        Some(port) => (port.pins(), port.form()),
+        None => (&[][..], Form::Earlier),
     };
-    if linked.is_err() {
-        return Ok(Outcome::Trapped);
+    let paid = state.paid;
+    let named = |id: &str| pins.iter().any(|pin| pin == id) && (paid || id != super::ACCESS_PIN);
+    match super::modular::prepare(&component, form, named) {
+        Ok(pinned) => state.modular = Some(pinned),
+        Err(_) => return Ok(Outcome::Trapped),
     }
     let limited = Arc::new(AtomicBool::new(false));
+    let (max_ticks, fuel) = stop.limits();
     let control = V2RunControl {
         exit_order: None,
         runtime_limit: limited.clone(),
         stop_requested: state.stop_requested.clone(),
         cancel_requested: state.cancel_requested.clone(),
         stop_deadline_elapsed: stop.deadline.clone(),
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        max_ticks: super::V2_EPOCH_TICKS,
-        #[cfg(any(test, feature = "test-hooks"))]
-        max_ticks: super::V2_TEST_EPOCH_TICKS,
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
-        #[cfg(any(test, feature = "test-hooks"))]
-        fuel: super::V2_TEST_FUEL,
+        max_ticks,
+        fuel,
         fuel_slice,
         #[cfg(test)]
         pending_read: Arc::new(AtomicBool::new(false)),
@@ -370,21 +393,23 @@ fn run_v2(
         .enable_time()
         .build()?;
     let (started, start) = oneshot::channel();
-    let guest = ComponentProvider::run_v2_linked(
-        engine,
-        component,
-        state,
-        receiver,
-        control,
-        linker,
-        async move |result| {
+    let port = state.port.clone();
+    let held = state.guest_memory.held();
+    let guest =
+        ComponentProvider::run_v2_linked(engine, state, receiver, control, async move |result| {
             result?;
             let (flushed, wait) = oneshot::channel();
             let closed = || ElastosError::Compute("worker Ready channel closed".into());
             started.send(flushed).map_err(|_| closed())?;
             wait.await.map_err(|_| closed())
-        },
-    );
+        });
+    // Only an app of a Home has a place there, and so may have to rest.
+    let guest = async move {
+        match port {
+            Some(port) => port.hold(held, guest).await,
+            None => guest.await,
+        }
+    };
     #[cfg(feature = "test-hooks")]
     let guest = async move {
         use std::future::{poll_fn, Future};
@@ -422,12 +447,16 @@ fn run_v2(
                 ready()?;
                 task.events = Some(events);
             }
-            // GuestReady is already flushed. The first sleep lets the test
-            // start its clock. The second sleep is the stop grace, in full.
+            // GuestReady is already flushed. Who reads it may come late, so
+            // only the worker can measure its wait. Nobody has sent a Stop: a
+            // `StopDeadline` can come from here alone.
             #[cfg(feature = "test-hooks")]
             if prove_stop_grace {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                let began = std::time::Instant::now();
                 std::thread::sleep(super::V2_STOP_GRACE);
+                if began.elapsed() >= std::time::Duration::from_millis(200) {
+                    return Ok(Outcome::StopDeadline);
+                }
             }
             if flushed.send(()).is_err() && !deadline.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::BrokenPipe.into());
@@ -510,7 +539,7 @@ fn component_for(bytes: &[u8], v2: bool) -> io::Result<GuestBytes> {
     let guest = guest_bytes(bytes, v2)?;
     let other = match v2 {
         true => "elastos:bus/lifecycle@1.0.0",
-        false => "elastos:bus/lifecycle@2.0.0",
+        false => "elastos:core/lifecycle@0.1.0",
     };
     if matches!(guest, GuestBytes::Rejected) && exports_lifecycle(bytes, !v2, other)? {
         return Err(io::ErrorKind::InvalidData.into());
@@ -656,7 +685,9 @@ fn load_compiled(
     // its signed record names these parts by their bytes.
     let (source, bytes): (Source, _) = unpack(rest.to_vec()).map_err(invalid)?;
     let mut rest = bytes.as_slice();
-    let parts: usize = source.parts.iter().map(|(_, size)| size).sum();
+    let mut sizes = source.parts.iter().map(|(_, size)| *size);
+    let parts = sizes.try_fold(0usize, usize::checked_add);
+    let parts = parts.ok_or_else(|| invalid(()))?;
     let root = take(
         &mut rest,
         bytes.len().checked_sub(parts).ok_or_else(|| invalid(()))?,
@@ -673,7 +704,7 @@ fn load_compiled(
     Ok((guest, Some(Arc::new(bundle.ready_made(compiled, refused)))))
 }
 
-fn resolve_engine(v2: bool) -> elastos_common::Result<Engine> {
+pub(in crate::providers) fn resolve_engine(v2: bool) -> elastos_common::Result<Engine> {
     #[cfg(test)]
     if REFUSE_ENGINE_INIT.with(std::cell::Cell::get) {
         return Err(ElastosError::Compute("component engine init failed".into()));
@@ -737,7 +768,7 @@ fn cancellation(stop: bool, cancel: bool, deadline: bool) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::super::V2End;
-    use super::{cancellation, guest_end};
+    use super::{cancellation, guest_end, Form};
     use elastos_common::worker_load::Outcome;
 
     /// The list Home checks is what the two linkers hold, no more. A linker
@@ -746,100 +777,161 @@ mod tests {
     fn the_listed_interfaces_are_the_linked_ones() {
         use super::Linker;
         use wasmtime::component::ResourceType;
-        let linked = |v2: bool, name: &str, function: &str| {
-            let mut linker = Linker::new(&super::resolve_engine(v2).unwrap());
-            if v2 {
-                super::super::link_v2(&mut linker).unwrap();
-            } else {
-                super::super::link_v1(&mut linker).unwrap();
-            }
+        let linked = |name: &str, function: &str| {
+            let mut linker = Linker::new(&super::resolve_engine(false).unwrap());
+            super::super::link_v1(&mut linker).unwrap();
             let mut interface = linker.instance(name).unwrap();
             let any = ResourceType::host::<()>();
             interface.resource(function, any, |_, _| Ok(())).is_err()
         };
         let mut probed = vec![];
-        for (interface, function, v1, v2) in [
-            ("runtime", "info", true, true),
-            ("identity", "context", true, true),
-            ("capabilities", "request", true, true),
-            ("providers", "invoke", true, true),
-            ("clock", "now-ms", false, true),
-            ("random", "fill", false, true),
-            ("ui", "present", false, true),
-            ("modules", "instantiate", false, true),
+        for (interface, function, expected) in [
+            ("runtime", "info", true),
+            ("identity", "context", true),
+            ("capabilities", "request", true),
+            ("providers", "invoke", true),
+            ("ui", "present", false),
         ] {
-            for (is_v2, version, expected) in [(false, "1.0.0", v1), (true, "2.0.0", v2)] {
-                let name = format!("elastos:bus/{interface}@{version}");
-                assert_eq!(linked(is_v2, &name, function), expected, "{name}");
-                probed.extend(expected.then_some(name));
-            }
+            let name = format!("elastos:bus/{interface}@1.0.0");
+            assert_eq!(linked(&name, function), expected, "{name}");
+            probed.extend(expected.then_some(name));
         }
         // Pinned packages have a linker of their own, one import at a time. An
         // import with no type of its own never fits, and the refusal tells a
         // function that is there from one that is not.
         let engine = super::resolve_engine(true).unwrap();
-        let refusal = |name: &str, function: &str, pins: &[&str]| {
-            let guest = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
-                .replace("elastos:bus/", "elastos:core/")
-                .replace("@2.0.0", "@0.1.0");
+        let refusal = |form: Form, name: &str, function: &str, pins: &[&str]| {
+            let guest = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
             let odd = r#"(param "odd" (tuple u8 char))"#;
             let import = format!(
                 r#"(component (import "{name}" (instance (export "{function}" (func {odd}))))"#
             );
             let guest = wat::parse_str(guest.replacen("(component", &import, 1)).unwrap();
             let app = super::Component::new(&engine, guest).unwrap();
-            let error = super::super::modular::prepare(&app, |id| pins.contains(&id)).err();
+            let error = super::super::modular::prepare(&app, form, |id| pins.contains(&id)).err();
             format!("{:#}", error.expect("an import that does not fit"))
         };
         let pins = [
             "elastos:core@0.1",
             "elastos:ui@0.2",
+            "elastos:ui@0.3",
             "elastos:modules@0.1",
             "elastos:messaging@0.1",
+            "elastos:home-view@0.1",
+            "elastos:webspace@0.1",
+            "elastos:carrier@0.1",
         ];
-        for (interface, function) in [
-            ("core/runtime@0.1.0", "info"),
-            ("core/identity@0.1.0", "context"),
-            ("core/capabilities@0.1.0", "request"),
-            ("core/providers@0.1.0", "invoke"),
-            ("core/clock@0.1.0", "now-ms"),
-            ("core/random@0.1.0", "fill"),
-            ("ui/ui@0.2.0", "present"),
-            ("modules/modules@0.1.0", "inputs"),
-            ("modules/modules@0.1.0", "instantiate"),
-            ("messaging/inbox@0.1.0", "send"),
-            ("messaging/inbox@0.1.0", "next-event"),
+        let (handles, earlier) = (Form::Handles, Form::Earlier);
+        for (interface, function, forms) in [
+            ("core/runtime@0.1.0", "info", &[handles, earlier][..]),
+            ("core/identity@0.1.0", "context", &[handles, earlier]),
+            ("core/handles@0.1.0", "request", &[handles]),
+            ("core/capabilities@0.1.0", "request", &[earlier]),
+            ("core/providers@0.1.0", "invoke", &[handles, earlier]),
+            ("core/clock@0.1.0", "now-ms", &[handles, earlier]),
+            ("core/random@0.1.0", "fill", &[handles, earlier]),
+            ("ui/ui@0.2.0", "present", &[handles, earlier]),
+            ("ui/screen@0.3.0", "present", &[handles, earlier]),
+            ("ui/texts@0.3.0", "read", &[handles, earlier]),
+            ("ui/pictures@0.3.0", "put", &[handles, earlier]),
+            ("ui/files@0.3.0", "read", &[handles, earlier]),
+            ("ui/tasks@0.3.0", "start", &[handles, earlier]),
+            ("ui/home@0.3.0", "ask", &[handles, earlier]),
+            ("ui/desk@0.3.0", "copy", &[handles, earlier]),
+            ("ui/media@0.3.0", "show", &[handles, earlier]),
+            ("modules/modules@0.1.0", "inputs", &[handles, earlier]),
+            ("modules/modules@0.1.0", "instantiate", &[handles, earlier]),
+            ("messaging/inbox@0.1.0", "send", &[handles, earlier]),
+            ("messaging/inbox@0.1.0", "next-event", &[handles, earlier]),
+            ("messaging/inbox@0.1.0", "look-up", &[handles]),
+            ("messaging/inbox@0.1.0", "shown", &[handles]),
+            ("messaging/people@0.1.0", "choose", &[handles]),
+            ("messaging/people@0.1.0", "again", &[handles]),
+            ("home-view/desk@0.1.0", "show", &[handles, earlier]),
+            ("webspace/files@0.1.0", "read", &[handles]),
+            ("webspace/files@0.1.0", "write", &[handles]),
+            ("webspace/files@0.1.0", "list", &[handles]),
+            ("webspace/files@0.1.0", "remove", &[handles]),
+            ("carrier/call@0.1.0", "ask", &[handles]),
+            ("carrier/call@0.1.0", "next", &[handles]),
+            ("carrier/call@0.1.0", "answer", &[handles]),
         ] {
             let name = format!("elastos:{interface}");
             let missing = "implementation is missing";
-            let there = refusal(&name, function, &pins);
-            assert!(!there.contains(missing), "{name} {function}: {there}");
-            let absent = refusal(&name, "no-such-function", &pins);
-            assert!(absent.contains(missing), "{name}: {absent}");
+            for form in forms {
+                let there = refusal(*form, &name, function, &pins);
+                assert!(!there.contains(missing), "{name} {function}: {there}");
+                let absent = refusal(*form, &name, "no-such-function", &pins);
+                assert!(absent.contains(missing), "{name}: {absent}");
+            }
             probed.push(name);
         }
-        let unpinned = refusal("elastos:ui/ui@0.2.0", "present", &["elastos:core@0.1"]);
-        assert!(unpinned.contains("is not pinned"), "{unpinned}");
-        // The proof has a linker entry of its own, for a paid app alone.
+        // A right as a text is no right in the form of handles.
+        let text = refusal(handles, "elastos:core/capabilities@0.1.0", "request", &pins);
+        assert!(text.contains("is not pinned"), "{text}");
+        for form in [handles, earlier] {
+            let unpinned = refusal(
+                form,
+                "elastos:ui/ui@0.2.0",
+                "present",
+                &["elastos:core@0.1"],
+            );
+            assert!(unpinned.contains("is not pinned"), "{unpinned}");
+        }
+        // These have no earlier form.
+        for (name, function) in [
+            ("elastos:webspace/files@0.1.0", "read"),
+            ("elastos:carrier/call@0.1.0", "ask"),
+            ("elastos:messaging/people@0.1.0", "choose"),
+        ] {
+            for (form, pins) in [(handles, &pins[..1]), (earlier, &pins[..])] {
+                let refused = refusal(form, name, function, pins);
+                assert!(refused.contains("is not pinned"), "{name}: {refused}");
+            }
+        }
+        // The proof comes with its package, which only a paid app may name.
         let proof = super::PAID_INTERFACE;
-        assert!(!linked(true, proof, "check"), "{proof}");
-        let mut linker = Linker::new(&engine);
-        super::super::link_access(&mut linker).unwrap();
-        let mut interface = linker.instance(proof).unwrap();
         for function in ["holder", "check"] {
-            let any = ResourceType::host::<()>();
-            assert!(interface.resource(function, any, |_, _| Ok(())).is_err());
+            for form in [handles, earlier] {
+                let there = refusal(form, proof, function, &["elastos:access@0.1"]);
+                assert!(!there.contains("implementation is missing"), "{there}");
+            }
+            let unpinned = refusal(handles, proof, function, &pins);
+            assert!(unpinned.contains("is not pinned"), "{unpinned}");
         }
         // An interface of types only has nothing to link.
         let mut listed = super::LINKED_INTERFACES.to_vec();
-        listed.retain(|name| !name.contains("/types@"));
+        listed.retain(|name| !name.contains("/types@") && *name != "elastos:ui/elements@0.3.0");
         listed.sort_unstable();
         probed.sort_unstable();
         probed.dedup();
         assert_eq!(probed, listed);
-        // Messages come only with their own pin, never with the whole contract.
-        let inbox = "elastos:messaging/inbox@0.1.0";
-        assert!(!linked(true, inbox, "send"), "{inbox}");
+    }
+
+    /// The sizes of an app's parts come from the worker that compiled it. Ones
+    /// that no message can have are refused like any other wrong answer.
+    #[test]
+    fn a_compiled_app_with_impossible_sizes_of_parts_is_refused() {
+        use super::{pack, unpack, MadeFor, Program, Source};
+        let app = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
+        let app = wat::parse_str(app).unwrap();
+        let part = wat::parse_str("(module)").unwrap();
+        let source = super::pack_source(&app, [("part", &part[..])].into_iter()).unwrap();
+        let made = super::compile_app(source, true).unwrap().unwrap();
+        let (program, bytes): (Program, _) = unpack(made).unwrap();
+        let parts = program.parts.iter();
+        let programs = parts
+            .filter_map(|(_, made)| made.as_ref().ok())
+            .sum::<usize>();
+        let (programs, source) = bytes.split_at(program.size + programs);
+        let (_, own): (Source, _) = unpack(source.to_vec()).unwrap();
+        let parts = vec![("part".into(), usize::MAX), ("other".into(), 1)];
+        let source = pack(&Source { parts }, &own).unwrap();
+        let message = pack(&program, &[programs, &source].concat()).unwrap();
+        let MadeFor { app, engine } = program.made;
+        let refused = super::load_compiled(message, &MadeFor { app, engine }, true, vec![]);
+        let refused = refused.err().expect("sizes that nothing has");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

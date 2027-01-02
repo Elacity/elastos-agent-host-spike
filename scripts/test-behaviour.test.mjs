@@ -77,7 +77,7 @@ for (const ci of ["", "true"]) {
       assert.equal(result.status, 0, result.stderr);
       const commands = readFileSync(log, "utf8").trim().split("\n").map(JSON.parse).slice(attempt * 2);
       assert.deepEqual(commands, [
-        { revision: 1223, args: ["install", "chromium", "--only-shell", ...(ci ? ["--with-deps"] : [])], cache: env.PLAYWRIGHT_BROWSERS_PATH, gc: "1", installerNode: "host" },
+        { revision: 1223, args: ["install", "chromium", "webkit", "--only-shell", ...(ci ? ["--with-deps"] : [])], cache: env.PLAYWRIGHT_BROWSERS_PATH, gc: "1", installerNode: "host" },
         { revision: 1217, args: ["install", "chromium"], cache: env.PLAYWRIGHT_BROWSERS_PATH, gc: "1", installerNode: "24.21.0" },
       ]);
       assert.deepEqual(readdirSync(env.PLAYWRIGHT_BROWSERS_PATH).sort(), ["shell-1217", "shell-1223"]);
@@ -129,8 +129,15 @@ test("behaviour sharding partitions the full suite with zero duplicates or omiss
     return result.stdout.trim().split("\n").filter(Boolean);
   };
   const full = list([]);
+  assert.deepEqual(full.filter(file => file.includes("*")), []);
   assert.ok(full.length > 50, `expected full behaviour list, got ${full.length}`);
-  assert.ok(full.includes("scripts/release-publish.test.mjs"), "outlier file is present");
+  for (const slow of ["scripts/release-publish.test.mjs", "scripts/walletconnect-window-live.test.mjs"])
+    assert.ok(full.includes(slow), `outlier file ${slow} is present`);
+  assert.ok(full.includes("elastos/crates/elastos-household/tests/place.test.mjs"), "household leave confirmation is covered");
+  const former = "scripts/fixtures/former-pages/";
+  const moved = readdirSync(new URL("./fixtures/former-pages/", import.meta.url), { recursive: true })
+    .filter(file => file.endsWith(".test.mjs")).map(file => former + file);
+  assert.deepEqual(full.filter(file => file.startsWith(former)).sort(), moved.sort());
 
   for (const total of [1, 2, 3, 4]) {
     const seen = [];
@@ -138,7 +145,7 @@ test("behaviour sharding partitions the full suite with zero duplicates or omiss
       const part = list([`--shard=${index}/${total}`]);
       assert.ok(part.length > 0, `shard ${index}/${total} must be non-empty`);
       if (total >= 3 && index === 1) {
-        assert.deepEqual(part, ["scripts/release-publish.test.mjs"]);
+        assert.deepEqual(part, ["scripts/release-publish.test.mjs", "scripts/walletconnect-window-live.test.mjs"]);
       }
       seen.push(...part);
     }

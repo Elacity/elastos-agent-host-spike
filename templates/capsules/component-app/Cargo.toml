@@ -8,7 +8,7 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "0.57.1"
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,13 +1,27 @@
 use super::*;
 use crate::runtime::LaunchSelector;
 
-const HOME_LAUNCH_ALIASES: &[(&str, &str)] = &[("home-agent", "assistant")];
+#[path = "gateway_home_runtime/told.rs"]
+mod told;
+
+const HOME_LAUNCH_ALIASES: &[(&str, &str)] = &[
+    ("home-agent", "assistant"),
+    (SHARING_APP, SYSTEM_CAPSULE_ID),
+];
 
 fn home_launch_manifest_name(target: &str) -> &str {
     HOME_LAUNCH_ALIASES
         .iter()
         .find_map(|(alias, name)| (*alias == target).then_some(*name))
         .unwrap_or(target)
+}
+
+/// The two old Sharing bookmarks now open the same section in System.
+fn sharing_bookmark(query: &mut BTreeMap<String, String>) -> Option<()> {
+    component_input(SHARING_APP, &mut query.clone())?;
+    query.insert("view".into(), "app".into());
+    query.insert("settings".into(), "sharing".into());
+    Some(())
 }
 
 /// Home launch migrates the legacy Services peer-contacts object before it
@@ -64,6 +78,8 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 // take as long: no step of a launch has a shorter limit of its own.
 pub(crate) const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
 const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
+/// How long System's app may take to start before Home's own page opens.
+const SYSTEM_APP_START: Duration = Duration::from_secs(90);
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
 
 struct HomeLaunchBudget {
@@ -81,13 +97,67 @@ pub(super) async fn home_launch(
     req: Json<HomeLaunchRequest>,
     platform: &str,
 ) -> HomeLaunchResult {
-    finish_home_launch(launch_home_app(state, headers, req, platform)).await
+    finish_home_launch(async {
+        let asked = (req.target.trim() == SYSTEM_CAPSULE_ID).then(|| req.query.clone());
+        // A launch is large and stands here more than once, so it is on the heap.
+        let opening = Box::pin(launch_home_app(
+            state.clone(),
+            headers.clone(),
+            req,
+            platform,
+        ));
+        let opened = match asked {
+            // The whole budget of a launch is too long to keep somebody from
+            // System. The first start may have to prepare the app.
+            Some(_) => tokio::time::timeout(SYSTEM_APP_START, opening)
+                .await
+                .unwrap_or_else(|_| Err(launch_json(home_launch_not_sent()))),
+            None => opening.await,
+        };
+        // System always opens. Where its app does not start, Home's own page
+        // does, which has every careful step.
+        let instead = asked.filter(|_| system_app_did_not_start(&opened));
+        let Some(query) = instead.filter(|_| gateway_home_page::folder(&state.data_dir).is_some())
+        else {
+            return opened;
+        };
+        let why = match &opened {
+            Ok(Json(opened)) => opened.launch_status.clone().unwrap_or_default(),
+            Err((status, Json(why))) => format!("{status} {why}"),
+        };
+        tracing::warn!(%why, "the System app did not start; Home opens its own page");
+        let target = SYSTEM_CAPSULE_ID.to_string();
+        let query = gateway_home_page::instead_of_the_app(query);
+        let source = String::new();
+        let page = Json(HomeLaunchRequest {
+            target,
+            query,
+            source,
+        });
+        Box::pin(launch_home_app(state, headers, page, platform)).await
+    })
+    .await
+}
+
+/// A person who may not open anything, and a Home that is locked, are answered
+/// as they are. Everything else about the app must not keep System shut.
+fn system_app_did_not_start(opened: &HomeLaunchResult) -> bool {
+    match opened {
+        Ok(Json(opened)) => (opened.launch_status.as_deref()).is_some_and(|it| it != "launched"),
+        Err((StatusCode::LOCKED, _)) => false,
+        Err((_, Json(why))) => {
+            why["code"].is_string() || why["error"] == say!("server.home_target_not_found")
+        }
+    }
 }
 
 pub(in crate::api) async fn finish_home_launch<T>(
     launch: impl std::future::Future<Output = HomeLaunchAnswer<T>>,
 ) -> HomeLaunchAnswer<T> {
-    run_home_launch_budget(launch).await.map_err(launch_json)?
+    // On the heap: each step around it would keep a place for all of it on the stack.
+    run_home_launch_budget(Box::pin(launch))
+        .await
+        .map_err(launch_json)?
 }
 
 fn launch_json(
@@ -106,8 +176,7 @@ pub(super) fn home_launch_not_sent() -> (StatusCode, &'static str, String) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         "runtime_launch_deadline",
-        "The app did not start. Home ran out of time before it could send the request. Try again."
-            .into(),
+        say!("server.the_app_did_not_start_home_ran_out_of_time").into(),
     )
 }
 
@@ -115,7 +184,7 @@ pub(super) fn home_launch_unconfirmed() -> (StatusCode, &'static str, String) {
     (
         StatusCode::GATEWAY_TIMEOUT,
         "launch_unconfirmed",
-        "Home could not confirm that the app opened.".into(),
+        say!("server.home_could_not_confirm_that_the_app_opened").into(),
     )
 }
 
@@ -178,13 +247,35 @@ async fn launch_home_app(
             })?;
 
     // Old Home bookmarks resolve to an installed manifest name before lookup.
-    let target = home_launch_manifest_name(req.target.trim());
+    let requested = req.target.trim();
+    let target = home_launch_manifest_name(requested);
+    if requested == SHARING_APP && sharing_bookmark(&mut req.query).is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid launch selector"})),
+        ));
+    }
     #[cfg(unix)]
-    if !is_trusted_home_shell_id(target) && crate::home_key_custody::apps_locked(&state.data_dir) {
+    if (!is_trusted_home_shell_id(target) || target == HOME_DESK_SHELL_ID)
+        && crate::home_key_custody::apps_locked(&state.data_dir)
+    {
         return Err((
             StatusCode::LOCKED,
             Json(serde_json::json!({
-                "code":"home_locked", "error":"Unlock Home to open an app."
+                "code":"home_locked", "error":say!("server.unlock_home_to_open_an_app")
+            })),
+        ));
+    }
+    // System is where this person can change their mind.
+    #[cfg(unix)]
+    if !is_trusted_home_shell_id(target)
+        && target != SYSTEM_CAPSULE_ID
+        && crate::person_move::closed(&state.data_dir, context.principal_id())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "moved_away", "error": crate::person_move::CLOSED
             })),
         ));
     }
@@ -194,6 +285,8 @@ async fn launch_home_app(
             Json(serde_json::json!({ "error": "invalid Home target" })),
         ));
     }
+    let homes_page = target == SYSTEM_CAPSULE_ID
+        && gateway_home_page::is_wanted(&state.data_dir, &mut req.query);
     let renewed_browser_token = gateway_home_token::renew_browser_launch_for_home(
         &state.data_dir,
         &headers,
@@ -203,7 +296,9 @@ async fn launch_home_app(
     .map_err(|_| {
         (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error":"Home could not renew Browser authority"})),
+            Json(
+                serde_json::json!({"error":say!("server.home_could_not_renew_browser_authority")}),
+            ),
         )
     })?;
 
@@ -214,7 +309,7 @@ async fn launch_home_app(
         .map_err(|_| {
             (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Home target not found" })),
+                Json(serde_json::json!({ "error": say!("server.home_target_not_found") })),
             )
         })?;
 
@@ -247,6 +342,7 @@ async fn launch_home_app(
         )));
     }
 
+    crate::speed::step("person");
     // An app that runs in the app Runtime needs the running program checked
     // first, every byte of it. That goes on beside the reading of the list and
     // the package check. The manifest here decides only whether to begin early.
@@ -254,13 +350,7 @@ async fn launch_home_app(
         &state.data_dir.join("capsules").join(target),
         target,
     )
-    .is_some_and(|manifest| {
-        crate::api::browser_capsules::is_typed_frame_contract(
-            manifest.runtime_abi.as_ref(),
-            manifest.bus_contract.as_deref(),
-            &manifest.wit_interfaces,
-        )
-    })
+    .is_some_and(|manifest| !homes_page && crate::api::browser_capsules::has_typed_frame(&manifest))
     .then(|| crate::binaries::EarlyAdmission::begin(&state.data_dir));
     let read_target = || {
         let data = state.data_dir.clone();
@@ -275,13 +365,15 @@ async fn launch_home_app(
     // not installed does the list say first whether its package is missing.
     let installed_target = state.data_dir.join("capsules").join(target).exists();
     let mut active_cid = None;
-    let mut target_summary = if installed_target {
+    let mut target_summary = if homes_page {
+        gateway_home_page::summary(&state.data_dir)
+    } else if installed_target {
         None
     } else {
         read_target().await
     };
     if target_summary.is_none() && !installed_target {
-        let catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let catalog = launch_catalog(&state).await;
         let mut apps = catalog
             .capsules
             .iter()
@@ -294,7 +386,7 @@ async fn launch_home_app(
                 } else {
                     serde_json::json!({
                         "code": "app_name_conflict",
-                        "error": "More than one app has this name."
+                        "error": say!("server.more_than_one_app_has_this_name")
                     })
                 };
                 return Err((StatusCode::FORBIDDEN, Json(body)));
@@ -306,37 +398,96 @@ async fn launch_home_app(
         }
     }
     let mut local_frame = false;
+    // Whether this launch has just checked the whole package.
+    let mut package_checked = false;
     if active_cid.is_none() && target_summary.is_none() {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let checked = ensure_home_target_package(&state.data_dir, target, !installed_target).await;
+        crate::speed::step("package");
         if checked.is_ok() || installed_target {
             target_summary = read_target().await;
         }
-        if let Err(err) = checked {
-            if !runtime_owns_local_frame(target_summary.as_ref(), &err) {
-                return Err(home_target_package_error(err));
+        crate::speed::step("list");
+        match checked {
+            Ok(()) => package_checked = true,
+            Err(err) if runtime_owns_local_frame(target_summary.as_ref(), &err) => {
+                local_frame = true;
             }
-            local_frame = true;
+            Err(err) => return Err(home_target_package_error(target, err)),
         }
     }
 
     let Some(target_summary) = target_summary else {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Home target not found" })),
+            Json(serde_json::json!({ "error": say!("server.home_target_not_found") })),
         ));
     };
+    // Each window of an app with the larger screen shows one run of it. A game
+    // runs in its viewer.
+    let program = program_of(&target_summary).to_owned();
+    let screen = target_summary.attach_kind == SCREEN;
+    if let Some((code, why)) = no_page_to_open(&target_summary) {
+        let why = serde_json::json!({ "code": code, "error": why });
+        return Err((StatusCode::CONFLICT, Json(why)));
+    }
     #[cfg(unix)]
-    if target_summary.attach_kind == "component"
-        && target == super::super::opened_archives::ARCHIVE_APP
-    {
+    let live_run = |key: &str| {
+        req.query.get(key).cloned().filter(|run| {
+            let app = (program.as_str(), active_cid.as_deref());
+            screen && super::super::home_door::goes_on(&state.data_dir, run, app, &context)
+        })
+    };
+    #[cfg(not(unix))]
+    let live_run = |_: &str| None::<String>;
+    // `run`: a window comes back, and shows its run again. `open_run`: the
+    // window is there, and its run hears the start value.
+    let (goes_on, open_run) = (live_run("run"), live_run("open_run"));
+    #[cfg(unix)]
+    let open_run =
+        open_run.filter(|run| super::super::home_door::stays(&state.data_dir, run, &context));
+    #[cfg(unix)]
+    if target == super::super::opened_archives::ARCHIVE_APP && screen && goes_on.is_none() {
         open_archive(&state, &context, &mut req.query).await?;
     }
-    let input = if target_summary.attach_kind == "component" && is_trusted_home_shell_id(target) {
+    if gateway_home_tab::shows_nothing(&program, &req.query) {
+        let why = say!("server.open_a_film_or_a_book_from_library");
+        let why = Json(serde_json::json!({ "error": why }));
+        return Err((StatusCode::BAD_REQUEST, why));
+    }
+    let opened_file = if target == crate::file_viewer::FILE_VIEWER_APP {
+        Some(open_file(&state, &context, &mut req.query).await?)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if screen && target == super::chat_app::NAME {
+        super::chat_app::browser_speaks(&state, &context, &headers);
+    }
+    if screen && target == SYSTEM_CAPSULE_ID {
+        gateway_home_page::say_where_the_app_starts(&mut req.query);
+    }
+    let input = if target == HOME_DESK_SHELL_ID {
+        // Home's page tells this view what it shows, turn by turn.
+        HomeLaunchInput::Document(None)
+    } else if target_summary.attach_kind == "component" && is_trusted_home_shell_id(target) {
         // No page can choose these words: Home takes them from its own summary.
         let view = super::gateway_home_system::home_view(&state, &headers).await?;
         HomeLaunchInput::Selector(LaunchSelector::HomeView(Box::new(view)))
+    } else if screen {
+        let input = match opened_in_viewer(&target_summary, &mut req.query) {
+            Some(selector) => selector
+                .valid_for("")
+                .then_some(HomeLaunchInput::Selector(selector)),
+            None => screen_input(target, &mut req.query),
+        };
+        input.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid start value"})),
+            )
+        })?
     } else if target_summary.attach_kind == "component" && target != "documents" {
         component_input(target, &mut req.query).ok_or_else(|| {
             (
@@ -347,13 +498,19 @@ async fn launch_home_app(
     } else {
         HomeLaunchInput::Document(document.as_ref().filter(|_| target == "documents"))
     };
+    let input = match (input, open_run) {
+        (HomeLaunchInput::Selector(LaunchSelector::Start(start)), Some(run)) => {
+            HomeLaunchInput::Selector(LaunchSelector::OpenRun { run, start })
+        }
+        (input, _) => input,
+    };
     // Check a signed viewer before minting the launch token for it.
     if let Some(viewer) = target_summary.viewer.clone() {
         let required =
             crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
         ensure_home_target_package(&state.data_dir, &viewer, required)
             .await
-            .map_err(home_target_package_error)?;
+            .map_err(|error| home_target_package_error(&viewer, error))?;
     }
 
     // Launch is the authenticated mutation boundary for state that used to
@@ -413,68 +570,52 @@ async fn launch_home_app(
         }
     }
 
-    // An own app of Home may call before its launch is answered. Its calls wait
-    // for the record below, also when it runs since an earlier sign-in.
-    #[cfg(unix)]
-    let _launching = if super::super::home_door::own_app(&target_summary.target).is_some() {
-        let home = state.data_dir.clone();
-        tokio::task::spawn_blocking(move || super::super::home_door::retire_ended(&home))
-            .await
-            .map_err(|error| gateway_internal_error(error.into()))?;
-        Some(super::super::home_door::launching(&state.data_dir))
-    } else {
+    crate::speed::step("contacts");
+    let launch = if homes_page {
+        // The page is Home's own. Nothing has to run for it.
         None
-    };
-    let launch = if local_frame {
+    } else if let Some(run) = goes_on {
+        // Its window comes back, or its page asks for a new token.
+        Some(GatewayRuntimeLaunchOutcome {
+            status: "launched".into(),
+            capsule_id: Some(run),
+            detail: None,
+        })
+    } else if local_frame {
         // Runtime checks the walked component's signature, requirements and
         // install CID. Its refusal is a failed launch with an empty route.
-        launch_runtime_home_target(&state.data_dir, target, &context, input, true, early).await
-    } else {
-        launch_runtime_backed_home_target(
+        Box::pin(launch_runtime_home_target(
             &state.data_dir,
-            target_summary.target.as_str(),
+            target,
             &context,
             input,
-            active_cid.as_deref(),
+            true,
             early,
-        )
+        ))
         .await
-        .map_err(home_package_error)?
+    } else {
+        launch_selected_package(&target_summary, screen, |launched| {
+            Box::pin(launch_runtime_backed_home_target(
+                &state.data_dir,
+                launched,
+                &context,
+                input,
+                active_cid.as_deref(),
+                package_checked,
+                early,
+            ))
+        })
+        .await?
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let launch =
+        gateway_paid_witness::asked(&state, &context, target, active_cid.as_deref(), launch).await;
     if let Some(refusal) = launch
         .as_ref()
         .filter(|outcome| outcome.status == "bundle_revoked")
     {
         let body = serde_json::json!({"code":refusal.status,"error":refusal.detail});
         return Err((StatusCode::FORBIDDEN, Json(body)));
-    }
-    // Only the app of Home's release has this name in Home's own folder, and the
-    // launch has just checked those files. An app with the name from anywhere
-    // else gets no record, and so neither contacts nor what a person shares.
-    #[cfg(unix)]
-    if let Some(id) = launch
-        .as_ref()
-        .filter(|outcome| outcome.status == "launched" && active_cid.is_none() && !local_frame)
-        .and_then(|outcome| outcome.capsule_id.as_deref())
-    {
-        super::super::home_door::record_own_launch(
-            &state.data_dir,
-            id,
-            &target_summary.target,
-            &context,
-        );
-    }
-    // Home's page names an app by this opening when a person presses a button.
-    #[cfg(unix)]
-    if let Some(id) = launch
-        .as_ref()
-        .filter(|outcome| {
-            outcome.status == "launched"
-                && target_summary.target == super::super::opened_archives::ARCHIVE_APP
-        })
-        .and_then(|outcome| outcome.capsule_id.as_deref())
-    {
-        super::super::home_door::with_archives(&state.data_dir, |archives| archives.runs_as(id));
     }
     let executable_actor = target_summary
         .viewer
@@ -484,20 +625,62 @@ async fn launch_home_app(
         Some(token) => token,
         None => issue_home_projection_launch_token_with_context(
             &state.data_dir,
-            &target_summary.target,
+            opened_file
+                .as_ref()
+                .map_or(&target_summary.target, |(uri, _)| uri),
             executable_actor,
             &context,
         )
         .map_err(home_projection_token_error)?,
     };
-    let expires_at = gateway_home_token::require_carried_home_launch_token(
+    let grant = gateway_home_token::require_carried_home_launch_token(
         &state.data_dir,
         &token,
         &[executable_actor],
     )
-    .map_err(gateway_internal_error)?
-    .expires_at;
-    let route = if target_summary.attach_kind == "component" {
+    .map_err(gateway_internal_error)?;
+    let expires_at = grant.expires_at;
+    let title = opened_file
+        .as_ref()
+        .map_or(target_summary.title.clone(), |(uri, _)| {
+            crate::file_viewer::title(uri)
+        });
+    let source = match req.source.trim() {
+        "" => app_shell_title(HOME_CAPSULE_ID),
+        source => source.to_string(),
+    };
+    let tab = gateway_home_tab::open(
+        &state.data_dir,
+        gateway_home_tab::Launched {
+            app: executable_actor,
+            title: &title,
+            source: &source,
+            query: &req.query,
+            revision: opened_file
+                .as_ref()
+                .and_then(|(_, revision)| revision.clone()),
+            token: &token,
+            grant: &grant,
+        },
+    );
+    let run = launch
+        .as_ref()
+        .filter(|_| screen)
+        .and_then(|summary| summary.capsule_id.clone());
+    if let Some(run) = &run {
+        system_run_shown(executable_actor, &grant.launch_id, run).await;
+    }
+    // What Home's page draws has no address. It gets the right of this launch
+    // beside the run, or beside the place in Home's own page for System.
+    let drawn = (run.is_some() || homes_page).then(|| HomeLaunchDrawn {
+        app: program.clone(),
+        run,
+        window: 0,
+        app_token: token.clone(),
+        query: homes_page.then(|| req.query.clone()),
+    });
+    // A tab has the name of its opening, and nobody has an address with a right.
+    let route = if target_summary.attach_kind != PAGE || tab.is_some() {
         String::new()
     } else {
         let route = append_home_launch_token_to_route(&target_summary.route, &req.query, &token)
@@ -527,17 +710,26 @@ async fn launch_home_app(
     });
 
     if let Some(opened) = launch.as_ref().and_then(|app| app.capsule_id.as_deref()) {
+        if target == HOME_DESK_SHELL_ID {
+            super::gateway_home_system::remember_desktop(&state.data_dir, &context);
+        }
         // An app that was updated, or opened too early, is ready next time.
         prepare_home_apps(&state.data_dir, &context, opened);
+        crate::speed::step("tokens");
+        let names = capsule_id.iter().chain(&opening).cloned();
+        crate::speed::opened(&state.data_dir, &target_summary.target, opened, names);
     }
 
     Ok(Json(HomeLaunchResponse {
         expires_at,
         target: target_summary.target,
         window_policy: target_summary.window_policy,
-        title: target_summary.title,
+        title,
         route,
-        attach_kind: target_summary.attach_kind,
+        attach_kind: match tab.is_some() {
+            true => "tab".to_string(),
+            false => target_summary.attach_kind,
+        },
         role: target_summary.role,
         target_kind: target_summary.target_kind,
         viewer: target_summary.viewer,
@@ -545,7 +737,9 @@ async fn launch_home_app(
         launch_status: launch.as_ref().map(|summary| summary.status.clone()),
         launch_detail: launch.as_ref().and_then(|summary| summary.detail.clone()),
         capsule_id,
-        opening,
+        destination: tab.is_some().then_some("tab"),
+        opening: tab.or(opening),
+        drawn,
     }))
 }
 
@@ -641,13 +835,70 @@ pub(in crate::api) fn capsule_icon_variants(
         .collect()
 }
 
-fn home_attach_kind(typed_frame: bool) -> String {
-    if typed_frame { "component" } else { "iframe" }.to_string()
+/// Where the program of a target shows itself, when that is no window.
+fn destination_of(program: &str) -> Option<&'static str> {
+    gateway_home_tab::is_tab_app(program).then_some("tab")
+}
+
+/// Home's page draws the larger screen of an app, in windows of the desktop.
+pub(super) const SCREEN: &str = "screen";
+/// A web page. Home's own page has no frame for one (`opens_as_page`).
+const PAGE: &str = "iframe";
+
+/// Home draws a small typed screen itself, and the larger one too.
+fn home_attach_kind(typed_frame: bool, screen: bool) -> String {
+    match (typed_frame, screen) {
+        (_, true) => SCREEN,
+        (true, false) => "component",
+        (false, false) => PAGE,
+    }
+    .to_string()
+}
+
+/// Why Home does not open this one, if it is a web page that has no place.
+pub(super) fn no_page_to_open(target: &HomeTargetSummary) -> Option<(&'static str, String)> {
+    (target.attach_kind == PAGE && !opens_as_page(program_of(target))).then(|| {
+        let why = say!("server.home_opens_no_app_that_is_a_web_page");
+        ("app_is_a_web_page", why.to_string())
+    })
+}
+
+/// Whether Home still opens this app as a web page: only in a browser tab of
+/// its own. Home draws every other one. In a window a page would stay empty,
+/// because Home's rules allow no frame.
+fn opens_as_page(program: &str) -> bool {
+    destination_of(program).is_some()
+}
+
+/// The app that a window of this target runs: the target itself, or the viewer
+/// of a content package.
+fn program_of(target: &HomeTargetSummary) -> &str {
+    target.viewer.as_deref().unwrap_or(&target.target)
+}
+
+async fn launch_selected_package<'a, F>(
+    target: &'a HomeTargetSummary,
+    screen: bool,
+    launch: impl FnOnce(&'a str) -> F,
+) -> HomeLaunchAnswer<Option<GatewayRuntimeLaunchOutcome>>
+where
+    F: std::future::Future<Output = anyhow::Result<Option<GatewayRuntimeLaunchOutcome>>>,
+{
+    let launched = if screen {
+        program_of(target)
+    } else {
+        &target.target
+    };
+    launch(launched)
+        .await
+        .map_err(|error| home_target_package_error(launched, error))
 }
 
 pub(super) fn home_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
     let catalog = capsule_catalog_summary(data_dir);
-    home_targets_from_catalog(&catalog)
+    let mut targets = home_targets_from_catalog(&catalog);
+    gateway_home_page::put_system_in(data_dir, &mut targets);
+    targets
 }
 
 pub(super) fn home_targets_from_catalog(
@@ -656,22 +907,38 @@ pub(super) fn home_targets_from_catalog(
     let mut targets = catalog
         .capsules
         .iter()
-        .filter(|capsule| capsule.launchable)
+        .filter(|capsule| capsule.launchable || capsule.comes_back())
         .filter(|capsule| capsule.role != CapsuleRole::Shell)
         .filter(|capsule| is_home_visible_target(&capsule.name))
         .filter_map(|capsule| {
             let typed_frame = crate::api::browser_capsules::is_typed_frame_contract(
                 capsule.runtime_abi.as_ref(),
-                capsule.bus_contract.as_deref(),
                 &capsule.wit_interfaces,
             );
+            let viewer = capsule
+                .viewer
+                .as_deref()
+                .filter(|_| capsule.role == CapsuleRole::Content);
+            let program = match viewer {
+                Some(viewer) => catalog.capsules.iter().find(|app| app.name == viewer),
+                None => Some(capsule),
+            };
+            let program = program
+                .filter(|app| crate::api::browser_capsules::has_larger_screen(&app.wit_interfaces));
+            let screen = program.is_some();
+            let back = capsule.comes_back();
+            let named = capsule.launch_target.clone();
             Some(HomeTargetSummary {
-                target: capsule.launch_target.clone()?,
+                destination: destination_of(viewer.unwrap_or(&capsule.name)),
+                target: named.or_else(|| back.then(|| capsule.name.clone()))?,
                 window_policy: capsule.window_policy,
                 title: capsule.title.clone(),
                 description: capsule.description.clone(),
-                route: capsule.route.clone()?,
-                attach_kind: home_attach_kind(typed_frame),
+                route: match screen {
+                    true => String::new(),
+                    false => capsule.route.clone().or(back.then(String::new))?,
+                },
+                attach_kind: home_attach_kind(typed_frame, screen),
                 role: capsule.role.clone(),
                 target_kind: if capsule.role == CapsuleRole::Content {
                     HomeTargetKind::Object
@@ -711,11 +978,18 @@ fn home_launch_targets_for_platform(
     data_dir: &std::path::Path,
     platform: &str,
 ) -> Vec<HomeTargetSummary> {
+    let mut targets = installed_launch_targets(data_dir, platform);
+    gateway_home_page::put_system_in(data_dir, &mut targets);
+    targets.sort_by(|left, right| left.title.cmp(&right.title));
+    targets
+}
+
+/// The same with System as the app that is installed, not as Home's own page.
+fn installed_launch_targets(data_dir: &std::path::Path, platform: &str) -> Vec<HomeTargetSummary> {
     #[cfg(all(test, unix))]
     LISTS_MADE.lock().unwrap().push(data_dir.to_path_buf());
     let mut targets = home_browser_targets(data_dir, false, platform);
     targets.extend(home_viewer_targets(data_dir));
-    targets.sort_by(|left, right| left.title.cmp(&right.title));
     targets
 }
 
@@ -763,8 +1037,9 @@ fn browser_target(
         return None;
     }
     Some(HomeTargetSummary {
+        destination: destination_of(&app.name),
         window_policy: app.window_policy,
-        route: if app.typed_frame {
+        route: if app.screen || app.typed_frame {
             String::new()
         } else {
             format!("/apps/{}/", app.name)
@@ -773,7 +1048,7 @@ fn browser_target(
         description: app_shell_description(&app.name, app.description),
         icon: capsule_icon_variants(&app.name, &app.entrypoint, app.icon.as_deref()),
         target: app.name,
-        attach_kind: home_attach_kind(app.typed_frame),
+        attach_kind: home_attach_kind(app.typed_frame, app.screen),
         role: app.role,
         target_kind: HomeTargetKind::App,
         viewer: None,
@@ -794,15 +1069,19 @@ fn viewer_target(capsule: crate::api::browser_capsules::ViewerBoundCapsule) -> H
     let viewer_title = app_shell_title(&capsule.viewer);
     let icon = capsule_icon_variants(&capsule.name, &capsule.entrypoint, capsule.icon.as_deref());
     HomeTargetSummary {
+        destination: destination_of(&capsule.viewer),
         window_policy: capsule.window_policy,
-        route: format!("/apps/{}/?capsule={}", capsule.viewer, capsule.name),
+        route: match capsule.screen {
+            true => String::new(),
+            false => format!("/apps/{}/?capsule={}", capsule.viewer, capsule.name),
+        },
         title: viewer_object_shell_title(&capsule.name, capsule.description.as_deref()),
         description: viewer_object_shell_description(
             &capsule.viewer,
             capsule.description.as_deref(),
         ),
         target: capsule.name,
-        attach_kind: "iframe".to_string(),
+        attach_kind: home_attach_kind(false, capsule.screen),
         role: CapsuleRole::Content,
         target_kind: HomeTargetKind::Object,
         // A content capsule may ship its own icon; when it does not, the shell
@@ -814,17 +1093,18 @@ fn viewer_target(capsule: crate::api::browser_capsules::ViewerBoundCapsule) -> H
     }
 }
 
-/// Targets Home shows in its launcher and on its desktop. Wallet connectors
-/// open from Wallet, Archive opens archives from Library, and Sharing opens
-/// from System, so they stay launchable but are not listed.
+/// Targets Home shows in its launcher and on its desktop. WalletConnect
+/// opens from Wallet, Archive and the viewers open an item from Library, and
+/// Sharing opens from System, so they stay launchable but are not listed.
 pub(super) fn is_home_visible_target(name: &str) -> bool {
     !matches!(
         name,
-        WALLET_METAMASK_CAPSULE_ID
-            | WALLET_UNISAT_CAPSULE_ID
-            | WALLET_WALLETCONNECT_CAPSULE_ID
+        WALLET_WALLETCONNECT_CAPSULE_ID
             | SHARING_APP
             | "archive-manager"
+            | "elacity-player"
+            | "elacity-reader"
+            | crate::file_viewer::FILE_VIEWER_APP
             | "home-agent"
     )
 }
@@ -899,7 +1179,8 @@ pub(super) enum HomeLaunchInput<'a> {
 }
 
 /// Library names the archive to open. When it is this person's, Home notes
-/// that they opened it, which is what lets Archive ask about it.
+/// that they opened it, which is what lets Archive ask about it. Only the
+/// start value from that record reaches the app.
 #[cfg(unix)]
 async fn open_archive(
     state: &GatewayState,
@@ -912,27 +1193,143 @@ async fn open_archive(
     for told in ["name", "mime", "contentCid", "archiveSupport"] {
         query.remove(told);
     }
+    query.remove("start");
     let object = query.remove("objectUri");
     let named = [query.remove("uri"), object];
     let Some(uri) = named.into_iter().flatten().find(|uri| !uri.is_empty()) else {
         return Ok(());
     };
     if !opened_archives::may_be_opened(&uri) {
-        return refuse(StatusCode::BAD_REQUEST, "This archive cannot be opened.");
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            say!("server.this_archive_cannot_be_opened"),
+        );
     }
     let Some(registry) = state.provider_registry.as_ref() else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "Library is not available.");
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            say!("server.library_is_not_available"),
+        );
     };
     if let Err(refusal) = opened_archives::is_theirs(&state.data_dir, registry, context, &uri).await
     {
         let why = refusal["message"].as_str().unwrap_or_default();
         return refuse(StatusCode::BAD_REQUEST, why);
     }
-    if with_archives(&state.data_dir, |archives| archives.open(context, &uri)).is_none() {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "Archive is not available.");
-    }
-    query.insert("archive".into(), uri);
+    let Some(start) = with_archives(&state.data_dir, |archives| archives.open(context, &uri))
+    else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            say!("server.archive_is_not_available"),
+        );
+    };
+    query.insert("start".into(), start.to_string());
     Ok(())
+}
+
+/// An app with the larger screen takes a start value: a small JSON object from
+/// whoever opened it. An own app of Home also takes the names that Home's pages
+/// open it with, as fields of that object. Nothing else of the query reaches it.
+fn screen_input(
+    target: &str,
+    query: &mut BTreeMap<String, String>,
+) -> Option<HomeLaunchInput<'static>> {
+    let start = query.remove("start");
+    let named = start_names(target)
+        .iter()
+        .filter_map(|name| query.remove_entry(*name));
+    let named: serde_json::Map<_, _> = named.map(|(key, value)| (key, value.into())).collect();
+    query.retain(|key, _| key == "home_origin");
+    let start = match start {
+        Some(start) => serde_json::from_str(&start).ok()?,
+        None if named.is_empty() => return Some(HomeLaunchInput::Document(None)),
+        None => named.into(),
+    };
+    let start = LaunchSelector::Start(start);
+    start
+        .valid_for("")
+        .then_some(HomeLaunchInput::Selector(start))
+}
+
+/// The game or the file that a viewer is opened with. Home tells the viewer what
+/// it was, and nothing of the query reaches it. An installed game is that game,
+/// whatever else the opener names.
+fn opened_in_viewer(
+    target: &HomeTargetSummary,
+    query: &mut BTreeMap<String, String>,
+) -> Option<LaunchSelector> {
+    let selector = if target.viewer.is_some() {
+        LaunchSelector::Game(target.target.clone())
+    } else if target.role == CapsuleRole::Viewer {
+        let mut named = |key: &str| query.remove(key);
+        let game = named("capsule").map(LaunchSelector::Game);
+        let file = game.or_else(|| named("objectUri").map(LaunchSelector::File));
+        file.or_else(|| named("uri").map(LaunchSelector::File))?
+    } else {
+        return None;
+    };
+    query.retain(|key, _| key == "home_origin");
+    Some(selector)
+}
+
+/// What Home's own pages name when they open an app with the larger screen.
+fn start_names(target: &str) -> &'static [&'static str] {
+    match target {
+        "people" => &["did"],
+        "chat-room" => &["conversation_id", "find", "words"],
+        "inbox" => &["notification_id"],
+        "library" => &[
+            "uri",
+            "objectUri",
+            "action",
+            "find",
+            "cid",
+            "name",
+            "size",
+            "mode",
+            "returnTarget",
+            "pickerRequestId",
+        ],
+        "marketplace" => &["category", "model_cid", "listing_uri"],
+        "assistant" => &["session_id", "offer_id", "model_cid", "mode", "ask"],
+        _ => &[],
+    }
+}
+
+/// Library, the desktop or another app names the file to show. Its address goes
+/// into the launch grant and stays out of the page's own address: the grant
+/// is then good for this one file and for nothing else.
+async fn open_file(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    query: &mut BTreeMap<String, String>,
+) -> Result<(String, Option<String>), (StatusCode, Json<serde_json::Value>)> {
+    let refuse = |code, why: &str| Err((code, Json(serde_json::json!({ "error": why }))));
+    let named = [query.remove("uri"), query.remove("objectUri")];
+    query.retain(|key, _| key == "home_origin");
+    let Some(uri) = named.into_iter().flatten().find(|uri| !uri.is_empty()) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            say!("server.open_a_file_from_library"),
+        );
+    };
+    if !crate::file_viewer::may_be_opened(&uri) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            say!("server.this_file_cannot_be_opened"),
+        );
+    }
+    match crate::api::viewer_gateway::opened_library_file(state, context, &uri).await {
+        // The version that this person has seen in Library.
+        Ok(object) => Ok((uri, object["revision"].as_str().map(str::to_string))),
+        Err(error) => {
+            tracing::debug!(%error, "Viewer got no file to open");
+            refuse(
+                StatusCode::BAD_REQUEST,
+                say!("server.this_file_is_not_in_your_library_any_more_or"),
+            )
+        }
+    }
 }
 
 /// The one query key a component app may carry besides `home_origin`.
@@ -942,7 +1339,6 @@ fn component_selector_key(target: &str) -> Option<&'static str> {
         "chat-room" => Some("conversation_id"),
         "inbox" => Some("notification_id"),
         SHARING_APP => Some("view"),
-        "archive-manager" => Some("archive"),
         _ => None,
     }
 }
@@ -982,31 +1378,14 @@ pub(super) fn runtime_owns_local_frame(
     err: &anyhow::Error,
 ) -> bool {
     let Some(target) = summary else { return false };
-    target.attach_kind == "component"
+    let small = target.attach_kind == "component" && target.route.is_empty();
+    (small || target.attach_kind == SCREEN)
         && target.role == CapsuleRole::App
         && target.viewer.is_none()
-        && target.route.is_empty()
         && err
             .downcast_ref::<crate::setup::CapsuleAdmissionRefused>()
             .and_then(|refusal| refusal.0.downcast_ref::<crate::setup::LocalCapsuleOnly>())
             .is_some_and(|local| local.0 == target.target)
-}
-
-/// Why an installed app did not start, for Home's page, which has a sentence
-/// for each of these causes. Any other stays in the log: it can name a path of
-/// this computer.
-fn told_start_failure(error: &str) -> &'static str {
-    const TOLD: [&str; 7] = [
-        "runtime_launch_deadline",
-        "runtime_unavailable",
-        "runtime_attach_failed",
-        "app_worker_unavailable:",
-        "app_not_prepared:",
-        "app_too_large:",
-        "v2 resident cap",
-    ];
-    let known = TOLD.into_iter().find(|cause| error.contains(cause));
-    known.unwrap_or("Runtime could not start this app.")
 }
 
 /// The outcome if Home got no Runtime for the app. One that goes on without an
@@ -1020,20 +1399,42 @@ fn no_runtime(error: &anyhow::Error, otherwise: &str) -> GatewayRuntimeLaunchOut
     }
 }
 
+/// Every start of an installed app that Home has walked goes through here.
+/// `package_checked` says that the caller has just checked the whole package.
+/// Then the next check of these bytes is the app Runtime's own, which reads
+/// them once more and starts what it read. A page's files are checked when the
+/// page asks for them.
 pub(super) async fn launch_runtime_backed_home_target<'a>(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
     active_cid: Option<&str>,
+    package_checked: bool,
     early: Option<crate::binaries::EarlyAdmission>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
+    let input = input.into();
+    // Who opens something in an app is there: it works in their window from now
+    // on. Home also opens an app by itself, and then with nothing in it.
+    #[cfg(unix)]
+    let mut opens = (!matches!(input, HomeLaunchInput::Document(None)))
+        .then(|| super::super::home_door::opens(data_dir, target, context));
+    #[cfg(unix)]
+    let mut used = |run: &str| {
+        if let Some(_opens) = opens.take() {
+            let (person, session) = (context.principal_id(), context.session_id());
+            super::super::home_door::used_in(data_dir, person, session, (target, run));
+        }
+    };
     if let Some(cid) = active_cid {
         let result = async {
             let actor = format!("bundle:{cid}");
             let grant =
                 issue_home_projection_launch_token_with_context(data_dir, target, &actor, context)?;
-            let request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            let mut request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            if let HomeLaunchInput::Selector(selector) = input {
+                request["launch_selector"] = serde_json::json!(selector);
+            }
             // Home remembers who opened the app: its messages are for that person.
             #[cfg(unix)]
             let _launching = super::super::home_door::launching(data_dir);
@@ -1041,6 +1442,7 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
                 #[cfg(unix)]
                 if let ("launched", Some(id)) = (outcome.status.as_str(), &outcome.capsule_id) {
                     super::super::home_door::record_launch(data_dir, id, cid, context);
+                    used(id);
                 }
                 outcome
             };
@@ -1063,21 +1465,48 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
             tracing::warn!(app = target, %error, "Runtime could not start the installed app");
             // Home's page has its own words for a refused pass.
             let pass = crate::access_gate::AccessDenial::from_code(&error.to_string());
-            let why = pass.map_or_else(|| told_start_failure(&error.to_string()), |it| it.code());
+            let why = pass.map_or_else(
+                || told::told_start_failure(&error.to_string()),
+                |it| it.code(),
+            );
             no_runtime(&error, why)
         })));
     }
-    if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
-        if err.is::<crate::setup::CapsuleAdmissionRefused>() {
-            return Err(err);
+    if !package_checked {
+        if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
+            if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+                return Err(err);
+            }
+            return Ok(Some(GatewayRuntimeLaunchOutcome {
+                status: "failed".to_string(),
+                capsule_id: None,
+                detail: Some(format!("{err:#}")),
+            }));
         }
-        return Ok(Some(GatewayRuntimeLaunchOutcome {
-            status: "failed".to_string(),
-            capsule_id: None,
-            detail: Some(format!("{err:#}")),
-        }));
+        crate::speed::step("package-again");
     }
-    Ok(launch_runtime_home_target(data_dir, target, context, input, false, early).await)
+    // An app of the release may call before its launch is answered. Its calls
+    // wait for the record below, also when it runs since an earlier sign-in.
+    #[cfg(unix)]
+    let _launching = {
+        let home = data_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || super::super::home_door::retire_ended(&home)).await?;
+        super::super::home_door::launching(data_dir)
+    };
+    let launch = launch_runtime_home_target(data_dir, target, context, input, false, early).await;
+    // Home remembers who opened an app of the release too: its services are
+    // for that person. Only that app has this name in Home's own folder, and
+    // the launch has just checked those files. An app with the name from
+    // anywhere else is recorded by its bundle, and so gets neither contacts
+    // nor what a person shares.
+    #[cfg(unix)]
+    if let Some(outcome) = &launch {
+        if let ("launched", Some(id)) = (outcome.status.as_str(), &outcome.capsule_id) {
+            super::super::home_door::record_release_launch(data_dir, id, target, context);
+            used(id);
+        }
+    }
+    Ok(launch)
 }
 
 async fn launch_runtime_home_target<'a>(
@@ -1102,7 +1531,6 @@ async fn launch_runtime_home_target<'a>(
                     && manifest.capsule_type == CapsuleType::Wasm
                     && crate::api::browser_capsules::is_typed_frame_contract(
                         manifest.runtime_abi.as_ref(),
-                        manifest.bus_contract.as_deref(),
                         &manifest.wit_interfaces,
                     ))
         })
@@ -1126,9 +1554,7 @@ async fn launch_runtime_home_target<'a>(
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".to_string(),
             capsule_id: None,
-            detail: Some(
-                "Native helpers are launched through trusted Runtime components".to_string(),
-            ),
+            detail: Some(say!("server.native_helpers_are_launched_through_trusted").to_string()),
         });
     }
 
@@ -1145,9 +1571,18 @@ async fn launch_runtime_home_target<'a>(
         };
 
     let started = std::time::Instant::now();
-    if let Err(err) = crate::runtime_control::ensure_runtime_for_home_after(data_dir, early).await {
-        tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, error = ?err, "Home Runtime startup failed");
-        return Some(no_runtime(&err, "managed local runtime could not start"));
+    // The Runtime that this returns has just answered and proved its secret.
+    let coords = match crate::runtime_control::ensure_runtime_for_home_after(data_dir, early).await
+    {
+        Ok(coords) => coords,
+        Err(err) => {
+            tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, error = ?err, "Home Runtime startup failed");
+            return Some(no_runtime(&err, "managed local runtime could not start"));
+        }
+    };
+    crate::speed::step("app-runtime");
+    if target != HOME_DESK_SHELL_ID {
+        crate::speed::before_an_app(data_dir);
     }
 
     Some(
@@ -1157,7 +1592,7 @@ async fn launch_runtime_home_target<'a>(
             &manifest.name,
             context,
             input,
-            |request| send_runtime_capsule_launch(data_dir, request),
+            |request| send_launch_to(coords, request),
         )
         .await
         {
@@ -1379,6 +1814,13 @@ async fn send_runtime_capsule_launch(
         tracing::warn!(elapsed_ms, "Home Runtime unavailable before launch");
         anyhow::bail!("runtime_unavailable");
     };
+    send_launch_to(coords, request).await
+}
+
+async fn send_launch_to(
+    coords: crate::runtime_control::RuntimeCoords,
+    request: serde_json::Value,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let client = home_launch_client()?;
     let start = std::time::Instant::now();
     let home_token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret)
@@ -1388,6 +1830,7 @@ async fn send_runtime_capsule_launch(
                 limit_s = RUNTIME_ATTACH_LIMIT.as_secs(), error = ?err, "Home Runtime attach failed");
             anyhow::anyhow!("runtime_attach_failed")
         })?;
+    crate::speed::step("attach");
     post_runtime_capsule(&client, &coords.api_url, &home_token, request).await
 }
 
@@ -1451,6 +1894,8 @@ async fn post_runtime_capsule(
         Err(error) => return Ok(failure(error)),
     };
     let status = response.status();
+    crate::speed::step("open");
+    crate::speed::steps_of_runtime(response.headers());
     if !status.is_success() {
         tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, %status, "Runtime refused Home launch");
         let text = response.text().await.unwrap_or_default();
@@ -1475,11 +1920,21 @@ fn runtime_launch_response(
     status: StatusCode,
     text: &str,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
+    if status == StatusCode::BAD_REQUEST {
+        if let Some(detail) = told::refused_part(text) {
+            return Ok(GatewayRuntimeLaunchOutcome {
+                status: "part_refused".into(),
+                capsule_id: None,
+                detail: Some(detail),
+            });
+        }
+    }
     if status == StatusCode::FORBIDDEN {
         // A person reads these causes, so Home's page knows each by name.
         let error = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
         let told = match error["code"].as_str() {
             Some("bundle_revoked") => Some("bundle_revoked"),
+            Some("bundle_missing") => Some("bundle_missing"),
             Some("bundle_publisher_changed") => Some("publisher_changed"),
             Some("bundle_closed_to_visitors") => Some("closed_to_visitors"),
             _ => None,
@@ -1974,9 +2429,20 @@ fn home_package_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value
     )
 }
 
-fn home_target_package_error(error: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+fn home_target_package_error(
+    name: &str,
+    error: anyhow::Error,
+) -> (StatusCode, Json<serde_json::Value>) {
     if error.is::<crate::setup::CapsuleAdmissionRefused>() {
-        home_package_error(error)
+        let changed = crate::changed_part::ChangedPart::app(name, &error);
+        let (status, mut answer) = home_package_error(error);
+        if let Some(changed) = changed {
+            answer["message"] = serde_json::json!(changed.to_string());
+        }
+        (status, answer)
+    } else if let Some(tool) = error.downcast_ref::<crate::setup::BrowserToolRefused>() {
+        tracing::warn!("Browser did not open: {error:#}");
+        home_launch_package_refusal(tool.for_person())
     } else {
         home_launch_package_refusal(format!("{error:#}"))
     }
@@ -2040,14 +2506,19 @@ pub(super) async fn ensure_home_target_package(
     Ok(())
 }
 
-pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSummary {
+/// `own_folder` is the folder of the admin who looks. What an event says of the
+/// files of anybody else stays theirs.
+pub(super) async fn system_runtime_log(
+    data_dir: &FsPath,
+    own_folder: Option<&str>,
+) -> SystemRuntimeLogSummary {
     let Some(coords) = load_live_runtime_coords(data_dir).await else {
         return SystemRuntimeLogSummary {
             available: false,
             total_in_memory: None,
             current_epoch: None,
             events: Vec::new(),
-            note: Some("Local runtime is not running.".to_string()),
+            note: Some(say!("server.local_runtime_is_not_running").to_string()),
         };
     };
 
@@ -2062,7 +2533,10 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
                 total_in_memory: None,
                 current_epoch: None,
                 events: Vec::new(),
-                note: Some(format!("Runtime client unavailable: {err}")),
+                note: Some(format!(
+                    say!("server.runtime_client_unavailable_err"),
+                    err = err
+                )),
             }
         }
     };
@@ -2082,7 +2556,7 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
                 total_in_memory: None,
                 current_epoch: None,
                 events: Vec::new(),
-                note: Some(format!("Runtime attach failed: {err}")),
+                note: Some(format!(say!("server.runtime_attach_failed_err"), err = err)),
             }
         }
     };
@@ -2103,7 +2577,10 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
                 total_in_memory: None,
                 current_epoch: None,
                 events: Vec::new(),
-                note: Some(format!("Runtime log unavailable: {err}")),
+                note: Some(format!(
+                    say!("server.runtime_log_unavailable_err"),
+                    err = err
+                )),
             }
         }
     };
@@ -2117,9 +2594,9 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
             current_epoch: None,
             events: Vec::new(),
             note: Some(format!(
-                "Runtime log unavailable ({}): {}",
-                status,
-                text.trim()
+                say!("server.runtime_log_unavailable_status_text"),
+                status = status,
+                text = text.trim()
             )),
         };
     }
@@ -2132,7 +2609,10 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
                 total_in_memory: None,
                 current_epoch: None,
                 events: Vec::new(),
-                note: Some(format!("Runtime log could not be decoded: {err}")),
+                note: Some(format!(
+                    say!("server.runtime_log_could_not_be_decoded_err"),
+                    err = err
+                )),
             }
         }
     };
@@ -2141,13 +2621,14 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
         available: true,
         total_in_memory: Some(payload.total_in_memory),
         current_epoch: Some(payload.current_epoch),
-        events: system_runtime_activity_summaries(payload.events),
+        events: system_runtime_activity_summaries(payload.events, own_folder),
         note: None,
     }
 }
 
 pub(super) fn system_runtime_activity_summaries(
     events: Vec<elastos_runtime::primitives::audit::AuditEvent>,
+    own_folder: Option<&str>,
 ) -> Vec<SystemRuntimeEventSummary> {
     let mut summaries = events
         .into_iter()
@@ -2155,6 +2636,11 @@ pub(super) fn system_runtime_activity_summaries(
         .collect::<Vec<_>>();
     summaries.sort_by_key(|event| std::cmp::Reverse(event.at.unwrap_or_default()));
     summaries.truncate(SYSTEM_RUNTIME_ACTIVITY_DISPLAY_LIMIT);
+    for event in &mut summaries {
+        if crate::principal_did::tells_of_somebody_else(&event.summary, own_folder) {
+            event.summary = say!("server.something_about_files_of_another_person_only").into();
+        }
+    }
     summaries
 }
 
@@ -2191,33 +2677,52 @@ fn system_runtime_event_summary(
     };
 
     let summary = match event {
-        AuditEvent::RuntimeStart { version, .. } => format!("Runtime started ({version})"),
-        AuditEvent::RuntimeStop { .. } => "Runtime stopped".to_string(),
+        AuditEvent::RuntimeStart { version, .. } => {
+            format!(say!("server.runtime_started_version"), version = version)
+        }
+        AuditEvent::RuntimeStop { .. } => say!("server.runtime_stopped").to_string(),
         AuditEvent::CapsuleLaunch { capsule_name, .. } => {
-            format!("Opened {capsule_name}")
+            format!(
+                say!("server.opened_capsule_name"),
+                capsule_name = capsule_name
+            )
         }
         AuditEvent::CapsuleStop {
             capsule_id, reason, ..
         } => match reason {
             StopReason::Requested | StopReason::Completed => {
-                format!("Stopped {capsule_id}")
+                format!(say!("server.stopped_capsule_id"), capsule_id = capsule_id)
             }
-            StopReason::Error(detail) => format!("Stopped {capsule_id} — error: {detail}"),
+            StopReason::Error(detail) => format!(
+                say!("server.stopped_capsule_id_error_detail"),
+                capsule_id = capsule_id,
+                detail = detail
+            ),
             StopReason::ResourceLimit(detail) => {
-                format!("Stopped {capsule_id} — resource limit: {detail}")
+                format!(
+                    say!("server.stopped_capsule_id_resource_limit_detail"),
+                    capsule_id = capsule_id,
+                    detail = detail
+                )
             }
             StopReason::SecurityViolation(detail) => {
-                format!("Stopped {capsule_id} — security violation: {detail}")
+                format!(
+                    say!("server.stopped_capsule_id_security_violation_detail"),
+                    capsule_id = capsule_id,
+                    detail = detail
+                )
             }
         },
         AuditEvent::CapabilityGrant { .. } => return None,
-        AuditEvent::CapabilityRevoke { reason, .. } => format!("Capability revoked — {reason}"),
+        AuditEvent::CapabilityRevoke { reason, .. } => {
+            format!(say!("server.capability_revoked_reason"), reason = reason)
+        }
         AuditEvent::CapabilityUse { .. } => return None,
         AuditEvent::ContentFetch { cid, success, .. } => {
             if success {
                 return None;
             }
-            format!("Content fetch failed — {cid}")
+            format!(say!("server.content_fetch_failed_cid"), cid = cid)
         }
         AuditEvent::AuthAttempt {
             identity,
@@ -2228,24 +2733,44 @@ fn system_runtime_event_summary(
             if success {
                 return None;
             }
-            format!("Authentication failed for {identity} via {method}")
+            format!(
+                say!("server.authentication_failed_for_identity_via_method"),
+                identity = identity,
+                method = method
+            )
         }
         AuditEvent::EpochAdvance {
             new_epoch, reason, ..
-        } => format!("Capability epoch advanced to {new_epoch} — {reason}"),
-        AuditEvent::ConfigChange { setting, .. } => format!("Changed {setting}"),
+        } => format!(
+            say!("server.capability_epoch_advanced_to_new_epoch_reason"),
+            new_epoch = new_epoch,
+            reason = reason
+        ),
+        AuditEvent::ConfigChange { setting, .. } => {
+            format!(say!("server.changed_setting"), setting = setting)
+        }
         AuditEvent::SecurityWarning {
             warning_type,
             details,
             ..
-        } => format!("Security warning — {warning_type}: {details}"),
+        } => format!(
+            say!("server.security_warning_warning_type_details"),
+            warning_type = warning_type,
+            details = details
+        ),
         AuditEvent::SessionCreated { .. } => return None,
         AuditEvent::SessionDestroyed { .. } => return None,
         AuditEvent::CapabilityRequested { .. } => return None,
-        AuditEvent::CapabilityDenied { reason, .. } => format!("Capability denied — {reason}"),
+        AuditEvent::CapabilityDenied { reason, .. } => {
+            format!(say!("server.capability_denied_reason"), reason = reason)
+        }
         AuditEvent::IdentityRegistered {
             user_id, method, ..
-        } => format!("Registered identity {user_id} via {method}"),
+        } => format!(
+            say!("server.registered_identity_user_id_via_method"),
+            user_id = user_id,
+            method = method
+        ),
         AuditEvent::StorageAccess {
             uri,
             action,
@@ -2255,7 +2780,11 @@ fn system_runtime_event_summary(
             if success {
                 return None;
             }
-            format!("Storage access failed — {action} {uri}")
+            format!(
+                say!("server.storage_access_failed_action_uri"),
+                action = action,
+                uri = uri
+            )
         }
         AuditEvent::MessageSent { .. } => return None,
         AuditEvent::PolicyProposal { .. } => return None,
@@ -2264,8 +2793,15 @@ fn system_runtime_event_summary(
             real_outcome,
             shadow_outcome,
             ..
-        } => format!("Policy divergence — real {real_outcome}, shadow {shadow_outcome}"),
-        AuditEvent::Custom { event_type, .. } => format!("Custom event — {event_type}"),
+        } => format!(
+            say!("server.policy_divergence_real_real_outcome_shadow"),
+            real_outcome = real_outcome,
+            shadow_outcome = shadow_outcome
+        ),
+        AuditEvent::Custom { event_type, .. } => format!(
+            say!("server.custom_event_event_type"),
+            event_type = event_type
+        ),
     };
 
     Some(SystemRuntimeEventSummary { kind, at, summary })
@@ -2328,7 +2864,8 @@ pub(super) fn wallet_connector_evm_chains() -> [serde_json::Value; 2] {
 pub(super) fn app_shell_title(name: &str) -> String {
     match name {
         HOME_CAPSULE_ID => "Home".to_string(),
-        HOME_GUI_SHELL_ID => "Home GUI".to_string(),
+        HOME_GUI_SHELL_ID => say!("server.home_gui").to_string(),
+        HOME_DESK_SHELL_ID => "Desktop".to_string(),
         DOCUMENTS_CAPSULE_ID => "Documents".to_string(),
         CHAT_ROOM_CAPSULE_ID => "Chat".to_string(),
         LIBRARY_CAPSULE_ID => "Library".to_string(),
@@ -2340,37 +2877,46 @@ pub(super) fn app_shell_title(name: &str) -> String {
         BROWSER_CAPSULE_ID => "Browser".to_string(),
         WALLET_CAPSULE_ID => "Wallet".to_string(),
         "archive-manager" => "Archive".to_string(),
-        "home-cli" => "Home CLI".to_string(),
+        "home-cli" => say!("server.home_cli").to_string(),
         "gba-emulator" => "GBA Emulator".to_string(),
+        crate::file_viewer::FILE_VIEWER_APP => "Viewer".to_string(),
         _ if is_wallet_connector_capsule_id(name) => wallet_connector_label(name).to_string(),
         _ => title_case_capsule_name(name),
     }
 }
 
-fn app_shell_description(name: &str, manifest_description: Option<String>) -> String {
+pub(super) fn app_shell_description(name: &str, manifest_description: Option<String>) -> String {
     match name {
-        DOCUMENTS_CAPSULE_ID => "Read Markdown and text documents.".to_string(),
-        CHAT_ROOM_CAPSULE_ID => "Send messages and join conversations.".to_string(),
-        LIBRARY_CAPSULE_ID => "Browse documents and open them in Documents.".to_string(),
+        DOCUMENTS_CAPSULE_ID => say!("server.read_markdown_and_text_documents").to_string(),
+        CHAT_ROOM_CAPSULE_ID => say!("server.send_messages_and_join_conversations").to_string(),
+        LIBRARY_CAPSULE_ID => {
+            say!("server.browse_documents_and_open_them_in_documents").to_string()
+        }
         MARKETPLACE_CAPSULE_ID => {
-            "Find apps, viewers, content and models you can open or get.".to_string()
+            say!("server.find_apps_viewers_content_and_models_you_can").to_string()
         }
-        PEOPLE_CAPSULE_ID => "Manage people and local discovery.".to_string(),
-        INBOX_CAPSULE_ID => "Review messages, requests, and approvals.".to_string(),
-        SHARING_APP => "See and change what you share with your contacts.".to_string(),
-        SYSTEM_CAPSULE_ID => "Manage passkeys, appearance, and Home settings.".to_string(),
-        BROWSER_CAPSULE_ID => "Browse websites from this Home.".to_string(),
+        PEOPLE_CAPSULE_ID => say!("server.manage_people_and_local_discovery").to_string(),
+        INBOX_CAPSULE_ID => say!("server.review_messages_requests_and_approvals").to_string(),
+        SHARING_APP => say!("server.see_and_change_what_you_share_with_your").to_string(),
+        SYSTEM_CAPSULE_ID => {
+            say!("server.manage_passkeys_appearance_and_home_settings").to_string()
+        }
+        BROWSER_CAPSULE_ID => say!("server.browse_websites_from_this_home").to_string(),
         WALLET_CAPSULE_ID => {
-            "View accounts, balances, approvals, and approval methods.".to_string()
+            say!("server.view_accounts_balances_approvals_and_approval").to_string()
         }
-        "archive-manager" => "Open archives selected from Library.".to_string(),
+        "archive-manager" => say!("server.open_archives_selected_from_library").to_string(),
         _ if is_wallet_connector_capsule_id(name) => format!(
-            "Add {} as an approval method.",
-            wallet_connector_label(name)
+            say!("server.add_name_as_an_approval_method"),
+            name = wallet_connector_label(name)
         ),
-        "gba-emulator" => "Play GBA games from Library.".to_string(),
-        _ => manifest_description
-            .unwrap_or_else(|| format!("Open {} from Home.", app_shell_title(name))),
+        "gba-emulator" => say!("server.play_gba_games_from_library").to_string(),
+        _ => manifest_description.unwrap_or_else(|| {
+            format!(
+                say!("server.open_name_from_home"),
+                name = app_shell_title(name)
+            )
+        }),
     }
 }
 
@@ -2397,806 +2943,41 @@ pub(crate) fn viewer_object_shell_description(viewer: &str, description: Option<
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Open this object in {}.", app_shell_title(viewer)))
-}
-
-pub(super) fn home_state(data_dir: &std::path::Path) -> HomeState {
-    let site = home_site_summary(data_dir);
-
-    let identity = room_service_runtime_identity_profile(data_dir);
-    let mut room_summary = crate::room_service::load_summary(data_dir).unwrap_or_default();
-    if let Ok(hosted) = crate::browser_app_hosts::load_browser_app_hosted_endpoint(
-        data_dir,
-        crate::room_service::room_slug(),
-    ) {
-        room_summary.canonical_hosted_guest_url = hosted.canonical_url;
-        room_summary.ephemeral_hosted_guest_url = hosted.ephemeral_url;
-    }
-    if let Ok(access) = crate::room_service::local_runtime_access(data_dir, identity.did.as_deref())
-    {
-        apply_room_access(&mut room_summary, access);
-    }
-    let people = home_people_summary(&room_summary, identity.did.as_deref());
-    let services = home_services_summary(data_dir, &room_summary, &people);
-    let mut notifications = crate::notifications::load_summary(data_dir).unwrap_or_default();
-    // Legacy hosted-route prompts in the store are superseded by the owner's
-    // private decisions (gateway_inbox::owner_hosted_routes).
-    notifications.entries.retain(|entry| {
-        !entry
-            .action_ref
-            .as_ref()
-            .is_some_and(|action| action.action_id.starts_with("model-egress-approve:"))
-    });
-    notifications.unread_count = notifications
-        .entries
-        .iter()
-        .filter(|entry| !entry.read)
-        .count();
-    notifications.attention_count = notifications
-        .entries
-        .iter()
-        .filter(|entry| entry.severity == crate::notifications::NotificationSeverity::Attention)
-        .count();
-
-    HomeState {
-        site,
-        room: home_room_summary(room_summary),
-        people,
-        services,
-        notifications: home_notifications_summary(notifications),
-    }
-}
-
-fn home_site_summary(data_dir: &std::path::Path) -> HomeSiteSummary {
-    let site_root = my_website_root_path(data_dir);
-    let active_head = std::fs::read(edge_site_head_path(data_dir, MY_WEBSITE_URI))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<SiteHeadEnvelope>(&bytes).ok());
-    let release_count = std::fs::read_dir(publisher_site_releases_dir(data_dir, MY_WEBSITE_URI))
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .count();
-
-    HomeSiteSummary {
-        staged: site_root.join("index.html").exists(),
-        root_uri: MY_WEBSITE_URI.to_string(),
-        path: site_root.display().to_string(),
-        active_release: active_head
-            .as_ref()
-            .and_then(|head| head.payload.release_name.clone()),
-        active_channel: active_head
-            .as_ref()
-            .and_then(|head| head.payload.channel_name.clone()),
-        active_bundle_cid: active_head
-            .as_ref()
-            .and_then(|head| head.payload.bundle_cid.clone()),
-        release_count,
-    }
-}
-
-fn home_room_summary(summary: crate::room_service::RoomSummary) -> HomeRoomSummary {
-    HomeRoomSummary {
-        latest_seq: summary.latest_seq,
-        room_slug: summary.room_slug,
-        title: summary.room_control.title,
-        member_count: summary.room_control.member_count,
-        active_member_count: summary.room_control.active_member_count,
-        pending_count: summary.pending_count,
-        active_session_count: summary.active_session_count,
-        latest_request_name: summary.latest_request_name,
-        latest_request_device: summary.latest_request_device,
-        local_runtime_did: summary.local_runtime_did,
-        local_runtime_role: summary.local_runtime_role.map(home_room_role_label),
-        canonical_hosted_guest_url: summary.canonical_hosted_guest_url,
-        ephemeral_hosted_guest_url: summary.ephemeral_hosted_guest_url,
-        browser_access_allowed: summary.browser_access_allowed,
-        browser_access_block_reason: summary.browser_access_block_reason,
-        pending_requests: summary
-            .pending_requests
-            .into_iter()
-            .map(|request| HomePendingRequestSummary {
-                request_id: request.request_id,
-                display_name: request.display_name,
-                device_label: request.device_label,
-                requested_at: request.requested_at,
-            })
-            .collect(),
-        active_sessions: summary
-            .active_sessions
-            .into_iter()
-            .map(|session| HomeActiveSessionSummary {
-                display_name: session.display_name,
-                device_label: session.device_label,
-                approved_at: session.approved_at,
-                last_seen_at: session.last_seen_at,
-            })
-            .collect(),
-    }
-}
-
-fn home_people_summary(
-    summary: &crate::room_service::RoomSummary,
-    local_did: Option<&str>,
-) -> HomePeopleSummary {
-    let active_by_member = summary
-        .active_participants
-        .iter()
-        .filter_map(|participant| {
-            participant
-                .member_did
-                .as_deref()
-                .map(|member_did| (member_did.to_string(), participant))
+        .unwrap_or_else(|| {
+            format!(
+                say!("server.open_this_object_in_viewer"),
+                viewer = app_shell_title(viewer)
+            )
         })
-        .collect::<BTreeMap<_, _>>();
-    let mut contacts = summary
-        .room_control
-        .members
-        .iter()
-        .filter(|member| local_did != Some(member.member_did.as_str()))
-        .map(|member| {
-            let active = active_by_member.get(&member.member_did);
-            let profile_card = member
-                .profile_card
-                .clone()
-                .map(home_profile_card_from_room_profile);
-            // A conversation member is named by its signed profile card or is
-            // explicitly unverified. Session self-claims and invented role
-            // names are not identity sources.
-            let display_name = profile_card
-                .as_ref()
-                .map(|card| card.display_name.clone())
-                .unwrap_or_else(|| HOME_PEOPLE_UNVERIFIED_MEMBER_NAME.to_string());
-            HomePeopleContactSummary {
-                contact_id: home_people_contact_id(&member.member_did),
-                remote_profile_did: profile_card.as_ref().map(|card| card.profile_id.clone()),
-                added_at: member.added_at,
-                conversation_id: None,
-                display_name,
-                handle: profile_card.as_ref().and_then(|card| card.handle.clone()),
-                relationship: "conversation".to_string(),
-                can_message: true,
-                device_label: active.map(|participant| participant.device_label.clone()),
-                profile_card,
-                last_seen_at: active.map(|participant| participant.last_seen_at),
-                // Room membership rows have no presence basis of their own; a
-                // room participant with an active session is the signal here.
-                reachable: None,
-                delivery_detail: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    contacts.sort_by(|left, right| {
-        left.display_name
-            .to_lowercase()
-            .cmp(&right.display_name.to_lowercase())
-            .then_with(|| left.contact_id.cmp(&right.contact_id))
-    });
-    let service_offers = contacts
-        .iter()
-        .flat_map(home_service_offers_for_people_contact)
-        .collect::<Vec<_>>();
-    HomePeopleSummary {
-        contact_count: contacts.len(),
-        service_offer_count: service_offers.len(),
-        contacts,
-        service_offers,
-        ..HomePeopleSummary::default()
-    }
 }
 
-pub(super) fn home_service_offers_for_people_contact(
-    contact: &HomePeopleContactSummary,
-) -> Vec<HomeServiceOfferSummary> {
-    let mut offers = Vec::new();
-    if contact.can_message {
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: format!("offer:{}:conversation", contact.contact_id),
-            service_uri: "elastos://peer/conversation".to_string(),
-            service_kind: "conversation".to_string(),
-            display_name: format!("Chat with {}", contact.display_name),
-            provider_uri: Some("elastos://carrier/conversation".to_string()),
-            provider_label: "Conversation provider".to_string(),
-            policy_summary: "Enabled for this accepted contact; Runtime keeps message transport behind the Chat capability.".to_string(),
-            status: "enabled".to_string(),
-            enabled: true,
-            grant_required: false,
-            grant_scope: "chat_room_contact".to_string(),
-            capsule_contract: "chat-room -> Home launch grant -> room.access -> conversation provider".to_string(),
-            source: "people_contact".to_string(),
-            share_enabled: None,
-            runtime_contract: None,
-            contact_id: Some(contact.contact_id.clone()),
-            capsule_hint: Some(CHAT_ROOM_CAPSULE_ID.to_string()),
-            route: Some(format!("/apps/{CHAT_ROOM_CAPSULE_ID}/")),
-        });
-    }
-    offers.push(HomeServiceOfferSummary {
-        schema: "elastos.service.offer/v1".to_string(),
-        offer_id: super::gateway_home_system::home_services_contact_offer_id(&contact.contact_id, "remote_exit"),
-        service_uri: "elastos://peer/browser-exit".to_string(),
-        service_kind: "remote_exit".to_string(),
-        display_name: format!("{}'s Browser Exit", contact.display_name),
-        provider_uri: Some("elastos://exit/remote-carrier".to_string()),
-        provider_label: "Remote Exit".to_string(),
-        policy_summary: "Request access from this person; a principal-scoped remote Exit grant must be installed before Browser can use it.".to_string(),
-        status: "requestable".to_string(),
-        enabled: false,
-        grant_required: true,
-        grant_scope: "principal_scoped_remote_exit_grant".to_string(),
-        capsule_contract: "browser -> runtime capability -> remote Exit grant -> provider".to_string(),
-        source: "people_contact".to_string(),
-        share_enabled: None,
-        runtime_contract: None,
-        contact_id: Some(contact.contact_id.clone()),
-        capsule_hint: Some("browser".to_string()),
-        route: None,
-    });
-    offers.push(HomeServiceOfferSummary {
-        schema: "elastos.service.offer/v1".to_string(),
-        offer_id: super::gateway_home_system::home_services_contact_offer_id(&contact.contact_id, crate::carrier::ENGINE_SERVICE_KIND),
-        service_uri: crate::carrier::ENGINE_SERVICE_URI.to_string(),
-        service_kind: crate::carrier::ENGINE_SERVICE_KIND.to_string(),
-        display_name: format!("{}'s Browser Engine", contact.display_name),
-        provider_uri: Some("elastos://browser-engine/*".to_string()),
-        provider_label: "Remote Engine".to_string(),
-        policy_summary: "Ask this person to run Browser pages with a profile stored on their Runtime. They must share their Browser Engine in System > Sharing and approve in Inbox before Browser can use it. Your Runtime keeps control of the page and its selected Exit. Existing profiles require an approved transfer.".to_string(),
-        status: "requestable".to_string(), enabled: false, grant_required: true,
-        grant_scope: crate::carrier::browser_engine_binding::EXECUTION_SCOPE.to_string(),
-        capsule_contract: "browser -> Runtime service grant -> owner-bound Engine page".to_string(),
-        source: "people_contact".to_string(), share_enabled: None, runtime_contract: None,
-        contact_id: Some(contact.contact_id.clone()), capsule_hint: Some("browser".to_string()), route: None,
-    });
-    offers.push(HomeServiceOfferSummary {
-        schema: "elastos.service.offer/v1".to_string(),
-        offer_id: super::gateway_home_system::home_services_contact_offer_id(&contact.contact_id, super::MODEL_SERVICE_KIND),
-        service_uri: super::MODEL_SERVICE_URI.to_string(),
-        service_kind: super::MODEL_SERVICE_KIND.to_string(),
-        display_name: format!("{}'s AI model", contact.display_name),
-        provider_uri: Some("elastos://model/*".to_string()),
-        provider_label: "Remote model".to_string(),
-        policy_summary: "Ask this person to run a shared AI model for you. Their Runtime keeps the keys and decides every request; your conversation stays on your Home.".to_string(),
-        status: "requestable".to_string(),
-        enabled: false,
-        grant_required: true,
-        grant_scope: super::MODEL_GRANT_SCOPE.to_string(),
-        capsule_contract: "assistant -> Runtime service grant -> owner-bound model run".to_string(),
-        source: "people_contact".to_string(),
-        share_enabled: None,
-        runtime_contract: None,
-        contact_id: Some(contact.contact_id.clone()),
-        capsule_hint: Some("assistant".to_string()),
-        route: None,
-    });
-    offers
-}
-
-fn home_services_summary(
-    data_dir: &std::path::Path,
-    room_summary: &crate::room_service::RoomSummary,
-    people: &HomePeopleSummary,
-) -> HomeServicesSummary {
-    let mut local_offers = home_local_service_offers(data_dir, room_summary);
-    local_offers.sort_by(|left, right| {
-        left.service_kind
-            .cmp(&right.service_kind)
-            .then_with(|| left.offer_id.cmp(&right.offer_id))
-    });
-    let mut remote_offers = people.service_offers.clone();
-    remote_offers.extend(home_configured_remote_exit_offers(data_dir));
-    remote_offers.sort_by(|left, right| {
-        left.service_kind
-            .cmp(&right.service_kind)
-            .then_with(|| left.display_name.cmp(&right.display_name))
-            .then_with(|| left.offer_id.cmp(&right.offer_id))
-    });
-    HomeServicesSummary {
-        local_offer_count: local_offers.len(),
-        remote_offer_count: remote_offers.len(),
-        local_offers,
-        remote_offers,
-        ..HomeServicesSummary::default()
-    }
-}
-
-pub(super) fn home_configured_remote_exit_offers(
-    data_dir: &std::path::Path,
-) -> Vec<HomeServiceOfferSummary> {
-    let config_path = data_dir.join("config/exit-provider.json");
-    let Some(exits) = std::fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|config| {
-            config
-                .get("remote_carrier_exits")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-        })
-    else {
-        return Vec::new();
+// Startup registers the adapter only after a successful status call.
+// A previous installation can leave both files behind on a different host.
+pub(super) async fn local_browser_engine_running(
+    platform: &str,
+    registry: Option<&ProviderRegistry>,
+) -> bool {
+    let Some(registry) = registry else {
+        return false;
     };
-    exits
-        .iter()
-        .enumerate()
-        .filter_map(home_configured_remote_exit_offer)
-        .collect()
+    crate::setup::browser_available(platform)
+        && registry
+            .registration_for_uri("localhost://browser-engine/launch")
+            .await
+            .is_some()
 }
 
-fn home_configured_remote_exit_offer(
-    (index, exit): (usize, &serde_json::Value),
-) -> Option<HomeServiceOfferSummary> {
-    let id = home_configured_remote_exit_id(exit, index)?;
-    let display_name = home_configured_remote_exit_display_name(&id);
-    Some(HomeServiceOfferSummary {
-        schema: "elastos.service.offer/v1".to_string(),
-        offer_id: format!("configured:remote-exit:{id}"),
-        service_uri: "elastos://exit/remote-carrier".to_string(),
-        service_kind: "remote_exit".to_string(),
-        display_name,
-        provider_uri: Some("elastos://exit/remote-carrier".to_string()),
-        provider_label: "Remote Exit".to_string(),
-        policy_summary: "Installed remote Exit grant. Browser can use it through Runtime without exposing private route tickets to apps.".to_string(),
-        status: "active".to_string(),
-        enabled: true,
-        grant_required: false,
-        grant_scope: "installed_remote_carrier_exit_grant".to_string(),
-        capsule_contract: "browser -> runtime capability -> installed remote Exit grant -> provider".to_string(),
-        source: "configured_remote_exit".to_string(),
-        share_enabled: None,
-        runtime_contract: None,
-        contact_id: None,
-        capsule_hint: Some("browser".to_string()),
-        route: Some("/apps/browser/".to_string()),
-    })
-}
-
-fn home_configured_remote_exit_id(exit: &serde_json::Value, index: usize) -> Option<String> {
-    let raw = exit
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| exit.get("grant_id").and_then(serde_json::Value::as_str))
-        .unwrap_or("remote-carrier-exit");
-    let sanitized = raw
-        .trim()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == ':' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    let sanitized = sanitized.trim_matches('-').trim();
-    if sanitized.is_empty() || sanitized.len() > 128 {
-        return Some(format!("remote-carrier-exit-{index}"));
-    }
-    Some(sanitized.to_string())
-}
-
-fn home_configured_remote_exit_display_name(id: &str) -> String {
-    let label = id
-        .trim()
-        .replace(['-', '_', ':'], " ")
-        .split_whitespace()
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if label.is_empty() {
-        "Remote Browser Exit".to_string()
-    } else {
-        format!("{label} Browser Exit")
-    }
-}
-
-fn home_browser_engine_runtime_contract(
-    data_dir: &std::path::Path,
-) -> HomeServiceRuntimeContractSummary {
-    let mut display_modes = std::collections::BTreeSet::new();
-    let mut guarantee_levels = std::collections::BTreeSet::new();
-    let mut has_microvm = false;
-    let mut has_remote_operator_vm = false;
-    let mut has_policy_webview = false;
-    let mut has_operator_rbi = false;
-    let config_path = data_dir.join("config/browser-engine-adapter.json");
-
-    let config = std::fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-    if let Some(adapters) = config
-        .as_ref()
-        .and_then(|value| value.get("adapters"))
-        .and_then(|value| value.as_array())
-    {
-        for adapter in adapters {
-            if let Some(modes) = adapter
-                .get("display_modes")
-                .and_then(|value| value.as_array())
-            {
-                for mode in modes.iter().filter_map(|value| value.as_str()) {
-                    if home_browser_engine_supported_display_mode(mode) {
-                        display_modes.insert(mode.to_string());
-                    }
-                }
-            }
-            let kind = adapter.get("kind").and_then(|value| value.as_str());
-            match kind {
-                Some("chromium_microvm") => {
-                    has_microvm = true;
-                    guarantee_levels.insert("mechanism_microvm".to_string());
-                    if browser_engine_adapter_uses_remote_vm_launcher(adapter) {
-                        has_remote_operator_vm = true;
-                    }
-                }
-                Some("cef") | Some("webview2") | Some("geckoview") | Some("wkwebview") => {
-                    has_policy_webview = true;
-                    guarantee_levels.insert("policy_webview".to_string());
-                }
-                Some("selkies_gstreamer")
-                | Some("hosted_remote_browser")
-                | Some("chromium_headless")
-                | Some("contract_proof") => {
-                    has_operator_rbi = true;
-                    guarantee_levels.insert("operator_rbi".to_string());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let backing_substrate = if has_remote_operator_vm {
-        "remote_operator_vm"
-    } else if has_microvm {
-        "local_microvm"
-    } else if has_policy_webview {
-        "host_policy_webview"
-    } else if has_operator_rbi {
-        "operator_rbi"
-    } else if config_path.is_file() {
-        "configured_provider"
-    } else {
-        "installed_provider"
-    };
-
-    HomeServiceRuntimeContractSummary {
-        schema: "elastos.service.runtime-contract/v1".to_string(),
-        backing_substrate: backing_substrate.to_string(),
-        supported_display_modes: display_modes.into_iter().collect(),
-        supported_guarantee_levels: guarantee_levels.into_iter().collect(),
-        direct_network: false,
-        wallet_injection: false,
-    }
-}
-
-fn home_browser_engine_supported_display_mode(mode: &str) -> bool {
-    matches!(mode, "webrtc_remote_display" | "native_surface")
-}
-
-fn browser_engine_adapter_uses_remote_vm_launcher(adapter: &serde_json::Value) -> bool {
-    let launcher = adapter
-        .get("supervisor")
-        .and_then(|value| value.get("env"))
-        .and_then(|value| value.get("ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"))
-        .and_then(|value| value.as_str())
-        .or_else(|| {
-            adapter
-                .get("supervisor")
-                .and_then(|value| value.get("program"))
-                .and_then(|value| value.as_str())
-        })
-        .unwrap_or_default();
-    std::path::Path::new(launcher)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(|name| name.starts_with("browser-vm-remote-vz-launcher"))
-        .unwrap_or(false)
-}
-
-fn home_local_service_offers(
-    data_dir: &std::path::Path,
-    room_summary: &crate::room_service::RoomSummary,
-) -> Vec<HomeServiceOfferSummary> {
-    let mut offers = Vec::new();
-    let conversation_status = if room_summary.local_runtime_did.is_none() {
-        "identity_required"
-    } else if room_summary.browser_access_allowed {
-        "available"
-    } else {
-        "blocked"
-    };
-    let conversation_policy = room_summary
-        .browser_access_block_reason
-        .clone()
-        .unwrap_or_else(|| "Your Runtime can host trusted People conversations; guests still need invite approval and Chat capability.".to_string());
-    offers.push(HomeServiceOfferSummary {
-        schema: "elastos.service.offer/v1".to_string(),
-        offer_id: "local:carrier:conversation-host".to_string(),
-        service_uri: "elastos://carrier/conversation".to_string(),
-        service_kind: "conversation_host".to_string(),
-        display_name: "Conversation hosting".to_string(),
-        provider_uri: Some("elastos://carrier/room".to_string()),
-        provider_label: "Conversation provider".to_string(),
-        policy_summary: conversation_policy,
-        status: conversation_status.to_string(),
-        enabled: room_summary.local_runtime_did.is_some() && room_summary.browser_access_allowed,
-        grant_required: true,
-        grant_scope: "room.access".to_string(),
-        capsule_contract: "chat-room -> room.access -> conversation provider".to_string(),
-        source: "local_runtime".to_string(),
-        share_enabled: None,
-        runtime_contract: None,
-        contact_id: None,
-        capsule_hint: Some(CHAT_ROOM_CAPSULE_ID.to_string()),
-        route: Some(format!("/apps/{CHAT_ROOM_CAPSULE_ID}/")),
-    });
-    if data_dir.join("config/exit-provider.json").is_file() {
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: "local:provider:browser-exit".to_string(),
-            service_uri: "localhost://exit/browser".to_string(),
-            service_kind: "remote_exit".to_string(),
-            display_name: "Browser Exit node".to_string(),
-            provider_uri: Some("localhost://exit/*".to_string()),
-            provider_label: "Exit provider".to_string(),
-            policy_summary: "Can be offered to trusted people; Exit provider enforces destination policy, quotas, audit, and principal-scoped grants.".to_string(),
-            status: "configured".to_string(),
-            enabled: true,
-            grant_required: true,
-            grant_scope: "principal_scoped_exit_grant".to_string(),
-            capsule_contract: "browser -> net capability -> exit grant -> Exit provider".to_string(),
-            source: "local_provider".to_string(),
-            share_enabled: None,
-            runtime_contract: None,
-            contact_id: None,
-            capsule_hint: Some("browser".to_string()),
-            route: None,
-        });
-    }
-    if data_dir
-        .join("config/browser-engine-adapter.json")
-        .is_file()
-        || data_dir.join("bin/browser-engine-adapter").is_file()
-    {
-        let runtime_contract = home_browser_engine_runtime_contract(data_dir);
-        let policy_summary = match runtime_contract.backing_substrate.as_str() {
-            "remote_operator_vm" => "Delegates Browser pages to an approved remote VM provider through a local Runtime-facing control socket; provider enforces display/input/stream receipts and no direct network or wallet authority.",
-            "local_microvm" => "Runs isolated Browser pages through a local VM substrate and Runtime-mediated Exit streams; provider enforces display/input/stream receipts and no direct network or wallet authority.",
-            _ => "Runs Browser pages only through the Browser Engine Adapter contract; provider must prove display/input/stream receipts and no direct network or wallet authority.",
-        };
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: "local:provider:browser-engine".to_string(),
-            service_uri: "localhost://browser-engine/launch".to_string(),
-            service_kind: "browser_engine".to_string(),
-            display_name: "Browser Engine".to_string(),
-            provider_uri: Some("localhost://browser-engine/*".to_string()),
-            provider_label: "Browser Engine Adapter".to_string(),
-            policy_summary: policy_summary.to_string(),
-            status: "configured".to_string(),
-            enabled: true,
-            grant_required: true,
-            grant_scope: "principal_scoped_browser_engine_grant".to_string(),
-            capsule_contract: "browser -> browser-engine capability -> Browser Engine Adapter"
-                .to_string(),
-            source: "local_provider".to_string(),
-            share_enabled: None,
-            runtime_contract: Some(runtime_contract),
-            contact_id: None,
-            capsule_hint: Some("browser".to_string()),
-            route: Some("/apps/browser/".to_string()),
-        });
-    }
-    if data_dir.join("bin/model-provider").is_file() {
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: super::MODEL_LOCAL_OFFER.to_string(),
-            service_uri: "localhost://model/offers".to_string(),
-            service_kind: super::MODEL_SERVICE_KIND.to_string(),
-            display_name: "AI model".to_string(),
-            provider_uri: Some("localhost://model/*".to_string()),
-            provider_label: "Model provider".to_string(),
-            policy_summary: "Share your local AI model with accepted contacts. Each request needs your approval in Inbox. Hosted connections stay private until you enable Share for that provider and model after the terms check. This Runtime decides every run and can revoke access.".to_string(),
-            status: "configured".to_string(),
-            enabled: true,
-            grant_required: true,
-            grant_scope: super::MODEL_GRANT_SCOPE.to_string(),
-            capsule_contract: "assistant -> model capability -> model provider".to_string(),
-            source: "local_provider".to_string(),
-            share_enabled: None,
-            runtime_contract: None,
-            contact_id: None,
-            capsule_hint: Some("assistant".to_string()),
-            route: Some("/apps/assistant/".to_string()),
-        });
-    }
-    if let Ok(cards) = crate::api::hosted_model_share_cards(data_dir) {
-        for card in cards {
-            let status = if card.share_enabled {
-                "configured"
-            } else {
-                "available"
-            };
-            offers.push(HomeServiceOfferSummary {
-                schema: "elastos.service.offer/v1".to_string(),
-                offer_id: card.offer_id,
-                service_uri: super::MODEL_SERVICE_URI.to_string(),
-                service_kind: super::MODEL_SERVICE_KIND.to_string(),
-                display_name: if card.name.is_empty() {
-                    format!("{} {}", card.processor, card.model)
-                } else {
-                    card.name
-                },
-                provider_uri: Some("localhost://model/*".to_string()),
-                provider_label: card.processor,
-                policy_summary: card.terms_summary,
-                status: status.to_string(),
-                enabled: true,
-                grant_required: true,
-                grant_scope: super::MODEL_GRANT_SCOPE.to_string(),
-                capsule_contract: "assistant -> model capability -> model provider".to_string(),
-                source: "hosted_connection".to_string(),
-                share_enabled: Some(card.share_enabled),
-                runtime_contract: None,
-                contact_id: None,
-                capsule_hint: Some("assistant".to_string()),
-                route: Some("/apps/assistant/".to_string()),
-            });
-        }
-    }
-    if data_dir.join("bin/ipfs-provider").is_file() {
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: "local:provider:content-availability".to_string(),
-            service_uri: "elastos://content/availability".to_string(),
-            service_kind: "content_availability".to_string(),
-            display_name: "Content availability".to_string(),
-            provider_uri: Some("elastos://content/*".to_string()),
-            provider_label: "Content provider / IPFS backend".to_string(),
-            policy_summary: "Pins and republishes selected content through provider-owned availability policy; capsules use content grants instead of raw IPFS authority.".to_string(),
-            status: "configured".to_string(),
-            enabled: true,
-            grant_required: true,
-            grant_scope: "principal_scoped_content_grant".to_string(),
-            capsule_contract: "capsule -> content capability -> availability provider -> ipfs-provider".to_string(),
-            source: "local_provider".to_string(),
-            share_enabled: None,
-            runtime_contract: None,
-            contact_id: None,
-            capsule_hint: Some(LIBRARY_CAPSULE_ID.to_string()),
-            route: Some(format!("/apps/{LIBRARY_CAPSULE_ID}/")),
-        });
-    }
-    if data_dir.join("bin/object-provider").is_file() {
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: "local:provider:object-storage".to_string(),
-            service_uri: "localhost://object/storage".to_string(),
-            service_kind: "object_storage".to_string(),
-            display_name: "Object storage".to_string(),
-            provider_uri: Some("localhost://object/*".to_string()),
-            provider_label: "Object provider".to_string(),
-            policy_summary: "Can back spaces and shares; Object provider enforces namespace grants before capsules read or write.".to_string(),
-            status: "configured".to_string(),
-            enabled: true,
-            grant_required: true,
-            grant_scope: "principal_scoped_object_grant".to_string(),
-            capsule_contract: "capsule -> object capability -> Object provider".to_string(),
-            source: "local_provider".to_string(),
-            share_enabled: None,
-            runtime_contract: None,
-            contact_id: None,
-            capsule_hint: Some(LIBRARY_CAPSULE_ID.to_string()),
-            route: Some(format!("/apps/{LIBRARY_CAPSULE_ID}/")),
-        });
-    }
-    if data_dir.join("bin/webspace-provider").is_file() {
-        offers.push(HomeServiceOfferSummary {
-            schema: "elastos.service.offer/v1".to_string(),
-            offer_id: "local:provider:webspace-hosting".to_string(),
-            service_uri: "localhost://site/hosting".to_string(),
-            service_kind: "webspace_hosting".to_string(),
-            display_name: "Webspace hosting".to_string(),
-            provider_uri: Some("localhost://webspace/*".to_string()),
-            provider_label: "Webspace provider".to_string(),
-            policy_summary: "Can publish selected site objects; Webspace provider enforces release, quota, and publication grants.".to_string(),
-            status: "configured".to_string(),
-            enabled: true,
-            grant_required: true,
-            grant_scope: "principal_scoped_webspace_grant".to_string(),
-            capsule_contract: "capsule -> publish capability -> Webspace provider".to_string(),
-            source: "local_provider".to_string(),
-            share_enabled: None,
-            runtime_contract: None,
-            contact_id: None,
-            capsule_hint: None,
-            route: None,
-        });
-    }
-    offers
-}
-
-fn home_profile_card_from_room_profile(
-    card: crate::room_service::RoomProfileCardView,
-) -> HomeProfileCardSummary {
-    HomeProfileCardSummary {
-        schema: card.schema,
-        profile_id: card.profile_id,
-        display_name: card.display_name,
-        handle: card.handle,
-        updated_at: card.updated_at,
-    }
-}
-
-/// The one honest name for a member row with no signed profile card. Chat
-/// renders the same marker for `profile_verified: false` rows.
-pub(super) const HOME_PEOPLE_UNVERIFIED_MEMBER_NAME: &str = "Unverified device";
-
-pub(super) fn home_people_contact_id(member_did: &str) -> String {
-    let digest = Sha256::digest(format!("elastos.people.contact.v1:{member_did}").as_bytes());
-    format!("contact:{}", hex::encode(&digest[..12]))
-}
-
-fn home_room_role_label(role: crate::room_service::RoomRole) -> String {
-    match role {
-        crate::room_service::RoomRole::Owner => "owner",
-        crate::room_service::RoomRole::Admin => "admin",
-        crate::room_service::RoomRole::Member => "member",
-    }
-    .to_string()
-}
-
-pub(super) fn home_notifications_summary(
-    summary: crate::notifications::NotificationSummary,
-) -> HomeNotificationsSummary {
-    HomeNotificationsSummary {
-        unread_count: summary.unread_count,
-        attention_count: summary.attention_count,
-        entries: summary
-            .entries
-            .into_iter()
-            .map(|entry| HomeNotificationEntrySummary {
-                requesting_origin: None,
-                id: entry.id,
-                source_app: entry.source_app,
-                kind: entry.kind,
-                title: entry.title,
-                body: entry.body,
-                action_ref: entry
-                    .action_ref
-                    .map(|action_ref| HomeNotificationActionSummary {
-                        app: action_ref.app,
-                        action_id: action_ref.action_id,
-                    }),
-                severity: home_notification_severity(entry.severity).to_string(),
-                read: entry.read,
-                created_at: entry.created_at,
-                passkey_approval: entry.passkey_approval,
-                step_up_request: entry.step_up_request,
-                ..Default::default()
-            })
-            .collect(),
-    }
-}
-
-fn home_notification_severity(
-    severity: crate::notifications::NotificationSeverity,
-) -> &'static str {
-    match severity {
-        crate::notifications::NotificationSeverity::Info => "info",
-        crate::notifications::NotificationSeverity::Attention => "attention",
-        crate::notifications::NotificationSeverity::Critical => "critical",
-    }
-}
+#[path = "gateway_home_summaries.rs"]
+mod summaries;
+#[cfg(test)]
+use summaries::home_local_service_offers;
+#[cfg(test)]
+pub(super) use summaries::SITE_READS;
+pub(super) use summaries::{
+    home_configured_remote_exit_offers, home_notifications_summary, home_people_contact_id,
+    home_service_offers_for_people_contact, home_state, home_state_for_news,
+    home_state_with_engine,
+};
 
 #[derive(Deserialize)]
 struct HomeAttachResponse {
@@ -3214,11 +2995,49 @@ struct HomeCapsuleInfo {
     status: Option<String>,
 }
 
+#[cfg(unix)]
+fn icon_startup(folder: &std::path::Path) -> Option<bool> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
+
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let folder = File::from(open(folder, flags | OFlag::O_DIRECTORY, Mode::empty()).ok()?);
+    let owner = nix::unistd::geteuid().as_raw();
+    if folder.metadata().ok()?.uid() != owner {
+        return None;
+    }
+    let file = File::from(openat(folder, "startup", flags, Mode::empty()).ok()?);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != owner || meta.len() > 16 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(16).read_to_end(&mut bytes).ok()?;
+    match bytes.as_slice() {
+        b"on" => Some(true),
+        b"off" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRuntimeSummary {
+    // The icon can start Home before any app has started its Runtime.
+    #[cfg(unix)]
+    let start_with_computer = {
+        let folder = data_dir.with_file_name("elastos-home-icon");
+        tokio::task::spawn_blocking(move || icon_startup(&folder))
+            .await
+            .ok()
+            .flatten()
+    };
+    #[cfg(not(unix))]
+    let start_with_computer = None;
     let Some(coords) = load_live_runtime_coords(data_dir).await else {
         return HomeRuntimeSummary {
             running: false,
-            note: Some("No active local runtime".to_string()),
+            start_with_computer,
+            note: Some(say!("server.no_active_local_runtime").to_string()),
             ..HomeRuntimeSummary::default()
         };
     };
@@ -3231,10 +3050,14 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
         Err(err) => {
             return HomeRuntimeSummary {
                 running: true,
+                start_with_computer,
                 kind: Some(coords.runtime_kind.clone()),
                 api_url: Some(coords.api_url.clone()),
                 pid: Some(coords.pid),
-                note: Some(format!("Runtime client unavailable: {err}")),
+                note: Some(format!(
+                    say!("server.runtime_client_unavailable_err"),
+                    err = err
+                )),
                 ..HomeRuntimeSummary::default()
             };
         }
@@ -3242,6 +3065,7 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
 
     let mut runtime = HomeRuntimeSummary {
         running: true,
+        start_with_computer,
         kind: Some(coords.runtime_kind.clone()),
         version: Some(GATEWAY_VERSION.to_string()),
         api_url: Some(coords.api_url.clone()),
@@ -3254,7 +3078,7 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
     {
         Ok(token) => token,
         Err(err) => {
-            runtime.note = Some(format!("Runtime attach failed: {err}"));
+            runtime.note = Some(format!(say!("server.runtime_attach_failed_err"), err = err));
             return runtime;
         }
     };
@@ -3263,7 +3087,8 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
         Ok(capsules) => runtime.running_capsules = capsules,
         Err(err) => {
             runtime.note = Some(format!(
-                "Runtime attached, but capsule list is unavailable: {err}"
+                say!("server.runtime_attached_but_capsule_list_is"),
+                err = err
             ))
         }
     }
@@ -3276,7 +3101,10 @@ pub(super) async fn ensure_home_runtime(data_dir: &std::path::Path) -> HomeRunti
         Ok(_) => home_runtime_summary(data_dir).await,
         Err(err) => HomeRuntimeSummary {
             running: false,
-            note: Some(format!("Managed local runtime could not start: {err}")),
+            note: Some(format!(
+                say!("server.managed_local_runtime_could_not_start_err"),
+                err = err
+            )),
             ..HomeRuntimeSummary::default()
         },
     }
@@ -3297,7 +3125,12 @@ pub async fn record_home_revocations(
     notices: &[crate::signature_envelope::EnvelopeV1],
 ) -> anyhow::Result<Vec<String>> {
     crate::bundle_revocation::record_revocations(data_dir, notices)?;
-    enforce_home_revocations(data_dir).await
+    // Home itself, when it is another process, stops them in its next round.
+    // Each stop goes on if another fails.
+    let services = crate::provider_install::stop_withdrawn(data_dir).await;
+    let stopped = enforce_home_revocations(data_dir).await?;
+    services?;
+    Ok(stopped)
 }
 
 /// Every Runtime of this Home stops what is withdrawn and what comes from a
@@ -3320,6 +3153,9 @@ async fn stop_on_every_runtime(
     data_dir: &FsPath,
     what: HomeStop<'_>,
 ) -> anyhow::Result<Vec<String>> {
+    // Home itself answers such an app no more, also one that is slow to stop.
+    #[cfg(unix)]
+    super::super::home_door::retire_ended(data_dir);
     let planes = crate::api::agent_plane::watched_runtimes(data_dir);
     let dial_remote = planes.is_empty();
     let agents = planes.iter().map(|runtime| async move {
@@ -3357,15 +3193,65 @@ pub(super) async fn remove_home_app(
 ) -> anyhow::Result<bool> {
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
     removal.listed(&crate::app_install::list_installed_apps(&dir)?)?;
+    // Nothing refuses any more, and the stop itself may have to save something.
+    crate::disk_reserve::give_up_when_full(data_dir);
     stop_on_every_runtime(data_dir, HomeStop::App(&removal)).await?;
     crate::app_install::begin_removal(&dir, &removal)?;
     // The removal is written down, so from here on there is only forward.
+    #[cfg(unix)]
+    super::super::home_door::app_removed(data_dir, &removal.publisher_did, &removal.app_name);
     let ended = end_home_removal(data_dir, &removal).await;
+    crate::disk_reserve::keep(data_dir);
     Ok(ended
         .inspect_err(
             |error| tracing::warn!(%error, app = %removal.app_name, "Not every copy stopped"),
         )
         .is_ok())
+}
+
+/// The owner removes a service of another maker, and with it the apps that use
+/// it, which the owner has read: another list than now removes nothing. The
+/// apps' saved data stays, and so do the service's own files, unless the owner
+/// wants them gone.
+pub(super) async fn remove_service(
+    data_dir: &FsPath,
+    asked: &crate::outside_services::Removal,
+) -> anyhow::Result<ServiceRemoved> {
+    use crate::outside_services::{self as services, kept};
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    let Some(bundles) = kept::here(&dir)?.remove(&asked.service) else {
+        anyhow::bail!("service_not_here");
+    };
+    let mut apps = asked.apps.clone();
+    apps.sort();
+    let now = services::users(&dir, &asked.service)?;
+    if now != apps || !bundles.all.contains(&asked.bundle_cid) {
+        return Ok(ServiceRemoved::Changed(now));
+    }
+    let mut ended = true;
+    for app in &apps {
+        let removal = crate::app_install::Removal {
+            publisher_did: app.publisher_did.clone(),
+            app_name: app.app_name.clone(),
+            install_number: app.install_number,
+        };
+        ended &= remove_home_app(data_dir, removal).await?;
+    }
+    services::remove(&dir, &asked.service).await?;
+    let files_left = asked.delete_files
+        && kept::delete_files(&dir, &asked.service)
+            .inspect_err(|error| tracing::warn!(%error, "Service file removal did not finish"))
+            .is_err();
+    // Its files can be what filled the disk, and they go last.
+    crate::disk_reserve::keep(data_dir);
+    Ok(ServiceRemoved::Done { ended, files_left })
+}
+
+pub(super) enum ServiceRemoved {
+    /// It is gone. `ended` says that every copy of the apps stopped.
+    Done { ended: bool, files_left: bool },
+    /// Other apps use it now than the owner saw, so nothing was removed.
+    Changed(Vec<crate::outside_services::User>),
 }
 
 async fn end_home_removal(
@@ -3535,6 +3421,217 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_summary_reads_only_the_icons_plain_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("elastos");
+        let icon = root.path().join("elastos-home-icon");
+        std::fs::create_dir(&icon).unwrap();
+        let startup = icon.join("startup");
+        let setting = async || home_runtime_summary(&data).await.start_with_computer;
+        assert_eq!(setting().await, None);
+        std::fs::write(&startup, b"on").unwrap();
+        assert_eq!(setting().await, Some(true));
+        std::fs::write(&startup, b"off").unwrap();
+        assert_eq!(setting().await, Some(false));
+        let other = icon.join("other");
+        std::fs::rename(&startup, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &startup).unwrap();
+        assert_eq!(setting().await, None);
+        std::fs::remove_file(&startup).unwrap();
+        std::fs::write(&startup, [b'x'; 17]).unwrap();
+        assert_eq!(setting().await, None);
+        std::fs::remove_file(&startup).unwrap();
+        nix::unistd::mkfifo(&startup, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(setting().await, None);
+    }
+
+    fn a_target(name: &str, role: CapsuleRole, viewer: Option<&str>) -> HomeTargetSummary {
+        HomeTargetSummary {
+            destination: None,
+            target: name.into(),
+            window_policy: None,
+            title: name.into(),
+            description: String::new(),
+            route: String::new(),
+            attach_kind: "iframe".into(),
+            role,
+            target_kind: HomeTargetKind::App,
+            viewer: viewer.map(Into::into),
+            viewer_title: None,
+            icon: Default::default(),
+        }
+    }
+
+    /// What Home tells a sealed viewer: the game or the file it was opened
+    /// with, and a start value only when it was neither.
+    #[test]
+    fn a_viewer_is_opened_with_a_game_a_file_or_a_start_value() {
+        let game = a_target("gba-ucity", CapsuleRole::Content, Some("gba-emulator"));
+        let viewer = a_target("gba-emulator", CapsuleRole::Viewer, None);
+        let app = a_target("notes", CapsuleRole::App, None);
+        let file = "localhost://Users/self/Games/My game.gba";
+        let told = |target: &HomeTargetSummary, asked: &[(&str, &str)]| {
+            let mut query = BTreeMap::from([("home_origin".to_string(), "http://h".to_string())]);
+            query.extend(
+                asked
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+            );
+            let input = match opened_in_viewer(target, &mut query) {
+                Some(selector) => selector
+                    .valid_for("")
+                    .then_some(HomeLaunchInput::Selector(selector)),
+                None => screen_input(&target.target, &mut query),
+            };
+            assert_eq!(query.len(), 1, "nothing of it reaches the page");
+            match input {
+                None => "refused".to_string(),
+                Some(HomeLaunchInput::Document(None)) => "nothing".to_string(),
+                Some(HomeLaunchInput::Selector(LaunchSelector::Game(name))) => {
+                    format!("game {name}")
+                }
+                Some(HomeLaunchInput::Selector(LaunchSelector::File(uri))) => format!("file {uri}"),
+                Some(HomeLaunchInput::Selector(LaunchSelector::Start(it))) => format!("start {it}"),
+                Some(_) => "something else".to_string(),
+            }
+        };
+        assert_eq!(told(&game, &[]), "game gba-ucity");
+        // Who opens an installed game does not choose another one.
+        let other = [
+            ("capsule", "gba-nonogram"),
+            ("objectUri", file),
+            ("start", "{}"),
+        ];
+        assert_eq!(told(&game, &other), "game gba-ucity");
+        assert_eq!(told(&viewer, &[]), "nothing");
+        assert_eq!(told(&viewer, &[("capsule", "gba-ucity")]), "game gba-ucity");
+        let opened = [
+            ("objectUri", file),
+            ("uri", file),
+            ("name", "My game.gba"),
+            ("mime", "x"),
+        ];
+        assert_eq!(told(&viewer, &opened), format!("file {file}"));
+        assert_eq!(told(&viewer, &[("uri", file)]), format!("file {file}"));
+        for bad in [
+            ("capsule", "../x"),
+            ("capsule", ""),
+            ("objectUri", "/etc/passwd"),
+            ("uri", ""),
+        ] {
+            assert_eq!(told(&viewer, &[bad]), "refused", "{bad:?}");
+        }
+        // An app that is no viewer has only its start value.
+        assert_eq!(told(&app, &[("objectUri", file)]), "nothing");
+        assert_eq!(told(&app, &[("start", "{\"a\":1}")]), "start {\"a\":1}");
+        assert_eq!(told(&app, &[("start", "[1]")]), "refused");
+    }
+
+    /// Home draws a game whose viewer is sealed. The list of the launcher and the
+    /// launch say the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_installed_game_opens_in_the_screen_of_its_sealed_viewer() {
+        let home = crate::setup::release_closure_tests::signed_sealed_gba_home().await;
+        for name in ["gba-nonogram", "gba-emulator"] {
+            let target = home_launch_target(&home.data, name).unwrap();
+            assert_eq!(
+                (target.route.as_str(), target.attach_kind.as_str()),
+                ("", SCREEN)
+            );
+            assert_eq!(program_of(&target), "gba-emulator");
+        }
+        let listed = home_targets(&home.data);
+        let game = listed
+            .iter()
+            .find(|target| target.target == "gba-nonogram")
+            .unwrap();
+        assert_eq!(
+            (game.attach_kind.as_str(), game.viewer.as_deref()),
+            (SCREEN, Some("gba-emulator"))
+        );
+        assert_eq!(game.title, "Nonogram Advance");
+    }
+
+    /// An app with the larger screen hears a start value that is a small JSON
+    /// object, and nothing else of the address.
+    #[test]
+    fn a_screen_takes_a_start_value_and_nothing_else() {
+        let opened = |target: &str, pairs: &[(&str, &str)]| {
+            let pairs = pairs.iter();
+            let mut query: BTreeMap<String, String> = pairs
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            let input = screen_input(target, &mut query);
+            (input, query)
+        };
+        let input = |pairs: &[(&str, &str)]| opened("kit", pairs);
+        let (none, left) = input(&[("home_origin", "o"), ("app", "x"), ("run", "r")]);
+        assert!(matches!(none, Some(HomeLaunchInput::Document(None))));
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["home_origin"]);
+        let (start, left) = input(&[("start", r#"{"file":1}"#)]);
+        let Some(HomeLaunchInput::Selector(LaunchSelector::Start(start))) = start else {
+            panic!("no start value");
+        };
+        assert_eq!(start, serde_json::json!({"file": 1}));
+        assert!(left.is_empty());
+        // Home's own pages open Library at a folder this way.
+        let place = [("uri", "localhost://a"), ("run", "r"), ("title", "t")];
+        let (start, left) = opened("library", &place);
+        let Some(HomeLaunchInput::Selector(LaunchSelector::Start(start))) = start else {
+            panic!("no start value");
+        };
+        assert_eq!(start, serde_json::json!({"uri": "localhost://a"}));
+        assert!(left.is_empty());
+        // People and Inbox name a conversation by its key.
+        let talk = [("home_origin", "o"), ("conversation_id", "direct:42")];
+        let (start, left) = opened("chat-room", &talk);
+        let Some(HomeLaunchInput::Selector(LaunchSelector::Start(start))) = start else {
+            panic!("no start value");
+        };
+        assert_eq!(start, serde_json::json!({"conversation_id": "direct:42"}));
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["home_origin"]);
+        let long = format!(r#"{{"a":"{}"}}"#, "x".repeat(5_000));
+        for wrong in ["", "[]", "1", "{", long.as_str()] {
+            assert!(input(&[("start", wrong)]).0.is_none(), "{wrong:.20}");
+        }
+        // Chat opens People for somebody by their ID.
+        let (person, left) = opened("people", &[("did", "did:key:z6MkAnna"), ("run", "r")]);
+        let Some(HomeLaunchInput::Selector(LaunchSelector::Start(person))) = person else {
+            panic!("no start value");
+        };
+        assert_eq!(person, serde_json::json!({"did": "did:key:z6MkAnna"}));
+        assert!(left.is_empty());
+        let (none, left) = opened("kit", &[("did", "did:key:z6MkAnna")]);
+        assert!(matches!(none, Some(HomeLaunchInput::Document(None))) && left.is_empty());
+        // Library is opened at a folder, and never with more than 4 KiB.
+        let long = opened("library", &[("uri", long.as_str())]);
+        assert!(long.0.is_none(), "over 4 KiB");
+        let (none, left) = opened("kit", &[("uri", "localhost://a")]);
+        assert!(matches!(none, Some(HomeLaunchInput::Document(None))) && left.is_empty());
+    }
+
+    #[test]
+    fn a_larger_screen_has_a_window_of_its_own() {
+        assert_eq!(home_attach_kind(false, false), "iframe");
+        assert_eq!(home_attach_kind(true, false), "component");
+        assert_eq!(home_attach_kind(true, true), "screen");
+        assert_eq!(home_attach_kind(false, true), "screen");
+        // The five with a browser tab of their own are pages there. No other
+        // page opens, also not the earlier one of a phone's wallet.
+        for (app, opens) in [
+            ("wallet-walletconnect", false),
+            ("creator", true),
+            ("file-viewer", true),
+            ("wallet-metamask", false),
+            ("somebodys-page", false),
+        ] {
+            assert_eq!(opens_as_page(app), opens, "{app}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn home_launch_deadline_reports_an_unconfirmed_result() {
@@ -3801,6 +3898,7 @@ mod tests {
                 &person.ctx,
                 None,
                 active_cid,
+                false,
                 None,
             );
             let outcome = tokio::select! {
@@ -3849,6 +3947,7 @@ mod tests {
                     &person.ctx,
                     None,
                     Some("test-cid"),
+                    false,
                     None,
                 ),
             )
@@ -3888,6 +3987,108 @@ mod tests {
         .expect("startup left the watched app running");
         agent_plane::release_idle_retiring(dir).await;
         Ok(())
+    }
+
+    #[test]
+    fn home_names_the_refused_part_without_showing_the_runtime_code() {
+        for (reason, words) in [
+            ("changed", "was changed after the app was signed"),
+            ("missing", "is missing"),
+        ] {
+            let answer = serde_json::json!({
+                "code": format!("bundle_part_{reason}"), "part": "greeting"
+            });
+            let outcome =
+                runtime_launch_response(StatusCode::BAD_REQUEST, &answer.to_string()).unwrap();
+            assert_eq!(outcome.status, "part_refused");
+            assert!(outcome.capsule_id.is_none());
+            assert_eq!(
+                outcome.detail.unwrap(),
+                format!("The app's part \"greeting\" {words}.")
+            );
+        }
+    }
+
+    #[test]
+    fn install_names_the_missing_dependency() {
+        use crate::bundle_admission::BundleRefusal;
+        let missing = BundleRefusal::Requirement {
+            name: "charts".into(),
+            refusal: Box::new(BundleRefusal::Missing("private-cid".into())),
+        };
+        let error = BundleRefusal::Requirement {
+            name: "reports".into(),
+            refusal: Box::new(missing),
+        };
+        assert_eq!(
+            crate::app_install::told_to_owner(&error.into()).as_deref(),
+            Some("This app needs charts. Get charts again from the publisher, then try again.")
+        );
+    }
+
+    #[test]
+    fn launch_names_the_missing_dependency() {
+        use crate::bundle_admission::BundleRefusal;
+        let refusal = BundleRefusal::Requirement {
+            name: "charts".into(),
+            refusal: Box::new(BundleRefusal::Missing("private-cid".into())),
+        };
+        let answer = serde_json::json!({"code": refusal.code(), "error": refusal.advice()});
+        let outcome = runtime_launch_response(StatusCode::FORBIDDEN, &answer.to_string()).unwrap();
+        assert_eq!(outcome.status, "bundle_missing");
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some("This app needs charts. Get charts again from the publisher, then try again.")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_refusal_names_the_checked_package_or_its_changed_module() {
+        use crate::bundle_admission::{BundleRefusal, PartRefusal};
+        let content = a_target("reports", CapsuleRole::Content, Some("reader"));
+        for (screen, expected) in [(false, "reports"), (true, "reader")] {
+            for module in [false, true] {
+                let refusal = if module {
+                    BundleRefusal::Part {
+                        name: "charts".into(),
+                        why: PartRefusal::Changed,
+                    }
+                } else {
+                    BundleRefusal::CidMismatch {
+                        asked: "signed".into(),
+                        computed: "changed".into(),
+                    }
+                };
+                let (status, Json(body)) = launch_selected_package(&content, screen, |name| {
+                    assert_eq!(name, expected);
+                    std::future::ready(Err(
+                        crate::setup::CapsuleAdmissionRefused(refusal.into()).into()
+                    ))
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(body["code"], "capsule_admission_refused");
+                let part = if module { "charts" } else { expected };
+                assert_eq!(body["message"], format!("A part of Home was changed or is damaged: {part}. Close Home, then start it again. Home puts this part back by itself."));
+            }
+        }
+    }
+
+    #[test]
+    fn home_names_the_changed_module() {
+        use crate::bundle_admission::{BundleRefusal, PartRefusal};
+        let part = BundleRefusal::Part {
+            name: "charts".into(),
+            why: PartRefusal::Changed,
+        };
+        let error = crate::setup::CapsuleAdmissionRefused(
+            anyhow::Error::from(part).context("private detail"),
+        );
+        let (status, Json(answer)) = home_target_package_error("reports", error.into());
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(answer["code"], "capsule_admission_refused");
+        assert_eq!(answer["message"], "A part of Home was changed or is damaged: charts. Close Home, then start it again. Home puts this part back by itself.");
     }
 
     #[test]
@@ -4132,6 +4333,45 @@ mod tests {
     }
 
     #[test]
+    fn earlier_sharing_bookmarks_open_system_at_sharing() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(home_launch_manifest_name("services"), "system");
+        for view in [None, Some("mine"), Some("people")] {
+            let mut query = BTreeMap::from([("home_origin".into(), "https://home.test".into())]);
+            query.extend(view.map(|value| ("view".into(), value.into())));
+            sharing_bookmark(&mut query).unwrap();
+            assert!(!gateway_home_page::is_wanted(home.path(), &mut query));
+            gateway_home_page::say_where_the_app_starts(&mut query);
+            assert!(matches!(
+                screen_input("system", &mut query),
+                Some(HomeLaunchInput::Selector(LaunchSelector::Start(start)))
+                    if start == serde_json::json!({"settings": "sharing"})
+            ));
+            assert_eq!(query["home_origin"], "https://home.test");
+        }
+    }
+
+    #[test]
+    fn local_offers_name_the_sealed_app_without_a_page_address() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for provider in ["model-provider", "ipfs-provider", "object-provider"] {
+            std::fs::write(bin.join(provider), []).unwrap();
+        }
+        let offers = home_local_service_offers(home.path(), &Default::default(), false);
+        for (id, app) in [
+            (super::super::MODEL_LOCAL_OFFER, "assistant"),
+            ("local:provider:content-availability", "library"),
+            ("local:provider:object-storage", "library"),
+        ] {
+            let offer = offers.iter().find(|offer| offer.offer_id == id).unwrap();
+            assert_eq!(offer.capsule_hint.as_deref(), Some(app));
+            assert!(offer.route.is_none());
+        }
+    }
+
+    #[test]
     fn legacy_home_bookmark_resolves_to_walked_assistant_manifest() {
         let directory = tempfile::tempdir().unwrap();
         let target = home_launch_manifest_name("home-agent");
@@ -4141,7 +4381,7 @@ mod tests {
         std::fs::create_dir_all(&installed).unwrap();
         std::fs::write(
             installed.join("capsule.json"),
-            include_str!("../../../../../capsules/assistant/capsule.json"),
+            include_str!("../../../../../capsules/assistant/sealed/capsule.json"),
         )
         .unwrap();
         assert_eq!(
@@ -4150,6 +4390,42 @@ mod tests {
                 .name,
             target
         );
+    }
+
+    /// A person's first document opens as fast as every later one: Home makes
+    /// Documents ready like the other apps, for somebody who never opened it.
+    #[test]
+    fn a_first_document_finds_its_app_prepared() {
+        let home = tempfile::tempdir().unwrap();
+        let shipped = [
+            (
+                "documents",
+                include_str!("../../../../../capsules/documents/capsule.json"),
+            ),
+            (
+                "people",
+                include_str!("../../../../../capsules/_next/people/capsule.json"),
+            ),
+        ];
+        let mut external = serde_json::Map::new();
+        for (name, manifest) in shipped {
+            let folder = home.path().join("capsules").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("capsule.json"), manifest).unwrap();
+            let program = format!("{name}.component.wasm");
+            std::fs::write(folder.join(program), b"\0asm").unwrap();
+            let entry =
+                serde_json::json!({ "install_path": format!("capsules/{name}"), "platforms": {} });
+            external.insert(name.into(), entry);
+        }
+        let list = serde_json::json!({ "external": external, "capsules": {}, "profiles": {} });
+        std::fs::write(home.path().join("components.json"), list.to_string()).unwrap();
+        let kind = crate::auth::PrincipalKind::Human;
+        let context = HomeLaunchTokenContext::for_test("one", "one", None, "one", kind);
+        let mut prepared = app_folders(home.path(), &context);
+        prepared.sort();
+        let folder = |name| home.path().join("capsules").join(name);
+        assert_eq!(prepared, [folder("documents"), folder("people")]);
     }
 
     /// Preparing checks every app. It begins when the opened app is on the
@@ -4232,6 +4508,7 @@ mod tests {
             &context,
             None,
             None,
+            false,
             None,
         )
         .await
@@ -4346,7 +4623,7 @@ mod tests {
             crate::auth::PrincipalKind::Human,
         );
         let outcome =
-            launch_runtime_backed_home_target(data_dir, "shell", &context, None, None, None)
+            launch_runtime_backed_home_target(data_dir, "shell", &context, None, None, false, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -4410,7 +4687,7 @@ mod tests {
         // The manifest rejects traversal before the runtime ever resolves a
         // route, so the shell can trust every route it is handed.
         let mut manifest = sample_icon_manifest();
-        manifest.icon = Some("../home-gui/browser/icons".to_string());
+        manifest.icon = Some("../home-desk/icons".to_string());
         let error = manifest.validate().expect_err("traversal must be rejected");
         assert!(
             error.contains("path traversal"),
@@ -4487,6 +4764,59 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(reply["code"], "launch_package_refused");
         assert_eq!(reply["error"], "dependency record missing");
+    }
+
+    #[test]
+    fn library_start_names_include_the_attachment_request() {
+        for field in ["mode", "returnTarget", "pickerRequestId"] {
+            assert!(start_names("library").contains(&field), "{field}");
+        }
+    }
+
+    /// Home points an app at one thing by the name it always had for that, and
+    /// the app with the larger screen gets it as its start value.
+    #[test]
+    fn a_larger_screen_gets_homes_own_names_as_its_start_value() {
+        let of = |target: &str, pairs: &[(&str, &str)]| {
+            let pairs = pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()));
+            let mut query: BTreeMap<_, _> = pairs.collect();
+            query.insert("home_origin".into(), "http://localhost:61180".into());
+            let input = screen_input(target, &mut query);
+            assert_eq!(query.len(), 1, "only the origin goes on: {query:?}");
+            match input {
+                Some(HomeLaunchInput::Selector(LaunchSelector::Start(start))) => Some(start),
+                Some(HomeLaunchInput::Document(None)) => Some(serde_json::Value::Null),
+                _ => None,
+            }
+        };
+        let nothing = Some(serde_json::Value::Null);
+        let request = serde_json::json!({ "notification_id": "contact-request:h1" });
+        let named = [("notification_id", "contact-request:h1")];
+        assert_eq!(of("inbox", &named), Some(request));
+        assert_eq!(of("inbox", &[]), nothing);
+        assert_eq!(of("library", &named), nothing);
+        let models = [("category", "models"), ("model_cid", "bafy"), ("x", "y")];
+        let one = serde_json::json!({ "category": "models", "model_cid": "bafy" });
+        assert_eq!(of("marketplace", &models), Some(one));
+        let only = serde_json::json!({ "category": "models" });
+        assert_eq!(of("marketplace", &models[..1]), Some(only));
+        assert_eq!(of("library", &models), nothing);
+        let shared = serde_json::json!({ "listing_uri": "elastos://bafy" });
+        let link = [("listing_uri", "elastos://bafy"), ("x", "y")];
+        assert_eq!(of("marketplace", &link), Some(shared));
+        let chat = [("session_id", "s-1"), ("x", "y")];
+        let one = serde_json::json!({ "session_id": "s-1" });
+        assert_eq!(of("assistant", &chat), Some(one));
+        assert_eq!(
+            of("assistant", &[("ask", "paint"), ("x", "y")]),
+            Some(serde_json::json!({ "ask": "paint" }))
+        );
+        let start = [("start", r#"{"a":1}"#), ("notification_id", "x")];
+        assert_eq!(of("inbox", &start), Some(serde_json::json!({ "a": 1 })));
+        assert_eq!(of("inbox", &[("start", "[1]")]), None);
+        assert_eq!(of("inbox", &[("start", "not json")]), None);
     }
 
     #[test]
@@ -4568,42 +4898,7 @@ mod tests {
         let runtime = Arc::new(runtime);
         let data = dir.path();
         let folder = data.join("people");
-        // Return the concatenated Message bodies on the second delivery.
-        let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
-        let rewrite = |wat: &str, from: &str, to: &str| -> String {
-            assert!(
-                wat.contains(from),
-                "fixture edit removed the selector instrumentation anchor: {from}"
-            );
-            let next = wat.replacen(from, to, 1);
-            assert_ne!(next, wat, "selector instrumentation missed: {from}");
-            next
-        };
-        let wat = rewrite(
-            source,
-            "    ;; A blocked async read",
-            r#"
-    (global $out (mut i32) (i32.const 4096))
-    (func $observe (result i32)
-      i32.const 128 i32.load8_u i32.const 2 i32.ne if unreachable end
-      global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
-      global.get $out i32.const 4096 i32.ne
-      global.get $out i32.const 136 i32.load i32.add global.set $out
-      if
-        i32.const 1 i32.const 0 i32.const 4096
-        global.get $out i32.const 4096 i32.sub call $done
-        i32.const 1 return
-      end
-      i32.const 0)
-    ;; A blocked async read"#,
-        );
-        let wat = rewrite(&wat, "br_if $again)", "if OBSERVE br $again end)");
-        let wat = rewrite(&wat, "call $next return", "OBSERVE call $next return");
-        assert_eq!(wat.matches("OBSERVE").count(), 2);
-        let wat = wat.replace("OBSERVE", "call $observe if i32.const 0 return end");
-        assert!(!wat.contains("OBSERVE"));
-        assert_eq!(wat.matches("call $observe").count(), 2);
-        let wasm = wat::parse_str(wat).unwrap();
+        let wasm = crate::bundle_start_tests::screen_kit::two_selector_guest();
         std::fs::write(folder.join("app.component.wasm"), wasm).unwrap();
         let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID, "people"]).unwrap();
         let mut expected = String::new();
@@ -4672,6 +4967,7 @@ mod tests {
         use crate::api::opened_archives::tests::home;
         let (_temp, reader, uri) = home().await;
         let mut state = crate::api::gateway::gateway_tests::test_state(&reader.dir);
+        crate::api::gateway::gateway_tests::seed_test_archive(&reader.dir);
         state.provider_registry = Some(reader.registry.clone());
         let open = async |uri: &str| {
             let told = [
@@ -4687,7 +4983,8 @@ mod tests {
             opened.map(|()| query).map_err(|(code, _)| code)
         };
         let asks = async |uri: &str| {
-            let told = reader.ask(uri, "archive_entries", serde_json::json!({}));
+            let list = serde_json::json!({"from": 0, "revision": ""});
+            let told = reader.ask(uri, "archive_entries", list);
             told.await["status"] == "ok"
         };
         let root = crate::auth::principal_localhost_root(reader.context.principal_id());
@@ -4707,103 +5004,163 @@ mod tests {
             assert!(!asks(refused).await, "{refused}");
         }
         assert!(!asks(&uri).await, "nobody opened it yet");
-        let archive = BTreeMap::from([("archive".to_string(), uri.clone())]);
-        assert_eq!(open(&uri).await, Ok(archive));
+        // It starts with the archive that Home looked up, and with none that
+        // only came along.
+        let start = |uri: &str| {
+            (
+                "start".to_string(),
+                serde_json::json!({"archive": uri}).to_string(),
+            )
+        };
+        assert_eq!(open(&uri).await, Ok(BTreeMap::from([start(&uri)])));
         assert!(asks(&uri).await);
         let mut nothing = BTreeMap::new();
         open_archive(&state, &reader.context, &mut nothing)
             .await
             .unwrap();
         assert!(nothing.is_empty());
+        let mut query = BTreeMap::from([start(&others), ("uri".to_string(), uri.clone())]);
+        open_archive(&state, &reader.context, &mut query)
+            .await
+            .unwrap();
+        assert_eq!(query, BTreeMap::from([start(&uri)]));
+        let mut query = BTreeMap::from([start(&others)]);
+        open_archive(&state, &reader.context, &mut query)
+            .await
+            .unwrap();
+        assert!(query.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_launch_at_the_library_address_limit() {
+        use crate::api::opened_archives::tests::{home, zip_of};
+        let (_temp, reader, _) = home().await;
+        let mut state = crate::api::gateway::gateway_tests::test_state(&reader.dir);
+        crate::api::gateway::gateway_tests::seed_test_archive(&reader.dir);
+        state.provider_registry = Some(reader.registry.clone());
+        let folders = format!("{}/", "x".repeat(255)).repeat(15);
+        let prefix = format!("{}/Downloads/{folders}", reader.root());
+        let name = format!("{}é.zip", "a".repeat(4096 - prefix.len() - "é.zip".len()));
+        let uri = format!("{prefix}{name}");
+        assert_eq!(uri.len(), 4096);
+        reader.write(&uri, &zip_of(&[("limit.txt", "ok")])).await;
+        let mut query = BTreeMap::from([("uri".into(), uri.clone()), ("objectUri".into(), uri)]);
+        open_archive(&state, &reader.context, &mut query)
+            .await
+            .unwrap();
+        let Some(HomeLaunchInput::Selector(LaunchSelector::Start(start))) =
+            screen_input("archive-manager", &mut query)
+        else {
+            panic!("Home refused the archive start value");
+        };
+        let opened = start["archive"].as_str().unwrap();
+        let list = reader.list(opened).await;
+        assert_eq!(list["name"], name);
+        assert_eq!(list["entries"][0]["shown"], "limit.txt");
+        crate::api::home_door::with_archives(&reader.dir, |archives| archives.clear()).unwrap();
+        let first = crate::api::opened_archives::tests::first();
+        let closed = reader.ask(opened, "archive_entries", first).await;
+        assert_eq!(closed["code"], "not_opened");
     }
 
     /// The shipped Archive, from the launch with the opened file to the copied
     /// one: it asks Home through its bridge, and Home answers for that file.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_shipped_archive_shows_and_copies_out_what_its_person_opened() {
         use crate::api::opened_archives::tests::{home, EXTRACTED};
         use crate::api::routes::launch_capsule;
-        use elastos_compute::providers::bus2_ui::Frame;
         use elastos_runtime::primitives::audit::AuditLog;
+        use serde_json::{json, Value};
         let (_temp, reader, uri) = home().await;
         let data = reader.dir.as_path();
         let registry = reader.registry.clone();
-        let (runtime, folder) = crate::runtime::tests::archive_runtime(data, registry).await;
+        // An app has a larger screen only in a process of its own.
+        let (provider, _worker) = crate::worker_load_installed_tests::provider_with_worker().await;
+        let (runtime, folder) =
+            crate::runtime::tests::archive_runtime(data, registry, provider).await;
         let runtime = Arc::new(runtime);
-        let launch = async |uri: Option<&str>| {
-            let mut query = BTreeMap::new();
-            if let Some(uri) = uri {
-                reader.open(uri);
-                query.insert("archive".to_string(), uri.to_string());
-            }
-            let input = component_input("archive-manager", &mut query).unwrap();
-            let send = |request| async {
-                let Json(reply) = launch_capsule(
-                    Extension(runtime.clone()),
-                    Extension(Arc::new(AuditLog::new())),
-                    Extension(Some(data.to_owned())),
-                    None,
-                    Json(serde_json::from_value(request)?),
-                )
-                .await
-                .map_err(|(_, why)| anyhow::anyhow!(why))?;
-                Ok(launched(serde_json::from_value(serde_json::json!(reply))?))
-            };
-            let app = "archive-manager";
-            let opened = launch_runtime_capsule(data, &folder, app, &reader.context, input, send);
-            opened.await.unwrap().capsule_id.unwrap()
+        reader.open(&uri);
+        let start = json!({ "archive": uri }).to_string();
+        let mut query = BTreeMap::from([("start".to_string(), start)]);
+        let input = screen_input("archive-manager", &mut query).unwrap();
+        let send = |request| async {
+            let Json(reply) = launch_capsule(
+                Extension(runtime.clone()),
+                Extension(Arc::new(AuditLog::new())),
+                Extension(Some(data.to_owned())),
+                None,
+                Json(serde_json::from_value(request)?),
+            )
+            .await
+            .map_err(|(_, why)| anyhow::anyhow!(why))?;
+            Ok(launched(serde_json::from_value(json!(reply))?))
         };
-        let person = Some(reader.context.principal_id());
-        let guests = runtime.component_guests().unwrap();
-        let sees = async |app: &str, words: &str| -> Frame {
-            let mut shown = String::new();
-            for _ in 0..600 {
-                if let Some(frame) = guests.read_v2_frame(person, app).await {
-                    shown = format!("{:?}", frame.nodes);
-                    if shown.contains(words) {
-                        return frame;
-                    }
+        let name = "archive-manager";
+        let opened = launch_runtime_capsule(data, &folder, name, &reader.context, input, send);
+        let run = opened.await.unwrap().capsule_id.unwrap();
+        let person = reader.context.principal_id();
+        assert!(runtime
+            .app_screen(&run, name, "person:other")
+            .await
+            .is_none());
+        let screen = runtime.app_screen(&run, name, person).await.unwrap();
+        // What this person's page has drawn.
+        let seen = std::cell::Cell::new(0);
+        // All that is on the screen, once these words are.
+        let sees = async |words: &str| -> Value {
+            // The worker of a test is a debug build and compiles slowly.
+            let until = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let shown = screen.look(0, Duration::ZERO).await;
+                let shown = shown.unwrap_or_else(|| panic!("Archive ended before {words}"));
+                seen.set(shown["revision"].as_u64().unwrap());
+                if shown.to_string().contains(words) {
+                    return shown;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!left.is_zero(), "Archive never showed {words}: {shown}");
+                screen.look(shown["revision"].as_u64().unwrap(), left).await;
             }
-            panic!("Archive never showed {words}: {shown}");
         };
-        let app = launch(None).await;
-        sees(&app, "No archive is open").await;
-        assert_eq!(launch(Some(&uri)).await, app, "one Archive for one person");
-        let list = sees(&app, "3 items in this archive. 1 item blocked.").await;
-        assert!(!format!("{:?}", list.nodes).contains("localhost://"));
+        let does = |what: Value| {
+            let said = json!([{ "did": { "window": 0, "seen": seen.get(), "what": what } }]);
+            let mut answers = screen.hear(serde_json::from_value(said).unwrap());
+            answers
+                .remove(0)
+                .unwrap_or_else(|why| panic!("{what}: {why:?}"));
+        };
+        let shown = sees("3 items in this archive.").await;
+        assert!(!shown.to_string().contains("localhost://"), "{shown}");
+        let elements = shown["windows"][0]["elements"].as_array().unwrap();
+        let list = elements.iter().find(|element| element["id"] == "items");
+        let list = &list.unwrap()["body"]["rows"];
+        does(json!({"rows_wanted": ["items", list["version"], 0, list["total"]]}));
+        let shown = sees("a.txt").await;
+        let rows = shown["windows"][0]["rows"]["items"]["rows"]
+            .as_array()
+            .unwrap();
+        let mut rows = rows.iter().map(|placed| &placed[1]);
+        let file = rows
+            .find(|row| row["cells"][0][0]["text"] == "a.txt")
+            .unwrap();
+        does(json!({"row_opened": ["items", file["key"]]}));
+        sees("\"one\"").await;
 
-        // By name, "day one/a.txt" is the last of the three.
-        let pick = serde_json::json!("3");
-        guests
-            .change_v2_frame(person, &app, list.revision, "archive.item", &pick)
-            .await
-            .unwrap();
-        let look = sees(&app, "\"one\"").await;
-        guests
-            .press_v2_frame(person, &app, look.revision, "archive.back")
-            .await
-            .unwrap();
-        // The app has the press, and Home no confirmation of this person.
-        let list = sees(&app, "Extract everything").await;
-        guests
-            .press_v2_frame(person, &app, list.revision, "archive.extract")
-            .await
-            .unwrap();
-        let list = sees(&app, "Home has no confirmation from you.").await;
-        reader.confirm();
-        guests
-            .press_v2_frame(person, &app, list.revision, "archive.extract")
-            .await
-            .unwrap();
-        sees(&app, "2 items copied to the folder of this archive.").await;
-        assert_eq!(
-            reader.text(&uri.replace("Trip.zip", EXTRACTED)).await,
-            "one"
-        );
-        runtime.stop_capsule_by_id(&app).await.unwrap();
+        // The app has the yes, and Home no confirmation of this person.
+        does(json!({"pressed": "extract"}));
+        sees("Extract from Trip.zip").await;
+        does(json!({"confirmed": "archive.extract"}));
+        sees("Home has no confirmation from you.").await;
+        reader.confirm_in(&run);
+        does(json!({"pressed": "extract"}));
+        sees("Extract from Trip.zip").await;
+        does(json!({"confirmed": "archive.extract"}));
+        sees("2 items copied to the folder of this archive.").await;
+        let copied = uri.replace("Trip.zip", EXTRACTED);
+        assert_eq!(reader.text(&copied).await, "one");
+        runtime.stop_capsule_by_id(&run).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -4970,8 +5327,7 @@ mod tests {
                 "role": "app",
                 "type": "wasm",
                 "runtime_abi": "elastos.component/v1",
-                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "wit_interfaces": elastos_common::app_interfaces(),
                 "execution": "component",
                 "entrypoint": "typed-docs.wasm"
             }))
@@ -5154,9 +5510,11 @@ mod tests {
         assert_eq!(typed["launch_status"], "launched");
         assert_eq!(typed["capsule_id"], "wasm-typed-docs-instance");
 
+        // Home holds no web page of an app. It says so, and gives it no right.
         let (status, web) = launch_target("web-app").await;
-        assert_eq!(status, StatusCode::OK, "{web}");
-        assert_eq!(web["attach_kind"], "iframe");
+        assert_eq!(status, StatusCode::CONFLICT, "{web}");
+        assert_eq!(web["code"], "app_is_a_web_page");
+        assert!(web.get("route").is_none() && web.get("app_token").is_none());
 
         // Failing-first on Unit 1: documents-only normalization keeps the
         // activation id here. After this unit, a single-window component
@@ -5203,8 +5561,7 @@ mod tests {
                 "role": "app",
                 "type": "wasm",
                 "runtime_abi": "elastos.component/v1",
-                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "wit_interfaces": elastos_common::app_interfaces(),
                 "execution": "component",
                 "entrypoint": "people.wasm"
             }))
@@ -5346,6 +5703,148 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
         assert_eq!(extra["error"], "invalid launch selector");
         assert!(seen.lock().unwrap().is_none());
+
+        runtime_task.abort();
+    }
+
+    /// Chat is open, and People or Inbox leads to a conversation. The window
+    /// names its run, and Home asks for that one only while it is a run of
+    /// Chat that this sign-in opened. Otherwise the start value begins one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_gives_the_start_value_to_the_run_that_the_window_shows() {
+        use axum::body::Body;
+        use axum::extract::Json as ExtractJson;
+        use axum::http::Request;
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
+        let chat = data_dir.join("capsules/chat-room");
+        std::fs::create_dir_all(&chat).unwrap();
+        let manifest = include_str!("../../../../../capsules/chat-room/app/capsule.json");
+        std::fs::write(chat.join("capsule.json"), manifest).unwrap();
+        std::fs::write(chat.join("chat-room.component.wasm"), b"\0asm").unwrap();
+        let rows = json!({
+            "external": { "chat-room": { "install_path": "capsules/chat-room", "platforms": {} } },
+            "capsules": {},
+            "profiles": {}
+        });
+        std::fs::write(data_dir.join("components.json"), rows.to_string()).unwrap();
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        let _home = crate::api::home_door::host(data_dir, registry);
+
+        let sign_in = || {
+            let context = bind_device_session_grant(data_dir, &[HOME_CAPSULE_ID]).unwrap();
+            let token = issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, &context);
+            (token.unwrap(), context)
+        };
+        let ((here, context), (elsewhere, _)) = (sign_in(), sign_in());
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: data_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        };
+        let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
+
+        // It answers the run that it was asked for, or the next new one.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let asked = seen.clone();
+        let answer = move |ExtractJson(body): ExtractJson<serde_json::Value>| {
+            let asked = asked.clone();
+            async move {
+                let mut asked = asked.lock().unwrap();
+                asked.push(body["launch_selector"].clone());
+                let run = body["launch_selector"]["open_run"]["run"].as_str();
+                let run = run.map_or_else(|| format!("run-{}", asked.len()), str::to_owned);
+                Json(json!({ "id": run, "name": "chat-room", "status": "running" }))
+            }
+        };
+        let fake_runtime = Router::new()
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({ "version": env!("ELASTOS_VERSION") })) }),
+            )
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(json!({ "token": "shell-chat" })) }),
+            )
+            .route("/api/capsules", post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let runtime_task = tokio::spawn(async move {
+            axum::serve(listener, fake_runtime).await.unwrap();
+        });
+        let coords_path = crate::runtime_control::home_runtime_coord_path(data_dir);
+        let coords = json!({
+            "api_url": api_url,
+            "attach_secret": "chat-secret",
+            "pid": std::process::id(),
+            "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
+            "binary_sha256": "",
+            "policy_sha256": ""
+        });
+        std::fs::write(&coords_path, coords.to_string()).unwrap();
+        std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Which run the window has then, and what the app Runtime was asked.
+        let open = async |home_token: &str, query: serde_json::Value| {
+            let asked = json!({ "target": "chat-room", "query": query }).to_string();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header("host", "localhost:61180")
+                .header("origin", "http://localhost:61180")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost:61180/home/")
+                .header("x-elastos-home-token", home_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(asked))
+                .unwrap();
+            let before = seen.lock().unwrap().len();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["launch_status"], "launched", "{body}");
+            let run = body["capsule_id"].as_str().unwrap().to_owned();
+            (run, seen.lock().unwrap()[before..].to_vec())
+        };
+        let ben = json!({ "conversation_id": "direct:ben" });
+        let to_ben = |run: &str| json!({ "conversation_id": "direct:ben", "open_run": run });
+        let anew = vec![json!({ "start": ben })];
+
+        let (first, asked) = open(&here, json!({})).await;
+        assert_eq!((first.as_str(), asked), ("run-1", vec![json!(null)]));
+        let (run, asked) = open(&here, to_ben(&first)).await;
+        let for_it = json!({ "open_run": { "run": "run-1", "start": ben } });
+        assert_eq!((run.as_str(), asked), ("run-1", vec![for_it]));
+
+        // A window that comes back shows its run again, wherever it is by now.
+        let back = json!({ "conversation_id": "direct:ben", "run": "run-1" });
+        assert_eq!(open(&here, back).await, ("run-1".to_owned(), vec![]));
+
+        // Another sign-in, and a run that Home does not know, begin a new one.
+        assert_eq!(open(&elsewhere, to_ben(&first)).await.1, anew);
+        assert_eq!(open(&here, to_ben("run-99")).await.1, anew);
+        assert_eq!(open(&here, ben.clone()).await.1, anew);
+        // So does a run whose record would not stay: its rights are for that.
+        let before = context.with_principal_did(Some("did:key:before".into()));
+        crate::api::home_door::record_release_launch(data_dir, "run-0", "chat-room", &before);
+        assert_eq!(open(&here, to_ben("run-0")).await.1, anew);
+        assert_eq!(open(&here, to_ben(&first)).await.0, "run-1");
 
         runtime_task.abort();
     }

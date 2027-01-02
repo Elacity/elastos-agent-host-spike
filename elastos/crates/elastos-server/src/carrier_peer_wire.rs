@@ -106,7 +106,7 @@ struct NoFileStream;
 
 impl std::fmt::Display for NoFileStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The other Home does not know the file stream.")
+        f.write_str(say!("server.the_other_home_does_not_know_the_file_stream"))
     }
 }
 
@@ -134,14 +134,16 @@ async fn stream_content<B: peer_route::CarrierPeerRoute>(
     request: &serde_json::Value,
 ) -> Result<serde_json::Value> {
     use super::file_transfer::IDLE_TIMEOUT;
-    let cid = request["cid"].as_str().context("Missing content ID.")?;
+    let cid = request["cid"]
+        .as_str()
+        .context(say!("server.missing_content_id"))?;
     let limit = elastos_common::MAX_WHOLE_CONTENT_BYTES as u64;
     let max = match request.get("whole_max_bytes") {
         None => limit,
         Some(n) => n
             .as_u64()
             .filter(|n| (1..=limit).contains(n))
-            .context("Invalid file size limit.")?,
+            .context(say!("server.invalid_file_size_limit"))?,
     };
     let _capacity = super::acquire_staging_slots(B::client_key(client)).await?;
     let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, B::open(client))
@@ -249,9 +251,16 @@ async fn transfer_file(
     super::validate_content_cid(cid).map_err(anyhow::Error::msg)?;
     let mut msg = serde_json::json!({"op":"content_stream","cid":cid,"max_bytes":max});
     if let Some(path) = request.get("path") {
-        super::validate_carrier_content_path(path.as_str().context("Invalid folder path.")?)
-            .map_err(anyhow::Error::msg)?;
+        super::validate_carrier_content_path(
+            path.as_str().context(say!("server.invalid_folder_path"))?,
+        )
+        .map_err(anyhow::Error::msg)?;
         msg["path"] = path.clone();
+    }
+    // The right of a pool's member to this copy: nothing else admits it before
+    // the item is on sale.
+    if let Some(grant) = request.get("mint_replica") {
+        msg["mint_replica"] = grant.clone();
     }
     let nonce = request["serve_nonce"].as_str();
     if let Some(nonce) = nonce {
@@ -261,8 +270,8 @@ async fn transfer_file(
     line.push(b'\n');
     anyhow::ensure!(
         line.len() as u64 <= super::CARRIER_PEER_REQUEST_MAX_BYTES,
-        "The file request exceeds {} bytes.",
-        super::CARRIER_PEER_REQUEST_MAX_BYTES
+        say!("server.the_file_request_exceeds_carrier_peer_request"),
+        carrier_peer_request_max_bytes = super::CARRIER_PEER_REQUEST_MAX_BYTES
     );
     let exchange = async {
         timeout(IDLE_TIMEOUT, send.write_all(&line)).await??;
@@ -274,20 +283,20 @@ async fn transfer_file(
             timeout(IDLE_TIMEOUT, recv.take(16385 - 8).read_to_end(&mut line)).await??;
             anyhow::ensure!(
                 line.len() <= 16384 && line.ends_with(b"\n"),
-                "Invalid file refusal."
+                say!("server.invalid_file_refusal")
             );
             let answer = serde_json::from_slice(&line)?;
             if let Some(decision) = super::CarrierProviderDecision::from_response(&answer) {
                 if decision.code == super::CARRIER_CONTENT_BUSY {
                     return Err(anyhow::Error::new(decision)
-                        .context("The other Home is busy sending content. Try again soon."));
+                        .context(say!("server.the_other_home_is_busy_sending_content_try")));
                 }
                 return Err(anyhow::Error::new(decision));
             }
             if answer["error"] == "unknown op" {
                 return Err(NoFileStream.into());
             }
-            anyhow::bail!("The other Home could not send the content.");
+            anyhow::bail!(say!("server.the_other_home_could_not_send_the_content"));
         }
         if len > max {
             return Err(anyhow::Error::new(super::CarrierProviderDecision {
@@ -315,7 +324,7 @@ async fn transfer_file(
         anyhow::ensure!(nonce.is_some(), "Content exceeds its declared size");
         anyhow::ensure!(
             receipt.len() <= 4096 && receipt.ends_with(b"\n"),
-            "Invalid file receipt."
+            say!("server.invalid_file_receipt")
         );
         Ok((result, Some(serde_json::from_slice(&receipt)?)))
     };
@@ -351,6 +360,8 @@ fn provider_reply_bound(
         && invocation.transfer == ProviderTransfer::Json
     {
         Some(crate::collaboration_transport::MAX_SHARED_CARRIER_REPLY_BYTES as u64)
+    } else if let Some(bound) = super::person_move_reply_bound(&invocation.target) {
+        Some(bound)
     } else if bounded || fetch {
         Some(CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES)
     } else {
@@ -361,7 +372,7 @@ fn provider_reply_bound(
 
 pub(super) fn legacy_content_line(value: &serde_json::Value) -> Vec<u8> {
     content_line(value, || {
-        "This file is too large for a single reply.".into()
+        say!("server.this_file_is_too_large_for_a_single_reply").into()
     })
 }
 
@@ -374,7 +385,10 @@ pub(super) fn says_too_large(line: &[u8]) -> bool {
 // Report the same limit as read_peer_line even when the holder catches it first.
 pub(super) fn bounded_content_line(value: &serde_json::Value) -> Vec<u8> {
     content_line(value, || {
-        format!("The reply exceeds {CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES} bytes.")
+        format!(
+            say!("server.the_reply_exceeds_carrier_bounded_invoke_max"),
+            CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES
+        )
     })
 }
 
@@ -534,6 +548,7 @@ mod tests {
             let cid = tests::raw_bytes_cid(bytes);
             let result = get_shared_content_from_peer(
                 &registry,
+                tests::for_ann(home.path()),
                 "peer",
                 &cid,
                 "File: 🌎",
@@ -551,7 +566,7 @@ mod tests {
         assert_eq!(imports.len(), 2, "oversize must stop before add_path");
         for path in imports.iter() {
             let folder = path.parent().unwrap().parent().unwrap();
-            assert_eq!(folder, home.path().join("ipfs-in"));
+            assert_eq!(folder, home.path().canonicalize().unwrap().join("ipfs-in"));
             assert!(
                 !path.exists(),
                 "remove the staged file after either CID outcome"
@@ -633,7 +648,8 @@ mod tests {
         let size = 131073u64;
         let mut frame = size.to_be_bytes().to_vec();
         frame.resize(8 + size as usize, 5);
-        let request = json!({"serve_nonce":null,"path":"Files/testName: 🌎?#"});
+        let request = json!({"serve_nonce":null,"path":"Files/testName: 🌎?#",
+            "mint_replica":{"payload":{"nonce":"n"}}});
         let ((len, _), receipt) = transfer_file(
             &mut sent,
             &mut frame.as_slice(),
@@ -650,6 +666,7 @@ mod tests {
         let msg: serde_json::Value = serde_json::from_slice(&sent).unwrap();
         assert!(msg.get("serve_nonce").is_none());
         assert_eq!(msg["path"], request["path"]);
+        assert_eq!(msg["mint_replica"], request["mint_replica"]);
         for (data, expected) in [
             (2u64.to_be_bytes().to_vec(), "content_too_large"),
             (vec![0; 9], "Content exceeds its declared size"),

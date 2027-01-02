@@ -2,9 +2,10 @@ import http from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {resolve,extname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {pageFolder} from './app-page-folder.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 export const evmAddress='0x'+'12'.repeat(20),walletconnectAddress='0x'+'56'.repeat(20),bitcoinAddress='bc1q'+'a'.repeat(38);
-export const relayNotice="Your wallet connects through a relay that can see this computer's internet address.";
+export const relayNotice="Your wallet connects through a relay that can see the address this computer connects from.";
 export const sampleMethod=(connector='metamask',sign_in_enabled=true)=>({proof_binding_id:`wallet:${connector}`,connector,address:connector==='unisat'?bitcoinAddress:connector==='walletconnect'?walletconnectAddress:evmAddress,chain_id:connector==='unisat'?0:20,network:connector==='unisat'?'bitcoin':'',sign_in_enabled,created_at:Math.floor(Date.parse('2026-11-20T15:00:00Z')/1000),last_used_at:Math.floor(Date.parse('2026-11-21T15:00:00Z')/1000)});
 // API fixtures project two independent saved uses for the real UI modules.
 export function fixtureInventory(state) {
@@ -93,6 +94,33 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
           if(['add'].includes(c.action))Object.assign(c.approval.request,{address:body.address,chain_id:body.chain_id});
           return json({ceremony_id:c.ceremony_id,message:c.message,expires_at:c.expires_at,...(['add'].includes(c.action)?{approval:c.approval}:{})});
         }
+        if(path==='/api/auth/wallet/signin/phone') {
+          const c=[...state.ceremonies.values()].find(c=>c.instance_id===body.instance_id);
+          if(!c||c.cancelled||c.result||now>=c.expires_at||body.attempt_token!==c.attempt_token||c.actor&&req.headers['x-elastos-home-token']!==c.actor)return json({error:'wallet_signin_refused'},403);
+          if(body.operation==='connect') {
+            if(c.phone)return json({},403);
+            c.phone={news:0,paired:false,address:walletconnectAddress,chain_id:20,hold:state.holdSignature===true,reject:state.rejectSignature===true};
+            state.phone=c.phone;
+            return json({stage:'code',news:0,qr:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',uri:'wc:'+'a'.repeat(64)+'@2?relay-protocol=irn&symKey='+'b'.repeat(64)});
+          }
+          const phone=c.phone;
+          if(!phone)return json({},403);
+          if(body.operation==='sign') {
+            if(!phone.paired||phone.asked||!c.message||body.message!==c.message)return json({},403);
+            phone.asked=true;
+            state.calls.push({path:'/api/fixture-sdk',body:{method:'personal_sign',params:[body.message,phone.address]},headers:{},status:200});
+            if(phone.reject)phone.over=4001;
+            else if(!phone.hold)phone.signature='fixture-signature';
+            phone.news++;
+          } else if(body.operation!=='look')return json({},403);
+          else if(body.after===phone.news) {
+            for(let waited=0;waited<1000&&body.after===phone.news&&!c.cancelled&&!c.result;waited+=20)await new Promise(done=>setTimeout(done,20));
+            if(c.cancelled||c.result)return json({error:'wallet_signin_refused'},403);
+          }
+          if(phone.over)return json({stage:'ended',news:phone.news,code:phone.over});
+          if(!phone.paired)return json({stage:'code',news:phone.news});
+          return json({stage:'connected',news:phone.news,address:phone.address,chain_id:phone.chain_id,name:'Fixture Wallet',signature:phone.signature||null});
+        }
         if(path==='/api/auth/passkey-step-up/begin') {
           const id=`step-up:${++state.serial}`;state.stepUps.set(id,{operation:body.operation,request:body.request});
           return json({schema:'elastos.auth.passkey-step-up.begin.result/v1',ceremony_id:id,options:{publicKey:{challenge:'YWJj',rpId:'127.0.0.1',allowCredentials:[{type:'public-key',id:'YWJj'}]}}});
@@ -160,13 +188,18 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
         if(path==='/api/apps/wallet-walletconnect/storage'&&!req.headers['x-elastos-wallet-attempt'])return json(state.wcConnected?{'wc//session':[{expiry:now+600}]}:{});
         const connectorRead=path.match(/^\/api\/apps\/(wallet-metamask|wallet-unisat|wallet-walletconnect)\/wallet\/(accounts|approvals)$/);
         if(connectorRead)return json(connectorRead[2]==='accounts'?{accounts:state.connected.filter(a=>a.connector_id===connectorRead[1])}:{approval_requests:[]});
-        if(path==='/api/apps/home/wallet-connector/bitcoin/link/challenge')return json({schema:'elastos.home.wallet-connector.effect.result/v1',action:'bitcoin_link_challenge',connector_id:'wallet-unisat',challenge:{schema:'elastos.wallet.bitcoin_challenge/v1',challenge_id:'bitcoin-ownership',message:'Runtime Bitcoin ownership message',expires_at:Math.floor(now)+180,address:selectedBitcoin,network:'bitcoin',resources:[],proof_type:'bip322_simple'}});
+        // One proof for one question to one connection, as Home does it.
+        const ownership=(words)=>{state.ownership={path:path.replace('challenge','verify'),token:body?.connector_token,message:words+' '+(++state.serial)};return state.ownership.message;};
+        const proven=()=>{const asked=state.ownership;state.ownership=undefined;return Boolean(asked?.token)&&asked.path===path&&body.connector_token===asked.token&&body.message===asked.message&&body.signature==='fixture-signature';};
+        if(path==='/api/apps/home/wallet-connector/bitcoin/link/challenge')return json({schema:'elastos.home.wallet-connector.effect.result/v1',action:'bitcoin_link_challenge',connector_id:'wallet-unisat',challenge:{schema:'elastos.wallet.bitcoin_challenge/v1',challenge_id:'bitcoin-ownership',message:ownership('Runtime Bitcoin ownership message'),expires_at:Math.floor(now)+180,address:selectedBitcoin,network:'bitcoin',resources:[],proof_type:'bip322_simple'}});
         if(path==='/api/apps/home/wallet-connector/bitcoin/link/verify') {
+          if(!proven())return json({error:'invalid_proof'},400);
           state.connected.push({account_id:'app:bitcoin',connector_id:'wallet-unisat',address:selectedBitcoin,chain_namespace:'bip122:000000000019d6689c085ae165831e93',proof_type:'bip322'});
           return json({schema:'elastos.home.wallet-connector.effect.result/v1',action:'bitcoin_link_complete',connector_id:'wallet-unisat',status:'linked'});
         }
-        if(path==='/api/apps/home/wallet-connector/evm/link/challenge')return json({schema:'elastos.home.wallet-connector.effect.result/v1',action:'evm_link_challenge',connector_id:'wallet-metamask',challenge:{schema:'elastos.auth.challenge/v1',challenge_id:'link',message:'Runtime ownership message',expires_at:Math.floor(now)+180,resources:[]}});
+        if(path==='/api/apps/home/wallet-connector/evm/link/challenge')return json({schema:'elastos.home.wallet-connector.effect.result/v1',action:'evm_link_challenge',connector_id:'wallet-metamask',challenge:{schema:'elastos.auth.challenge/v1',challenge_id:'link',message:ownership('Runtime ownership message'),expires_at:Math.floor(now)+180,resources:[]}});
         if(path==='/api/apps/home/wallet-connector/evm/link/verify') {
+          if(!proven())return json({error:'invalid_proof'},400);
           if(!state.connected.some(a=>a.address===selectedEvm))state.connected.push({account_id:'payment:new',connector_id:'wallet-metamask',address:selectedEvm,chain_namespace:'eip155:20',proof_type:'siwe'});
           return json({schema:'elastos.home.wallet-connector.effect.result/v1',action:'evm_link_complete',connector_id:'wallet-metamask',status:'linked'});
         }
@@ -200,7 +233,6 @@ import {handleWalletSigninRequest} from '/apps/home/wallet-signin-host.mjs?v=wal
 import {walletSigninApi} from '/apps/home/wallet-signin-view.mjs?v=wallet-signin-4';
 import {selectConnectedWalletConnect} from '/apps/home/wallet-signin-connector.mjs?v=wallet-signin-4';
 import {openWalletSigninEntry} from '/apps/home/wallet-signin-window.mjs?v=wallet-signin-4';
-import {homeGuiReply} from '/apps/home-gui/home-gui-authority.js';
 import {handleHomeWalletConnectorEffect,connectInventoryWallet} from '/apps/home/home-wallet-connector-host.js?v=home-sync202-1';
 import {handleWalletAppUse,retireWalletAppUse} from '/apps/home/wallet-app-use-host.mjs';
 const contexts=new WeakMap();
@@ -219,7 +251,7 @@ async function openConnector(target) {
   void openFixtureConnector('wallet').then(opened=>{
    visible={targetId:'wallet',source:opened.source};contextsByToken.set(opened.homeToken,visible);
    window.fixtureWindowChoice='visible-wallet';
-   dispatchEvent(new MessageEvent('message',{source:desktop,origin:'null',data:homeGuiReply({type:'home:wallet-connect-entry-ready',requestId:message.requestId,walletToken:opened.homeToken},'fixture-desktop')}));
+   dispatchEvent(new MessageEvent('message',{source:desktop,origin:'null',data:{type:'home:wallet-connect-entry-ready',requestId:message.requestId,walletToken:opened.homeToken,homeToken:'fixture-desktop'}}));
   });return true;
  }});
 }
@@ -251,13 +283,16 @@ addEventListener('message',event=>{
   wallet.src='/apps/wallet/?wallet_entry='+encodeURIComponent(event.data.query.wallet_entry)+'&home_origin='+encodeURIComponent(location.origin)+'#home_token=fixture-wallet';return;
  }
  if(event.data?.type==='home:open-target'&&frame.dataset.target==='wallet'&&event.data.target==='system'){for(const f of document.querySelectorAll('#fixture-desktop iframe'))f.hidden=f.dataset.target!=='system';return;}
- if(event.data?.type==='home:open-target'&&frame.dataset.target==='wallet'&&event.data.homeToken==='fixture-wallet'&&['wallet-metamask','wallet-unisat','wallet-walletconnect'].includes(event.data.target)){void openConnector(event.data.target);return;}
+ // Wallet's former page asks for a window that Home refuses today. A test of that page sees only that
+ // the press arrived. How a person connects these wallets stands in wallet-connect-question.test.mjs.
+ if(event.data?.type==='home:open-target'&&frame.dataset.target==='wallet'&&event.data.homeToken==='fixture-wallet'&&['wallet-metamask','wallet-unisat'].includes(event.data.target)){window.fixtureRefusedConnection=event.data.target;return;}
+ if(event.data?.type==='home:open-target'&&frame.dataset.target==='wallet'&&event.data.homeToken==='fixture-wallet'&&event.data.target==='wallet-walletconnect'){void openConnector(event.data.target);return;}
  const context=contexts.get(frame)||{kind:'app-frame',targetId:frame.dataset.target,source:event.source,homeToken:'fixture-'+frame.dataset.target,walletEffectState:{inFlight:false,requestIds:new Set()}};contexts.set(frame,context);
  if(event.data?.type==='home:app-ready'&&event.data.homeToken===context.homeToken)retireWalletAppUse(context);
  if(handleWalletAppUse(event,context,{
   inventory:()=>walletSigninApi('/api/apps/wallet/wallet/inventory',undefined,'fixture-home'),
   current:()=>frame.isConnected,
-  connect:async(entry,current)=>{const opened=await openFixtureConnector(entry.sign_in.connector);const target=document.querySelector('iframe[data-target='+entry.sign_in.connector+']');const c={kind:'app-frame',targetId:target.dataset.target,source:opened.source,homeToken:opened.homeToken,walletEffectState:{inFlight:false,requestIds:new Set()}};if(entry.sign_in.connector!=='wallet-walletconnect')for(const f of document.querySelectorAll('#fixture-desktop iframe'))f.hidden=f!==frame;let watch;const controller=new AbortController();try{if(entry.sign_in.connector==='wallet-walletconnect'){watch=setInterval(()=>{if(!current())controller.abort();},100);await selectConnectedWalletConnect({signal:controller.signal,method:entry.sign_in,appUse:true,ready:()=>{for(const f of document.querySelectorAll('#fixture-desktop iframe'))f.hidden=f!==frame;}},{open:async()=>opened,current:()=>target.isConnected});}else await connectInventoryWallet(entry,c,current);}finally{clearInterval(watch);controller.abort();opened.close();}},
+  connect:async(entry,current)=>{const id=entry.sign_in.connector;if(id!=='wallet-walletconnect'){for(const f of document.querySelectorAll('#fixture-desktop iframe'))f.hidden=f!==frame;await connectInventoryWallet(entry,{kind:'app-frame',targetId:id,source:null,homeToken:'fixture-'+id,walletEffectState:{inFlight:false,requestIds:new Set()}},current);return;}const opened=await openFixtureConnector(id);const target=document.querySelector('iframe[data-target='+id+']');let watch;const controller=new AbortController();try{watch=setInterval(()=>{if(!current())controller.abort();},100);await selectConnectedWalletConnect({signal:controller.signal,method:entry.sign_in,appUse:true,ready:()=>{for(const f of document.querySelectorAll('#fixture-desktop iframe'))f.hidden=f!==frame;}},{open:async()=>opened,current:()=>target.isConnected});}finally{clearInterval(watch);controller.abort();opened.close();}},
   changed:()=>{},focus:()=>{for(const f of document.querySelectorAll('#fixture-desktop iframe'))f.hidden=f!==frame;},
  }))return;
  if(handleHomeWalletConnectorEffect(event,context,event.data))return;
@@ -287,7 +322,7 @@ export async function disconnectWalletConnectEvm(){}
         if(homeAsset) {match[1]='home';match[2]=homeAsset[1];}
         if(!match)return json({},404);
         const [,capsule,asset]=match;
-        file=resolve(root,'capsules',capsule,asset.startsWith('vendor/')?asset:'browser/'+(asset||'index.html'));
+        file=resolve(root,asset.startsWith('vendor/')?`capsules/${capsule}/${asset}`:`${pageFolder(capsule)}/${asset||'index.html'}`);
         if(!file.startsWith(resolve(root,'capsules')+'/'))return json({},404);
       }
       let content=await readFile(file);
@@ -299,7 +334,16 @@ export async function disconnectWalletConnectEvm(){}
   // first let the quiet connection go and never read the request (read ECONNRESET).
   server.keepAliveTimeout=0;
   await new Promise(resolve=>server.listen(port,'127.0.0.1',resolve));origin=`http://127.0.0.1:${server.address().port}`;
-  return {origin,state,async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
+  // What the phone of the newest sign-in attempt does.
+  const phone=what=>{
+    const p=state.phone;
+    if(what==='fixture-pair')p.paired=true;
+    if(what==='fixture-sign-pending')p.hold=true;
+    if(what==='fixture-release-signature'){p.hold=false;if(p.asked&&!p.over)p.signature='fixture-signature';}
+    if(what==='fixture-account-change')p.over='changed';
+    p.news++;
+  };
+  return {origin,state,phone,async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }
 
 // Boundary fixture: browsers/extensions and passkey authenticators are external signers.

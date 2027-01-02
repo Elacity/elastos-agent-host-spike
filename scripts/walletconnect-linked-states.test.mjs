@@ -39,12 +39,12 @@ for(const engine of ['chromium','webkit']) {
  test(`two-network approval events preserve the linked selection in ${engine}`,windowTestOptions(engine,60000),async t=>{
   const r=await linkedWindow(t,engine);await r.link();assert.equal(r.fixture.state.accounts.length,1);
   await r.peer.approvalEvents();await r.refresh();await r.state('linked');await r.capture('two-networks-unchanged');
-  assert.doesNotMatch(await r.frame.locator('main').innerText(),/now shows|different account|different network/);
+  assert.doesNotMatch(await r.frame.locator('main').innerText(),/now shows|different account|different network|different chain/);
   assert.equal(r.fixture.state.verified,1);
   await r.peer.changeChain('eip155:8453');await r.state('saved-unlinked');await r.capture('network-changed');
-  assert.match(await r.frame.locator('main').innerText(),/different network/);
+  assert.match(await r.frame.locator('main').innerText(),/different chain/);
   await r.peer.changeChain('eip155:1');await r.state('linked');await r.capture('original-network-returned');
-  assert.doesNotMatch(await r.frame.locator('main').innerText(),/now shows|different account|different network/,'returning to the linked selection clears the old change notice');
+  assert.doesNotMatch(await r.frame.locator('main').innerText(),/now shows|different account|different network|different chain/,'returning to the linked selection clears the old change notice');
   await r.peer.changeChain('eip155:8453');await r.state('saved-unlinked');await r.click('finish');await r.state('linked');
   assert.equal(r.fixture.state.accounts.length,2,'both network proofs are stored');
   await r.expectWalletAccounts(2);await r.capture('same-address-on-both-networks');

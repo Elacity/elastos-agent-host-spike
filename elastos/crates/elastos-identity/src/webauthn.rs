@@ -800,6 +800,19 @@ impl IdentityManager {
         rp_id: &str,
         rp_origin: &str,
     ) -> anyhow::Result<AuthenticationOutcome> {
+        self.complete_authentication_with(session_token, response, rp_id, rp_origin, |_| {})
+    }
+
+    /// The same. `proven` hears of the passkey once its answer is right and
+    /// before its use is saved, so it can make room for that on a full disk.
+    pub fn complete_authentication_with(
+        &mut self,
+        session_token: &str,
+        response: &AuthenticationResponse,
+        rp_id: &str,
+        rp_origin: &str,
+        proven: impl FnOnce(&StoredCredential),
+    ) -> anyhow::Result<AuthenticationOutcome> {
         let pending = self
             .challenges
             .remove(session_token)
@@ -890,13 +903,15 @@ impl IdentityManager {
             .verify(&signed_data, &sig_bytes)
             .map_err(|e| anyhow::anyhow!("Signature verification failed: {}", e))?;
 
+        let mut credential = stored.clone();
+        credential.sign_count = sign_count;
+        proven(&credential);
+
         // Update sign count
         self.store
             .update_sign_count(&stored.credential_id, sign_count);
         self.store.save()?;
 
-        let mut credential = stored.clone();
-        credential.sign_count = sign_count;
         let user_id = self
             .store
             .user_id()
@@ -2034,6 +2049,45 @@ mod tests {
                 _user_handle: None,
             },
             _type: "public-key".to_string(),
+        }
+    }
+
+    /// Whoever makes room for a sign-in on a full disk hears of the passkey before
+    /// anything is saved, and never of one whose answer is wrong.
+    #[cfg(unix)]
+    #[test]
+    fn a_proven_passkey_is_named_before_its_use_is_saved() {
+        use p256::ecdsa::signature::Signer;
+        let root = tempfile::tempdir().unwrap();
+        let (rp, origin) = ("localhost", "http://localhost");
+        let mut manager = IdentityManager::new(root.path().into()).unwrap();
+        let begin = manager.begin_registration("made", rp, origin).unwrap();
+        let made = registration_response(&begin.public_key.challenge, rp, origin);
+        let made = manager.complete_registration("made", &made, rp, origin);
+        let id = made.unwrap().credential.credential_id;
+        let saved = || std::fs::read(root.path().join("identity/credentials.json")).unwrap();
+        let before = saved();
+        for right in [false, true] {
+            let begin = manager.begin_authentication("login", rp).unwrap();
+            let flags = FLAG_USER_PRESENT | FLAG_USER_VERIFIED;
+            let mut answer = assertion_response(&begin.public_key.challenge, origin, rp, flags, 1);
+            answer.raw_id = id.clone();
+            if right {
+                let part = |text: &str| URL_SAFE_NO_PAD.decode(text).unwrap();
+                let mut signed = part(&answer.response.authenticator_data);
+                signed.extend_from_slice(&Sha256::digest(part(&answer.response.client_data_json)));
+                let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+                let signature: p256::ecdsa::Signature = key.sign(&signed);
+                answer.response.signature = URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes());
+            }
+            let mut named = None;
+            let done = manager.complete_authentication_with("login", &answer, rp, origin, |key| {
+                named = Some((key.credential_id.clone(), key.sign_count, saved()));
+            });
+            assert_eq!(done.is_ok(), right);
+            let expected = right.then(|| (id.clone(), 1, before.clone()));
+            assert!(named == expected, "right answer: {right}");
+            assert_eq!(saved() == before, !right);
         }
     }
 

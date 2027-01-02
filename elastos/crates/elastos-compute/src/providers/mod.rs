@@ -5,7 +5,10 @@ pub mod bus2_ui;
 mod component;
 mod fuel_bucket;
 mod module_instantiate;
+pub mod screen;
+mod space_program;
 pub use module_instantiate::{check_part, ModuleBundle};
+pub use space_program::SpaceProgram;
 
 use std::cell::Cell;
 use std::future::Future;
@@ -13,6 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub use component::app_bus::{AppPort, HomeJob, HomeReply, WorkerBus};
+pub use component::desk::DeskRead;
 pub use component::worker::{
     compile_app, pack_source, run_v1, run_v1_app, run_v2_app, run_v2_guest, AppCode, WorkerStop,
     LINKED_INTERFACES, PAID_INTERFACE,
@@ -24,7 +28,7 @@ pub use component::TestGate;
 pub use component::{
     ActivationOrder, ActivationOutcome, AppPreparer, ComponentProvider, DriverCause, HostState,
     LaunchRead, PickerInput, ResidentActivation, WorkerJob, WorkerLauncher, WorkerStart, APP_ENDED,
-    COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    APP_LIMITS, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
     V2_FRAME_ROUTE_DEADLINE,
 };
 

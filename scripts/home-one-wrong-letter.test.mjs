@@ -47,7 +47,7 @@ describe("One wrong letter is one wrong letter", () => {
       await page.keyboard.press("Backspace");
       await page.keyboard.type("s");
       await page.keyboard.press("Enter");
-      await desktop.locator('body[data-home-status="ready"]').waitFor();
+      await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
       assert.deepEqual(home.asked, [["unlock", WRONG], ["unlock", `${WRONG}z`], ["unlock", PHRASE]], "Home checks each try itself");
       const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.querySelector("#keys-phrase").value]));
       assert.ok(!kept.includes("maple"), "the text is nowhere any more");

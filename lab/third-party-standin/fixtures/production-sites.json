@@ -88,19 +88,25 @@
     "uses": [
       {
         "count": 1,
-        "file": "elastos/crates/elastos-server/src/carrier.rs",
-        "function": "handle_gossip_event",
+        "file": "elastos/crates/elastos-server/src/carrier/gossip_state.rs",
+        "function": "handle_gossip_event_with_epoch",
         "label": "GOSSIP_WIRE_MESSAGE_MAX_BYTES"
       },
       {
         "count": 1,
-        "file": "elastos/crates/elastos-server/src/carrier.rs",
+        "file": "elastos/crates/elastos-server/src/carrier/gossip_state.rs",
         "function": "serialize_gossip_wire_message",
         "label": "GOSSIP_WIRE_MESSAGE_MAX_BYTES"
       },
       {
         "count": 1,
-        "file": "elastos/crates/elastos-server/src/carrier.rs",
+        "file": "elastos/crates/elastos-server/src/carrier/gossip_state.rs",
+        "function": "spawn_carrier_gossip_detached",
+        "label": "GOSSIP_WIRE_MESSAGE_MAX_BYTES"
+      },
+      {
+        "count": 1,
+        "file": "elastos/crates/elastos-server/src/carrier/gossip_state.rs",
         "function": "spawn_carrier_gossip_for",
         "label": "GOSSIP_WIRE_MESSAGE_MAX_BYTES"
       }
@@ -124,7 +130,13 @@
       {
         "count": 1,
         "file": "elastos/crates/elastos-server/src/api/gateway_guest_saves.rs",
-        "function": "open_to_guests",
+        "function": "only_reads",
+        "label": "provider_operation_action"
+      },
+      {
+        "count": 1,
+        "file": "elastos/crates/elastos-server/src/api/gateway_people_app.rs",
+        "function": "read",
         "label": "provider_operation_action"
       },
       {
@@ -147,6 +159,12 @@
       },
       {
         "count": 1,
+        "file": "elastos/crates/elastos-server/src/provider_resource.rs",
+        "function": "own_app_resource",
+        "label": "provider_operation_action"
+      },
+      {
+        "count": 1,
         "file": "elastos/crates/elastos-server/src/resource_bridge.rs",
         "function": "resource_invoke_dispatch",
         "label": "provider_operation_action"
@@ -156,9 +174,9 @@
       "Admin": 1,
       "Delete": 1,
       "Execute": 1,
-      "Message": 2,
-      "Read": 11,
-      "Write": 9
+      "Message": 3,
+      "Read": 16,
+      "Write": 14
     }
   },
   "h6_launch_calls": [
@@ -269,7 +287,7 @@
       "label": ".provides"
     },
     {
-      "count": 7,
+      "count": 1,
       "file": "elastos/crates/elastos-common/src/manifest.rs",
       "function": "validate",
       "label": ".provides"
@@ -278,6 +296,12 @@
       "count": 1,
       "file": "elastos/crates/elastos-common/src/manifest.rs",
       "function": "validate_execution_metadata",
+      "label": ".provides"
+    },
+    {
+      "count": 6,
+      "file": "elastos/crates/elastos-common/src/manifest.rs",
+      "function": "validate_installed_record",
       "label": ".provides"
     },
     {
@@ -326,6 +350,12 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
       "function": "provider_scheme",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/custody_cmd.rs",
+      "function": "nodes_output",
       "label": ".provides"
     },
     {
@@ -391,7 +421,7 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
-      "function": "install",
+      "function": "peer_preflight",
       "label": ".provides"
     },
     {
@@ -432,6 +462,12 @@
     },
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_pool_setup.rs",
+      "function": "slot_records_and_descriptors",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/inspect_provider/dispatch.rs",
       "function": "provided_scheme",
       "label": ".provides"
@@ -467,9 +503,33 @@
       "label": ".provides"
     },
     {
-      "count": 5,
+      "count": 2,
       "file": "elastos/crates/elastos-server/src/operator_control.rs",
-      "function": "upsert_peer",
+      "function": "normalize_upsert_peer",
+      "label": ".provides"
+    },
+    {
+      "count": 3,
+      "file": "elastos/crates/elastos-server/src/operator_control.rs",
+      "function": "upsert_peer_unlocked",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/outside_services.rs",
+      "function": "of",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/outside_services.rs",
+      "function": "own_name",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/publisher_key.rs",
+      "function": "record_step",
       "label": ".provides"
     },
     {
@@ -492,6 +552,12 @@
     }
   ],
   "registration": [
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/examples/same_computer_speed.rs",
+      "function": "home",
+      "label": "register_sub_provider"
+    },
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/collaboration_custody_messages.rs",
@@ -545,6 +611,12 @@
       "file": "elastos/crates/elastos-server/src/main.rs",
       "function": "get_content_registry_with_local_ipfs_backend",
       "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/person_move/wire.rs",
+      "function": "let_homes_ask",
+      "label": "register_runtime_provider_target"
     },
     {
       "count": 1,
@@ -652,6 +724,18 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/server_infra.rs",
       "function": "start_did_provider",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/kept.rs",
+      "function": "start_did",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/kept.rs",
+      "function": "start_files",
       "label": "register_sub_provider"
     },
     {

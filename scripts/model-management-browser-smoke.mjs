@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
+import { capsuleManifestPath } from "./check-product-data.mjs";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { once } from "node:events";
 import { chromium, inertSystemApiResponse, makeSystemSummary, makeAppearanceRecord } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { pageFolder } from "./lib/app-page-folder.mjs";
 
 const root = resolve(new URL("../", import.meta.url).pathname);
 const cid = `bafybei${"a".repeat(52)}`;
@@ -94,7 +96,7 @@ function catalog() {
   ] };
 }
 const manifests = Object.fromEntries(await Promise.all(["marketplace", "system"].map(async name =>
-  [name, JSON.parse(await readFile(resolve(root, `capsules/${name}/capsule.json`), "utf8"))])));
+  [name, JSON.parse(await readFile(resolve(root, capsuleManifestPath("capsules", name)), "utf8"))])));
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, "http://fixture");
   const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token", "access-control-allow-methods": "GET,POST,OPTIONS" };
@@ -145,7 +147,7 @@ const server = createServer(async (req, res) => {
         if (protectReclaim) {
           json({
             schema: "elastos.capsules.invoke-result/v1", status: "error",
-            code: protectReclaim === "kept" ? "kept_by_another_person" : "preparation_unavailable",
+            code: protectReclaim === "kept" ? "kept_by_another_person" : "model_busy",
             message: "Model preparation is unavailable.", capsule: input.capsule, interface: input.interface,
             method: input.method, request_id: input.request_id,
           }, 409);
@@ -172,10 +174,11 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/provider/object/list_runtime_custody") { json({ schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false }); return; }
     if (url.pathname.startsWith("/api/")) { json(inertSystemApiResponse(url.pathname) || {}); return; }
     // The fixture serves each capsule's real browser tree, including vendored helpers.
-    const match = url.pathname.match(/^\/apps\/([^/]+)\/(.*)$/);
+    const match = url.pathname.match(/^\/apps\/([a-z0-9-]+)\/(.*)$/);
     if (!match) { res.writeHead(404); res.end(); return; }
-    const asset = resolve(root, "capsules", match[1], "browser", match[2] || "index.html");
-    assert.ok(asset.startsWith(`${root}/capsules/`));
+    const base = resolve(root, pageFolder(match[1]));
+    const asset = resolve(base, match[2] || "index.html");
+    assert.ok(asset.startsWith(`${base}/`));
     const bytes = await readFile(asset);
     res.writeHead(200, { ...headers, "content-type": ({ ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css" })[extname(asset)] || "application/octet-stream" }); res.end(bytes);
   } catch (error) { fixtureErrors.push(String(error)); json({ fixture_error: String(error) }, 500); }
@@ -183,7 +186,7 @@ const server = createServer(async (req, res) => {
 server.listen(0, "127.0.0.1"); await once(server, "listening");
 const browser = await chromium.launch({ headless: true,
   ...productSmokeLaunchOptions() });
-let activePage;
+let activePage, activeSurface;
 try {
   for (const app of ["marketplace", "system"]) {
     // Marketplace renders the compact detail: Get instead of Use, Stop instead of Cancel preparation,
@@ -200,7 +203,7 @@ try {
     } : {
       fits: "The computer that runs Home has enough memory for this model. Replies also need some of it free when the model runs.",
       insufficient: "The computer that runs Home has less memory than this model requires. Choose a smaller model.",
-      unavailable: "This Home could not check the device memory. Ask an admin of this Home to check the memory limits, then try again.",
+      unavailable: "This Home could not check the memory of the computer that runs it. Ask an admin of this Home to check the memory limits, then try again.",
     };
     phase = "unprepared"; kept = false; failure = false; calls.length = 0;
     dispatchUnavailableReason = null;
@@ -210,8 +213,16 @@ try {
     activePage = page;
     const pageErrors = [];
     page.on("pageerror", error => pageErrors.push(String(error)));
-    await page.goto(`http://127.0.0.1:${server.address().port}/?app=${app}`);
+    const origin = `http://127.0.0.1:${server.address().port}`;
     const frame = page.frameLocator("iframe");
+    const surface = activeSurface = frame.locator("body");
+    await page.goto(`${origin}/?app=${app}`);
+    async function assertRedacted(expected) {
+      await frame.getByText(expected, { exact: true }).waitFor();
+      const text = await surface.innerText();
+      assert.ok(text.includes(expected), "the redaction check must see the model status");
+      assert.doesNotMatch(text, /\/secret|credential|private provider|private runtime provider/);
+    }
     async function refreshModels() {
       const refresh = frame.locator('[data-model-control="refresh"]');
       if (app === "marketplace" && !(await refresh.count())) {
@@ -254,7 +265,7 @@ try {
       await row.click();
     }
     await (app === "marketplace" ? frame.locator(".modal-title") : frame.getByRole("heading", { name: "Fixture model", exact: true })).waitFor();
-    assert.match(await frame.locator("body").textContent(), /did:key:zFixturePublisher/);
+    assert.match(await surface.textContent(), /did:key:zFixturePublisher/);
     if (app === "marketplace") {
       // The model detail is the app detail: About, Status, Available actions and Technical details,
       // with the size as a Status row and the forward action next to Close in the footer.
@@ -285,8 +296,7 @@ try {
     }
     modelMemoryFit = "private provider /secret credential";
     await refreshModels();
-    await frame.getByText("Models are unavailable. Check your connection and trusted catalog, then retry.", { exact: true }).waitFor();
-    assert.doesNotMatch(await frame.locator("body").innerText(), /\/secret|credential|private provider/);
+    await assertRedacted("Models are unavailable. Check your connection and trusted catalog, then retry.");
     modelMemoryFit = "fits";
     await refreshModels();
     await frame.getByText(memory.fits, { exact: true }).waitFor();
@@ -322,7 +332,7 @@ try {
     }
     preparationFailure = null; phase = "capacity_pending";
     await refreshModels();
-    await frame.getByText("Waiting for free space. This model needs 1.0 KB on this Home, plus 2 GB kept free. Free some space and it continues.", { exact: true }).waitFor();
+    await frame.getByText("Waiting for free space. The model has 1.0 KB left to download. Home needs extra space for setup and keeps 2 GiB free. Free up space on the computer that runs Home. Setup resumes when there is enough room.", { exact: true }).waitFor();
     assert.equal(await frame.getByRole("button", { name: stop, exact: true }).count(), 1);
     assert.equal(calls.filter(c => c.method === "content.use").length, 0, "pending status never starts another Use");
     phase = "reclaimed";
@@ -336,7 +346,7 @@ try {
     await frame.getByText(copy.absent, { exact: true }).waitFor();
     for (const [code, explanation] of [
       ["model_memory_insufficient", "The computer that runs Home has less memory than this model requires. Choose a smaller model."],
-      ["model_memory_observation_unavailable", "This Home could not check the device memory. Ask an admin of this Home to check the memory limits, then try again."],
+      ["model_memory_observation_unavailable", "This Home could not check the memory of the computer that runs it. Ask an admin of this Home to check the memory limits, then try again."],
       ["memory_budget_unavailable", "This model exceeds the local model memory budget. Choose a smaller model or increase the budget, then Retry."],
       ["cache_budget_unavailable", "This model does not fit the local cache budget. Remove an unneeded model, choose a smaller model, or increase the budget, then Retry."],
       ["request_expired", "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again."],
@@ -344,9 +354,8 @@ try {
     ]) {
       useRefusal = { code, ...(code === "not_enough_free_space" ? { message: explanation } : {}) };
       await frame.getByRole("button", { name: acquire, exact: true }).click();
-      await frame.getByText(explanation, { exact: true }).waitFor();
+      await assertRedacted(explanation);
       assert.equal(await frame.getByRole("button", { name: acquire, exact: true }).isEnabled(), true);
-      assert.doesNotMatch(await frame.locator("body").innerText(), /\/secret|credential|private provider/);
     }
     for (const refusal of [
       { code: "memory_budget_unavailable", wrongIdentity: true },
@@ -354,8 +363,7 @@ try {
     ]) {
       useRefusal = refusal;
       await frame.getByRole("button", { name: acquire, exact: true }).click();
-      await frame.getByText("Model action could not be confirmed. Refresh to check its status.", { exact: true }).waitFor();
-      assert.doesNotMatch(await frame.locator("body").innerText(), /\/secret|credential|private provider/);
+      await assertRedacted("Model action could not be confirmed. Refresh to check its status.");
       useRefusal = null; phase = "reclaimed";
       await refreshModels();
       await frame.getByText(copy.reclaimed, { exact: true }).waitFor();
@@ -466,7 +474,7 @@ try {
       protectReclaim = true;
       await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
       await frame.getByRole("button", { name: "Remove now", exact: true }).click();
-      await frame.getByText("Stop the current reply in Assistant, then try Remove again.", { exact: true }).waitFor();
+      await frame.getByText("The model is busy. Wait for it to finish or stop your current reply in Assistant. Then select Remove from this Home again.", { exact: true }).waitFor();
       await frame.locator("[data-model-management] :is(p, li)").filter({ hasText: /^Available on this Home$/ }).waitFor();
       assert.equal(await frame.getByRole("button", { name: "Remove from this Home", exact: true }).count(), 1, "busy reclaim keeps Remove");
       assert.equal(calls.filter(c => c.method === "content.reclaim").length, reclaimBeforeDecline + 1, "busy Remove now still invokes reclaim");
@@ -474,7 +482,7 @@ try {
       await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
       await frame.getByRole("button", { name: "Remove now", exact: true }).click();
       await frame.getByText("Another person on this Home keeps this model, so its files stay.", { exact: true }).waitFor({ timeout: 5000 });
-      assert.equal(await frame.getByText("Stop the current reply in Assistant, then try Remove again.", { exact: true }).count(), 0);
+      assert.equal(await frame.getByText("The model is busy. Wait for it to finish or stop your current reply in Assistant. Then select Remove from this Home again.", { exact: true }).count(), 0);
       protectReclaim = false;
       await frame.getByRole("button", { name: "Remove from this Home", exact: true }).click();
       await frame.getByRole("button", { name: "Remove now", exact: true }).click();
@@ -511,8 +519,7 @@ try {
       await frame.locator('[data-model-management] input:enabled:not(:checked)').waitFor();
       failure = true;
       await frame.getByRole("checkbox", { name: "Keep on this Home" }).click();
-      await frame.getByText("Model action could not be confirmed. Refresh to check its status.", { exact: true }).waitFor();
-      assert.doesNotMatch(await frame.locator("body").innerText(), /\/secret|private runtime provider/);
+      await assertRedacted("Model action could not be confirmed. Refresh to check its status.");
       failure = false;
       await refreshModels();
       await frame.locator('[data-model-management] input:enabled').waitFor();
@@ -524,7 +531,7 @@ try {
       mismatchRetention = false;
       await refreshModels();
       await frame.locator('[data-model-management] input:enabled:checked').waitFor();
-      assert.equal(await frame.getByRole("button", { name: "Refresh models" }).evaluate(n => n === document.activeElement), true, "refresh retains keyboard focus");
+      assert.equal(await frame.getByRole("button", { name: "Refresh models" }).evaluate(n => n === n.getRootNode().activeElement), true, "refresh retains keyboard focus");
     } else {
       assert.equal(await frame.getByRole("checkbox", { name: "Keep on this Home" }).count(), 0);
       assert.equal(await frame.getByRole("button", { name: "Remove from this Home", exact: true }).count(), 0);
@@ -551,15 +558,15 @@ try {
       assert.equal(await frame.locator("[data-model-management]").evaluate(n => n.scrollWidth <= n.clientWidth + 1), true, `${app} model view clips`);
     };
     await bounds();
-    if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${app}-models-desktop.png` });
+    if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${entry}-models-desktop.png` });
     await page.setViewportSize({ width: 390, height: 740 });
     await bounds();
     if (app === "system") await frame.getByRole("checkbox", { name: "Keep on this Home" }).scrollIntoViewIfNeeded();
-    if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${app}-models-narrow.png` });
+    if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${entry}-models-narrow.png` });
 
     await frame.locator("html").evaluate(node => node.dataset.elTheme = "light");
     await bounds();
-    if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${app}-models-light.png` });
+    if (process.env.MODEL_UI_SCREENSHOTS) await page.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/${entry}-models-light.png` });
     await frame.locator("html").evaluate(node => node.dataset.elTheme = "dark");
     await page.setViewportSize({ width: 1100, height: 800 });
     await pointerReachesApp(1000, 600);
@@ -735,11 +742,11 @@ try {
     await page.close();
   }
   assert.deepEqual(fixtureErrors, []);
-  console.log("PASS Marketplace/System model management browser smoke");
+  console.log("PASS Marketplace and System model management browser smoke");
 } catch (error) {
   if (process.env.MODEL_UI_SCREENSHOTS && activePage && !activePage.isClosed()) {
     await activePage.screenshot({ path: `${process.env.MODEL_UI_SCREENSHOTS}/failure.png` });
-    console.error((await activePage.locator("iframe").contentFrame().locator("body").innerText()).slice(0, 8000));
+    console.error((await activeSurface.innerText({ timeout: 2000 }).catch(() => "")).slice(0, 8000));
   }
   throw error;
 } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolveClose => server.close(resolveClose)); }

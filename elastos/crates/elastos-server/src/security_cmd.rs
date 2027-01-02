@@ -7,20 +7,20 @@ use elastos_runtime::{capability, primitives};
 
 #[derive(Subcommand)]
 pub enum TlsCommand {
-    /// Show where the certificate of `elastos serve --capsule` is, and why nobody has to trust it
+    #[command(about = say!("cli.show_where_the_certificate_of_elastos_serve"))]
     Trust,
-    /// Regenerate leaf certificate (e.g., after IP change)
+    #[command(about = say!("cli.regenerate_leaf_certificate_e_g_after_ip"))]
     Regen,
 }
 
 #[derive(Subcommand)]
 pub enum EmergencyCommand {
-    /// Give Home a new signing key. After a restart of Home all permissions end. It signs nobody out
+    #[command(about = say!("cli.give_home_a_new_signing_key_after_a_restart"))]
     Rotate {
-        /// Reason for the emergency rotation
+        #[arg(help = say!("cli.reason_for_the_emergency_rotation"))]
         #[arg(long, default_value = "key compromise")]
         reason: String,
-        /// Rotate even when Home cannot add this to its audit record
+        #[arg(help = say!("cli.rotate_even_when_home_cannot_add_this_to_its"))]
         #[arg(long)]
         without_record: bool,
     },
@@ -44,62 +44,85 @@ pub fn run_tls(tls_cmd: TlsCommand) -> anyhow::Result<()> {
 
 #[derive(Subcommand)]
 pub enum SecurityCommand {
-    /// Show the running Home's key status
+    #[command(about = say!("cli.show_the_running_homes_key_status"))]
     Status,
-    /// Unlock Home with a passphrase
-    Unlock,
-    /// Lock Home
+    #[command(about = say!("cli.unlock_home_with_a_passphrase"))]
+    Unlock {
+        #[arg(help = say!("cli.let_the_key_store_of_the_computer_that_runs"))]
+        #[arg(long)]
+        key_store: bool,
+    },
+    #[command(about = say!("cli.lock_home"))]
     Lock,
-    /// Set the Home passphrase and wrap this Home's keys with it
+    #[command(about = say!("cli.give_an_open_home_another_passphrase"))]
+    ChangePassphrase {
+        #[arg(help = say!("cli.you_no_longer_know_the_present_passphrase"))]
+        #[arg(long)]
+        forgotten: bool,
+    },
+    #[command(about = say!("cli.let_the_key_store_of_the_computer_that_runs_2"), long_about = say!("cli.let_the_key_store_of_the_computer_that_runs_3"))]
+    KeyStore {
+        #[command(subcommand)]
+        change: KeyStoreCommand,
+    },
+    #[command(about = say!("cli.take_this_homes_entry_out_of_the_key_store"), long_about = say!("cli.take_this_homes_entry_out_of_the_key_store_2"))]
+    #[command(hide = true)]
+    ForgetKeyStore,
+    #[command(about = say!("cli.set_the_home_passphrase_and_wrap_this_homes"))]
     WrapKeys {
-        /// Go on without a saved Recovery Kit. If you lose the passphrase, your
-        /// private files and built-in Wallet accounts are lost for good.
+        #[arg(help = say!("cli.go_on_without_a_saved_recovery_kit_if_you"))]
         #[arg(long)]
         without_recovery_kit: bool,
-        /// You have the file of the Recovery Kit that Home made.
+        #[arg(help = say!("cli.you_have_the_file_of_the_recovery_kit_that"))]
         #[arg(long, conflicts_with = "without_recovery_kit")]
         recovery_kit_saved: bool,
     },
-    /// Check this Home's signed audit record, or a signed review of the program's source
-    ///
-    /// Without a file, it checks the record this Home keeps of sign-ins, approvals and other
-    /// security events. It only reads, so Home may be running. A changed, removed or reordered
-    /// record is refused.
-    ///
-    /// With a file, it checks a signed security review against a source folder.
+    #[command(about = say!("cli.check_this_homes_signed_audit_record_or_a"), long_about = say!("cli.check_this_homes_signed_audit_record_or_a_2"))]
     VerifyAudit {
-        /// Signed review record to check against a source folder
+        #[arg(help = say!("cli.signed_review_record_to_check_against_a"))]
         #[arg(requires = "custodians")]
         file: Option<PathBuf>,
-        /// Source folder that the review covers
+        #[arg(help = say!("cli.source_folder_that_the_review_covers"))]
         #[arg(long, value_name = "DIR", default_value = ".", requires = "file")]
         repo: PathBuf,
-        /// Public key of the person who signs reviews (repeat for more than one)
+        #[arg(help = say!("cli.public_key_of_the_person_who_signs_reviews"))]
         #[arg(long = "custodian", value_name = "KEY", requires = "file")]
         custodians: Vec<String>,
     },
-    /// Read a finished security review and sign it with your own key
-    ///
-    /// It shows what you are about to sign and waits for your answer. Nothing is signed when
-    /// the review does not match the source folder.
+    #[command(about = say!("cli.read_a_finished_security_review_and_sign_it"), long_about = say!("cli.read_a_finished_security_review_and_sign_it_2"))]
     SignReview {
-        /// Review record to sign
+        #[arg(help = say!("cli.review_record_to_sign"))]
         record: PathBuf,
-        /// Source folder that the review covers
+        #[arg(help = say!("cli.source_folder_that_the_review_covers"))]
         #[arg(long, value_name = "DIR", default_value = ".")]
         repo: PathBuf,
-        /// File with your signing key
+        #[arg(help = say!("cli.file_with_your_signing_key"))]
         #[arg(long, value_name = "FILE")]
         key: PathBuf,
-        /// Signed review file to write
+        #[arg(help = say!("cli.signed_review_file_to_write"))]
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
 }
 
+#[derive(Clone, Copy, Subcommand)]
+pub enum KeyStoreCommand {
+    #[command(about = say!("cli.show_whether_it_opens_this_home_and_why_it"))]
+    Status,
+    #[command(about = say!("cli.turn_it_on_asks_for_the_passphrase"))]
+    On,
+    #[command(about = say!("cli.turn_it_off_so_that_only_the_passphrase_opens"))]
+    Off,
+}
+
 enum HomeLockCommand {
     Status,
     Unlock,
+    UnlockByKeyStore,
+    ChangePassphrase {
+        forgotten: bool,
+    },
+    KeyStore(KeyStoreCommand),
     Lock,
     WrapKeys {
         without_recovery_kit: bool,
@@ -107,10 +130,22 @@ enum HomeLockCommand {
     },
 }
 
-pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+pub async fn run_security(cmd: SecurityCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
         SecurityCommand::Status => run_home_lock_security(HomeLockCommand::Status).await,
-        SecurityCommand::Unlock => run_home_lock_security(HomeLockCommand::Unlock).await,
+        SecurityCommand::Unlock { key_store: false } => {
+            run_home_lock_security(HomeLockCommand::Unlock).await
+        }
+        SecurityCommand::Unlock { key_store: true } => {
+            run_home_lock_security(HomeLockCommand::UnlockByKeyStore).await
+        }
+        SecurityCommand::ChangePassphrase { forgotten } => {
+            run_home_lock_security(HomeLockCommand::ChangePassphrase { forgotten }).await
+        }
+        SecurityCommand::ForgetKeyStore => forget_key_store(data_dir.to_owned()).await,
+        SecurityCommand::KeyStore { change } => {
+            run_home_lock_security(HomeLockCommand::KeyStore(change)).await
+        }
         SecurityCommand::Lock => run_home_lock_security(HomeLockCommand::Lock).await,
         SecurityCommand::WrapKeys {
             without_recovery_kit,
@@ -139,33 +174,52 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Of the Home that the caller names: whoever removes one names its folder.
+#[cfg(unix)]
+async fn forget_key_store(dir: std::path::PathBuf) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        elastos_server::runtime_control::running_home(&dir)
+            .await
+            .is_none(),
+        say!("cli.home_is_running_use_elastos_security_key")
+    );
+    tokio::task::spawn_blocking(move || elastos_server::forget_key_store(&dir)).await?
+}
+
+#[cfg(not(unix))]
+async fn forget_key_store(_dir: std::path::PathBuf) -> anyhow::Result<()> {
+    anyhow::bail!(say!("cli.home_key_custody_is_unavailable_on_this"))
+}
+
 fn run_verify_home_audit() -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     let record = elastos_server::home_audit::check_home_audit(&dir)
         .map_err(|error| anyhow::anyhow!(elastos_server::home_audit::not_intact(&error)))?;
-    println!(
-        "This Home's audit record is intact: no kept record was changed, removed or reordered.\n\
-         \x20 Records:      {} to {}\n\
-         \x20 Owner's own:  {}\n\
-         \x20 Last record:  {}, {}\n\
-         \x20 Check value:  {}\n\
-         \x20 Signing key:  {}\n\
-         Write down the last record number, the check value and the numbers of the owner's own records. If a later check shows a lower number, older files were put back.",
-        record.first,
-        record.last,
-        match record.owners {
-            Some((count, first, last)) => format!("{count} from before, {first} to {last}"),
-            None => "none from before".to_string(),
+    tell!(
+        "cli.this_homes_audit_record_is_intact_no_kept",
+        record = record.first,
+        record_2 = record.last,
+        owners = match record.owners {
+            Some((count, first, last)) => format!(
+                say!("cli.count_from_before_first_to_last"),
+                count = count,
+                first = first,
+                last = last
+            ),
+            None => told!("cli.none_from_before").to_string(),
         } + &record.owners_lost_at.map_or_else(String::new, |at| {
-            format!(". On {at} Home noted that the list was missing, or older than it was")
+            format!(
+                say!("cli.on_at_home_noted_that_the_list_was_missing_or"),
+                at = at
+            )
         }),
-        record.last_type,
-        record.last_at,
-        record.check_value,
-        record
+        last_type = record.last_type,
+        last_at = record.last_at,
+        check_value = record.check_value,
+        signer = record
             .signer
             .strip_prefix("did:key:")
-            .unwrap_or(&record.signer),
+            .unwrap_or(&record.signer)
     );
     Ok(())
 }
@@ -178,20 +232,28 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
-    let file = options
-        .open(path)
-        .map_err(|err| anyhow::anyhow!("Cannot open audit envelope '{}': {err}", path.display()))?;
+    let file = options.open(path).map_err(|err| {
+        anyhow::anyhow!(
+            say!("cli.cannot_open_audit_envelope_path_err"),
+            path = path.display(),
+            err = err
+        )
+    })?;
     let meta = file.metadata().map_err(|err| {
-        anyhow::anyhow!("Cannot inspect audit envelope '{}': {err}", path.display())
+        anyhow::anyhow!(
+            say!("cli.cannot_inspect_audit_envelope_path_err"),
+            path = path.display(),
+            err = err
+        )
     })?;
     anyhow::ensure!(
         meta.is_file(),
-        "Audit envelope '{}' must be a regular file",
-        path.display()
+        say!("cli.audit_envelope_path_must_be_a_regular_file"),
+        path = path.display()
     );
     let max_bytes = elastos_server::signature_envelope::MAX_REVIEW_BYTES;
     let fits = |bytes: u64| {
-        let large = "Audit envelope exceeds";
+        let large = say!("cli.audit_envelope_exceeds");
         anyhow::ensure!(bytes <= max_bytes as u64, "{large} {max_bytes} bytes");
         Ok(())
     };
@@ -201,7 +263,13 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     (&file)
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| anyhow::anyhow!("Cannot read audit envelope '{}': {err}", path.display()))?;
+        .map_err(|err| {
+            anyhow::anyhow!(
+                say!("cli.cannot_read_audit_envelope_path_err"),
+                path = path.display(),
+                err = err
+            )
+        })?;
     fits(bytes.len() as u64)?;
     Ok(bytes)
 }
@@ -233,8 +301,8 @@ fn who_reviewed(
     }
     let _ = writeln!(
         text,
-        "Not covered: {}.",
-        elastos_server::audit_record::NOT_COVERED
+        say!("cli.not_covered_not_covered"),
+        not_covered = elastos_server::audit_record::NOT_COVERED
     );
     text.push_str("Trusted files in no area, by reason:\n");
     for (reason, files) in outside {
@@ -290,7 +358,7 @@ fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow
     use std::io::{BufRead as _, IsTerminal as _, Write as _};
     anyhow::ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        "Only a person can sign a review. Run this command yourself in a terminal window."
+        say!("cli.only_a_person_can_sign_a_review_run_this")
     );
     let payload = read_envelope_file(file)?;
     let draft: serde_json::Value = serde_json::from_slice(&payload)?;
@@ -299,24 +367,27 @@ fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow
         .unwrap_or_default()
         .to_string();
     let record = check_audit_record(&payload, &signer, repo)
-        .map_err(|error| anyhow::anyhow!("Nothing was signed. {error}."))?;
+        .map_err(|error| anyhow::anyhow!(say!("cli.nothing_was_signed_error"), error = error))?;
     print!(
-        "{}\nType SIGN to sign it. Anything else stops: ",
-        review_summary(&record, &elastos_server::audit_record::outside(repo)?)
+        "{}",
+        said!(
+            "cli.repo_type_sign_to_sign_it_anything_else_stops",
+            repo = review_summary(&record, &elastos_server::audit_record::outside(repo)?)
+        )
     );
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().take(64).read_line(&mut answer)?;
-    anyhow::ensure!(answer.trim() == "SIGN", "Nothing was signed.");
+    anyhow::ensure!(answer.trim() == "SIGN", say!("cli.nothing_was_signed"));
     let key = crate::trust_cmd::load_signing_key_or_default(Some(key))?;
     anyhow::ensure!(
         elastos_identity::encode_signing_key_did(&key) == signer,
-        "Nothing was signed. This key is not the one that the review names."
+        say!("cli.nothing_was_signed_this_key_is_not_the_one")
     );
     let signed = sign_audit_record(&key, &record)?;
     // The same check that everyone else runs, on the bytes that are written.
     verify_signed_audit_record(&signed, &[&signer], repo)
-        .map_err(|error| anyhow::anyhow!("Nothing was written. {error}."))?;
+        .map_err(|error| anyhow::anyhow!(say!("cli.nothing_was_written_error"), error = error))?;
     // The file appears complete or not at all, and never replaces another one.
     let folder = match out.parent() {
         Some(folder) if !folder.as_os_str().is_empty() => folder,
@@ -329,54 +400,69 @@ fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow
         staged.persist_noclobber(out)?;
         Ok(())
     };
-    write().map_err(|err| anyhow::anyhow!("Cannot create '{}': {err}", out.display()))?;
-    println!("Signed. The signed review is in {}.", out.display());
+    write().map_err(|err| {
+        anyhow::anyhow!(
+            say!("cli.cannot_create_out_err"),
+            out = out.display(),
+            err = err
+        )
+    })?;
+    tell!(
+        "cli.signed_the_signed_review_is_in_out",
+        out = out.display()
+    );
     Ok(())
 }
 
 fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::Result<()> {
     let repo_meta = std::fs::metadata(repo).map_err(|err| {
         anyhow::anyhow!(
-            "Cannot open repository directory '{}': {err}",
-            repo.display()
+            say!("cli.cannot_open_repository_directory_repo_err"),
+            repo = repo.display(),
+            err = err
         )
     })?;
     anyhow::ensure!(
         repo_meta.is_dir(),
-        "Repository path '{}' must be a directory",
-        repo.display()
+        say!("cli.repository_path_repo_must_be_a_directory"),
+        repo = repo.display()
     );
     let bytes = read_envelope_file(file)?;
     let pins: Vec<&str> = custodians.iter().map(String::as_str).collect();
     let record = elastos_server::audit_record::verify_signed_audit_record(&bytes, &pins, repo)?;
     let outside = elastos_server::audit_record::outside(repo)?;
     print!(
-        "Verified: Custodian-signed internal AI security review\n\
-         \x20 Schema:    {}\n\
-         \x20 Commit:    {}\n\
-         \x20 Custodian: {}\n\
-         \x20 Findings:  {} recorded (all closed or accepted follow-ups)\n{}",
-        record.schema,
-        record.commit,
-        record.human_signoff.custodian_did,
-        record.findings.len(),
-        who_reviewed(&record, &outside),
+        "{}",
+        said!(
+            "cli.verified_custodian_signed_internal_ai",
+            schema = record.schema,
+            commit = record.commit,
+            custodian_did = record.human_signoff.custodian_did,
+            findings = record.findings.len(),
+            outside = who_reviewed(&record, &outside)
+        )
     );
     Ok(())
 }
 
 #[cfg(not(unix))]
 async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
-    anyhow::bail!("Home key custody is unavailable on this platform")
+    anyhow::bail!(say!("cli.home_key_custody_is_unavailable_on_this"))
 }
 
 #[cfg(unix)]
 async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
-    use elastos_server::api::{gateway, home_lock_gateway::HomeLockStatus};
+    use elastos_server::api::{
+        gateway::{self, KeyCommand},
+        home_key_store_gateway::KeyStoreStatus,
+        home_lock_gateway::HomeLockStatus,
+    };
     let dir = elastos_server::sources::default_data_dir();
     let coords = elastos_server::runtime_control::running_home(&dir)
         .await
-        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(say!("cli.start_home_first_this_command_needs_a_running"))
+        })?;
     if !coords.is_gateway_runtime() {
         // A Home that runs without its pages has no passkey sign-in.
         return run_local_security(&coords, cmd).await;
@@ -386,11 +472,40 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
     if !matches!(cmd, HomeLockCommand::Status) && !home_has_owner(&client, &base).await {
         return run_local_security(&coords, cmd).await;
     }
-    let action = match cmd {
-        HomeLockCommand::Status => "lock-status",
-        HomeLockCommand::Lock => "lock",
-        HomeLockCommand::Unlock => "unlock",
-        HomeLockCommand::WrapKeys { .. } => "wrap-keys",
+    // What the owner reads and approves, and the door that this opens.
+    let (action, command) = match cmd {
+        HomeLockCommand::Status => ("home/lock-status", None),
+        HomeLockCommand::Lock => ("home/lock", Some(KeyCommand::Lock)),
+        HomeLockCommand::Unlock => ("home/unlock", Some(KeyCommand::Unlock)),
+        HomeLockCommand::UnlockByKeyStore => {
+            ("home/key-store/unlock", Some(KeyCommand::UnlockByKeyStore))
+        }
+        HomeLockCommand::ChangePassphrase { forgotten: false } => {
+            ("home/change-passphrase", Some(KeyCommand::ChangePassphrase))
+        }
+        HomeLockCommand::ChangePassphrase { forgotten: true } => (
+            "home/change-passphrase",
+            Some(KeyCommand::ReplacePassphrase),
+        ),
+        HomeLockCommand::KeyStore(KeyStoreCommand::Status) => {
+            ("home/key-store", Some(KeyCommand::KeyStoreStatus))
+        }
+        HomeLockCommand::KeyStore(KeyStoreCommand::On) => {
+            ("home/key-store/turn-on", Some(KeyCommand::KeyStoreOn))
+        }
+        HomeLockCommand::KeyStore(KeyStoreCommand::Off) => {
+            ("home/key-store/turn-off", Some(KeyCommand::KeyStoreOff))
+        }
+        HomeLockCommand::WrapKeys {
+            without_recovery_kit,
+            recovery_kit_saved,
+        } => (
+            "home/wrap-keys",
+            Some(KeyCommand::WrapKeys {
+                without_recovery_kit,
+                recovery_kit_saved,
+            }),
+        ),
     };
     let (without_recovery_kit, recovery_kit_saved) = match cmd {
         HomeLockCommand::WrapKeys {
@@ -399,17 +514,52 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
         } => (without_recovery_kit, recovery_kit_saved),
         _ => (false, false),
     };
-    let url = base.join(&format!("/api/auth/home/{action}"))?;
-    let request = if matches!(cmd, HomeLockCommand::Status) {
-        client
-            .get(url.clone())
-            .header("origin", url.origin().ascii_serialization())
-    } else {
-        // Use the same fresh passkey approval as home --cli-launch-token.
-        let token = gateway::request_security_grant(base.as_str()).await?;
+    let url = base.join(&format!("/api/auth/{action}"))?;
+    let request = if let Some(command) = command {
+        // The owner approves this one command with a fresh passkey.
+        let token = gateway::request_security_grant(base.as_str(), command).await?;
         let request = client.post(url).header("x-elastos-home-token", token);
-        if matches!(cmd, HomeLockCommand::Lock) {
+        if matches!(
+            cmd,
+            HomeLockCommand::Lock
+                | HomeLockCommand::UnlockByKeyStore
+                | HomeLockCommand::KeyStore(KeyStoreCommand::Status)
+        ) {
             request
+        } else if let HomeLockCommand::ChangePassphrase { forgotten } = cmd {
+            let present = match forgotten {
+                false => Some(ask_passphrase(say!("cli.present_passphrase")).await?),
+                true => None,
+            };
+            let new = ask_passphrase(say!("cli.new_passphrase")).await?;
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                let again = ask_passphrase(say!("cli.new_passphrase_again")).await?;
+                anyhow::ensure!(
+                    new.as_str() == again.as_str(),
+                    say!("cli.the_two_new_passphrases_differ")
+                );
+            }
+            #[derive(serde::Serialize)]
+            struct Change<'a> {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                passphrase: Option<&'a str>,
+                forgotten: bool,
+                new_passphrase: &'a str,
+            }
+            request.json(&Change {
+                passphrase: present.as_ref().map(|present| present.as_str()),
+                forgotten,
+                new_passphrase: new.as_str(),
+            })
+        } else if matches!(cmd, HomeLockCommand::KeyStore(_)) {
+            let phrase = ask_passphrase(say!("cli.home_passphrase_2")).await?;
+            #[derive(serde::Serialize)]
+            struct Typed<'a> {
+                passphrase: &'a str,
+            }
+            request.json(&Typed {
+                passphrase: phrase.as_str(),
+            })
         } else {
             #[derive(serde::Serialize)]
             struct Input<'a> {
@@ -425,13 +575,27 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
                 recovery_kit_saved,
             })
         }
+    } else {
+        client
+            .get(url.clone())
+            .header("origin", url.origin().ascii_serialization())
     };
     let response = request.send().await?;
     if !response.status().is_success() {
-        return Err(security_refusal(action, response).await);
+        let command = action.rsplit('/').next().unwrap_or(action);
+        return Err(security_refusal(command, response).await);
     }
-    let status: HomeLockStatus = response.json().await?;
-    println!("{}", serde_json::to_string(&status)?);
+    let status = if matches!(cmd, HomeLockCommand::KeyStore(_)) {
+        serde_json::to_string(&response.json::<KeyStoreStatus>().await?)?
+    } else {
+        let mut answer = response.json::<serde_json::Value>().await?;
+        // The passphrase is changed, and something about it has to be read.
+        if let Some(note) = answer.as_object_mut().and_then(|it| it.remove("note")) {
+            eprintln!("{}", note.as_str().unwrap_or_default());
+        }
+        serde_json::to_string(&serde_json::from_value::<HomeLockStatus>(answer)?)?
+    };
+    println!("{status}");
     Ok(())
 }
 
@@ -445,7 +609,9 @@ pub(crate) async fn running_home() -> anyhow::Result<(
     let dir = elastos_server::sources::default_data_dir();
     let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
         .await
-        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(say!("cli.start_home_first_this_command_needs_a_running"))
+        })?;
     home_client(&coords, std::time::Duration::from_secs(30))
 }
 
@@ -493,6 +659,11 @@ async fn run_local_security(
         HomeLockCommand::Lock => ("lock", Vec::new()),
         HomeLockCommand::Unlock => ("unlock", exact_passphrase(&cmd).await?),
         HomeLockCommand::WrapKeys { .. } => ("wrap-keys", exact_passphrase(&cmd).await?),
+        HomeLockCommand::UnlockByKeyStore
+        | HomeLockCommand::ChangePassphrase { .. }
+        | HomeLockCommand::KeyStore(_) => {
+            anyhow::bail!(say!("cli.this_needs_an_owner_who_approves_it_with_a"))
+        }
     };
     let tokens = elastos_server::runtime_control::attach_to_runtime(coords).await?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url)?;
@@ -545,8 +716,13 @@ async fn security_refusal(action: &str, mut response: reqwest::Response) -> anyh
             _ => break None,
         }
     };
-    let reason = reason.unwrap_or("Check security status and the approval in Home.");
-    anyhow::anyhow!("Home declined {action} ({status}). {reason}")
+    let reason = reason.unwrap_or(say!("cli.check_security_status_and_the_approval_in"));
+    anyhow::anyhow!(
+        say!("cli.home_declined_action_status_reason"),
+        action = action,
+        status = status,
+        reason = reason
+    )
 }
 
 #[cfg(all(unix, test))]
@@ -718,10 +894,60 @@ async fn partial_terminal_passphrase_remains_interruptible() {
 
 /// The unlock question on the page and a refused unlock say the same.
 #[cfg(unix)]
-const LOST_PASSPHRASE: &str = "If the passphrase is lost, Home cannot reset it. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.";
+const LOST_PASSPHRASE: &str = say!("cli.if_the_passphrase_is_lost_home_cannot_reset_2");
+
+#[cfg(unix)]
+async fn ask_passphrase(name: &str) -> anyhow::Result<elastos_server::HomePassphrase> {
+    let line = read_hidden(name, None).await?;
+    elastos_server::HomePassphrase::from_stdin_line(&line)
+}
+
+/// For another command that needs a passphrase. The terminal does not show it.
+pub(crate) async fn passphrase_from_the_terminal() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    #[cfg(unix)]
+    {
+        read_passphrase(&HomeLockCommand::Status).await
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!(say!("cli.this_computer_cannot_read_a_passphrase_here"))
+    }
+}
 
 #[cfg(unix)]
 async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    read_hidden(say!("cli.home_passphrase_2"), Some(cmd)).await
+}
+
+/// This program is a command of a person: when it needs a signing key and no
+/// open Home helps, it may ask for the passphrase here. Home itself never does.
+pub(crate) fn ask_for_signing_keys_here() {
+    #[cfg(unix)]
+    elastos_server::ask_in_this_terminal(|why, which| {
+        anyhow::ensure!(
+            std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            say!("cli.your_home_is_locked_or_does_not_run_and_its")
+        );
+        eprintln!("{}", elastos_server::words::again(why));
+        let which = elastos_server::words::again(which);
+        let ask = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(read_hidden(&which, None))
+        };
+        // Commands get here with and without a Tokio loop of their own.
+        let line = std::thread::scope(|scope| scope.spawn(ask).join())
+            .map_err(|_| anyhow::anyhow!(say!("cli.home_passphrase_entry_failed")))??;
+        elastos_server::HomePassphrase::from_stdin_line(&line)
+    });
+}
+
+#[cfg(unix)]
+async fn read_hidden(
+    name: &str,
+    cmd: Option<&HomeLockCommand>,
+) -> anyhow::Result<zeroize::Zeroizing<String>> {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use std::io::{BufRead, IsTerminal, Read, Write};
     struct TerminalSettings(libc::termios, OFlag);
@@ -735,13 +961,14 @@ async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroi
             eprintln!();
         }
     }
-    // At most 128 UTF-8 scalars, CRLF, and one byte to detect overflow.
-    const LIMIT: usize = 515;
+    // At most 128 letters, CRLF, and one byte to detect overflow. A keyboard that
+    // types every mark on its own needs up to 12 bytes for a letter.
+    const LIMIT: usize = 128 * 12 + 3;
     let usable = |line: &str| {
         let phrase = elastos_server::HomePassphrase::from_stdin_line(line).ok();
         phrase
             .filter(|_| line.len() < LIMIT)
-            .ok_or_else(|| anyhow::anyhow!("Use 12 to 128 characters"))
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.use_12_to_128_characters")))
     };
     let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
     let stdin = std::io::stdin();
@@ -774,8 +1001,8 @@ async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroi
             while used < LIMIT {
                 let count = tokio::select! {
                     biased;
-                    _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
-                    _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                    _ = interrupt.recv() => anyhow::bail!(say!("cli.home_passphrase_entry_cancelled")),
+                    _ = terminate.recv() => anyhow::bail!(say!("cli.home_passphrase_entry_cancelled")),
                     result = terminal.async_io(tokio::io::Interest::READABLE, |fd| {
                         nix::unistd::read(fd, &mut bytes[used..]).map_err(std::io::Error::from)
                     }) => match result {
@@ -796,21 +1023,24 @@ async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroi
             line.push_str(std::str::from_utf8(&bytes[..used])?);
             Ok(line)
         };
-        if matches!(cmd, HomeLockCommand::Unlock) {
+        if matches!(cmd, Some(HomeLockCommand::Unlock)) {
             let folder = elastos_server::sources::default_data_dir();
-            eprintln!("This Home's data folder: {}", folder.display());
+            tell_error!(
+                "cli.this_homes_data_folder_folder",
+                folder = folder.display()
+            );
             eprintln!("{LOST_PASSPHRASE}");
         }
-        line = ask("Home passphrase: ").await?;
+        line = ask(&format!("{name}: ")).await?;
         // Nobody sees what they type, and Home cannot reset it. So a new one is
         // typed twice, as on the page.
-        if matches!(cmd, HomeLockCommand::WrapKeys { .. }) {
+        if matches!(cmd, Some(HomeLockCommand::WrapKeys { .. })) {
             let new = usable(&line)?;
             eprintln!();
-            let again = ask("Type it again: ").await?;
+            let again = ask(say!("cli.type_it_again")).await?;
             anyhow::ensure!(
                 usable(&again).is_ok_and(|again| again.as_str() == new.as_str()),
-                "The two passphrases differ, so Home keeps its keys as they are. Run this command again."
+                say!("cli.the_two_passphrases_differ_so_home_keeps_its")
             );
         }
     } else {
@@ -821,7 +1051,7 @@ async fn read_passphrase(cmd: &HomeLockCommand) -> anyhow::Result<zeroize::Zeroi
 }
 
 /// What a rotation ends, and what it does not. Sign-ins have a record of their own.
-const ROTATED_NEXT: &str = "Restart Home now. The new key counts from then on, and all earlier permissions end. Everybody who is signed in stays signed in.";
+const ROTATED_NEXT: &str = say!("cli.restart_home_now_the_new_key_counts_from_then");
 
 pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
@@ -833,19 +1063,20 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
             // Refuse before load_or_generate can create an initial key.
             anyhow::ensure!(
                 cfg!(all(unix, not(elastos_unsupported_os_check))),
-                "This platform cannot safely rotate the capability signing key."
+                say!("cli.this_platform_cannot_safely_rotate_the")
             );
             use elastos_server::home_audit::{record_key_rotation, KeyRotation, REASON_LIMIT};
             anyhow::ensure!(
                 reason.len() <= REASON_LIMIT,
-                "Give a shorter reason: at most {REASON_LIMIT} bytes."
+                say!("cli.give_a_shorter_reason_at_most_reason_limit"),
+                REASON_LIMIT = REASON_LIMIT
             );
             // A linked data folder is the folder it names.
             let data_dir = &data_dir
                 .canonicalize()
                 .and_then(|dir| std::fs::read_dir(&dir).map(|_| dir))
-                .context("Home could not open its data directory.")?;
-            const FAILED: &str = "Key rotation failed. Check the Home data directory and capability store before retrying.";
+                .context(say!("cli.home_could_not_open_its_data_directory"))?;
+            const FAILED: &str = say!("cli.key_rotation_failed_check_the_home_data");
             // The Runtimes that run this Home's apps have keys of their own.
             let mut keys = vec![("Home", data_dir.clone())];
             for (name, dir) in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir)
@@ -886,10 +1117,11 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
             let announced = record_key_rotation(data_dir, &done, true);
             let unrecorded = announced.is_err();
             if !without_record {
-                announced.context(
-                    "The key rotation did not start, because Home could not add it to its audit record. Run elastos security verify-audit: it names what to repair. If you need new keys before that, add --without-record. The record will then not show this rotation.",
-                )?;
+                announced.context(say!("cli.the_key_rotation_did_not_start_because_home"))?;
             }
+            // Earlier permissions end with their key, and with them what a person
+            // answered an app for longer than one run.
+            elastos_server::app_answers::forget_all(data_dir).context(FAILED)?;
             let mut failure = None;
             for (name, dir) in keys {
                 match rotate(&dir).await {
@@ -915,37 +1147,37 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
             }
             if let Some(error) = failure {
                 let record = match recorded {
-                    _ if unrecorded => "Home's audit record does not show this rotation.",
-                    Ok(true) => "This is in Home's audit record.",
-                    Ok(false) => "This Home has no audit record yet.",
-                    Err(_) => "Home could not add this to its audit record.",
+                    _ if unrecorded => say!("cli.homes_audit_record_does_not_show_this"),
+                    Ok(true) => say!("cli.this_is_in_homes_audit_record"),
+                    Ok(false) => say!("cli.this_home_has_no_audit_record_yet"),
+                    Err(_) => say!("cli.home_could_not_add_this_to_its_audit_record"),
                 };
                 return Err(error).with_context(|| {
                     format!(
-                        "Key rotation is not complete. Rotated: {}. Not rotated: {}. {record} Check the folder of each key that is not rotated, then run this command again.",
-                        done.rotated.join(", "),
-                        done.not_rotated.join(", ")
+                        say!("cli.key_rotation_is_not_complete_rotated_rotated"),
+                        rotated = done.rotated.join(", "),
+                        not_rotated = done.not_rotated.join(", "),
+                        record = record
                     )
                 });
             }
-            println!("Signing key rotated.");
-            println!(
-                "  New public key: {}",
-                done.new_public_key.as_deref().unwrap_or("-")
+            tell!("cli.signing_key_rotated");
+            tell!(
+                "cli.new_public_key_new_public_key",
+                new_public_key = done.new_public_key.as_deref().unwrap_or("-")
             );
-            println!(
-                "  Keys of the Runtimes that run apps, also rotated: {}",
-                done.rotated.len() - 1
+            tell!(
+                "cli.keys_of_the_runtimes_that_run_apps_also",
+                rotated = done.rotated.len() - 1
             );
-            println!("  Reason: {}", reason);
-            let recorded = recorded.context(
-                "The key was rotated, but Home could not add the outcome to its audit record. The record shows the start of this rotation. Run elastos security verify-audit.",
-            )?;
+            tell!("cli.reason_reason_3", reason = reason);
+            let recorded =
+                recorded.context(say!("cli.the_key_was_rotated_but_home_could_not_add"))?;
             if recorded {
-                println!("  Added to this Home's audit record.");
+                tell!("cli.added_to_this_homes_audit_record");
             }
             if unrecorded {
-                println!("  Home's audit record does not show this rotation, because it could not be written.");
+                tell!("cli.homes_audit_record_does_not_show_this_2");
             }
             println!();
             println!("{ROTATED_NEXT}");

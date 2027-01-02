@@ -1,0 +1,30 @@
+[package]
+name = "shelf-reader"
+version = "0.1.0"
+edition = "2021"
+description = "Answers questions about two book shelves, from one file that it may read"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# In this checkout the app library is taken from its place. In a project of your
+# own it lies in lib/; make.py makes such a project.
+[dependencies]
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os" }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+
+[dev-dependencies]
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os", features = ["fake"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

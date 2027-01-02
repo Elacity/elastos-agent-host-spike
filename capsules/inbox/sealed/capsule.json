@@ -1,0 +1,116 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "inbox",
+  "version": "0.3.0",
+  "description": "Review requests",
+  "role": "app",
+  "window_policy": "single",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "execution": "component",
+  "author": "elastos",
+  "entrypoint": "inbox.component.wasm",
+  "icon": "icons",
+  "asks": [
+    {
+      "resource": "elastos://home/inbox",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.inbox.approvals",
+      "version": "0.5.0",
+      "description": "Review and respond to requests",
+      "methods": [
+        {
+          "id": "requests.list",
+          "description": "Read one page of Inbox, newest first. Requests keep their current state. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://inbox/requests",
+          "operation": "list",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "from": {"type": ["integer", "null"], "minimum": 0},
+              "max": {
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "description": "Home returns at most 500 entries."
+              },
+              "at": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "description": "Use the mark from the first page, up to 1024 bytes."
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "at": {"type": "string"},
+              "total": {"type": "integer", "minimum": 0},
+              "unread": {"type": "integer", "minimum": 0},
+              "attention": {"type": "integer", "minimum": 0},
+              "pending": {"type": "integer", "minimum": 0},
+              "entries": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "app": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "read": {"type": "boolean"},
+                    "at": {"type": "integer", "minimum": 0},
+                    "answers": {"type": "array", "items": {"type": "object"}},
+                    "mark": {"type": "string"},
+                    "waits": {"type": "boolean"}
+                  },
+                  "required": ["id", "title", "read", "at", "mark"]
+                }
+              },
+              "next": {"type": "integer", "minimum": 0},
+              "over": {"type": "array", "items": {"type": "object"}}
+            },
+            "required": ["at", "total", "unread", "attention", "pending", "entries"]
+          }
+        },
+        {
+          "id": "request.approve",
+          "description": "Approve a request after confirming your identity when needed",
+          "risk": "privileged",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://inbox/request",
+          "operation": "approve"
+        },
+        {
+          "id": "request.deny",
+          "description": "Deny a request",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://inbox/request",
+          "operation": "deny"
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 128,
+    "gpu": false
+  }
+}

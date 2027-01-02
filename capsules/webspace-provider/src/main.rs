@@ -1,3 +1,6 @@
+#[macro_use]
+mod words_en;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -985,7 +988,7 @@ impl ProviderState {
             "index_entry_count": indexed_entries.as_ref().map(|entries| entries.len()),
             "entries": indexed_entries,
             "byte_materialized": false,
-            "note": "Resolver metadata was refreshed. Remote bytes still require a resolver/cache worker."
+            "note": say!("webspace.resolver_metadata_was_refreshed_remote_bytes")
         }))
     }
 
@@ -1014,7 +1017,7 @@ impl ProviderState {
             "handle_uri": handle.handle_uri,
             "head": head,
             "content_cached": false,
-            "note": "Metadata cache was refreshed. Content bytes remain resolver-owned."
+            "note": say!("webspace.metadata_cache_was_refreshed_content_bytes")
         }))
     }
 
@@ -1118,7 +1121,7 @@ impl ProviderState {
             "content_cached": true,
             "dirty": false,
             "source_receipt": source_receipt,
-            "note": "Resolver bytes were cached as clean provider-owned local content. This does not grant mutable sync authority."
+            "note": say!("webspace.resolver_bytes_were_cached_as_clean_provider")
         }))
     }
 
@@ -1132,7 +1135,7 @@ impl ProviderState {
             "handle_uri": handle.handle_uri,
             "head": head,
             "content_synced": false,
-            "note": "Provider-owned metadata/fork head is synced. Content-byte sync requires a resolver/sync worker."
+            "note": say!("webspace.provider_owned_metadata_fork_head_is_synced")
         }))
     }
 
@@ -1516,7 +1519,7 @@ impl ProviderState {
             "checked_adapter_count": checked_adapter_count,
             "adapters": self.adapter_summary_table(),
             "mounts": mounts,
-            "note": "Health reports resolver metadata readiness, dirty heads, registered adapter state, and safe adapter liveness checks. Remote byte availability still requires connected resolver/cache workers."
+            "note": say!("webspace.health_reports_resolver_metadata_readiness")
         }))
     }
 
@@ -1611,7 +1614,7 @@ impl ProviderState {
             "configured_adapter_count": self.adapters.len(),
             "connected_adapter_count": self.adapters.iter().filter(|adapter| adapter.state == "connected").count(),
             "checked_adapter_count": self.adapters.iter().filter(|adapter| adapter.last_checked_at.is_some()).count(),
-            "note": "Registered adapters describe resolver availability, liveness receipts, and operator policy. They do not expose credentials and do not by themselves grant remote byte access."
+            "note": say!("webspace.registered_adapters_describe_resolver")
         })
     }
 
@@ -1746,7 +1749,7 @@ impl ProviderState {
             "previous": previous,
             "adapter": adapter_public_summary(&adapter),
             "byte_traversal_enabled": false,
-            "note": "Adapter health is a safe resolver-readiness receipt. It does not expose credentials and does not by itself grant remote byte access."
+            "note": say!("webspace.adapter_health_is_a_safe_resolver_readiness")
         }))
     }
 
@@ -1995,8 +1998,8 @@ impl ProviderState {
         let resolver = resolver.or_else(|| Some(source.resolver.clone()));
         let description = description.or_else(|| {
             Some(format!(
-                "Mutable fork of {}. Bytes are not copied until a resolver/sync worker materializes this head.",
-                source.handle_uri
+                say!("webspace.mutable_fork_of_handle_uri_bytes_are_not"),
+                handle_uri = source.handle_uri
             ))
         });
         let record = self.upsert_mount_with_fork(
@@ -2081,8 +2084,9 @@ fn normalize_mount_record(mut record: WebSpaceMount) -> Result<WebSpaceMount, St
     record.sync_policy = normalized_non_empty(&record.sync_policy, DEFAULT_SYNC_POLICY);
     if record.description.trim().is_empty() {
         record.description = format!(
-            "Mounted WebSpace {} mapped to {}.",
-            record.moniker, record.target_uri
+            say!("webspace.mounted_webspace_moniker_mapped_to_target_uri"),
+            moniker = record.moniker,
+            target_uri = record.target_uri
         );
     } else {
         record.description = record.description.trim().to_string();
@@ -2221,8 +2225,9 @@ fn normalize_index_record(mut record: WebSpaceIndexEntry) -> Result<WebSpaceInde
     }
     if record.description.trim().is_empty() {
         record.description = format!(
-            "Indexed {} from the {} WebSpace resolver.",
-            record.kind, record.moniker
+            say!("webspace.indexed_kind_from_the_moniker_webspace"),
+            kind = record.kind,
+            moniker = record.moniker
         );
     }
     if record.updated_at == 0 {
@@ -2316,11 +2321,8 @@ fn known_mounts(state: &ProviderState) -> Vec<WebSpaceHandle> {
     let mut handles = vec![mount_handle(
         "Elastos",
         Some("elastos://".to_string()),
-        "Local interpreted handle into the broader elastos:// namespace.",
-        Some(
-            "List this handle to discover typed child spaces such as content, peer, and did."
-                .to_string(),
-        ),
+        say!("webspace.local_interpreted_handle_into_the_broader"),
+        Some(say!("webspace.list_this_handle_to_discover_typed_child").to_string()),
     )];
     handles.extend(state.user_mounts().iter().map(mount_handle_from_record));
     handles
@@ -2482,8 +2484,8 @@ fn normalize_adapter_record(mut record: WebSpaceAdapter) -> Result<WebSpaceAdapt
     record.last_check_error_code = normalize_optional_error_code(record.last_check_error_code)?;
     if record.description.trim().is_empty() {
         record.description = format!(
-            "External WebSpace resolver adapter for {}.",
-            record.resolver
+            say!("webspace.external_webspace_resolver_adapter_for"),
+            resolver = record.resolver
         );
     } else {
         record.description = record.description.trim().to_string();
@@ -2521,7 +2523,7 @@ fn builtin_adapter_summary() -> serde_json::Value {
     serde_json::json!({
         "schema": ADAPTER_RECORD_SCHEMA,
         "resolver": "builtin",
-        "label": "Built-in ElastOS resolver",
+        "label": say!("webspace.built_in_elastos_resolver"),
         "state": "connected",
         "live": true,
         "health": {
@@ -2530,11 +2532,11 @@ fn builtin_adapter_summary() -> serde_json::Value {
             "last_checked_at": serde_json::Value::Null,
             "last_result": "ok",
             "stale": false,
-            "next": "Built-in resolver health is provider-owned."
+            "next": say!("webspace.built_in_resolver_health_is_provider_owned")
         },
         "capabilities": ["metadata_index", "read_descriptor", "local_runtime"],
         "readonly_default": true,
-        "description": "Provider-owned resolver for localhost://WebSpaces/Elastos typed handles."
+        "description": say!("webspace.provider_owned_resolver_for_localhost")
     })
 }
 
@@ -2592,13 +2594,13 @@ fn adapter_health_summary(adapter: &WebSpaceAdapter) -> serde_json::Value {
 
 fn adapter_health_next_step(status: &str) -> &'static str {
     match status {
-        "healthy" => "Adapter is recently checked; resolver traversal still depends on the adapter implementing requested capabilities.",
-        "connected_unverified" => "Adapter is marked connected but has no recorded health check; run check_adapter from the adapter/operator plane.",
-        "configured_unchecked" => "Adapter is configured but unchecked; start the adapter and record check_adapter before relying on live traversal.",
-        "stale" => "Adapter health is stale; refresh check_adapter before claiming live traversal.",
-        "unavailable" => "Adapter reported unavailable; inspect adapter/provider health before refresh/cache/sync.",
-        "disabled" => "Adapter is disabled by policy.",
-        _ => "Inspect adapter registration before live traversal.",
+        "healthy" => say!("webspace.adapter_is_recently_checked_resolver"),
+        "connected_unverified" => say!("webspace.adapter_is_marked_connected_but_has_no"),
+        "configured_unchecked" => say!("webspace.adapter_is_configured_but_unchecked_start_the"),
+        "stale" => say!("webspace.adapter_health_is_stale_refresh_check_adapter"),
+        "unavailable" => say!("webspace.adapter_reported_unavailable_inspect_adapter"),
+        "disabled" => say!("webspace.adapter_is_disabled_by_policy"),
+        _ => say!("webspace.inspect_adapter_registration_before_live"),
     }
 }
 
@@ -2609,28 +2611,20 @@ fn adapter_next_step(
     live_adapter: bool,
 ) -> String {
     if resolver == "builtin" {
-        return "Built-in resolver metadata is available.".to_string();
+        return say!("webspace.built_in_resolver_metadata_is_available").to_string();
     }
     if live_adapter {
-        return "Resolver adapter is connected; refresh/cache/sync can use its provider surface when the adapter implements those capabilities.".to_string();
+        return say!("webspace.resolver_adapter_is_connected_refresh_cache").to_string();
     }
     match adapter_state {
-        "configured" => {
-            "Start or connect the registered resolver adapter, then refresh/cache/sync this WebSpace.".to_string()
-        }
-        "unavailable" => {
-            "Registered resolver adapter is unavailable; inspect adapter health before refreshing this WebSpace.".to_string()
-        }
-        "disabled" => {
-            "Registered resolver adapter is disabled by policy; enable or replace it before live traversal.".to_string()
-        }
+        "configured" => say!("webspace.start_or_connect_the_registered_resolver").to_string(),
+        "unavailable" => say!("webspace.registered_resolver_adapter_is_unavailable").to_string(),
+        "disabled" => say!("webspace.registered_resolver_adapter_is_disabled_by").to_string(),
         "not_registered" if index_entry_count == 0 => {
-            "Register the named resolver adapter or run a resolver index/refresh for metadata-only traversal.".to_string()
+            say!("webspace.register_the_named_resolver_adapter_or_run_a").to_string()
         }
-        "not_registered" => {
-            "Indexed metadata is available; register/connect the resolver adapter before live byte traversal.".to_string()
-        }
-        _ => "Inspect resolver adapter registration before live byte traversal.".to_string(),
+        "not_registered" => say!("webspace.indexed_metadata_is_available_register").to_string(),
+        _ => say!("webspace.inspect_resolver_adapter_registration_before").to_string(),
     }
 }
 
@@ -2708,10 +2702,7 @@ fn mount_handle_from_record(record: &WebSpaceMount) -> WebSpaceHandle {
         sync_state: sync_state_for(&record.sync_policy, false, None),
         description: record.description.clone(),
         forked_from: record.forked_from.clone(),
-        next_step: Some(
-            "This mount resolves local WebSpace handles to its target URI. Actual network traversal requires the named resolver/provider to be available."
-                .to_string(),
-        ),
+        next_step: Some(say!("webspace.this_mount_resolves_local_webspace_handles_to").to_string()),
     }
 }
 
@@ -2740,20 +2731,22 @@ fn mounted_child_handle(record: &WebSpaceMount, parts: &[&str]) -> WebSpaceHandl
         access_policy: record.access_policy.clone(),
         kind: "external-object-handle".to_string(),
         traversable: false,
-        size: render_external_descriptor_size(&handle_uri, Some(&target_uri), "external-object-handle"),
+        size: render_external_descriptor_size(
+            &handle_uri,
+            Some(&target_uri),
+            "external-object-handle",
+        ),
         object_id: format!("object:webspace:{}", stable_hex(&target_uri)),
         head_id: head_id_for(&handle_uri),
         cache_state: cache_state_for(&record.cache_policy, Some(record.updated_at)),
         sync_state: sync_state_for(&record.sync_policy, false, None),
         description: format!(
-            "Typed handle mapped through the {} WebSpace. Attach resolver '{}' to open or sync live content.",
-            record.moniker, record.resolver
+            say!("webspace.typed_handle_mapped_through_the_moniker"),
+            moniker = record.moniker,
+            resolver = record.resolver
         ),
         forked_from: record.forked_from.clone(),
-        next_step: Some(
-            "Live resolver invocation and provider streaming are required before this external handle can stream live content."
-                .to_string(),
-        ),
+        next_step: Some(say!("webspace.live_resolver_invocation_and_provider").to_string()),
     }
 }
 
@@ -2788,10 +2781,7 @@ fn indexed_entry_handle(record: &WebSpaceMount, entry: &WebSpaceIndexEntry) -> W
         sync_state: sync_state_for(&record.sync_policy, false, None),
         description: entry.description.clone(),
         forked_from: record.forked_from.clone(),
-        next_step: Some(
-            "This handle came from a resolver index. Attach provider streaming before opening remote bytes."
-                .to_string(),
-        ),
+        next_step: Some(say!("webspace.this_handle_came_from_a_resolver_index_attach").to_string()),
     }
 }
 
@@ -2826,11 +2816,11 @@ fn indexed_virtual_folder_handle(record: &WebSpaceMount, parts: &[&str]) -> WebS
         cache_state: cache_state_for(&record.cache_policy, None),
         sync_state: sync_state_for(&record.sync_policy, false, None),
         description: format!(
-            "Virtual folder inferred from the {} WebSpace resolver index.",
-            record.moniker
+            say!("webspace.virtual_folder_inferred_from_the_moniker"),
+            moniker = record.moniker
         ),
         forked_from: record.forked_from.clone(),
-        next_step: Some("List this folder to inspect indexed resolver children.".to_string()),
+        next_step: Some(say!("webspace.list_this_folder_to_inspect_indexed_resolver").to_string()),
     }
 }
 
@@ -2898,10 +2888,7 @@ fn file_handle(
         sync_state: sync_state_for(DEFAULT_SYNC_POLICY, false, None),
         description: description.to_string(),
         forked_from: None,
-        next_step: Some(
-            "Read this handle for the current descriptor view, or inspect _meta.json for structured metadata."
-                .to_string(),
-        ),
+        next_step: Some(say!("webspace.read_this_handle_for_the_current_descriptor").to_string()),
     }
 }
 
@@ -2910,9 +2897,9 @@ fn resolve_elastos_handle(parts: &[&str]) -> Result<WebSpaceHandle, String> {
         [] => Ok(mount_handle(
             "Elastos",
             Some("elastos://".to_string()),
-            "Local interpreted handle into the broader elastos:// namespace.",
+            say!("webspace.local_interpreted_handle_into_the_broader"),
             Some(
-                "List this handle to discover typed child spaces such as content, peer, and did."
+                say!("webspace.list_this_handle_to_discover_typed_child")
                     .to_string(),
             ),
         )),
@@ -2920,14 +2907,14 @@ fn resolve_elastos_handle(parts: &[&str]) -> Result<WebSpaceHandle, String> {
             "Elastos",
             "localhost://WebSpaces/Elastos/content".to_string(),
             Some("elastos://<cid>".to_string()),
-            "Content-addressed objects in the Elastos WebSpace. Append a content id to resolve a file endpoint.",
-            Some("Append a content id, for example localhost://WebSpaces/Elastos/content/<cid>.".to_string()),
+            say!("webspace.content_addressed_objects_in_the_elastos"),
+            Some(say!("webspace.append_a_content_id_for_example_localhost").to_string()),
         )),
         ["content", cid] if !cid.is_empty() => Ok(file_handle(
             "Elastos",
             format!("localhost://WebSpaces/Elastos/content/{}", cid),
             format!("elastos://{}", cid),
-            "Typed file endpoint resolved from the Elastos WebSpace content-addressed namespace.",
+            say!("webspace.typed_file_endpoint_resolved_from_the_elastos"),
         )),
         ["content", ..] => Err(
             "content endpoints do not support traversal beyond localhost://WebSpaces/Elastos/content/<cid>"
@@ -2937,16 +2924,16 @@ fn resolve_elastos_handle(parts: &[&str]) -> Result<WebSpaceHandle, String> {
             "Elastos",
             "localhost://WebSpaces/Elastos/peer".to_string(),
             Some("elastos://peer/".to_string()),
-            "Peer-scoped dynamic space inside the broader Elastos WebSpace.",
-            Some("Append a peer identifier or ticket path segment.".to_string()),
+            say!("webspace.peer_scoped_dynamic_space_inside_the_broader"),
+            Some(say!("webspace.append_a_peer_identifier_or_ticket_path").to_string()),
         )),
         ["peer", peer_id] if !peer_id.is_empty() => {
             Ok(folder_handle(
                 "Elastos",
                 format!("localhost://WebSpaces/Elastos/peer/{}", peer_id),
                 Some(format!("elastos://peer/{}", peer_id)),
-                "Typed peer handle resolved through the Elastos WebSpace.",
-                Some("Inspect _meta.json for the current typed handle view. Deeper peer traversal is not implemented yet.".to_string()),
+                say!("webspace.typed_peer_handle_resolved_through_the"),
+                Some(say!("webspace.inspect_meta_json_for_the_current_typed").to_string()),
             ))
         }
         ["peer", ..] => Err(
@@ -2957,16 +2944,16 @@ fn resolve_elastos_handle(parts: &[&str]) -> Result<WebSpaceHandle, String> {
             "Elastos",
             "localhost://WebSpaces/Elastos/did".to_string(),
             Some("elastos://did/".to_string()),
-            "DID-scoped dynamic space inside the broader Elastos WebSpace.",
-            Some("Append a DID or DID-method path segment.".to_string()),
+            say!("webspace.did_scoped_dynamic_space_inside_the_broader"),
+            Some(say!("webspace.append_a_did_or_did_method_path_segment").to_string()),
         )),
         ["did", did] if !did.is_empty() => {
             Ok(folder_handle(
                 "Elastos",
                 format!("localhost://WebSpaces/Elastos/did/{}", did),
                 Some(format!("elastos://did/{}", did)),
-                "Typed DID handle resolved through the Elastos WebSpace.",
-                Some("Inspect _meta.json for the current typed handle view. Deeper DID traversal is not implemented yet.".to_string()),
+                say!("webspace.typed_did_handle_resolved_through_the_elastos"),
+                Some(say!("webspace.inspect_meta_json_for_the_current_typed_2").to_string()),
             ))
         }
         ["did", ..] => Err(
@@ -3216,14 +3203,15 @@ fn materialized_object_handle(record: &WebSpaceMount, object: &WebSpaceObject) -
         cache_state: "content_cached".to_string(),
         sync_state: sync_state_for(&record.sync_policy, object.dirty, None),
         description: format!(
-            "Local materialized {} in the {} WebSpace.",
-            object.kind, record.moniker
+            say!("webspace.local_materialized_kind_in_the_moniker"),
+            kind = object.kind,
+            moniker = record.moniker
         ),
         forked_from: record.forked_from.clone(),
         next_step: if object.dirty {
-            Some("Sync this mutable local object through its resolver when a sync worker is available.".to_string())
+            Some(say!("webspace.sync_this_mutable_local_object_through_its").to_string())
         } else {
-            Some("This object is materialized locally.".to_string())
+            Some(say!("webspace.this_object_is_materialized_locally").to_string())
         },
     }
 }
@@ -3259,11 +3247,11 @@ fn materialized_virtual_folder_handle(record: &WebSpaceMount, parts: &[&str]) ->
         cache_state: "content_cached".to_string(),
         sync_state: sync_state_for(&record.sync_policy, true, None),
         description: format!(
-            "Virtual folder inferred from local materialized objects in the {} WebSpace.",
-            record.moniker
+            say!("webspace.virtual_folder_inferred_from_local"),
+            moniker = record.moniker
         ),
         forked_from: record.forked_from.clone(),
-        next_step: Some("List this folder to inspect local materialized children.".to_string()),
+        next_step: Some(say!("webspace.list_this_folder_to_inspect_local").to_string()),
     }
 }
 
@@ -3312,7 +3300,7 @@ fn render_meta(handle: &WebSpaceHandle) -> Vec<u8> {
         "description": handle.description,
         "forked_from": handle.forked_from,
         "next_step": handle.next_step,
-        "note": "The WebSpace daemon owns the moniker first and returns a typed handle before any further traversal.",
+        "note": say!("webspace.the_webspace_daemon_owns_the_moniker_first"),
     }))
     .unwrap_or_else(|_| b"{}".to_vec())
 }
@@ -3352,9 +3340,9 @@ fn cache_status_from_head(head: &WebSpaceHead) -> serde_json::Value {
         "last_cached_at": head.last_cached_at,
         "content_cached": content_cached,
         "note": if content_cached {
-            "Local materialized bytes are present in the WebSpace object table."
+            say!("webspace.local_materialized_bytes_are_present_in_the")
         } else {
-            "This slice caches resolver metadata only. Content bytes require a resolver/cache worker."
+            say!("webspace.this_slice_caches_resolver_metadata_only")
         }
     })
 }
@@ -3371,7 +3359,7 @@ fn sync_status_from_head(head: &WebSpaceHead) -> serde_json::Value {
         "state": head.sync_state,
         "dirty": head.dirty,
         "last_synced_at": head.last_synced_at,
-        "note": "This slice records sync intent and dirty state. Live sync requires a resolver/sync worker."
+        "note": say!("webspace.this_slice_records_sync_intent_and_dirty")
     })
 }
 
@@ -3581,7 +3569,7 @@ fn init_payload(state: &ProviderState) -> serde_json::Value {
         "configured_adapter_count": state.adapters.len(),
         "supported_ops": SUPPORTED_OPS,
         "unsupported_ops": UNSUPPORTED_OPS,
-        "surface_note": "Resolver lifecycle slice: built-in and persisted mounts resolve to typed handles. Registered adapters describe external resolver readiness. Mutable user mounts can materialize local objects; live external traversal and provider streaming remain resolver responsibilities.",
+        "surface_note": say!("webspace.resolver_lifecycle_slice_built_in_and"),
     })
 }
 
@@ -3837,7 +3825,7 @@ fn main() {
                     "mount": record,
                     "head": head,
                     "materialized": false,
-                    "next_step": "Attach a resolver/cache worker to materialize bytes and sync the fork."
+                    "next_step": say!("webspace.attach_a_resolver_cache_worker_to_materialize")
                 })),
                 Err(err) => error("fork_failed", err),
             },
@@ -3885,7 +3873,7 @@ fn main() {
             Ok(Request::Ping) => ok(serde_json::json!({ "pong": true })),
             Ok(Request::Shutdown) => {
                 let response = ok(serde_json::json!({
-                    "message": "WebSpace provider shutting down",
+                    "message": say!("webspace.webspace_provider_shutting_down"),
                 }));
                 let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap_or_default());
                 let _ = stdout.flush();

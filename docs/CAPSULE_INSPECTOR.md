@@ -6,8 +6,8 @@ provider authority.
 
 ## Scope
 
-- `elastos://inspect/*` is the System-wide view.
-- `elastos://inspect/self` defines the pure SelfOnly scope rule.
+- `localhost://inspect/*` is the System-wide view.
+- `localhost://inspect/self` defines the pure SelfOnly scope rule.
 - Current product routing keeps `/api/provider/inspect/self` System-only.
   Ordinary capsules do not yet have a caller-bound SelfOnly route.
 - System can read facts, preview an operation, and request approval.

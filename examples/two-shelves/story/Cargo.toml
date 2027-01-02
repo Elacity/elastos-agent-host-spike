@@ -1,0 +1,13 @@
+[package]
+name = "two-shelves-story"
+version = "0.1.0"
+edition = "2021"
+description = "Two people, the module and the helper together, without Home"
+
+[workspace]
+
+[dev-dependencies]
+common-threads = { path = "../threads" }
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os", features = ["fake"] }
+shelf-reader = { path = "../reader" }
+two-shelves = { path = "../app", features = ["fake"] }

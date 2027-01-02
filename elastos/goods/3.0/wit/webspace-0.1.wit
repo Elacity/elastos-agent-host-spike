@@ -1,0 +1,61 @@
+// Files. An app keeps its own files in localhost://Users/self/.AppData/<its
+// name>/, and reads a file that its person chose or allowed.
+//
+// The app lends each call the right that the person gave for it, a handle from
+// elastos:core/handles or from a file that was picked, and names the file that
+// it is about. `read` and `list` need the action `read`, `write` needs `write`,
+// `remove` needs `delete`. A right that ended, or that is for another file, is
+// `denied`.
+//
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
+
+package elastos:webspace@0.1.0;
+
+interface files {
+  use elastos:core/types@0.1.0.{resource-uri, bus-error};
+  use elastos:core/handles@0.1.0.{grant};
+
+  // Names one state of a file: after a change it is another one. It says nothing
+  // else, and an app cannot make one.
+  type revision = string;
+
+  record piece {
+    bytes: list<u8>,
+    revision: revision,
+    // The file ends with this piece.
+    last: bool,
+  }
+
+  // When a `write` may take place. Otherwise it changes nothing and answers
+  // `conflict`, so nobody's text is lost.
+  variant condition {
+    // Whatever stands there is replaced.
+    always,
+    // No file has this name yet.
+    is-new,
+    // The file still is what the app has read.
+    is-unchanged(revision),
+  }
+
+  record entry { name: string, folder: bool }
+  record listing {
+    // By name, in the order of their letters.
+    entries: list<entry>,
+    // More come after the last one.
+    more: bool,
+  }
+
+  // At most `most` bytes from position `start`, and never more than 512 KiB.
+  // With `same` it reads that state of the file or answers `conflict`, so the
+  // pieces of one file fit together.
+  read: async func(permission: borrow<grant>, file: resource-uri, start: u64, most: u32, same: option<revision>) -> result<piece, bus-error>;
+  // The whole file, at most 512 KiB. Folders on the way are made.
+  write: async func(permission: borrow<grant>, file: resource-uri, bytes: list<u8>, when: condition) -> result<revision, bus-error>;
+  // What is in a folder of the app's own, up to 500 at once, after the name
+  // `after`. A folder that is not there yet is empty.
+  %list: async func(permission: borrow<grant>, folder: resource-uri, after: option<string>) -> result<listing, bus-error>;
+  // Takes away one file in a folder of the app's own, for good, and never a
+  // folder. Without the file it answers `not-found`.
+  remove: async func(permission: borrow<grant>, file: resource-uri) -> result<_, bus-error>;
+}

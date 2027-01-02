@@ -228,7 +228,13 @@ class Installer(Person):
                     os.fchmod(lock.fileno(), 0o600)
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     refused("an install or update is running")
-                (program.parent / JOURNAL).write_text("{}")
+                (program.parent / JOURNAL).write_text(json.dumps({
+                    "schema": "elastos.install-transaction/v3", "transaction_id": "a" * 32,
+                    "data_dir": os.path.realpath(data), "binary_basename": "elastos", "phase": "prepared",
+                    "entries": [{"id": name, "original_sha256": "0f" * 32, "original_mode": 0o600,
+                                 "staged_sha256": "0f" * 32, "staged_mode": 0o600}
+                                for name in ("runtime_binary", "sources", "release_head", "release_manifest")]}))
+                (program.parent / JOURNAL).chmod(0o600)  # as Home writes it
                 refused("an install or update was interrupted")
                 (program.parent / JOURNAL).unlink()
                 aside = data.with_name("aside")
@@ -271,20 +277,26 @@ class Installer(Person):
     @unittest.skipIf(os.geteuid() == 0, "root opens every folder")
     def test_a_removal_that_was_stopped_can_run_again(self):
         person, data, program = self.home(OURS)
-        # The system lists a folder in any order. With many that cannot be emptied, some come before sources.json.
-        names = [f"folder-{n}" for n in range(12)]
-        for name in names:
-            (data / name / "closed").mkdir(parents=True)
-            (data / name / "closed/file").touch()
-            (data / name / "closed").chmod(0)
+        # A folder that cannot be opened is found before anything goes.
+        closed = data / "folder/closed"
+        closed.mkdir(parents=True)
+        (closed / "file").touch()
+        before = self.files(person)
+        closed.chmod(0)
         try:
             self.assertEqual(self.run_it(person, "--uninstall", "--remove-data").returncode, 1)
         finally:
-            for name in names:
-                if (data / name / "closed").exists():
-                    (data / name / "closed").chmod(0o700)
+            closed.chmod(0o700)
+        self.assertEqual({name: held for name, held in self.files(person).items() if name in before}, before)
+        # The run ends when all has gone but the last.
+        step = "            remove_tree_keeping_lock(data_dir, lock)\n            entries = []\n"
+        text = self.script.read_text()
+        self.assertEqual(text.count(step), 1)
+        stopped = self.script.with_name("stopped.sh")
+        stopped.write_text(text.replace(step, "            os.kill(os.getpid(), 9)\n"))
+        self.assertEqual(self.run_it(person, "--uninstall", "--remove-data", script=stopped).returncode, 1)
         self.assertFalse(program.exists())
-        self.assertTrue((data / "sources.json").exists(), "it still says whose Home this is")
+        self.assertEqual(self.files(data).keys(), {"sources.json"}, "it still says whose Home this is")
         done = self.run_it(person, "--uninstall", "--remove-data")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(data.exists())
@@ -442,7 +454,7 @@ class Packed(Person):
         cls.did = json.loads((cls.made / "3.0.0-alpha.1+elacity-test/release.json").read_text())["signer_did"]
 
     @classmethod
-    def pack(cls, version, words):
+    def pack(cls, version, words, *, glibc=None, connections=False):
         """The program and the parts are small stand-ins; `pack` and all that it calls to sign and to write are real."""
         key, program = cls.made / "key", cls.made / "program"
         key.write_text("07" * 32)
@@ -452,6 +464,8 @@ class Packed(Person):
         here = tool.inputs.PLATFORMS[cls.platform][0]
         artifacts = {f"elastos-{cls.platform}": RUNTIME.replace("VERSION", version).replace("JOURNAL", JOURNAL).encode(),
                      "app.tar.gz": b"the app " + words, "nested/helper.tar.gz": b"the helper " + words, "browser.tar.gz": b"Browser"}
+        if glibc:
+            artifacts[f"elastos-{cls.platform}-glibc"] = glibc
         files = {name: {"sha256": sha(data), "size": len(data)} for name, data in artifacts.items()}
 
         def row(name):
@@ -469,7 +483,7 @@ class Packed(Person):
                 path.write_bytes(data)
             return {"files": files, "platforms": [cls.platform], "source": {"commit": "1" * 40, "tree": "2" * 40}}
         args = argparse.Namespace(version=version, address=cls.address, key=key, program=program, bundle_cid=program,
-                                  output=cls.made / version, inputs=[cls.platform + "=input"])
+                                  output=cls.made / version, inputs=[cls.platform + "=input"], connections=connections)
         with mock.patch.object(tool.inputs, "stage_inputs", stage_inputs), mock.patch.dict(os.environ), \
                 mock.patch.object(tool.inputs, "prepared_components_bytes", lambda *_: json.dumps(manifest).encode()), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -811,6 +825,35 @@ class Owner(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def test_connection_package_needs_the_second_linux_program(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.multiple(
+                Packed, create=True, platform=PLATFORM, made=Path(folder), address=ADDRESS):
+            with self.assertRaisesRegex(ValueError, "glibc-runtime"):
+                Packed.pack("3.0.0-alpha.1+elacity-test", b"one", connections=True)
+
+    def test_connection_package_keeps_people_and_both_linux_programs(self):
+        fixture = tool.module("glibc_fixture", "verify-glibc-runtime-test.py")
+        version = "3.0.0-alpha.1+elacity-test"
+        for platform in tool.inputs.PLATFORMS:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                program = fixture.glibc_program(platform) if platform in tool.inputs.GLIBC_TARGETS else None
+                with mock.patch.multiple(Packed, create=True, platform=platform, made=Path(folder), address=ADDRESS):
+                    Packed.pack(version, b"one", glibc=program, connections=True)
+                output = Path(folder) / version
+                entry = json.loads((output / "release.json").read_text())["payload"]["platforms"][platform]
+                self.assertEqual(entry["binary"]["sha256"], sha((output / f"elastos-{platform}").read_bytes()))
+                if program:
+                    self.assertEqual((output / f"elastos-{platform}-glibc").read_bytes(), program)
+                    self.assertEqual(entry["glibc"], {"min_version": "2.34", "binary": {
+                        "sha256": sha(program), "size": len(program), "cid": tool.signer.cid_from_hash(sha(program))}})
+                else:
+                    self.assertNotIn("glibc", entry)
+                with tarfile.open(output / f"home-parts-{platform}.tar") as archive:
+                    manifest = json.load(archive.extractfile("components.json"))
+                self.assertNotIn("people", manifest["left_out"])
+                self.assertNotIn("collaboration_network", manifest)
+                self.assertNotIn(tool.LEFT_OUT["people"], (output / "install.sh").read_text())
+
     def test_what_needs_a_server_is_left_out_and_the_rest_stays(self):
         manifest = json.loads((ROOT / "components.json").read_text())
         before = json.dumps(manifest)
@@ -823,7 +866,10 @@ class Release(unittest.TestCase):
         home = left["profiles"]["home"]["components"]
         self.assertEqual([name for name in manifest["profiles"]["home"]["components"] if name not in gone], home)
         self.assertLessEqual(set(home), set(left["external"]))
+        self.assertLessEqual({"media-viewer", "gba-emulator", "gba-nonogram"}, set(home))
+        self.assertNotIn("gba-ucity", left["external"])
         self.assertEqual(left["left_out"], [*tool.LEFT_OUT])
+        self.assertIn("people", left["left_out"])
         self.assertNotIn("left_out", manifest, "the official release leaves nothing out")
 
     def test_home_knows_every_name_that_is_left_out(self):
@@ -849,7 +895,7 @@ class Release(unittest.TestCase):
             tool.inputs.check_browser_image_archive(image, "darwin-arm64")
         left = tool.lists_without_a_server(json.loads((ROOT / "components.json").read_text()), tool.LEFT_OUT)
         names = [row["release_path"] for setup, _, _ in tool.inputs.PLATFORMS.values() for row in tool.rows(left, setup)]
-        self.assertIn("home-gui.tar.gz", names)
+        self.assertIn("home.tar.gz", names)
         self.assertEqual([name for name in names if "browser" in name], [])
 
     def test_the_words_come_first_and_fit(self):

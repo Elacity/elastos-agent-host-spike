@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ed25519_dalek::Signer as _;
+use crate::crypto::DomainSigner as _;
 use elastos_protected_content_contracts::{
     PoolDidV1, RightsActionV1, RuntimeOperationIssuerKeyV1, SignedPoolDescriptorAnyV1,
 };
@@ -699,7 +699,7 @@ pub(super) async fn publish_runtime_custody_protected_artifact(
     let mut coordinator = RuntimeMintCoordinator::new(
         runtime_mint_journal(data_dir),
         runtime_issuer,
-        move |bytes| sign_key.sign(bytes).to_bytes(),
+        move |bytes| sign_key.sign_statement_or_zeros(bytes),
         selected,
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?

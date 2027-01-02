@@ -1081,10 +1081,7 @@ fn file_backed_roots_exist_before_the_first_helper_spawn() {
         .find("async fn setup_server_infrastructure_impl(")
         .expect("setup");
     let body = &server[setup..];
-    let end = body[1..]
-        .find("\nasync fn ")
-        .map(|index| index + 1)
-        .expect("end of setup");
+    let end = body.find("\n}\n").expect("end of setup");
     let body = &body[..end];
     let roots = body
         .find("ensure_file_backed_roots(&data_dir)")
@@ -1094,7 +1091,7 @@ fn file_backed_roots_exist_before_the_first_helper_spawn() {
         .expect("auth checkpoint");
     let local = body.find("lc_check(").expect("localhost");
     let object = body[local..]
-        .find("spawn_allow_listed_provider(\n                        \"object-provider\"")
+        .find("spawn_allow_listed_provider(\n                            \"object-provider\"")
         .map(|index| local + index)
         .expect("object");
     let chain = body[object..]
@@ -1102,13 +1099,21 @@ fn file_backed_roots_exist_before_the_first_helper_spawn() {
         .map(|index| object + index)
         .expect("chain");
     assert!(roots < auth && auth < local && local < object && object < chain);
+    // With a key keeper that one starts the helper, at the same place.
+    let kept: Vec<_> = body.match_indices("kept::start_files(").collect();
+    assert!(
+        matches!(kept[..], [(at, _)] if local < at && at < object),
+        "{kept:?}"
+    );
     assert!(
         server.contains("\"localhost-provider\""),
         "the localhost helper is still started by name"
     );
     assert_eq!(
         server
-            .matches("spawn_allow_listed_provider(\n                        \"object-provider\"")
+            .matches(
+                "spawn_allow_listed_provider(\n                            \"object-provider\""
+            )
             .count(),
         1,
         "Home starts the object helper once; it does not restart it when storage roots change"
@@ -2418,6 +2423,8 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
         ("rename.txt", "rename"),
         ("move.txt", "move"),
         ("share.txt", "share"),
+        ("rewrite.txt", "rewrite"),
+        ("replace.txt", "replace"),
     ] {
         let uri = format!("{root}/{name}");
         let wrote = exchange_ok(
@@ -2446,6 +2453,34 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
             record_names(&data, &root).contains(&record_id(&uri)),
             "{name} record missing"
         );
+        if matches!(op, "rewrite" | "replace") {
+            assert!(crate::library::cid_is_published_here(&data, &cid));
+            let path = elastos_common::localhost::rooted_localhost_fs_path(&data, &uri).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let source = format!("{root}/incoming.txt");
+            let write = serde_json::json!({
+                "op": "write", "principal_id": principal,
+                "uri": if op == "rewrite" { &uri } else { &source },
+                "data": base64::engine::general_purpose::STANDARD.encode(b"replacement"),
+            });
+            let saved = exchange_ok(bridge, write).await;
+            assert_eq!(saved["status"], "ok", "{saved}");
+            if op == "replace" {
+                let rename = serde_json::json!({
+                    "op": "rename", "principal_id": principal, "uri": source, "name": name,
+                });
+                let moved = exchange_ok(bridge, rename).await;
+                assert_eq!(moved["status"], "ok", "{moved}");
+            }
+            let after = stat(bridge, principal, &uri).await;
+            assert_eq!(after["status"], "ok", "{after}");
+            assert!(after["data"]["object"]["publication"].is_null(), "{after}");
+            assert!(!record_names(&data, &root).contains(&record_id(&uri)));
+            assert!(!crate::library::cid_is_published_here(&data, &cid));
+            cids.push(cid);
+            withdrawn_at.push(uri);
+            continue;
+        }
         let (dest, answer) = match op {
             "rename" => {
                 let answer = exchange_ok(

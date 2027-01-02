@@ -27,20 +27,20 @@ pub(crate) async fn no_move_during(
 
 /// A save or a delete takes far less. A helper that is silent for so long is ended.
 const HELPER_OF_APPS_ANSWERS_IN: std::time::Duration = std::time::Duration::from_secs(120);
-const HELPER_OF_APPS_ENDED: &str =
-    "The helper that saves the files of apps did not answer, so Home stopped it. Restart Home.";
+const HELPER_OF_APPS_ENDED: &str = say!("server.the_helper_that_saves_the_files_of_apps_did");
 
-/// Asks a provider for an app. A save or a delete in a person's folders has the
-/// turn of [`no_move_during`] until the helper has answered or has ended, also
+/// Asks a provider for an app. A save or a delete in a person's folders has its
+/// `turn` of [`no_move_during`] until the helper has answered or has ended, also
 /// when the app was stopped or its caller has left: the helper still does it.
 pub(crate) async fn send_raw_between_moves(
     registry: &Arc<ProviderRegistry>,
     data_dir: Option<&Path>,
-    (scheme, operation, uri): (&str, &str, &str),
+    turn: Option<tokio::sync::MutexGuard<'static, ()>>,
+    scheme: &str,
     request: &Value,
 ) -> Result<Value, ProviderError> {
     use tracing::{instrument::WithSubscriber as _, Instrument as _};
-    let Some(turn) = no_move_during(operation, uri).await else {
+    let Some(turn) = turn else {
         return registry.send_raw(scheme, request).await;
     };
     let fence = DispatchFence::current();
@@ -260,7 +260,10 @@ fn create_moved_file(
     bytes: &[u8],
 ) -> anyhow::Result<()> {
     let Some(note) = note_of_whole(note, to) else {
-        return create_library_file(data_dir, context, to, bytes);
+        // The move already withdrew missing shares before taking the index lock.
+        return context
+            .write(data_dir, &to.uri, &to.path, bytes, true)
+            .map_err(or_name_is_taken);
     };
     let made = context.create_noted(data_dir, &to.uri, &to.path, bytes, &|mark, save| {
         let mut note = note.clone();
@@ -365,6 +368,27 @@ pub(super) fn begun_in(
     Ok(begun.then_some(place.uri))
 }
 
+/// Whether both names are one entry on a disk that folds letter case.
+pub(super) fn same_disk_entry(
+    data_dir: &Path,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<bool> {
+    if from.uri == to.uri {
+        return Ok(false);
+    }
+    let Some(from_mark) = held(data_dir, &from.path)?.mark()? else {
+        return Ok(false);
+    };
+    let Ok(to_held) = held(data_dir, &to.path) else {
+        return Ok(false);
+    };
+    if to_held.kind()?.is_none() {
+        return Ok(false);
+    }
+    Ok(to_held.mark()?.is_some_and(|mark| mark == from_mark))
+}
+
 pub(super) fn move_or_finish(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -405,7 +429,7 @@ pub(super) fn move_library_object_in_context(
     if crate::provider_resource::is_agent_signing_custody_ancestor(&from.uri)
         || crate::provider_resource::is_agent_signing_custody_ancestor(&to.uri)
     {
-        bail!("This folder holds an agent's signing key and cannot be moved");
+        bail!(say!("server.this_folder_holds_an_agents_signing_key_and_2"));
     }
     let Some(kind) = object_kind(data_dir, &from)? else {
         bail!("library source object not found");
@@ -438,7 +462,7 @@ pub(super) fn move_library_object_in_context(
     if rule.tree(data_dir, &from.path, &to.uri)? > MOST_LEFT_LINKS {
         return Err(library_unsupported(
             "too_many_links",
-            "This folder holds more than 4,096 links. Move the folders in it one by one.",
+            say!("server.this_folder_holds_more_than_4_096_links_move"),
         ));
     }
     // Before anything moves, so that a second restore ends at the same place.
@@ -519,7 +543,11 @@ pub(super) fn copy_library_object_in_context(
         Some(NameKind::Folder) => {
             rule.tree(data_dir, &from.path, &to.uri)?;
             create_library_folder(data_dir, &to)?;
-            copy_library_directory_in_context(data_dir, context, &rule, &from, &to)
+            let entries = NewEntries::default();
+            entries.new_folder(&to.path);
+            let copied =
+                copy_library_directory_in_context(data_dir, context, &rule, &from, &to, &entries);
+            entries.rollback_if_full(data_dir, copied)
         }
         Some(_) => copy_library_file_in_context(data_dir, context, &rule, &from, &to).map(|()| 0),
     }
@@ -534,9 +562,10 @@ pub(super) fn copy_library_directory_in_context(
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
+    entries: &NewEntries,
 ) -> anyhow::Result<usize> {
     rule.folder(&to.uri)?;
-    make_folders(data_dir, &to.path)?;
+    entries.folders(data_dir, &to.path)?;
     let mut links = 0;
     for (name, kind) in folder_entries(data_dir, from)? {
         if kind == NameKind::Link {
@@ -548,10 +577,16 @@ pub(super) fn copy_library_directory_in_context(
         let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
         let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
         if kind == NameKind::Folder {
-            links +=
-                copy_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
+            links += copy_library_directory_in_context(
+                data_dir,
+                context,
+                rule,
+                &child_from,
+                &child_to,
+                entries,
+            )?;
         } else {
-            copy_library_file_in_context(data_dir, context, rule, &child_from, &child_to)
+            copy_file(data_dir, context, rule, &child_from, &child_to, entries)
                 .map_err(|error| names_the_file(error, &child_to, ("copied", "copy")))?;
         }
     }
@@ -565,10 +600,21 @@ pub(super) fn copy_library_file_in_context(
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
+    copy_file(data_dir, context, rule, from, to, &NewEntries::default())
+}
+
+fn copy_file(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    rule: &StartWalkRule,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+    entries: &NewEntries,
+) -> anyhow::Result<()> {
     rule.file(&to.uri)?;
     let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
     make_parent_folders(data_dir, &to.path)?;
-    create_library_file(data_dir, context, to, &bytes)
+    entries.create(data_dir, context, to, &bytes)
 }
 
 /// Which file of a folder met another one at the new place.
@@ -643,9 +689,10 @@ pub(super) fn every_file_opens_in_context(
                         let shown = child.uri[context.root().len()..].trim_start_matches('/');
                         let (done, does) = words;
                         format!(
-                            "Home cannot open {}, so nothing in this folder was {done}. You can \
-                             still {does} the other files one by one.",
-                            crate::auth::printable_text(shown)
+                            say!("server.home_cannot_open_shown_so_nothing_in_this_2"),
+                            shown = crate::auth::printable_text(shown),
+                            done = done,
+                            does = does
                         )
                     },
                 )?;
@@ -663,7 +710,7 @@ fn move_library_file_in_context(
     to: &LibraryTarget,
     left: &LeftLinks,
 ) -> anyhow::Result<()> {
-    move_publish_record_in_context(data_dir, context, &from.uri, &to.uri, || {
+    let move_file = |occupied: bool| {
         rule.file(&to.uri)?;
         let old = held(data_dir, &from.path)?;
         let read = |file| read_library_file_bytes_in_context(data_dir, context, file);
@@ -677,8 +724,16 @@ fn move_library_file_in_context(
                 break (mark, bytes);
             }
         };
+        let rights = old.rights()?;
         make_parent_folders(data_dir, &to.path)?;
-        match create_moved_file(data_dir, context, left.note.as_ref(), to, &bytes) {
+        // An occupied destination still owns its shares. Only a retry may
+        // use the file already there. A new file needs a fresh withdrawal.
+        let made = match occupied {
+            true if !library_file_is_there(data_dir, &to.uri)? => return Err(changed_meanwhile()),
+            true => Err(name_is_taken()),
+            false => create_moved_file(data_dir, context, left.note.as_ref(), to, &bytes),
+        };
+        match made {
             // A stop came after this file was at its new place.
             Err(error)
                 if left.begun
@@ -691,6 +746,7 @@ fn move_library_file_in_context(
         if new.kind()? != Some(NameKind::File) {
             return Err(changed_meanwhile());
         }
+        new.give_rights(rights)?;
         match old.remove_as_marked(mark) {
             Ok(true) => Ok(()),
             // Somebody saved it again: that stays, and the older copy goes. What
@@ -706,5 +762,8 @@ fn move_library_file_in_context(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    };
+    person_share::follow_file(data_dir, context, &from.uri, &to.uri, || {
+        move_publish_record_in_context(data_dir, context, &from.uri, &to.uri, move_file)
     })
 }

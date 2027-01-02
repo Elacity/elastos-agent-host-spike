@@ -128,11 +128,30 @@ pub(super) fn admit_runtime_grant(provider: RuntimeProviderId) -> AdmittedRights
         .expect("the Runtime grant admits")
 }
 
-/// `git show <spec>` from the repo root. A missing git binary fails here and names `spec`.
+/// A file as it was at pin d0dd5693. The bytes stand in the tree, so the tests need no
+/// history, and a changed byte fails here. `confine-tables.txt` holds the tables of the
+/// wallet provider's `tests/confine.rs`; `wallet-tests-tree.txt` holds file names.
 #[cfg(test)]
 #[rustfmt::skip]
-pub(super) fn git_show(spec: &str) -> std::process::Output {
-    std::process::Command::new("git").args(["-C", concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."), "show", spec]).output().unwrap_or_else(|err| panic!("git show {spec}: git missing: {err}"))
+pub(super) fn pinned(name: &str) -> String {
+    use sha2::Digest as _;
+    let digest = match name {
+        "confine-tables.txt" => "ebdadcc79da0194a01f8575b38038ee1d19e7fb4bf4e4961bb5c798fd32a424a",
+        "did-confine.sb" => "79ec0289fc1a886aa5231586b007d17382b37648b24e64844376827268b84950",
+        "did-declared-rights.json" => "821ddf4a2fcdadb9705e74ad0135d063709cceb7fbc3c22fa47369aff7c034d8",
+        "model-confine.sb" => "399d0dc9d6381555c0f132d339146aed1420cc6d0395ba0ba475801b9a34bb17",
+        "model-declared-rights.json" => "f885e891934e37b3a5483ebd0902dfe32dddedd284d9357329ff9703e445a3e9",
+        "model-seccomp-aarch64.golden" => "212fbd71f67a1ded91fc388f339d1dae8f85e11905451325e342469a362f4e76",
+        "model-seccomp-x86_64.golden" => "4632a06c9211904b838b63867c8ec35852d9eeb3bcf0cb475713a826d8083fee",
+        "wallet-confine.sb" => "fbac35b5ec505eca4f80963b81783273377dc019c4719aab5957346e4dd64d4b",
+        "wallet-declared-rights.json" => "2d2d99a1926ce1a9cd41591ca414bfd16a4c1ff1cabbdda9429f5e3926168fc9",
+        "wallet-tests-tree.txt" => "23be2232026ebd5f6059eb4bf42ea8b96c60b1d8b00f6f9a06f48e96bc485c07",
+        _ => panic!("{name} is not a file of pin d0dd5693"),
+    };
+    let path = format!("{}/tests/fixtures/pin-d0dd5693/{name}", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
+    assert_eq!(hex::encode(sha2::Sha256::digest(&bytes)), digest, "{path} is not the file of the pin");
+    String::from_utf8(bytes).unwrap_or_else(|err| panic!("{path}: {err}"))
 }
 
 /// The committed capsule authority, through the same gate `start_provider` uses.

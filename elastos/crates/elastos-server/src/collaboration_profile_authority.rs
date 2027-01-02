@@ -3,22 +3,31 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context};
-use ed25519_dalek::Signer as _;
 use elastos_common::localhost::rooted_localhost_fs_path;
+use elastos_identity::DidSigner;
 use elastos_protected_content_contracts::{
     CanonicalContract, ProfileIdentityV1, RecipientKeyAuthorizationContextV1,
     RecipientKeyAuthorizationStatementV1, SignedRecipientKeyAuthorizationV1,
 };
+#[cfg(test)]
 use elastos_runtime::signature::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use crate::crypto::decode_did_key;
+use crate::crypto::{decode_did_key, DomainSigner};
+use crate::identity_renewal::{verify_renewal_chain, SignedRenewalStep};
+
+mod renewal;
+pub(crate) use renewal::*;
 
 pub(crate) const COLLABORATION_PROFILE_AUTHORITY_BUNDLE_SCHEMA_V1: &str =
     "elastos.profile-authority-bundle/v1";
+/// The bundle of an identity whose key was renewed. A Home that does not know
+/// renewals refuses it, instead of going on with the stolen key.
+pub(crate) const COLLABORATION_PROFILE_AUTHORITY_BUNDLE_SCHEMA_V2: &str =
+    "elastos.profile-authority-bundle/v2";
 pub(crate) const COLLABORATION_PROFILE_DOCUMENT_SCHEMA_V1: &str = "elastos.profile-document/v1";
 pub(crate) const COLLABORATION_PROFILE_DOCUMENT_SIGNATURE_DOMAIN_V1: &str =
     "elastos.profile-document.v1";
@@ -76,6 +85,10 @@ pub(crate) struct CollaborationProfileDocument {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// The steps from the first key of this identity to the one that signed
+    /// this document. Absent while the first key still speaks for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_renewals: Vec<SignedRenewalStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_profile_sha256: Option<String>,
     pub profile_did: String,
@@ -128,6 +141,12 @@ impl VerifiedCollaborationProfileDocument {
 
     pub(crate) fn signed_envelope(&self) -> &SignedCollaborationProfileDocument {
         &self.signed_envelope
+    }
+
+    /// How often the key of this identity was renewed. A later step is always
+    /// the newer Profile, whatever its revision or time says.
+    pub(crate) fn identity_step(&self) -> usize {
+        self.document.identity_renewals.len()
     }
 
     pub(crate) fn authorizes_endpoint(&self, endpoint_did: &str) -> bool {
@@ -187,6 +206,12 @@ impl SignedCollaborationProfileDocument {
     pub(crate) fn payload(&self) -> &CollaborationProfileDocument {
         &self.payload
     }
+
+    /// The identity key that signed it. It equals the ID until the first
+    /// exchange.
+    pub(crate) fn signer_did(&self) -> &str {
+        &self.signer_did
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -209,10 +234,16 @@ pub(crate) fn load_existing_device_did(data_dir: &Path) -> anyhow::Result<Option
 
 pub(crate) fn load_existing_device_signing_key(
     data_dir: &Path,
-) -> anyhow::Result<Option<(SigningKey, String)>> {
+) -> anyhow::Result<Option<(DidSigner, String)>> {
     if elastos_identity::object_helper_process() {
         anyhow::bail!("the object helper does not open the device key");
     }
+    if elastos_identity::key_holder(data_dir).is_some() {
+        let signer = elastos_identity::existing_runtime_signer(data_dir)?;
+        let did = signer.did().to_string();
+        return Ok(Some((signer, did)));
+    }
+    elastos_identity::may_open_keys(data_dir)?;
     #[cfg(windows)]
     Err::<(), _>(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -248,7 +279,7 @@ pub(crate) fn load_existing_device_signing_key(
         anyhow::bail!("derived local device DID is empty");
     }
     decode_did_key(&did).context("invalid local device DID")?;
-    Ok(Some((signing_key, did)))
+    Ok(Some((signing_key.into(), did)))
 }
 
 pub(crate) fn profile_authority_object_uri(localhost_root: &str) -> String {
@@ -441,50 +472,27 @@ fn write_stored_profile_authority(
 ) -> anyhow::Result<VerifiedCollaborationProfileDocument> {
     let (local_device_did, display_name, handle) =
         prepare_profile_authority_update(data_dir, display_name, handle)?;
-    let path = profile_authority_path(data_dir, localhost_root)?;
-    let protection =
-        crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?;
-    if protection.is_none() {
+    if crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
+        .is_none()
+    {
         anyhow::bail!("protected principal root is required for profile authority");
     }
 
     let existing = load_bundle_state(data_dir, principal_id, localhost_root)?;
-    let signing_key = match existing.as_ref() {
-        Some(state) => state.signing_key.clone(),
-        None => random_profile_signing_key()?,
+    let (seed, signing_key) = match existing.as_ref() {
+        Some(state) => (state.seed.clone(), state.signing_key.clone()),
+        None => crate::auth::new_signing_seed(data_dir, crate::auth::SeedOf::Profile)
+            .context("no new key for the Profile")?,
     };
     let profile_did = existing
         .as_ref()
         .map(|state| state.verified.document().profile_did.clone())
-        .unwrap_or_else(|| crate::crypto::encode_signing_key_did(&signing_key));
-    let revision = existing
-        .as_ref()
-        .map(|state| {
-            state
-                .verified
-                .document()
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("profile revision overflow"))
-        })
-        .transpose()?
-        .unwrap_or(1);
-    let previous_updated_at = existing
-        .as_ref()
-        .map(|state| state.verified.document().updated_at)
-        .unwrap_or(0);
-    let min_updated_at = if previous_updated_at == 0 {
-        1
-    } else {
-        previous_updated_at
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("profile updated_at overflow"))?
-    };
-    let effective_updated_at = updated_at.max(min_updated_at);
-    let previous_profile_sha256 = existing
-        .as_ref()
-        .map(|state| sha256_label_from_envelope(state.verified.signed_envelope()))
-        .transpose()?;
+        .unwrap_or_else(|| signing_key.did().to_string());
+    let NextRevision {
+        revision,
+        updated_at,
+        previous_profile_sha256,
+    } = next_revision(existing.as_ref().map(|state| &state.verified), updated_at)?;
     let previous = existing.as_ref().map(|state| state.verified.document());
     let (collaboration_endpoint, mut collaboration_signers) = build_collaboration_authority(
         previous,
@@ -508,9 +516,12 @@ fn write_stored_profile_authority(
         collaboration_signers,
         display_name,
         handle,
+        identity_renewals: previous
+            .map(|document| document.identity_renewals.clone())
+            .unwrap_or_default(),
         revision,
         previous_profile_sha256,
-        updated_at: effective_updated_at,
+        updated_at,
     };
     let signed_profile = sign_profile_document(&signing_key, document)?;
     // Roll the retained ring: the outgoing head becomes the newest retained
@@ -526,16 +537,68 @@ fn write_stored_profile_authority(
             retained
         }
     };
+    write_profile_authority_bundle(
+        data_dir,
+        principal_id,
+        localhost_root,
+        &seed,
+        previous_profiles,
+        signed_profile,
+    )
+}
+
+/// The order of the next revision: one more than the last, signed later than
+/// the last whatever the clock says, and naming its exact bytes.
+struct NextRevision {
+    revision: u64,
+    updated_at: u64,
+    previous_profile_sha256: Option<String>,
+}
+
+fn next_revision(
+    existing: Option<&VerifiedCollaborationProfileDocument>,
+    updated_at: u64,
+) -> anyhow::Result<NextRevision> {
+    let Some(existing) = existing else {
+        return Ok(NextRevision {
+            revision: 1,
+            updated_at: updated_at.max(1),
+            previous_profile_sha256: None,
+        });
+    };
+    let document = existing.document();
+    let min_updated_at = document
+        .updated_at
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("profile updated_at overflow"))?;
+    Ok(NextRevision {
+        revision: document
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("profile revision overflow"))?,
+        updated_at: updated_at.max(min_updated_at),
+        previous_profile_sha256: Some(sha256_label_from_envelope(existing.signed_envelope())?),
+    })
+}
+
+fn write_profile_authority_bundle(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    seed: &str,
+    previous_profiles: Vec<SignedCollaborationProfileDocument>,
+    signed_profile: SignedCollaborationProfileDocument,
+) -> anyhow::Result<VerifiedCollaborationProfileDocument> {
+    let path = profile_authority_path(data_dir, localhost_root)?;
     let bundle = CollaborationProfileAuthorityBundle {
-        schema: COLLABORATION_PROFILE_AUTHORITY_BUNDLE_SCHEMA_V1.to_string(),
-        profile_signing_seed_hex: hex::encode(signing_key.to_bytes()),
+        schema: bundle_schema(&signed_profile).to_string(),
+        profile_signing_seed_hex: seed.to_string(),
         previous_profiles,
         signed_profile,
     };
     let bytes = serde_json::to_vec_pretty(&bundle)?;
-    if bytes.len() > MAX_PROFILE_AUTHORITY_BUNDLE_BYTES {
-        anyhow::bail!("profile authority bundle is too large");
-    }
+    // What is written has to be what the next start can open.
+    decode_profile_authority_bundle(&bytes)?;
     prepare_profile_authority_parent_for_write(data_dir, &path)?;
     crate::auth::write_protected_principal_root_object(
         data_dir,
@@ -547,6 +610,14 @@ fn write_stored_profile_authority(
     )?;
     load_profile_authority(data_dir, principal_id, localhost_root)?
         .ok_or_else(|| anyhow!("profile authority bundle missing after write"))
+}
+
+fn bundle_schema(signed_profile: &SignedCollaborationProfileDocument) -> &'static str {
+    if signed_profile.payload.identity_renewals.is_empty() {
+        COLLABORATION_PROFILE_AUTHORITY_BUNDLE_SCHEMA_V1
+    } else {
+        COLLABORATION_PROFILE_AUTHORITY_BUNDLE_SCHEMA_V2
+    }
 }
 
 /// Writes the same profile bundle as `update_profile_authority` without the
@@ -639,8 +710,7 @@ pub(crate) fn sign_protected_content_recipient_key_authorization(
     }
     let state = load_bundle_state(data_dir, principal_id, localhost_root)?
         .ok_or_else(|| anyhow!("protected Profile authority bundle is missing"))?;
-    let profile_did = crate::crypto::encode_signing_key_did(&state.signing_key);
-    if state.verified.document().profile_did != profile_did {
+    if state.verified.signed_envelope().signer_did != state.signing_key.did() {
         anyhow::bail!("protected Profile authority DID does not match its signing key");
     }
     let profile_identity =
@@ -661,13 +731,30 @@ pub(crate) fn sign_protected_content_recipient_key_authorization(
     );
     let signed = SignedRecipientKeyAuthorizationV1::new(
         statement,
-        state.signing_key.sign(&canonical).to_bytes().to_vec(),
+        state
+            .signing_key
+            .for_person(principal_id)
+            .sign_statement(&canonical)?
+            .to_vec(),
     )
     .context("recipient authorization signature is invalid")?;
     signed
         .verify(&context)
         .context("recipient authorization verification failed")?;
     Ok(signed)
+}
+
+/// Lends what holds the key of this person's Profile to `act`: the key itself, or
+/// the word for it that only the running key keeper understands.
+pub(crate) fn with_profile_key<T>(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    act: impl FnOnce(&DidSigner) -> T,
+) -> anyhow::Result<T> {
+    let state = load_bundle_state(data_dir, principal_id, localhost_root)?
+        .ok_or_else(|| anyhow!("protected Profile authority bundle is missing"))?;
+    Ok(act(&state.signing_key))
 }
 
 fn decode_profile_authority_bundle(
@@ -678,13 +765,11 @@ fn decode_profile_authority_bundle(
     }
     let bundle: CollaborationProfileAuthorityBundle =
         serde_json::from_slice(bytes).context("invalid profile authority bundle")?;
-    if bundle.schema != COLLABORATION_PROFILE_AUTHORITY_BUNDLE_SCHEMA_V1 {
+    if bundle.schema != bundle_schema(&bundle.signed_profile) {
         anyhow::bail!("unsupported profile authority bundle schema");
     }
-    let seed = decode_profile_signing_seed(&bundle.profile_signing_seed_hex)?;
-    let signing_key = SigningKey::from_bytes(&seed);
-    let expected_signer_did = crate::crypto::encode_signing_key_did(&signing_key);
-    if bundle.signed_profile.signer_did != expected_signer_did {
+    let signing_key = profile_signer(&bundle.profile_signing_seed_hex)?;
+    if bundle.signed_profile.signer_did != signing_key.did() {
         anyhow::bail!("profile authority signer DID mismatch");
     }
     validate_retained_profile_chain(&bundle)?;
@@ -739,7 +824,7 @@ pub(crate) fn export_profile_authority_bundle_for_recovery(
     localhost_root: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let path = profile_authority_path(data_dir, localhost_root)?;
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(None);
     }
     let bytes = crate::auth::read_principal_root_object(
@@ -776,10 +861,21 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
     let _guard = profile_authority_mutation_lock()
         .lock()
         .map_err(|_| anyhow!("profile authority mutation lock poisoned"))?;
-    if let Ok(Some(here)) = load_profile_authority(data_dir, principal_id, localhost_root) {
-        if is_not_older_than(&here, &verified) {
-            return Ok((here, true));
-        }
+    let here = load_profile_authority(data_dir, principal_id, localhost_root)
+        .ok()
+        .flatten()
+        .filter(|here| is_not_older_than(here, &verified));
+    // First, because a Kit does not hold what Community goes by: nobody may
+    // speak there for this person with a key that they have exchanged.
+    let head = here.as_ref().unwrap_or(&verified).document();
+    crate::known_identity_keys::prove(
+        data_dir,
+        &head.profile_did,
+        &head.identity_renewals,
+        crate::custody_consent::principal_is_admin(data_dir, principal_id)?,
+    )?;
+    if let Some(here) = here {
+        return Ok((here, true));
     }
     prepare_profile_authority_parent_for_write(data_dir, &path)?;
     crate::auth::write_protected_principal_root_object(
@@ -793,13 +889,16 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
     Ok((verified, false))
 }
 
-/// Whether `here` is the Profile of `kit`, in the same or a later revision.
+/// Whether `here` is the Profile of `kit`, with the same or a later key and in
+/// the same or a later revision. A Kit from before a renewal has the stolen
+/// key, however many revisions were signed with it.
 pub(crate) fn is_not_older_than(
     here: &VerifiedCollaborationProfileDocument,
     kit: &VerifiedCollaborationProfileDocument,
 ) -> bool {
     let (ours, theirs) = (here.document(), kit.document());
-    ours.profile_did == theirs.profile_did && ours.revision >= theirs.revision
+    ours.profile_did == theirs.profile_did
+        && (here.identity_step(), ours.revision) >= (kit.identity_step(), theirs.revision)
 }
 
 pub(crate) fn validated_profile_authority_for_recovery(
@@ -808,10 +907,11 @@ pub(crate) fn validated_profile_authority_for_recovery(
     let bytes = serde_json::to_vec_pretty(bundle_value)?;
     let bundle = decode_profile_authority_bundle(&bytes)?;
     let verified = verify_signed_profile_document(&bundle.signed_profile)?;
-    let seed_key = SigningKey::from_bytes(&decode_profile_signing_seed(
-        &bundle.profile_signing_seed_hex,
-    )?);
-    if crate::crypto::encode_signing_key_did(&seed_key) != verified.document().profile_did {
+    // `decode` compared the seed with the signer, and the signer with the key
+    // that the renewal steps name; the seed has to be that key.
+    if profile_signer(&bundle.profile_signing_seed_hex)?.did()
+        != verified.signed_envelope().signer_did
+    {
         anyhow::bail!("recovered profile signing seed does not control the recovered Profile DID");
     }
     Ok((bytes, verified))
@@ -868,7 +968,8 @@ fn validate_profile_document(
         anyhow::bail!("unsupported profile document schema");
     }
     decode_did_key(&document.profile_did).context("invalid profile DID")?;
-    if document.profile_did != signer_did {
+    let current = verify_renewal_chain(&document.profile_did, &document.identity_renewals)?;
+    if current.key_did != signer_did {
         anyhow::bail!("profile DID signer mismatch");
     }
     clean_profile_display_name(&document.display_name)?;
@@ -1136,6 +1237,9 @@ pub(crate) fn validate_profile_authority_transition(
     {
         anyhow::bail!("profile authority transition changes identity or skips a revision");
     }
+    if previous.identity_renewals != next.identity_renewals {
+        anyhow::bail!("profile authority transition changes the identity key");
+    }
     let endpoint_changed = !same_endpoint_bindings(
         &previous.collaboration_endpoint.bindings,
         &next.collaboration_endpoint.bindings,
@@ -1180,16 +1284,16 @@ pub(crate) fn validate_profile_authority_transition(
 }
 
 fn sign_profile_document(
-    signing_key: &SigningKey,
+    signing_key: &impl DomainSigner,
     document: CollaborationProfileDocument,
 ) -> anyhow::Result<SignedCollaborationProfileDocument> {
-    validate_profile_document(&document, &document.profile_did)?;
+    validate_profile_document(&document, &signing_key.signer_did())?;
     let payload_bytes = serde_json::to_vec(&document)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        signing_key,
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
+        &signing_key.on_behalf_of(&document.profile_did),
         COLLABORATION_PROFILE_DOCUMENT_SIGNATURE_DOMAIN_V1,
         &payload_bytes,
-    );
+    )?;
     Ok(SignedCollaborationProfileDocument {
         payload: document,
         signature,
@@ -1250,6 +1354,7 @@ pub(crate) fn signed_profile_document_with_authority_for_test(
         collaboration_signers,
         display_name: clean_profile_display_name(display_name)?,
         handle: clean_profile_handle(handle)?,
+        identity_renewals: Vec::new(),
         revision,
         previous_profile_sha256: previous_profile_sha256.map(str::to_string),
         updated_at,
@@ -1298,7 +1403,8 @@ pub(crate) fn with_signing_scope_for_test(
 }
 
 struct LoadedBundleState {
-    signing_key: SigningKey,
+    seed: zeroize::Zeroizing<String>,
+    signing_key: DidSigner,
     previous_profiles: Vec<SignedCollaborationProfileDocument>,
     verified: VerifiedCollaborationProfileDocument,
 }
@@ -1340,28 +1446,17 @@ fn load_bundle_state(
         return Ok(None);
     };
     let verified = verify_signed_profile_document(&bundle.signed_profile)?;
-    let signing_key = SigningKey::from_bytes(&decode_profile_signing_seed(
-        &bundle.profile_signing_seed_hex,
-    )?);
+    let signing_key = profile_signer(&bundle.profile_signing_seed_hex)?;
     Ok(Some(LoadedBundleState {
+        seed: zeroize::Zeroizing::new(bundle.profile_signing_seed_hex),
         signing_key,
         previous_profiles: bundle.previous_profiles,
         verified,
     }))
 }
 
-fn random_profile_signing_key() -> anyhow::Result<SigningKey> {
-    let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).context("OS randomness unavailable for profile authority")?;
-    Ok(SigningKey::from_bytes(&seed))
-}
-
-fn decode_profile_signing_seed(value: &str) -> anyhow::Result<[u8; 32]> {
-    let bytes = hex::decode(value).context("invalid profile signing seed")?;
-    let seed: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow!("profile signing seed must be 32 bytes"))?;
-    Ok(seed)
+fn profile_signer(seed: &str) -> anyhow::Result<DidSigner> {
+    crate::auth::seed_signer(seed).context("invalid profile signing seed")
 }
 
 pub(crate) fn clean_profile_display_name(input: &str) -> anyhow::Result<String> {
@@ -1436,7 +1531,7 @@ pub(crate) mod tests {
     /// `tempfile` creates its root using the process umask. A fixture that
     /// writes a profile authority bundle must own its root explicitly.
     #[cfg(unix)]
-    fn owner_only_tempdir() -> tempfile::TempDir {
+    pub(super) fn owner_only_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -1447,7 +1542,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    fn write_device_key(data_dir: &Path, seed_byte: u8) -> String {
+    pub(super) fn write_device_key(data_dir: &Path, seed_byte: u8) -> String {
         let seed = [seed_byte; 32];
         std::fs::create_dir_all(data_dir.join("identity")).unwrap();
         let key_path = data_dir.join("identity").join("device.key");
@@ -1467,7 +1562,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    fn store_passkey_principal(
+    pub(super) fn store_passkey_principal(
         data_dir: &Path,
         principal_id: &str,
         credential_id: &str,
@@ -1524,7 +1619,11 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    fn read_bundle_bytes(data_dir: &Path, principal_id: &str, localhost_root: &str) -> Vec<u8> {
+    pub(super) fn read_bundle_bytes(
+        data_dir: &Path,
+        principal_id: &str,
+        localhost_root: &str,
+    ) -> Vec<u8> {
         let path = profile_authority_path(data_dir, localhost_root).unwrap();
         crate::auth::read_principal_root_object(
             data_dir,
@@ -1813,6 +1912,23 @@ pub(crate) mod tests {
         .unwrap();
         assert!(grants_custody(&renamed, &first_device));
         assert_eq!(custody_generation(&renamed), Some(1));
+
+        // A Recovery Kit does not leave out a Profile that Home cannot look at.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = profile_authority_path(dir.path(), &localhost_root).unwrap();
+            let folder = path.parent().unwrap();
+            let mode = |mode| std::fs::set_permissions(folder, PermissionsExt::from_mode(mode));
+            mode(0o000).unwrap();
+            let unseen = export_profile_authority_bundle_for_recovery(
+                dir.path(),
+                principal_id,
+                &localhost_root,
+            );
+            mode(0o700).unwrap();
+            assert!(unseen.is_err());
+        }
 
         // The Profile moves to a fresh machine with a new device key, as a
         // recovery does, and the rebind rotates the endpoint. The carried
@@ -2256,11 +2372,11 @@ pub(crate) mod tests {
             .unwrap()
             .expect("existing device key should load");
         assert_eq!(loaded.1, expected_did);
+        assert_eq!(loaded.0.did(), expected_did);
         assert_eq!(
-            crate::crypto::encode_signing_key_did(&loaded.0),
-            expected_did
+            loaded.0.key_here().unwrap().to_bytes(),
+            expected_key.to_bytes()
         );
-        assert_eq!(loaded.0.to_bytes(), expected_key.to_bytes());
     }
 
     #[test]
@@ -2596,9 +2712,9 @@ pub(crate) mod tests {
             .previous_profile_sha256
             .as_ref()
             .map(|value| value.to_uppercase());
-        let signing_key = SigningKey::from_bytes(
-            &decode_profile_signing_seed(&uppercase_previous.profile_signing_seed_hex).unwrap(),
-        );
+        let signer =
+            crate::auth::seed_signer(&uppercase_previous.profile_signing_seed_hex).unwrap();
+        let signing_key = signer.key_here().unwrap().clone();
         uppercase_previous.signed_profile = raw_signed_profile_document(&signing_key, payload);
         write_bundle_bytes(
             dir.path(),

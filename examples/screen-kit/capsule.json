@@ -1,0 +1,53 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "screen-kit",
+  "version": "0.1.0",
+  "description": "Every element of the larger screen in one small app",
+  "author": "elastos",
+  "role": "app",
+  "window_policy": "multiple",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "projections": [
+    "facts"
+  ],
+  "entrypoint": "screen-kit.component.wasm",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:modules@0.1": "513b9e697283a1ee0cfbf210febb00de0278f545ec51d914059b458cd3f5c421",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "asks": [
+    {
+      "resource": "elastos://home/contacts",
+      "actions": [
+        "read"
+      ]
+    },
+    {
+      "resource": "elastos://home/assistant",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "elastos://home/settings",
+      "actions": [
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://Users/self/Documents/*",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 32,
+    "gpu": false
+  }
+}

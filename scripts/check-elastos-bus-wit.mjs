@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -104,10 +105,9 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
-// Access is a separate package. Pin the complete interface, including the
-// field order and async result, independently of the free Bus world.
+// Pin the complete proof interface, including the field order and async result.
 function checkAccessProof(runtime, encoder) {
-  const wit = readFileSync(resolve(repoRoot, "elastos/wit-access/elastos-access-v0-1.wit"), "utf8");
+  const wit = readFileSync(resolve(repoRoot, "elastos/wit/packages/access-0.1/package.wit"), "utf8");
   const expected = `
     package elastos:access@0.1.0;
     interface proof {
@@ -126,54 +126,67 @@ function checkAccessProof(runtime, encoder) {
   checkWit(wit);
   // Run the negative checks in the normal CI bus-wit step.
   for (const word of new Set(expected.match(/[\w.-]+/g))) {
-    assert.throws(() => checkWit(wit.replace(word, "changed")), /access proof WIT drift/);
+    assert.throws(() => checkWit(normalize(wit).replace(word, "changed")), /access proof WIT drift/);
   }
 
+  // The Runtime and the encoder each name it once.
   const name = "elastos:access/proof@0.1.0";
-  for (const [file, source] of [["component.rs", runtime], ["encode.rs", encoder]]) {
-    const checkName = (text) => {
-      const declarations = text.match(/^(?:pub )?const ELASTOS_ACCESS_IMPORT\b.*$/gm);
-      const visibility = file === "component.rs" ? "pub " : "";
-      assert.deepEqual(declarations, [`${visibility}const ELASTOS_ACCESS_IMPORT: &str = "${name}";`],
-        `${file} access import drift`);
-    };
-    checkName(source);
-    assert.throws(() => checkName(source.replaceAll(name, name + "1")), /access import drift/);
-  }
+  includes(runtime, `const ELASTOS_ACCESS_IMPORT: &str = "${name}";`, "component.rs access import drift");
+  includes(encoder, `("elastos:access@0.1", &["${name}"]),`, "encode.rs access import drift");
 }
 
-export function checkMessagingWit(messagingWit, proofMessagingWit) {
-  assert.equal(
-    messagingWit,
-    proofMessagingWit,
-    "messaging WIT copies must match",
-  );
+export function checkMessagingWit(messagingWit) {
   // Compare all declarations in order. A comment cannot supply a missing case
   // and a reserved name in a comment cannot authorize a new interface.
   const declarations = (wit) => wit.replace(/\/\/[^\n]*/g, "").trim().replace(/\s+/g, " ");
   assert.equal(declarations(messagingWit), declarations(`
     package elastos:messaging@0.1.0;
     interface types {
-      type person = string;
+      use elastos:core/handles@0.1.0.{person};
       type message-id = string;
       type webspace-ref = string;
       variant messaging-error {
-        unreachable(string), busy(string), rejected(string), no-capability(string),
-        offline(string), timeout(string), payload-too-large(string),
+        unreachable(string),
+        busy(string),
+        rejected(string),
+        no-capability(string),
+        offline(string),
+        timeout(string),
+        payload-too-large(string),
+      }
+      variant delivery {
+        waiting,
+        delivered,
+        shown,
+        failed(string),
+        expired,
+      }
+      record message {
+        id: message-id,
+        sender: person,
+        body: string,
+        attachments: list<webspace-ref>,
       }
       variant inbox-event {
-        received(tuple<message-id, person, string, list<webspace-ref>>), delivered(message-id), read(message-id),
+        received(message),
+        changed(tuple<message-id, delivery>),
       }
     }
+    interface people {
+      use elastos:core/handles@0.1.0.{person};
+      use types.{messaging-error};
+      choose: async func(reason: string) -> result<person, messaging-error>;
+      again: async func(conversation: string) -> result<person, messaging-error>;
+    }
     interface inbox {
-      use types.{person, message-id, webspace-ref, messaging-error, inbox-event};
-      send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
-      next-event: async func() -> result<inbox-event, messaging-error>;
+      use elastos:core/handles@0.1.0.{grant, person};
+      use types.{message-id, webspace-ref, messaging-error, inbox-event, delivery};
+      send: async func(to: borrow<person>, permission: borrow<grant>, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
+      look-up: async func(permission: borrow<grant>, message: message-id) -> result<delivery, messaging-error>;
+      next-event: async func(permission: borrow<grant>) -> result<inbox-event, messaging-error>;
+      shown: async func(permission: borrow<grant>, message: message-id) -> result<_, messaging-error>;
     }
   `), "messaging declarations changed from the elastos:messaging@0.1.0 contract");
-  for (const reserved of ["voicecall", "videocall", "email", "streaming"]) {
-    includes(messagingWit, reserved, `messaging WIT must reserve ${reserved}`);
-  }
   assert.ok(
     !messagingWit.includes("elastos:carrier"),
     "messaging WIT must not name a low-level call package",
@@ -181,18 +194,162 @@ export function checkMessagingWit(messagingWit, proofMessagingWit) {
   assert.ok(!/\btarget-did\b/.test(messagingWit), "messaging WIT must address a person");
 }
 
+/** Each interface package: its folder, and what it must hold. A package is frozen with the release that brings it. */
+const PACKAGES = {
+  "core-0.1": ["package elastos:core@0.1.0;", {
+    types: [
+      "variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }",
+    ],
+    runtime: ["info: func() -> runtime-info;"],
+    identity: ["context: func() -> identity-context;"],
+    handles: [
+      "request: async func(%resource: resource-uri, actions: list<string>, reason: string) -> result<grant, bus-error>;",
+    ],
+    providers: [
+      "invoke: async func(request: invoke-request, body: option<stream<u8>>)",
+      "-> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;",
+    ],
+    clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
+    random: ["fill: func(len: u32) -> list<u8>;"],
+    lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
+  }],
+  "ui-0.2": ["package elastos:ui@0.2.0;", {
+    ui: ["present: async func(document: list<block>) -> result<u64, bus-error>;"],
+  }],
+  "ui-0.3": ["package elastos:ui@0.3.0;", {
+    screen: [
+      "present: async func(window: window-id, elements: list<element>) -> result<u64, bus-error>;",
+      "next-events: async func(wait-ms: u32) -> result<list<event>, bus-error>;",
+    ],
+    files: ["start: async func(press: option<press-id>, file: new-file) -> result<u64, bus-error>;"],
+    home: ["ask: async func(call: call) -> result<list<u8>, bus-error>;"],
+  }],
+  // Between Home and its own desktop. No app can name it.
+  "home-view-0.1": ["package elastos:home-view@0.1.0;", {
+    desk: ["show: async func(scene: list<u8>) -> result<_, bus-error>;"],
+  }],
+  // A first version, which Home knows only while its switch is on.
+  "commands-0.1": ["package elastos:commands@0.1.0;", {}],
+  "modules-0.1": ["package elastos:modules@0.1.0;", {
+    modules: [
+      "inputs: func() -> result<bundle-inputs, bus-error>;",
+      "instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;",
+    ],
+  }],
+  "messaging-0.1": ["package elastos:messaging@0.1.0;", {}],
+  "webspace-0.1": ["package elastos:webspace@0.1.0;", {
+    files: [
+      "is-unchanged(revision),",
+      "read: async func(permission: borrow<grant>, file: resource-uri, start: u64, most: u32, same: option<revision>) -> result<piece, bus-error>;",
+      "write: async func(permission: borrow<grant>, file: resource-uri, bytes: list<u8>, when: condition) -> result<revision, bus-error>;",
+      "%list: async func(permission: borrow<grant>, folder: resource-uri, after: option<string>) -> result<listing, bus-error>;",
+      "remove: async func(permission: borrow<grant>, file: resource-uri) -> result<_, bus-error>;",
+    ],
+  }],
+  "carrier-0.1": ["package elastos:carrier@0.1.0;", {
+    call: [
+      "ask: async func(permission: borrow<grant>, to: borrow<person>, service: string, operation: string, body: list<u8>) -> result<reply, bus-error>;",
+      "next: async func(permission: borrow<grant>, service: string) -> result<question, bus-error>;",
+      "answer: async func(permission: borrow<grant>, service: string, id: question-id, answer: reply) -> result<_, bus-error>;",
+    ],
+  }],
+  "access-0.1": ["package elastos:access@0.1.0;", {}],
+};
+
+const packageText = (folder, form = "packages") =>
+  readFileSync(resolve(repoRoot, `elastos/wit/${form}/${folder}/package.wit`), "utf8");
+
+/** Examples and test programs that still speak the earlier form (docs/BUS_V2.md). This list only gets shorter, and it is
+ * empty before ElastOS 3.0 is released. */
+const EARLIER = [
+  "elastos/goods/3.0/",
+  "elastos/tests/fixtures/components/bus-v2/",
+  "elastos/tests/fixtures/components/bus-v2-paid/",
+  "elastos/tests/fixtures/components/bus-v2-witnessed/",
+  "elastos/tests/fixtures/components/owned-copy/",
+  "examples/archive-viewer/",
+  "examples/docs-viewer/",
+  "examples/gba-viewer/",
+  "examples/people-commands/",
+  "examples/photo-viewer/",
+  "examples/two-shelves/app/",
+];
+const speaksEarlier = (file) => EARLIER.some((folder) => file.startsWith(folder));
+
+/** Every file name that git knows, or that is new and not ignored. */
+const repoFiles = () => execFileSync("git", ["ls-files", "-co", "--exclude-standard", "-z"],
+  { cwd: repoRoot, encoding: "utf8", maxBuffer: 1 << 26 }).split("\0").filter(Boolean);
+
+/**
+ * An app of this repository names each package that it uses by that package's own digest, and nothing names one file for
+ * all of them any more. `text` reads a file, so a test can change one.
+ */
+export function checkNamedInterfaces(files, text) {
+  const digest = (folder, form) => createHash("sha256").update(packageText(folder, form)).digest("hex");
+  const digestsOf = (form) => Object.fromEntries(Object.keys(PACKAGES)
+    .filter((folder) => existsSync(resolve(repoRoot, `elastos/wit/${form}/${folder}`)))
+    .map((folder) => [`elastos:${folder.replace(/-(?=\d)/, "@")}`, digest(folder, form)]));
+  const [agreed, earlier] = ["packages", "packages-earlier"].map(digestsOf);
+  let apps = 0;
+  for (const file of files) {
+    assert.ok(!/(^|\/)elastos-bus-v2\.wit$/.test(file), `${file}: one file for all interfaces is back`);
+    const copy = /(?:^|\/)wit\/([a-z-]+-\d+\.\d+)\/package\.wit$/.exec(file);
+    const form = speaksEarlier(file) ? "packages-earlier" : "packages";
+    if (copy) assert.equal(text(file), packageText(copy[1], form), `${file} must be the checked-in package`);
+    if (!/(^|\/)capsule\.json$/.test(file)) continue;
+    const manifest = JSON.parse(text(file));
+    assert.notEqual(manifest.bus_contract, "elastos:bus@2.0.0", `${file} names one file for all interfaces`);
+    // The Bus v1 conformance fixture is checked separately in checkBusWit.
+    // Every component under examples is a current app, including nested guests.
+    if (file.startsWith("examples/") && manifest.execution === "component") {
+      assert.ok(Object.hasOwn(manifest.wit_interfaces ?? {}, "elastos:core@0.1"),
+        `${file} must pin elastos:core@0.1 in wit_interfaces`);
+      assert.ok(!("bus_contract" in manifest || "wit_world_sha256" in manifest),
+        `${file} names the whole interface beside its packages`);
+    }
+    for (const [id, named] of Object.entries(manifest.wit_interfaces ?? {})) {
+      assert.equal(named, (speaksEarlier(file) ? earlier : agreed)[id], `${file} must name ${id} by its digest`);
+    }
+    if (manifest.wit_interfaces) apps += 1;
+  }
+  return apps;
+}
+
+// What was agreed on 28 December 2026 (BUS-1, BUS-2): a right and a person are handles that only Home gives out, each
+// call names its right, and an input names its screen. `text` gives the file of a package.
+export function checkHandles(text) {
+  const bare = (folder) => text(folder).replace(/\/\/[^\n]*/g, "").replace(/\s+/g, " ");
+  const [core, small, larger, messaging, files, call] =
+    ["core-0.1", "ui-0.2", "ui-0.3", "messaging-0.1", "webspace-0.1", "carrier-0.1"].map(bare);
+  for (const [name, own] of [["grant", core], ["person", core]]) {
+    includes(own, `resource ${name} {`, `${name} must be a handle`);
+  }
+  for (const [name, own] of [["core", core], ["ui@0.2", small], ["ui@0.3", larger], ["messaging", messaging], ["webspace", files], ["carrier", call]]) {
+    assert.ok(!/\bgrant-id\b|\btype (?:grant|person|right) = |\bcapabilities\b/.test(own), `${name} must hold no right and no person as a text`);
+    assert.ok(!/\b(?:grant|right|person|permission|on|to): (?:option<)?string\b/.test(own), `${name} must take no right and no person as a text`);
+  }
+  includes(core, "on: borrow<grant>,", "the general call must need a right");
+  includes(core, "record input { revision: u64,", "an input must name its screen");
+  includes(small, "present: async func(document: list<block>) -> result<u64, bus-error>;", "present must answer the revision");
+  assert.match(larger, /record event \{[^}]*\brevision: u64\b/, "an event of the larger screen must name its screen");
+  const written = text("messaging-0.1").replace(/\/\/[^\n]*/g, "");
+  const inbox = section(written, "interface", "inbox");
+  const calls = [...inbox.matchAll(/([a-z-]+): async func\(([^)]*)\)/g)];
+  assert.deepEqual(calls.map(([, name]) => name), ["send", "look-up", "next-event", "shown"]);
+  for (const [, name, needs] of calls) includes(needs, "permission: borrow<grant>", `${name} must need its right`);
+  includes(calls[0][2], "to: borrow<person>", "a message must go to a person that Home gave");
+  includes(section(written, "record", "message"), "sender: person", "Home must say who sent a message");
+  for (const [name, own, count] of [["webspace", files, 4], ["carrier", call, 3]]) {
+    const each = [...own.matchAll(/([a-z-]+): async func\(([^)]*)\)/g)];
+    assert.equal(each.length, count);
+    for (const [, one, needs] of each) includes(needs, "permission: borrow<grant>", `${name} ${one} must need its right`);
+  }
+  includes(call, "to: borrow<person>", "a question must go to a person that Home gave");
+  includes(call, "%from: person", "Home must say who asks");
+}
+
 export function checkBusWit() {
-  // The isolated proof host supplies test credentials. Product launch admission
-  // supplies actor identity and authority bounds, so its WIT omits that extension.
-  const proofWit = readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit"), "utf8")
-    .replace("  record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }\n", "")
-    .replace("interface credentials { use types.{credential}; presented: func() -> list<credential>; }\n", "")
-    .replace("import ui; import modules; import credentials;", "import ui; import modules;");
-  assert.equal(
-    readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit"), "utf8"),
-    proofWit,
-    "Bus v2 runtime WIT must match the proof WIT except its test credential extension",
-  );
+  checkHandles((folder) => readFileSync(resolve(repoRoot, `elastos/wit/packages/${folder}/package.wit`), "utf8"));
   const witPath = resolve(repoRoot, "elastos/wit/elastos-bus-v1.wit");
   const fixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v1");
   const wit = readFileSync(witPath, "utf8");
@@ -237,9 +394,12 @@ export function checkBusWit() {
     assert.ok(!hostPath.test(artifactText), "component artifact must not embed a developer home path");
   }
 
-  const v2WitSha256 = createHash("sha256")
-    .update(readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")))
-    .digest("hex");
+  const files = repoFiles();
+  const apps = checkNamedInterfaces(files, (file) => readFileSync(resolve(repoRoot, file), "utf8"));
+  assert.ok(apps >= 10, `only ${apps} apps name their interfaces`);
+  // The abilities of an agent's tools are no interface of an app: Home itself runs those programs.
+  assert.ok(!files.some((file) => file.startsWith("elastos/wit-") && !file.startsWith("elastos/wit-abilities/")),
+    "an interface lies outside elastos/wit");
   const v2FixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v2");
   const v2FixtureManifest = JSON.parse(
     readFileSync(resolve(v2FixtureRoot, "capsule.json"), "utf8"),
@@ -247,25 +407,9 @@ export function checkBusWit() {
   const v2FixtureArtifact = readFileSync(resolve(v2FixtureRoot, v2FixtureManifest.entrypoint));
 
   assert.equal(v2FixtureManifest.runtime_abi, "elastos.component/v1");
-  assert.equal(v2FixtureManifest.bus_contract, "elastos:bus@2.0.0");
   assert.equal(v2FixtureManifest.execution, "component");
-  assert.equal(
-    v2FixtureManifest.wit_world_sha256,
-    v2WitSha256,
-    "v2 fixture must bind the checked-in runtime WIT",
-  );
-  // `elastos capsule build` refuses an app whose copy of the contract differs.
-  const partsRoot = resolve(repoRoot, "examples/app-parts");
-  assert.equal(
-    JSON.parse(readFileSync(resolve(partsRoot, "capsule.json"), "utf8")).wit_world_sha256,
-    v2WitSha256,
-    "the app-parts example must bind the checked-in runtime WIT",
-  );
-  assert.equal(
-    createHash("sha256").update(readFileSync(resolve(partsRoot, "wit/elastos-bus-v2.wit"))).digest("hex"),
-    v2WitSha256,
-    "the app-parts example must carry the runtime WIT",
-  );
+  assert.deepEqual(Object.keys(v2FixtureManifest.wit_interfaces).sort(), ["elastos:core@0.1", "elastos:ui@0.2"],
+    "the test app must name what it uses");
   assert.ok(!productCatalog.includes("bus-v2-conformance"), "test fixture must not enter components.json");
 
   const v2ArtifactText = v2FixtureArtifact.toString("latin1");
@@ -282,109 +426,34 @@ export function checkBusWit() {
     "component builder must pass the bus contract to the componentize tool",
   );
 
-  // Bus v2 guards: the runtime WIT must keep the product-capsule-v2 world and
-  // the exact host interfaces the runtime binds, and the componentize tool plus
-  // the runtime validator must admit exactly those interfaces.
-  const v2WitPath = resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit");
-  const v2Wit = readFileSync(v2WitPath, "utf8");
-  includes(v2Wit, "package elastos:bus@2.0.0;", "v2 WIT package declaration missing");
-  const v2World = section(v2Wit, "world", "product-capsule-v2");
-  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "modules"];
-
+  assert.deepEqual(readdirSync(resolve(repoRoot, "elastos/wit/packages")).sort(), Object.keys(PACKAGES).sort(),
+    "a package stands in this list too");
   // The world must carry exactly these items: an extra import or export would
   // silently widen the authority the runtime binds.
   const worldItems = (body) => ({
     imports: [...body.matchAll(/\bimport\s+([^;{}]+);/g)].map((match) => match[1].trim()).sort(),
     exports: [...body.matchAll(/\bexport\s+([^;{}]+);/g)].map((match) => match[1].trim()).sort(),
   });
-  const v2WorldItems = worldItems(v2World);
-  assert.deepEqual(
-    v2WorldItems.imports,
-    [...v2WorldImports].sort(),
-    "v2 world must import exactly the interfaces the runtime binds",
-  );
-  assert.deepEqual(
-    v2WorldItems.exports,
-    ["lifecycle"],
-    "v2 world must export exactly the lifecycle interface",
-  );
-
-  const v2RequiredInterfaces = {
-    types: [
-      "variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }",
-      "record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }",
-    ],
-    runtime: ["info: func() -> runtime-info;"],
-    identity: ["context: func() -> identity-context;"],
-    capabilities: [
-      "request: async func(%resource: string, actions: list<string>, reason: string) -> result<grant, bus-error>;",
-    ],
-    providers: [
-      "invoke: async func(request: invoke-request, body: option<stream<u8>>)",
-      "-> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;",
-    ],
-    clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
-    random: ["fill: func(len: u32) -> list<u8>;"],
-    ui: ["present: async func(document: list<block>) -> result<_, bus-error>;"],
-    modules: [
-      "inputs: func() -> result<bundle-inputs, bus-error>;",
-      "instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;",
-    ],
-    lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
-  };
-  for (const [interfaceName, required] of Object.entries(v2RequiredInterfaces)) {
-    const body = section(v2Wit, "interface", interfaceName);
-    for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
-  }
-
-  // Until the 3.0 release each package says the same as the one source, so a
-  // change reaches every app once.
-  const lines = (body) => body.split("\n").map((line) => line.replace(/\/\/.*/, "").trim())
-    .filter((line) => line && !line.startsWith("use elastos:core/types@") && !["use types.{bus-error, grant-id};", "use types.{bus-error};"].includes(line));
-  const packages = { "core-0.1": Object.keys(v2RequiredInterfaces).filter((name) => !["ui", "modules"].includes(name)), "ui-0.2": ["ui"], "modules-0.1": ["modules"] };
-  for (const [folder, names] of Object.entries(packages)) {
-    const text = readFileSync(resolve(repoRoot, `elastos/wit/packages/${folder}/package.wit`), "utf8");
-    for (const name of names) {
-      assert.deepEqual(
-        lines(section(text, "interface", name)),
-        lines(section(v2Wit, "interface", name)),
-        `${folder} must say the same as the Bus v2 WIT about ${name}`,
-      );
+  const core = packageText("core-0.1");
+  assert.deepEqual(worldItems(section(core, "world", "core")), {
+    imports: ["clock", "handles", "identity", "providers", "random", "runtime"],
+    exports: ["lifecycle"],
+  }, "the core world must import and export exactly the interfaces the runtime binds");
+  for (const [folder, [declaration, interfaces]] of Object.entries(PACKAGES)) {
+    const text = packageText(folder);
+    includes(text, declaration, `${folder} package declaration missing`);
+    for (const [interfaceName, required] of Object.entries(interfaces)) {
+      const body = section(text, "interface", interfaceName);
+      for (const value of required) includes(body, value, `${folder} ${interfaceName} must define ${value}`);
     }
   }
+  const messagingWit = packageText("messaging-0.1");
+  checkMessagingWit(messagingWit);
 
-  const messagingWitPath = resolve(
-    repoRoot,
-    "elastos/wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit",
-  );
-  const proofMessagingWitPath = resolve(
-    repoRoot,
-    "examples/bus2-proof/wit/deps/elastos-messaging-0.1.0/package.wit",
-  );
-  const messagingWit = readFileSync(messagingWitPath, "utf8");
-  checkMessagingWit(messagingWit, readFileSync(proofMessagingWitPath, "utf8"));
-
-  // Guests import the eight world interfaces plus the types interface for the
-  // shared record and variant definitions. Messaging comes only with its own pin.
-  // The componentize tool and the runtime validator must both carry that table.
-  const expectedV2Table = [
-    ...[...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`),
-  ].sort();
-  // The componentize binary and `elastos build-capsule` both include this module.
-  // The allowlist lives here, so the gate has to read this file.
+  // The componentize binary and `elastos capsule build` both include this module.
   const encoderSource = readFileSync(
     resolve(repoRoot, "elastos/crates/elastos-server/src/build_cmd/encode.rs"),
     "utf8",
-  );
-  assert.deepEqual(
-    extractTable(encoderSource, "ALLOWED_BUS_V2_INTERFACES"),
-    expectedV2Table,
-    "componentize encoder table must match the v2 WIT world imports",
-  );
-  includes(
-    encoderSource,
-    '"elastos:bus/lifecycle@2.0.0"',
-    "componentize encoder must require the lifecycle export",
   );
   const componentizeTool = readFileSync(
     resolve(repoRoot, "elastos/tools/componentize/src/main.rs"),
@@ -393,7 +462,7 @@ export function checkBusWit() {
   includes(
     componentizeTool,
     "crates/elastos-server/src/build_cmd/encode.rs",
-    "componentize tool must include the Bus v2 encoder",
+    "componentize tool must include the encoder",
   );
   const runtimeValidator = readFileSync(
     resolve(repoRoot, "elastos/crates/elastos-server/src/component.rs"),
@@ -401,19 +470,18 @@ export function checkBusWit() {
   );
   checkAccessProof(runtimeValidator, encoderSource);
   assert.deepEqual(
-    extractTable(runtimeValidator, "ALLOWED_BUS_V2_IMPORTS"),
-    expectedV2Table,
-    "runtime admission table must match the v2 WIT world imports",
+    extractTable(runtimeValidator, "ALLOWED_BUS_IMPORTS"),
+    ["capabilities", "identity", "providers", "runtime", "types"].map((name) => `elastos:bus/${name}@1.0.0`),
+    "runtime admission table must match the Bus v1 world imports",
   );
 
   for (const stale of ["elastos.component-bus/v1", "component-bus-fixture"]) {
     assert.ok(!wit.includes(stale), `WIT contains stale identifier ${stale}`);
-    assert.ok(!v2Wit.includes(stale), `v2 WIT contains stale identifier ${stale}`);
     assert.ok(!componentBuilder.includes(stale), `builder contains stale identifier ${stale}`);
   }
 
-  const v2ProviderRequest = section(v2Wit, "record", "invoke-request");
-  assert.ok(!/\bprovider\b/.test(v2ProviderRequest), "v2 invoke request must select a resource, not a provider");
+  const coreRequest = section(core, "record", "invoke-request");
+  assert.ok(!/\bprovider\b/.test(coreRequest), "an app's request must select a resource, not a provider");
 
   const forbiddenAuthorityPatterns = [
     /\bwasi:/i,
@@ -432,8 +500,11 @@ export function checkBusWit() {
   ];
   for (const forbidden of forbiddenAuthorityPatterns) {
     assert.ok(!forbidden.test(wit), `WIT must not expose ${forbidden}`);
-    assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
-    assert.ok(!forbidden.test(messagingWit), `messaging WIT must not expose ${forbidden}`);
+    for (const folder of Object.keys(PACKAGES)) {
+      // A comment that says what an app does not get exposes nothing.
+      const said = packageText(folder).replace(/\/\/[^\n]*/g, "");
+      assert.ok(!forbidden.test(said), `${folder} must not expose ${forbidden}`);
+    }
   }
 
   // Bus v1 removal date: one constant in manifest.rs, the same calendar day in
@@ -457,6 +528,13 @@ export function checkBusWit() {
   // day. This gate does not pin the wording of the Rust comment.
   assertBusV1RemovalDateStated(authoringDoc, removalDate, "CAPSULE_AUTHORING.md");
   assertBusV1RemovalDateStated(modelDoc, removalDate, "CAPSULE_MODEL.md");
+
+  const kit = readFileSync(resolve(repoRoot, "examples/capsule-kit/PATTERNS.md"), "utf8");
+  assert.doesNotMatch(kit, /`elastos:bus[\/@`]/, "The kit must name individual packages");
+  const reader = kit.split("## 6. Bus v2 slices and stop")[1]?.split("**Runtime must")[0] ?? "";
+  for (const pin of ["wit_interfaces", "elastos:core@0.1", "elastos:ui@0.2", "SHA-256"]) {
+    includes(reader, pin, `The kit's reader checklist is missing ${pin}`);
+  }
 
   console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
 }

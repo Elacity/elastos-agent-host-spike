@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
+import { showModelSheet } from "./ci-installed-home-apps.mjs";
 import * as journey from "./ci-installed-home-failure.mjs";
 
-const { assertJourneyEqual, checkModelAvailability, journeyFailurePlace, observeModelRequests, publicJourneyFailure, showModelDetail } = journey;
+const { assertJourneyEqual, checkModelAvailability, journeyFailurePlace, publicJourneyFailure, timedPhases } = journey;
 
 test("model row, detail and Get waits identify the exact step and stop on unavailable models", async () => {
   const stage = "model_package_admission";
@@ -12,8 +12,8 @@ test("model row, detail and Get waits identify the exact step and stop on unavai
     assert.deepEqual(publicJourneyFailure({ name: "TimeoutError" }, stage, check),
       { failure_stage: stage, failure: "timeout", failure_check: check });
   }
-  for (const text of ["Models are unavailable. Check your connection and trusted catalog, then retry.",
-    "No verified model is available. This version of Home offers none for this computer.",
+  for (const text of ["The state of this model is not known right now. Press Refresh before you try again.",
+    "No models to show. This version of Home offers none that run on it. Online models work with a key of your own: open System, then Models.",
     "Models are not available right now."]) {
     assert.throws(() => checkModelAvailability(text), error => {
       assert.deepEqual(publicJourneyFailure(error, stage, "model_detail"),
@@ -22,80 +22,78 @@ test("model row, detail and Get waits identify the exact step and stop on unavai
     });
   }
   const checks = [];
-  const row = {
-    first() { return this; }, or() { return this; }, isVisible: async () => false,
-    waitFor: async options => assert.equal(options.timeout, 30000),
-    click: async options => assert(options.timeout > 0 && options.timeout <= 30000),
-    evaluate: async (read, arg, options) => {
-      assert.equal(options.timeout, 60000);
-      return read({ parentElement: { innerText: "Models are unavailable. Check your connection and trusted catalog, then retry." } });
-    },
+  // Marketplace with one model, or with a sentence in its place.
+  const market = ({ none = "", status = "" }) => {
+    const element = shown => ({
+      first() { return this; }, or() { return this; }, count: async () => 0, isVisible: async () => Boolean(shown),
+      innerText: async () => shown,
+      waitFor: async options => assert(options.timeout > 0 && options.timeout <= 60000),
+      click: async options => assert(options.timeout > 0 && options.timeout <= 30000),
+    });
+    return {
+      locator: selector => element(selector.includes("model-status") ? status : ""),
+      getByRole: () => element("Models"),
+      getByText: words => { assert(!none || words.test(none)); return element(none); },
+    };
   };
-  await assert.rejects(showModelDetail({ locator: () => row, getByText: () => row }, "fixture", name => checks.push(name)),
-    { message: "Marketplace cannot show the selected model." });
+  await assert.rejects(showModelSheet(market({ status: "The state of this model is not known right now. Press Refresh before you try again." }),
+    "fixture", name => checks.push(name)), { message: "Marketplace cannot show the selected model." });
   assert.deepEqual(checks, ["model_row_click", "model_detail"]);
   checks.length = 0;
-  await assert.rejects(showModelDetail({ locator: () => row, getByText: () => ({ isVisible: async () => true }) },
+  await assert.rejects(showModelSheet(market({ none: "Models are not available right now." }),
     "fixture", name => checks.push(name)), { message: "Marketplace cannot show the selected model." });
   assert.deepEqual(checks, ["model_row_click"]);
-  for (const text of ["", "The download stopped before it finished. Retry.", "Available on this Home. Model service unavailable."]) {
+  await showModelSheet(market({ status: "Not on this Home yet" }), "fixture");
+  for (const text of ["", "The download stopped before it finished. Try again.", "On this Home. The model service is not available."]) {
     checkModelAvailability(text);
   }
 });
 
-test("overlapping Marketplace reads report separate elapsed times without request data", t => {
+test("a model is pressed on the page Models, and not on the shelf of that name on Discover", async () => {
+  // Discover stands there with its shelf, a heading of level 3. The page Models comes a moment after its place was chosen.
+  let page = "Discover";
+  const headings = { Discover: [["Discover", 2], ["Models", 3]], Models: [["Models", 2]] };
+  const pressedOn = [];
+  const element = (shown, press = () => {}) => ({
+    first() { return this; }, or() { return this; }, count: async () => 0, isVisible: async () => false, innerText: async () => "Not on this Home yet",
+    waitFor: async () => { while (!shown()) await new Promise(resolve => setTimeout(resolve, 1)); }, click: async () => press(),
+  });
+  await showModelSheet({
+    locator: selector => element(() => true, () => { if (selector === '[data-key="fixture"]') pressedOn.push(page); }),
+    getByRole: (role, { name, level }) => role === "heading"
+      ? element(() => headings[page].some(([words, own]) => words === name && (level ?? own) === own))
+      : element(() => true, () => { if (role === "option") setTimeout(() => { page = "Models"; }, 20); }),
+    getByText: () => element(() => true),
+  }, "fixture");
+  assert.deepEqual(pressedOn, ["Models"]);
+});
+
+test("each step in Marketplace reports its own elapsed time, also when it fails", async t => {
   let now = 0;
   t.mock.method(performance, "now", () => now);
-  const page = new EventEmitter(), lines = [];
-  assert.equal(typeof observeModelRequests, "function");
-  let check = "open_marketplace";
-  const stop = observeModelRequests(page, () => check, line => lines.push(line));
-  const request = (route, app = "marketplace") => ({
-    url: () => `https://home.invalid/api/capsules/${route}`,
-    frame: () => ({ url: () => `https://home.invalid/apps/${app}/#home_token=private` }),
-  });
-  const catalog = request("catalog"), interfaces = request("interfaces"), get = request("interfaces/invoke");
-  for (const other of [request("catalog", "assistant"), request("private"), request("private?#/api/capsules/catalog"),
-    request("Catalog"), request("CATALOG"), request("catalogList"), request("catalogs"), request(""), request("."), request(".."),
-    request("catalog", "Marketplace"), request("catalog", "marketplaces"), { url: () => "invalid" },
-    { ...request("catalog"), serviceWorker: () => ({}) }]) {
-    page.emit("request", other);
-    page.emit("requestfinished", other);
-  }
-  const open = { ...request("catalog"), url: () => "http://[::1]/api/capsules/catalog?value=private#private" };
-  page.emit("request", open);
-  page.emit("requestfinished", open);
-  check = "model_row_click";
-  page.emit("request", catalog);
+  const lines = [], phases = timedPhases(line => lines.push(line));
+  let opened;
+  const open = phases("open", () => new Promise(resolve => { opened = resolve; }));
   now = 5;
-  page.emit("request", interfaces);
-  now = 25;
-  page.emit("requestfinished", interfaces);
+  assert.equal(await phases("detail", async () => { now = 25; return "sheet"; }), "sheet");
   now = 35000;
-  page.emit("requestfailed", catalog);
-  check = "get";
-  page.emit("request", get);
-  now += 100;
-  page.emit("requestfinished", get);
-  stop();
-  assert.deepEqual(page.eventNames(), []);
+  opened("market");
+  assert.equal(await open, "market");
+  await assert.rejects(phases("get", async () => { now += 100; throw new Error("home_token=private"); }), /private/);
   assert.deepEqual(lines, [
-    "Marketplace phase=open request=catalog result=finished elapsed_ms=0",
-    "Marketplace phase=detail request=interfaces result=finished elapsed_ms=20",
-    "Marketplace phase=detail request=catalog result=failed elapsed_ms=35000",
-    "Marketplace phase=get request=invoke result=finished elapsed_ms=100",
+    "Marketplace phase=detail result=finished elapsed_ms=20",
+    "Marketplace phase=open result=finished elapsed_ms=35000",
+    "Marketplace phase=get result=failed elapsed_ms=100",
   ]);
 });
 
 test("Stop failures name the exact assertion and bounded observed values", () => {
   for (const [check, actual, expected] of [
     ["stop_terminal_status", "completed", "cancelled"],
-    ["stop_create_terminal", true, false], ["stop_cancel_http_ok", false, true],
+    ["stop_create_terminal", true, false], ["stop_is_said", false, true],
     ["stop_whole_engine_exit", false, true], ["stop_runtime_unchanged", false, true],
-    ["create_token_cap", 16, 1024], ["create_http_ok", false, true],
-    ["create_request_id", false, true], ["create_authority", false, true],
-    ["create_status", "error", "ok"], ["create_run_id", false, true],
-    ["events_http_ok", false, true], ["engine_running_status", "failed", "passed"],
+    ["create_token_cap", 16, 1024], ["create_request_id", false, true], ["create_authority", false, true],
+    ["engine_running_status", "failed", "passed"],
     ["engine_stopped_status", "failed", "passed"],
     ["crash_terminal_status", "settlement_unknown", "failed"], ["crash_create_terminal", true, false],
     ["busy_terminal_status", "completed", "failed"], ["running_turn_status", "prepared", "running"],

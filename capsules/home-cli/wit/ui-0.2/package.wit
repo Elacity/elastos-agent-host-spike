@@ -1,0 +1,58 @@
+// The small screen of an app. A right in it is a handle of elastos:core.
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
+
+package elastos:ui@0.2.0;
+
+interface ui {
+  use elastos:core/types@0.1.0.{bus-error};
+  use elastos:core/handles@0.1.0.{grant};
+  variant span { plain(string), strong(string), emphasis(string), code(string) }
+  record image { grant: borrow<grant>, alt: string }
+  record button { action: string, label: list<span>, grant: option<borrow<grant>> }
+  record control { action: string, grant: option<borrow<grant>> }
+  record tab { label: list<span>, content: list<span>, selection: option<control> }
+  record confirmation { opener: button, prompt: list<span> }
+  record selection { options: list<string>, selected: string }
+  variant choice-state { toggle(bool), select(selection) }
+  record choice { control: button, state: choice-state }
+  record table { headers: list<string>, rows: list<list<string>> }
+  record card { title: string, body: string }
+  record status-badge { label: string, state: string }
+  // A block inside a list. Its lists hold spans only, so depth stops at 2.
+  variant nested {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<list<span>>>),
+    rule,
+    image(image),
+    button(button),
+    composer(button),
+    choice(choice),
+  }
+  variant item { spans(list<span>), blocks(list<nested>) }
+  variant block {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<item>>),
+    rule,
+    image(image),
+    button(button),
+    composer(button),
+    tabs(list<tab>),
+    modal-confirm(confirmation),
+    choice(choice),
+    table(table),
+    card(card),
+    status-badge(status-badge),
+    file-picker-intent(button),
+    media-surface(image),
+  }
+  // The answer is the revision of this screen. Every input names the revision
+  // that it belongs to.
+  present: async func(document: list<block>) -> result<u64, bus-error>;
+}

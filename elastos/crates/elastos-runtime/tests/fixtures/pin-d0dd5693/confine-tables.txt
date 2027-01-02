@@ -1,0 +1,332 @@
+const SHARED_RULES: [&str; 3] = [
+    r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#,
+    r#"(allow file-read* (literal (param "STORAGE_PARENT")))"#,
+    r#"(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))"#,
+];
+const STARTUP_RULES: [&str; 2] = [
+    r#"(allow file-read* (literal "/"))"#,
+    r#"(allow sysctl-read)"#,
+];
+const MODEL_ROOT_READ_RULE: &str = r#"(allow file-read-data (literal "/"))"#;
+const ROOT_READ_SYSCALLS: &[&str] = &[
+    "faccessat",
+    "fstat",
+    "getdents64",
+    "lseek",
+    "newfstatat",
+    "openat",
+    "openat2",
+    "pread64",
+    "read",
+    "readlinkat",
+    "readv",
+    "statx",
+];
+const SECCOMP_RULE_SYSCALLS: &[(&str, &[&str])] = &[
+    (SHARED_RULES[0], &["execve", "execveat"]),
+    (
+        SHARED_RULES[1],
+        &[
+            "faccessat",
+            "fstat",
+            "getdents64",
+            "lseek",
+            "newfstatat",
+            "openat",
+            "openat2",
+            "pread64",
+            "read",
+            "readlinkat",
+            "readv",
+            "statx",
+        ],
+    ),
+    (
+        SHARED_RULES[2],
+        &[
+            "faccessat",
+            "fchmod",
+            "fdatasync",
+            "fstat",
+            "fsync",
+            "ftruncate",
+            "getdents64",
+            "linkat",
+            "lseek",
+            "mkdir",
+            "mkdirat",
+            "newfstatat",
+            "openat",
+            "openat2",
+            "pread64",
+            "pwrite64",
+            "read",
+            "readlinkat",
+            "readv",
+            "renameat2",
+            "statx",
+            "unlink",
+            "unlinkat",
+            "write",
+            "writev",
+        ],
+    ),
+    (STARTUP_RULES[0], ROOT_READ_SYSCALLS),
+    // The model profile's narrower spelling of the same startup read. A seccomp
+    // filter reads syscall numbers, so the two spellings answer alike.
+    (MODEL_ROOT_READ_RULE, ROOT_READ_SYSCALLS),
+    (STARTUP_RULES[1], &["uname", "sysinfo"]),
+];
+const SECCOMP_SYSCALL_NUMBERS: &[(&str, Option<u32>, Option<u32>)] = &[
+    // x86-64 only: aarch64 sets its thread pointer without a call.
+    ("arch_prctl", Some(158), None),
+    ("bpf", Some(321), Some(280)),
+    ("brk", Some(12), Some(214)),
+    ("clone", Some(56), Some(220)),
+    ("clone3", Some(435), Some(435)),
+    ("close", Some(3), Some(57)),
+    ("connect", Some(42), Some(203)),
+    ("epoll_create1", Some(291), Some(20)),
+    ("epoll_ctl", Some(233), Some(21)),
+    ("epoll_pwait", Some(281), Some(22)),
+    // x86-64 only, the older form of epoll_pwait that the model calls there.
+    ("epoll_wait", Some(232), None),
+    ("eventfd2", Some(290), Some(19)),
+    ("execve", Some(59), Some(221)),
+    ("execveat", Some(322), Some(281)),
+    ("exit", Some(60), Some(93)),
+    ("exit_group", Some(231), Some(94)),
+    ("faccessat", Some(269), Some(48)),
+    ("fchmod", Some(91), Some(52)),
+    ("fcntl", Some(72), Some(25)),
+    ("fdatasync", Some(75), Some(83)),
+    ("flock", Some(73), Some(32)),
+    ("fstat", Some(5), Some(80)),
+    ("fsync", Some(74), Some(82)),
+    ("ftruncate", Some(77), Some(46)),
+    ("futex", Some(202), Some(98)),
+    ("getdents64", Some(217), Some(61)),
+    ("geteuid", Some(107), Some(175)),
+    ("getrandom", Some(318), Some(278)),
+    ("keyctl", Some(250), Some(219)),
+    ("linkat", Some(265), Some(37)),
+    ("lseek", Some(8), Some(62)),
+    ("madvise", Some(28), Some(233)),
+    // x86-64 only, the older form of mkdirat that glibc calls there.
+    ("mkdir", Some(83), None),
+    ("mkdirat", Some(258), Some(34)),
+    ("mmap", Some(9), Some(222)),
+    ("mount", Some(165), Some(40)),
+    ("mprotect", Some(10), Some(226)),
+    ("munmap", Some(11), Some(215)),
+    ("newfstatat", Some(262), Some(79)),
+    ("openat", Some(257), Some(56)),
+    ("openat2", Some(437), Some(437)),
+    ("pidfd_getfd", Some(438), Some(438)),
+    // x86-64 only: aarch64 has ppoll alone.
+    ("poll", Some(7), None),
+    ("ppoll", Some(271), Some(73)),
+    ("pread64", Some(17), Some(67)),
+    ("prlimit64", Some(302), Some(261)),
+    ("process_vm_readv", Some(310), Some(270)),
+    ("process_vm_writev", Some(311), Some(271)),
+    ("ptrace", Some(101), Some(117)),
+    ("pwrite64", Some(18), Some(68)),
+    ("read", Some(0), Some(63)),
+    ("readlinkat", Some(267), Some(78)),
+    ("readv", Some(19), Some(65)),
+    ("recvmsg", Some(47), Some(212)),
+    ("renameat2", Some(316), Some(276)),
+    ("rseq", Some(334), Some(293)),
+    ("rt_sigaction", Some(13), Some(134)),
+    ("rt_sigprocmask", Some(14), Some(135)),
+    ("sched_getaffinity", Some(204), Some(123)),
+    ("sendmsg", Some(46), Some(211)),
+    ("set_robust_list", Some(273), Some(99)),
+    ("set_tid_address", Some(218), Some(96)),
+    ("sigaltstack", Some(131), Some(132)),
+    ("socket", Some(41), Some(198)),
+    ("socketpair", Some(53), Some(199)),
+    ("statx", Some(332), Some(291)),
+    ("sysinfo", Some(99), Some(179)),
+    ("uname", Some(63), Some(160)),
+    // x86-64 only, the older form of unlinkat that glibc calls there.
+    ("unlink", Some(87), None),
+    ("unlinkat", Some(263), Some(35)),
+    ("write", Some(1), Some(64)),
+    ("writev", Some(20), Some(66)),
+];
+const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[
+    "epoll_create1",
+    "epoll_ctl",
+    "epoll_pwait",
+    "epoll_wait",
+    "eventfd2",
+    "exit",
+    "flock",
+    "geteuid",
+    "munmap",
+    "rseq",
+];
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+const LANDLOCK_RULE_RIGHTS: &[(&str, u64)] = &[
+    (
+        SHARED_RULES[2],
+        LANDLOCK_ACCESS_FS_READ_FILE
+            | LANDLOCK_ACCESS_FS_READ_DIR
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG
+            | LANDLOCK_ACCESS_FS_TRUNCATE,
+    ),
+    // READ_FILE as well: Landlock checks execve's open of the program as a read,
+    // so EXECUTE alone answers EACCES before the provider's first instruction
+    // (measured on kernels 6.17 and 7.0). Landlock cannot separate the two rights
+    // here, and a provider reading its own published binary reveals nothing.
+    (
+        SHARED_RULES[0],
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+    ),
+    (SHARED_RULES[1], 0),
+    (STARTUP_RULES[0], 0),
+    // None either: a read rule on `/` would grant the whole filesystem.
+    (MODEL_ROOT_READ_RULE, 0),
+    (STARTUP_RULES[1], 0),
+];
+const LANDLOCK_RIGHT_ABI: &[(u64, u32)] = &[
+    (LANDLOCK_ACCESS_FS_EXECUTE, 1),
+    (LANDLOCK_ACCESS_FS_WRITE_FILE, 1),
+    (LANDLOCK_ACCESS_FS_READ_FILE, 1),
+    (LANDLOCK_ACCESS_FS_READ_DIR, 1),
+    (LANDLOCK_ACCESS_FS_REMOVE_DIR, 1),
+    (LANDLOCK_ACCESS_FS_REMOVE_FILE, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_CHAR, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_DIR, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_REG, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_SOCK, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_FIFO, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_BLOCK, 1),
+    (LANDLOCK_ACCESS_FS_MAKE_SYM, 1),
+    (LANDLOCK_ACCESS_FS_REFER, 2),
+    (LANDLOCK_ACCESS_FS_TRUNCATE, 3),
+    (LANDLOCK_ACCESS_FS_IOCTL_DEV, 5),
+];
+const LANDLOCK_LOADER_PATHS: &[(&str, &str)] = &[
+    (
+        "/lib/ld-linux-aarch64.so.1",
+        "without EXECUTE here the loader cannot be entered, and execve answers \
+         EACCES (13) before the provider's first instruction; without READ_FILE the loader \
+         cannot map itself",
+    ),
+    (
+        "/lib/aarch64-linux-gnu/libc.so.6",
+        "without READ_FILE here the loader fails to map libc.so.6 and exits with \
+         `error while loading shared libraries: libc.so.6: cannot open shared object file`",
+    ),
+    (
+        "/lib/aarch64-linux-gnu/libgcc_s.so.1",
+        "without READ_FILE here the loader fails to map libgcc_s.so.1 and exits with \
+         `error while loading shared libraries: libgcc_s.so.1: cannot open shared object file`",
+    ),
+];
+const LIBM_LOADER_USERS_AARCH64: &[&str] = &[MODEL_PROVIDER, WALLET_PROVIDER];
+const LIBM_LOADER_USERS: &[&str] = LIBM_LOADER_USERS_AARCH64;
+#[cfg(not(target_arch = "x86_64"))]
+const LIBM_LANDLOCK_LOADER_PATHS: &[(&str, &str)] = &[(
+    "/lib/aarch64-linux-gnu/libm.so.6",
+    "without READ_FILE here the loader fails to map libm.so.6 and exits with \
+     `error while loading shared libraries: libm.so.6: cannot open shared object file`",
+)];
+const LANDLOCK_LOADER_PATHS: &[(&str, &str)] = &[
+    (
+        "/lib64/ld-linux-x86-64.so.2",
+        "the interpreter both x86-64 providers name in PT_INTERP; execve needs \
+         EXECUTE here to enter it and READ_FILE for it to map itself",
+    ),
+    (
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "ldd on both x86-64 providers names libc.so.6; the loader maps it with READ_FILE",
+    ),
+    (
+        "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "ldd on both x86-64 providers names libgcc_s.so.1; the loader maps it with READ_FILE",
+    ),
+];
+const LIBM_LOADER_USERS_X86_64: &[&str] = &[MODEL_PROVIDER];
+const LIBM_LOADER_USERS: &[&str] = LIBM_LOADER_USERS_X86_64;
+#[cfg(target_arch = "x86_64")]
+const LIBM_LANDLOCK_LOADER_PATHS: &[(&str, &str)] = &[(
+    "/lib/x86_64-linux-gnu/libm.so.6",
+    "without READ_FILE here the x86-64 model provider exits 127 with `error while \
+     loading shared libraries: libm.so.6: cannot open shared object file`; did and \
+     wallet do not map it",
+)];
+fn landlock_loader_paths(name: &str) -> Vec<(&'static str, &'static str)> {
+    let mut paths = LANDLOCK_LOADER_PATHS.to_vec();
+    if LIBM_LOADER_USERS.contains(&name) {
+        paths.extend_from_slice(LIBM_LANDLOCK_LOADER_PATHS);
+    }
+    paths
+}
+const LAUNCH_ESSENTIALS: &[(&str, &str)] = &[
+    (
+        "arch_prctl",
+        "arch_prctl(ARCH_SET_FS, 0x7f937e346780) refused as the loader set up \
+         thread-local storage on x86-64, after which glibc exited 127 with \
+         \"Cannot allocate TLS block\"",
+    ),
+    (
+        "close",
+        "close(3) refused in the loader, before the first mapping",
+    ),
+    (
+        "exit_group",
+        "exit_group(0) refused as the provider ended its own run",
+    ),
+    (
+        "getrandom",
+        "getrandom(0xec92ac7c6700, 8, GRND_NONBLOCK) refused in the loader",
+    ),
+    (
+        "mmap",
+        "mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) refused \
+         in the loader, and the provider then took SIGSEGV",
+    ),
+    (
+        "mprotect",
+        "mprotect(0xf2640329f000, 65536, PROT_NONE) refused in the loader",
+    ),
+    (
+        "ppoll",
+        "ppoll([{fd=0, events=0}, {fd=1, events=0}, {fd=2, events=0}], 3, {tv_sec=0, \
+         tv_nsec=0}, NULL, 0) refused while the provider waits",
+    ),
+    (
+        "poll",
+        "poll([{fd=0, events=0}, {fd=1, events=0}, {fd=2, events=0}], 3, 0) refused \
+         on x86-64 while the provider checks its standard descriptors, after which \
+         it aborted and, with tgkill refused, took SIGSEGV",
+    ),
+    (
+        "rt_sigaction",
+        "rt_sigaction(SIGPIPE, {sa_handler=SIG_IGN, sa_mask=[PIPE], sa_flags=SA_RESTART}, \
+         0xffffea09ff80, 8) refused in the loader",
+    ),
+];

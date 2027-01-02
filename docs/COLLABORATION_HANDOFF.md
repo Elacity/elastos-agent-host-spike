@@ -87,12 +87,17 @@ from this document after a local history reconstruction.
   presence; Runtime verifies its Profile, conversation grant, and authenticated
   Carrier endpoint. Every returned original passes signature, Profile, exact
   conversation, Chat payload, and historical age checks before projection.
+  The request names the originals that the asking Home keeps, by envelope hash, and
+  the answer leaves them out. A Home of an older release refuses the names and is
+  asked for all of them. Each question has its own five seconds, and each checks
+  again that the person is shown.
 - Catch-up runs in its own bounded Runtime task. Live delivery keeps its five-minute
   lifetime. An unavailable peer history produces an explicit catch-up status while
   the local conversation remains available.
 - Stale asynchronous Chat results cannot replace the selected conversation.
-- Direct messages are text-only in this source boundary. The UI states that
-  attachments are unavailable instead of hiding or inventing a path.
+- A Direct message waits until it arrives, and can carry photos, files and an
+  answer to another message. They go from Home to Home, never through content
+  publishing ([Chat between friends](PEOPLE_CONVERSATIONS.md#chat-between-friends)).
 - Chat receives only product status from Runtime. Gossip topics and peer counts
   are not part of its read model.
 
@@ -153,8 +158,7 @@ The following work is not part of this candidate:
 - user-created group identity and signed membership;
 - silent block as a separate local action from removal;
 - broad discovery rendezvous and abuse controls;
-- multi-device pairing UX;
-- direct-message attachments.
+- multi-device pairing UX.
 
 These items remain in [deferred work](DEFERRED_WORK.md#collaboration-identity-and-carrier-boundary). Do not add a fallback transport or widen the
 current candidate to implement them during acceptance.

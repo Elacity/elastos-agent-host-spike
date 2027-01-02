@@ -19,9 +19,10 @@ trap cleanup EXIT
 
 cd "$repo_root"
 
-cargo build --quiet --manifest-path elastos/tools/browser-vm-guest-control-bridge/Cargo.toml
+vm_guest_control_bridge_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-vm-guest-control-bridge/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-vm-guest-control-bridge/Cargo.toml --target-dir "$vm_guest_control_bridge_target"
 
-bridge_bin="$repo_root/elastos/tools/browser-vm-guest-control-bridge/target/debug/browser-vm-guest-control-bridge"
+bridge_bin="$vm_guest_control_bridge_target/debug/browser-vm-guest-control-bridge"
 guest_socket="$tmp_dir/guest-control.sock"
 host_socket="$tmp_dir/host-control.sock"
 proof_path="$tmp_dir/proof.json"

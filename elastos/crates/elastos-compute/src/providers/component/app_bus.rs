@@ -4,17 +4,25 @@
 //! end. It owns the grant book, the stored frame, the read budget and the
 //! bridge, and it checks every call again: nothing the worker says is trusted.
 use super::access::{proof_of, AccessError, AccessProof};
+use super::commands::Asked;
+use super::larger;
+use super::places::{Place, REST_WAIT};
+use super::resting::{Rest, Told as ToRest};
 use super::v2::elastos::bus::types::{Event, Grant, InvokeRequest, InvokeStatus};
+use super::Told;
 use super::*;
 use crate::providers::bus2_stream::{ReadHold, WindowRead};
 use crate::providers::bus2_ui::SELECTION;
+use crate::providers::fuel_bucket::{Held, V2_GUEST_MEMORY};
+use elastos_common::command_set::{self, CommandError};
 use elastos_common::worker_load::app::{
-    pack, unpack, Answer, Ask, Context as AppContext, FromHome, FromWorker, Input, Refusal,
-    Undelivered, MAX_CALLS, MAX_WORDS,
+    pack, unpack, Answer, Ask, Context as AppContext, FromHome, FromWorker, Input, Messaging,
+    Refusal, Undelivered, MAX_CALLS, MAX_MESSAGE, MAX_WORDS,
 };
 use elastos_common::worker_load::WireError;
+use elastos_common::HOME_VIEW_PIN;
+use elastos_frame_rules::v3 as words;
 use std::io;
-use std::sync::OnceLock;
 use tokio::sync::OwnedSemaphorePermit;
 
 type Refused = (Refusal, String);
@@ -124,8 +132,8 @@ fn input_of(event: Event) -> (Input, Vec<u8>) {
     (input, Vec::new())
 }
 
-fn event_of(input: Input, bytes: Vec<u8>) -> Event {
-    match input {
+fn event_of(input: Input, revision: u64, bytes: Vec<u8>) -> Told {
+    let event = match input {
         Input::Opened => Event::Opened,
         Input::Closed => Event::Closed,
         Input::StopRequested => Event::StopRequested,
@@ -139,18 +147,53 @@ fn event_of(input: Input, bytes: Vec<u8>) -> Event {
         Input::FilePicked(action, grant) => Event::FilePicked((action, grant)),
         Input::Cancelled(action) => Event::Cancelled(action),
         Input::UserInput {} => Event::UserInput(bytes),
-        Input::Message { selector: true } => selector_event(bytes),
+        Input::Message { selector: true } => return selector_event(bytes),
         Input::Message { selector: false } => Event::Message(bytes),
+    };
+    Told { revision, event }
+}
+
+pub(super) type EventPipe = (mpsc::UnboundedSender<Told>, mpsc::UnboundedReceiver<Told>);
+
+struct OpenCall {
+    answer: oneshot::Sender<(Answer, Vec<u8>)>,
+    /// The app is at work until this is answered.
+    works: bool,
+}
+
+/// A call that only waits: for a person, or for news. An app may rest over it.
+fn only_waits(ask: &Ask<Block>) -> bool {
+    match ask {
+        Ask::Request { .. } | Ask::NextMessage { .. } => true,
+        Ask::Messaging { call } => {
+            matches!(call, Messaging::Choose {} | Messaging::NextEvent { .. })
+        }
+        Ask::Command { command, .. } => {
+            matches!(command, command_set::Command::NextEvent { .. })
+        }
+        // The next event of a larger screen.
+        Ask::Screen { call } => call.get("next_events").is_some(),
+        Ask::Invoke {
+            resource,
+            operation,
+            ..
+        } => {
+            operation == "submit_agent_plan"
+                || one_name(resource) == "localhost://people/app/summary"
+                || one_name(resource) == "localhost://chat/app/news"
+                // The next question of a contact's app.
+                || operation == "next"
+                    && one_name(resource).starts_with("elastos://connections/answer/")
+        }
+        _ => false,
     }
 }
 
-pub(super) type EventPipe = (mpsc::UnboundedSender<Event>, mpsc::UnboundedReceiver<Event>);
-
 struct Calls {
     last: u64,
-    open: HashMap<u64, oneshot::Sender<(Answer, Vec<u8>)>>,
+    open: HashMap<u64, OpenCall>,
     /// `None` once this app is stopping. No call starts after that.
-    events: Option<mpsc::UnboundedSender<Event>>,
+    events: Option<mpsc::UnboundedSender<Told>>,
 }
 
 /// The worker's end. `send` writes one whole message or ends the process.
@@ -160,9 +203,13 @@ pub struct AppPort {
     calls: Mutex<Calls>,
     /// What this guest holds, so an open stream ends when its grant does.
     grants: Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
+    receiver: Mutex<Option<mpsc::UnboundedReceiver<Told>>>,
     /// Stop took a call away from this guest, so its next error is that stop's.
     cut: AtomicBool,
+    /// What Home last said about how much this app may work.
+    work: AtomicU64,
+    /// Holds the guest still while Home has no place for it.
+    rest: Rest,
 }
 
 impl AppPort {
@@ -175,6 +222,11 @@ impl AppPort {
             return Err(io::ErrorKind::InvalidData.into());
         };
         let (events, receiver) = mpsc::unbounded_channel();
+        let mut grants = crate::providers::bus2_ui::GrantBook::default();
+        // As many as Home's own book holds for this app.
+        if context.pins.iter().any(|pin| pin == larger::PIN) {
+            grants.hold_at_most(crate::providers::screen::MAX_GRANTS);
+        }
         Ok(Arc::new(Self {
             send: Box::new(send),
             context,
@@ -183,9 +235,11 @@ impl AppPort {
                 open: HashMap::new(),
                 events: Some(events),
             }),
-            grants: Arc::default(),
+            grants: Arc::new(Mutex::new(grants)),
             receiver: Mutex::new(Some(receiver)),
             cut: AtomicBool::new(false),
+            work: AtomicU64::new(words::WORK_HIDDEN),
+            rest: Rest::default(),
         }))
     }
 
@@ -200,12 +254,18 @@ impl AppPort {
                 let waiting = calls.open.remove(&id).ok_or_else(invalid)?;
                 // The guest may have cancelled the call. Its answer still
                 // belongs to it, so it is dropped here and nothing else ends.
-                let _ = waiting.send((answer, bytes));
+                let _ = waiting.answer.send((answer, bytes));
             }
+            FromHome::Work { per_second } => {
+                self.work
+                    .store(per_second.min(words::WORK_MOVING), Ordering::Relaxed);
+            }
+            FromHome::Rest { now } => self.rest.begin(now),
+            FromHome::Wake { may } => self.rest.end(usize::try_from(may).map_err(|_| invalid())?),
             FromHome::RevokedAll {} => {
                 self.grants.lock().expect("grant book").revoke_all_held();
             }
-            FromHome::Event(input) => {
+            FromHome::Event { revision, input } => {
                 if let Input::GrantRevoked(grant) = &input {
                     // Before the guest polls, so a late chunk is not delivered.
                     self.grants.lock().expect("grant book").revoke(grant);
@@ -219,7 +279,7 @@ impl AppPort {
                         .hold_picked(grant, grant, SELECTION);
                 }
                 if let Some(events) = &self.calls.lock().expect("app calls").events {
-                    let _ = events.send(event_of(input, bytes));
+                    let _ = events.send(event_of(input, revision, bytes));
                 }
             }
         }
@@ -234,6 +294,33 @@ impl AppPort {
             self.cut.store(true, Ordering::Release);
         }
         calls.open.clear();
+        drop(calls);
+        self.rest.stop();
+    }
+
+    /// Runs the guest of this process, and holds it still while the app rests.
+    pub(super) async fn hold<T>(&self, held: Arc<Held>, guest: impl Future<Output = T>) -> T {
+        let tell = |told| {
+            let told = match told {
+                ToRest::Rested(holds) => FromWorker::<Block>::Rested {
+                    holds: holds as u64,
+                },
+                ToRest::Stirred => FromWorker::Stirred {},
+                ToRest::Works => FromWorker::Works {},
+                ToRest::Idle => FromWorker::Idle {},
+            };
+            (self.send)(pack(&told, &[]).expect("a short record"));
+        };
+        let works = || {
+            let calls = self.calls.lock().expect("app calls");
+            calls.open.values().any(|call| call.works)
+        };
+        let may = match self.context.may {
+            0 => V2_GUEST_MEMORY,
+            may => usize::try_from(may).unwrap_or(V2_GUEST_MEMORY),
+        };
+        held.allow(may.min(V2_GUEST_MEMORY));
+        self.rest.hold(held, works, tell, guest).await
     }
 
     pub(super) fn cut_by_stop(&self) -> bool {
@@ -244,6 +331,8 @@ impl AppPort {
         let context = self.context.clone();
         state.sealed = context.sealed;
         state.paid = context.holder.is_some();
+        state.view = context.pins.iter().any(|pin| pin == HOME_VIEW_PIN);
+        state.form = self.form();
         state.capsule_id = context.capsule;
         state.principal_id = context.principal;
         state.launch = LaunchContext {
@@ -259,13 +348,21 @@ impl AppPort {
         state.port = Some(self.clone());
     }
 
-    /// The interface packages this guest pins, if it is of that kind.
     pub(super) fn creators(&self) -> Vec<String> {
         self.context.creators.clone()
     }
 
-    pub(super) fn pins(&self) -> Option<&[String]> {
-        self.context.pins.as_deref()
+    /// How this app holds its rights.
+    pub(super) fn form(&self) -> Form {
+        match self.context.handles {
+            true => Form::Handles,
+            false => Form::Earlier,
+        }
+    }
+
+    /// The interface packages that this guest names. A v1 app names none.
+    pub(super) fn pins(&self) -> &[String] {
+        &self.context.pins
     }
 
     /// The guest's events, once, and the sender Stop closes them with.
@@ -305,10 +402,11 @@ impl AppPort {
                 return Err((Refusal::Unavailable, why));
             }
             let id = calls.last + 1;
+            let works = !only_waits(&ask);
             let message = pack(&FromWorker::Ask { id, ask }, bytes)
                 .map_err(|_| (Refusal::Invalid, "the call is over its size limit".into()))?;
             calls.last = id;
-            calls.open.insert(id, tx);
+            calls.open.insert(id, OpenCall { answer: tx, works });
             (id, message)
         };
         (self.send)(message);
@@ -359,8 +457,9 @@ impl AppPort {
             (opened, access.get().fuel_bucket.clone())
         });
         let _guard = arm_host_wait(opened, &bucket);
-        // Home must not keep an event for a wait that nobody waits for.
-        let waits = matches!(ask, Ask::NextMessage { .. });
+        // Home must not keep an event for a wait that nobody waits for, nor a
+        // question that the app took back.
+        let waits = ask.waits_for_a_message() || ask.asks_a_person();
         let answer = match port.begin(ask, &bytes) {
             Ok((id, rx)) => {
                 drop(bytes);
@@ -391,6 +490,21 @@ impl AppPort {
         }
     }
 
+    /// A call of the agreed form, and what Home said.
+    pub(super) async fn messaging(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        call: Messaging,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
+        let ask = Ask::Messaging { call };
+        match Self::ask_home(accessor, self, ask, bytes).await {
+            Ok((Answer::Messaging {}, said)) => serde_json::from_slice(&said)
+                .map_err(|_| V2MessagingError::Rejected("unexpected answer".into())),
+            other => Err(message_error(other.map(|(answer, _)| answer))),
+        }
+    }
+
     /// The event as Home's inbox wrote it, with the number of its loan.
     pub(super) async fn next_message(
         &self,
@@ -403,6 +517,36 @@ impl AppPort {
                 .map_err(|_| V2MessagingError::Rejected("unexpected answer".into())),
             other => Err(message_error(other.map(|(answer, _)| answer))),
         }
+    }
+
+    /// A command or a frame of `elastos:commands`.
+    pub(super) async fn ask_people(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        service: Option<command_set::Service>,
+        capability: &str,
+        asked: Asked,
+    ) -> std::result::Result<command_set::Outcome, command_set::Refusal> {
+        let capability = capability.to_string();
+        let ask = match asked {
+            Asked::Command(command) => Ask::Command {
+                service,
+                capability,
+                command,
+            },
+            Asked::Media(call) => Ask::Media { capability, call },
+        };
+        let answer = Self::ask_home(accessor, self, ask, Vec::new()).await;
+        Err(match answer {
+            Ok((Answer::Commanded(outcome), _)) => return Ok(outcome),
+            Ok((Answer::CommandRefused { why, words }, _)) => command_set::Refusal::new(why, words),
+            Ok(_) => command_set::Refusal::new(CommandError::Rejected, "unexpected answer"),
+            Err((Refusal::Denied, _)) => {
+                command_set::Refusal::new(CommandError::CarrierOffline, "this app is stopping")
+            }
+            Err((Refusal::Invalid, why)) => command_set::Refusal::new(CommandError::Rejected, why),
+            Err((_, why)) => command_set::Refusal::new(CommandError::Busy, why),
+        })
     }
 
     pub(super) async fn access_proof(
@@ -455,7 +599,10 @@ impl AppPort {
             actions,
             expires_at_ms,
         };
-        self.hold_asked(&grant, epoch)?;
+        // The file of a name that Home told is in Home's book alone.
+        if !grant.resource.starts_with(words::GIVEN) {
+            self.hold_asked(&grant, epoch)?;
+        }
         if person_did.is_some() {
             accessor.with(|mut access| access.get().launch.principal_did = person_did);
         }
@@ -485,11 +632,66 @@ impl AppPort {
         &self,
         accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
         blocks: Vec<Block>,
-    ) -> V2Result<()> {
+    ) -> V2Result<u64> {
         match Self::ask(accessor, self, Ask::Present { blocks }, Vec::new()).await? {
-            (Answer::Presented {}, _) => Ok(()),
+            (Answer::Presented { revision }, _) => Ok(revision),
             _ => Err(unexpected()),
         }
+    }
+
+    pub(super) async fn show(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        scene: Vec<u8>,
+    ) -> V2Result<()> {
+        // Home checks what is in it. A longer one is not worth the way.
+        if scene.len() > elastos_home_desk::MAX_SCENE {
+            return Err(V2BusError::Invalid("the scene is over its limit".into()));
+        }
+        match Self::ask(accessor, self, Ask::ShowDesk {}, scene).await? {
+            (Answer::Presented { .. }, _) => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// One call of the larger screen. An app that works more than Home allows
+    /// it now pauses here until it has caught up; it is not ended for that.
+    pub(super) async fn screen(
+        &self,
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        call: words::Call,
+        bytes: Vec<u8>,
+    ) -> V2Result<(words::Reply, Vec<u8>)> {
+        let shows = matches!(call, words::Call::Show { .. });
+        let call = serde_json::to_value(&call)
+            .map_err(|_| V2BusError::Internal("the call was not encoded".into()))?;
+        let bucket = accessor.with(|mut access| access.get().fuel_bucket.clone());
+        let work = |bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>| {
+            let mut bucket = bucket.lock().expect("fuel");
+            bucket.refill_at(self.work.load(Ordering::Relaxed));
+            bucket.pause()
+        };
+        let pause = bucket
+            .as_ref()
+            .map_or(Duration::ZERO, |bucket| work(bucket));
+        if !pause.is_zero() {
+            tokio::time::sleep(pause.min(Duration::from_secs(1))).await;
+        }
+        let asked = Instant::now();
+        let answer = match Self::ask(accessor, self, Ask::Screen { call }, bytes).await {
+            Ok((Answer::Screen { reply }, bytes)) => serde_json::from_value(reply)
+                .map(|reply| (reply, bytes))
+                .map_err(|_| unexpected()),
+            Ok(_) => Err(unexpected()),
+            Err(why) => Err(why),
+        };
+        if let Some(bucket) = &bucket {
+            work(bucket);
+            if has_waited(shows, &answer, asked.elapsed()) {
+                bucket.lock().expect("fuel").waited();
+            }
+        }
+        answer
     }
 
     /// Home's word on the grant, before the app may keep its body open.
@@ -513,7 +715,7 @@ impl AppPort {
         accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
         request: InvokeRequest,
         body: Option<StreamReader<u8>>,
-    ) -> V2Result<ProviderInvokeOut> {
+    ) -> V2Result<WholeAnswer> {
         let streamed = body.is_some();
         let provider = uses_provider_invoke(&request);
         let bounded = if provider {
@@ -561,18 +763,33 @@ impl AppPort {
         let hold = accessor
             .with(|mut access| ReadHold::try_reserve(&access.get().reads, bytes.len()))
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
-        open_result(accessor, InvokeStatus { status, audit }, bytes, hold, grant)
+        Ok(WholeAnswer {
+            status: InvokeStatus { status, audit },
+            bytes,
+            hold,
+            grant,
+        })
     }
+}
+
+/// Whether a call of the larger screen gives the app a new time slice. A picture
+/// that Home took does: Home paces these itself. One that it did not take is
+/// answered at once.
+fn has_waited(shows: bool, answer: &V2Result<(words::Reply, Vec<u8>)>, took: Duration) -> bool {
+    shows && matches!(answer, Ok((words::Reply::Yes(true), _))) || took > DEADLINE_TICK
 }
 
 /// The bytes of a result as the guest's stream, and the trailer after them.
 pub(super) fn open_result(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
-    status: InvokeStatus,
-    bytes: Vec<u8>,
-    hold: ReadHold,
-    grant: String,
+    answer: WholeAnswer,
 ) -> V2Result<ProviderInvokeOut> {
+    let WholeAnswer {
+        status,
+        bytes,
+        hold,
+        grant,
+    } = answer;
     accessor
         .with(|mut access| {
             let state = access.get();
@@ -595,280 +812,20 @@ pub(super) fn open_result(
         .map_err(|_err: wasmtime::Error| V2BusError::Internal("could not open the result".into()))
 }
 
-/// One answer on its way to the worker. Its bytes stay counted until it is
-/// written.
-pub struct HomeReply {
-    pub message: Vec<u8>,
-    _hold: Option<ReadHold>,
-    _line: Option<Arc<()>>,
-    _unread: Option<OwnedSemaphorePermit>,
-}
+mod home_end;
+pub use home_end::*;
 
-/// Unread answers of one person's apps, in KiB: one app's largest answer, one
-/// more, and all that the read budget lets through.
-const UNREAD_KIB: usize = 64 * 1024;
-/// Bus v1 calls of one person's apps that are still at work in Home.
-const OPEN_LINES: usize = 32;
-/// An answer this short is a refusal or a fact about a call. It needs no room.
-const SHORT: usize = 1024;
-
-/// What the workers of one person's apps may hold in Home, all together. One
-/// person's apps cannot use up the room of another's.
-pub(super) struct Share {
-    unread: Arc<Semaphore>,
-    lines: Arc<Semaphore>,
-}
-
-impl Default for Share {
-    fn default() -> Self {
-        Self {
-            unread: Arc::new(Semaphore::new(UNREAD_KIB)),
-            lines: Arc::new(Semaphore::new(OPEN_LINES)),
-        }
-    }
-}
-
-pub type HomeJob = Pin<Box<dyn Future<Output = HomeReply> + Send>>;
-
-/// Home's end of one app's bus.
-pub struct WorkerBus {
-    state: Arc<Mutex<ComponentState>>,
-    said: Arc<OnceLock<String>>,
-    pins: Option<Vec<String>>,
-    events: mpsc::UnboundedReceiver<Event>,
-    revoked_all: watch::Receiver<u64>,
-    v2: bool,
-    share: Arc<Share>,
-    last: u64,
-    /// Held by each Bus v1 line until its answer is written.
-    line: Arc<()>,
-    /// The app's one wait for a message. Dropping the sender ends it.
-    waiting: Option<(u64, oneshot::Sender<()>)>,
-    /// The last wait the app gave up.
-    gave_up: u64,
-}
-
-type Finished = (Answer, Vec<u8>, Option<ReadHold>);
-
-impl WorkerBus {
-    pub(super) fn new(
-        state: ComponentState,
-        manifest: &CapsuleManifest,
-        share: Arc<Share>,
-        events: mpsc::UnboundedReceiver<Event>,
-        revoked_all: watch::Receiver<u64>,
-    ) -> Self {
-        let pins = manifest.wit_interfaces.keys().cloned().collect();
-        Self {
-            state: Arc::new(Mutex::new(state)),
-            pins: manifest.is_modular_bus().then_some(pins),
-            events,
-            revoked_all,
-            share,
-            v2: manifest.uses_bounded_bus(),
-            last: 0,
-            line: Arc::default(),
-            said: Arc::default(),
-            waiting: None,
-            gave_up: 0,
-        }
-    }
-
-    /// Where the app's own reason for its end arrives, if it gives one.
-    pub(super) fn said(&self) -> Arc<OnceLock<String>> {
-        self.said.clone()
-    }
-
-    /// The first message. It says who the app runs for and carries no key.
-    pub fn start_message(&self) -> std::result::Result<Vec<u8>, WireError> {
-        let state = self.state.lock().expect("app state");
-        let context = AppContext {
-            principal: state.principal_id.clone(),
-            capsule: state.capsule_id.clone(),
-            session: state.launch.session.clone(),
-            device: state.launch.device.clone(),
-            cid: state.launch.cid.clone(),
-            agent_did: (state.launch.is_the_agent)
-                .then(|| state.launch.principal_did.clone())
-                .flatten(),
-            sealed: state.sealed,
-            holder: (state.paid).then(|| state.launch.holder.clone().unwrap_or_default()),
-            pins: self.pins.clone(),
-            creators: state
-                .modules
-                .as_ref()
-                .map_or(Vec::new(), |(parts, _)| parts.trusted_creators.clone()),
-        };
-        pack(&FromHome::Start(context), &[])
-    }
-
-    /// What the worker that compiles this app is given: these bytes, which
-    /// Home admitted, and the parts it checked for them.
-    pub fn source(&self, app: &[u8]) -> std::result::Result<Vec<u8>, WireError> {
-        let state = self.state.lock().expect("app state");
-        let parts = state.modules.as_ref().map(|(parts, _)| parts.parts());
-        super::worker::pack_source(app, parts.into_iter().flatten())
-    }
-
-    /// One message from the worker. An error is a broken worker, not a refused
-    /// call: the caller ends that process.
-    pub fn receive(&mut self, message: Vec<u8>) -> std::result::Result<Option<HomeJob>, WireError> {
-        let (id, ask, bytes) = match unpack(message)? {
-            (FromWorker::Ask { id, ask }, bytes) => (id, ask, bytes),
-            (FromWorker::GaveUp { id }, _) => {
-                // Once for each call. A worker that repeats it keeps Home
-                // reading, and its app's own events never get their turn.
-                if id <= self.gave_up || id > self.last {
-                    return Err(WireError::Field("call"));
-                }
-                self.gave_up = id;
-                // The answer may be on its way already. Then this is late.
-                self.waiting.take_if(|(waiting, _)| *waiting == id);
-                return Ok(None);
-            }
-            (FromWorker::SelectorRead {}, _) => {
-                let state = self.state.lock().expect("app state");
-                state
-                    .queued_selectors
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                    .map_err(|_| WireError::Field("selector"))?;
-                return Ok(None);
-            }
-            (FromWorker::EndedSaying { why }, _) => {
-                if why.len() > MAX_WORDS || self.said.set(why).is_err() {
-                    return Err(WireError::Field("words"));
-                }
-                return Ok(None);
-            }
-        };
-        if id <= self.last {
-            return Err(WireError::Field("call"));
-        }
-        // A v1 line goes to the bridge without the grant book, so only a v1
-        // app has it, and a v1 app has nothing else.
-        if matches!(ask, Ask::Line {}) == self.v2 {
-            return Err(WireError::Field("ask"));
-        }
-        // The worker links the messaging interface only to an app that pins it.
-        if matches!(ask, Ask::SendMessage { .. } | Ask::NextMessage { .. }) {
-            let pinned = |pins: &Vec<String>| pins.iter().any(|pin| pin == MESSAGING_PIN);
-            if !self.pins.as_ref().is_some_and(pinned) {
-                return Err(WireError::Field("ask"));
-            }
-        }
-        // The worker links the proof only to an app that names a paid item.
-        if matches!(ask, Ask::AccessProof { .. }) && !self.state.lock().expect("app state").paid {
-            return Err(WireError::Field("ask"));
-        }
-        let mut given_up = None;
-        if matches!(ask, Ask::NextMessage { .. }) {
-            // The worker lets the app wait once, and says when it gave up.
-            if self
-                .waiting
-                .as_ref()
-                .is_some_and(|(_, wait)| !wait.is_closed())
-            {
-                return Err(WireError::Field("ask"));
-            }
-            let (wait, ended) = oneshot::channel();
-            self.waiting = Some((id, wait));
-            given_up = Some(ended);
-        }
-        self.last = id;
-        // A v1 answer has no read hold, and a v1 guest waits for each one. The
-        // second may arrive before the first is marked written; a third never.
-        let line = matches!(ask, Ask::Line {}).then(|| self.line.clone());
-        if line.is_some() && Arc::strong_count(&self.line) > 3 {
-            return Err(WireError::Field("call"));
-        }
-        let state = self.state.clone();
-        let share = self.share.clone();
-        // The bytes are here already. They count before any work starts.
-        let input = {
-            let state = state.lock().expect("app state");
-            ReadHold::try_reserve(&state.reads, bytes.len())
-        };
-        Ok(Some(Box::pin(async move {
-            let (answer, bytes, hold) = match input {
-                Some(input) => match given_up {
-                    None => answer(&state, &share, ask, bytes, input).await,
-                    Some(mut given_up) => tokio::select! {
-                        biased;
-                        // The app gave up, or it ended.
-                        _ = &mut given_up => {
-                            let why = "this app no longer waits".into();
-                            (refused(V2BusError::Denied(why)), Vec::new(), None)
-                        }
-                        answer = answer(&state, &share, ask, bytes, input) => answer,
-                    },
-                },
-                None => {
-                    let why = "the host read cap is already in use".into();
-                    (refused(V2BusError::Unavailable(why)), Vec::new(), None)
-                }
-            };
-            // Home knows of a stop before the worker does, and the worker ends
-            // each open call when it hears of it. A refusal that got there first
-            // would look like the app's own failure, so none is sent.
-            if locked(&state).book_closed() {
-                std::future::pending::<()>().await;
-            }
-            let instead = |why: V2BusError| {
-                let answer = refused(why);
-                pack(&FromHome::Answer { id, answer }, &[]).expect("a short refusal")
-            };
-            let mut message = pack(&FromHome::Answer { id, answer }, &bytes).unwrap_or_else(|_| {
-                let why = "the result is over its size limit".into();
-                instead(V2BusError::Invalid(why))
-            });
-            let mut unread = None;
-            if message.len() > SHORT {
-                let room = message.len().div_ceil(1024) as u32;
-                unread = share.unread.clone().try_acquire_many_owned(room).ok();
-                if unread.is_none() {
-                    let why = "too many answers wait to be read by this person's apps".into();
-                    message = instead(V2BusError::Unavailable(why));
-                }
-            }
-            HomeReply {
-                message,
-                _hold: hold,
-                _line: line,
-                _unread: unread,
-            }
-        })))
-    }
-
-    fn event_message(event: Event) -> Option<Vec<u8>> {
-        let (input, bytes) = input_of(event);
-        pack(&FromHome::Event(input), &bytes)
-            .inspect_err(|err| tracing::warn!(%err, "an app event was not delivered"))
-            .ok()
-    }
-
-    /// The next message Home starts. Dropping this future loses nothing.
-    pub async fn next_event(&mut self) -> Vec<u8> {
-        loop {
-            tokio::select! {
-                biased;
-                Ok(()) = self.revoked_all.changed() => {
-                    return pack(&FromHome::RevokedAll {}, &[]).expect("a fixed record");
-                }
-                Some(event) = self.events.recv() => {
-                    if let Some(message) = Self::event_message(event) {
-                        return message;
-                    }
-                }
-                else => std::future::pending::<()>().await,
-            }
-        }
-    }
-
-    /// Events that were queued before a stop. They go out ahead of it.
-    pub fn queued_events(&mut self) -> Vec<Vec<u8>> {
-        std::iter::from_fn(|| self.events.try_recv().ok())
-            .filter_map(Self::event_message)
-            .collect()
+/// The next change in how much an app may work. Never, for an app without the
+/// larger screen.
+async fn changed_work(
+    work: &mut Option<watch::Receiver<crate::providers::screen::Work>>,
+) -> Option<u64> {
+    match work {
+        Some(work) => match work.changed().await {
+            Ok(()) => Some(work.borrow_and_update().per_second()),
+            Err(_) => std::future::pending().await,
+        },
+        None => std::future::pending().await,
     }
 }
 
@@ -892,7 +849,10 @@ async fn answer(
             resource,
             actions,
             reason,
-        } => grant(state, resource, actions, reason).await,
+        } => match resource.strip_prefix(words::GIVEN) {
+            Some(name) => given_file(state, name, &actions),
+            None => grant(state, resource, actions, reason).await,
+        },
         Ask::MayInvoke { resource, grant } => {
             let request = InvokeRequest {
                 resource,
@@ -922,6 +882,11 @@ async fn answer(
             }
         }
         Ask::Present { blocks } => present(state, blocks).await,
+        Ask::ShowDesk {} => {
+            drop(input);
+            let kept = locked(state).keep_scene(bytes);
+            kept.map(|()| (Answer::Presented { revision: 0 }, Vec::new(), None))
+        }
         Ask::SendMessage { to, attachments } => {
             let sent = send_message(state, to, attachments, bytes, input).await;
             Ok(sent.unwrap_or_else(|err| (message_refused(err), Vec::new(), None)))
@@ -930,12 +895,169 @@ async fn answer(
             let event = next_message(state, finished).await;
             Ok(event.unwrap_or_else(|err| (message_refused(err), Vec::new(), None)))
         }
+        Ask::Messaging { call } => {
+            let said = super::people::answer(state, call, bytes, input).await;
+            Ok(said.map_or_else(
+                |err| (message_refused(err), Vec::new(), None),
+                |said| (Answer::Messaging {}, said.to_string().into_bytes(), None),
+            ))
+        }
         Ask::AccessProof { nonce } => access_proof(state, nonce).await,
+        Ask::Command {
+            service,
+            capability,
+            command,
+        } => Ok(carry_out(state, service, &capability, Asked::Command(command)).await),
+        Ask::Media { capability, call } => {
+            Ok(carry_out(state, None, &capability, Asked::Media(call)).await)
+        }
+        Ask::Screen { call } => screen(state, call, bytes, input).await,
     };
     result.unwrap_or_else(|err| (refused(err), Vec::new(), None))
 }
 
-fn locked(state: &Mutex<ComponentState>) -> std::sync::MutexGuard<'_, ComponentState> {
+/// What this run may do now, for its larger screen.
+struct RunRights(Arc<Mutex<ComponentState>>);
+
+impl crate::providers::screen::Rights for RunRights {
+    fn allows(&self, resource: &str, action: &str) -> bool {
+        let state = locked(&self.0);
+        let book = state.grants.lock().expect("grant book");
+        !state.book_closed() && book.holds_exactly(resource, action)
+    }
+
+    fn reads(&self, grant: &str) -> bool {
+        let state = locked(&self.0);
+        let book = state.grants.lock().expect("grant book");
+        !state.book_closed() && book.one_file(grant).is_some()
+    }
+
+    fn read<'a>(
+        &'a self,
+        grant: &'a str,
+        from: u64,
+        max: u32,
+    ) -> crate::providers::screen::Later<'a, crate::providers::screen::FilePart> {
+        Box::pin(async move {
+            let resource = {
+                let state = locked(&self.0);
+                let book = state.grants.lock().expect("grant book");
+                book.one_file(grant)
+            };
+            let resource = resource
+                .ok_or_else(|| words::Refused::denied("this app may not read that file"))?;
+            let request = InvokeRequest {
+                resource,
+                operation: "read".into(),
+                grant: Some(grant.to_owned()),
+                params: serde_json::json!({ "offset": from, "length": max })
+                    .to_string()
+                    .into_bytes(),
+            };
+            let pending = locked(&self.0).begin_read(&request, false);
+            let pending = pending.map_err(own_refusal)?;
+            let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+            let read = locked(&self.0).finish_read(pending, raw);
+            let read = read.map_err(own_refusal)?;
+            Ok(crate::providers::screen::FilePart {
+                bytes: read.bytes,
+                revision: read.revision,
+            })
+        })
+    }
+
+    /// The same call as `providers.invoke`, with the same rules for it.
+    fn invoke<'a>(
+        &'a self,
+        resource: String,
+        operation: String,
+        grant: Option<String>,
+        body: Vec<u8>,
+        limit: Duration,
+    ) -> crate::providers::screen::Later<'a, Vec<u8>> {
+        Box::pin(async move {
+            refuse_odd_name(&resource).map_err(words::Refused::invalid)?;
+            // It has calls of its own there, and the general one is none of them.
+            if resource.starts_with(CONNECTIONS) && locked(&self.0).form == Form::Handles {
+                return Err(words::Refused::denied(NOT_IN_THE_GENERAL_CALL));
+            }
+            let request = InvokeRequest {
+                resource,
+                operation,
+                grant,
+                params: Vec::new(),
+            };
+            let input = {
+                let state = locked(&self.0);
+                ReadHold::try_reserve(&state.reads, body.len())
+            };
+            let full = || words::Refused::unavailable("the host read cap is already in use");
+            let input = input.ok_or_else(full)?;
+            let done = match uses_provider_invoke(&request) {
+                true => invoke_within(&self.0, request, body, input, limit).await,
+                false => read(&self.0, request, body, input, false).await,
+            };
+            Ok(done.map_err(own_refusal)?.1)
+        })
+    }
+}
+
+fn own_refusal(err: V2BusError) -> words::Refused {
+    use words::Why;
+    let (why, said) = match err {
+        V2BusError::Denied(said) => (Why::Denied, said),
+        V2BusError::NotFound(said) => (Why::NotFound, said),
+        V2BusError::Invalid(said) => (Why::Invalid, said),
+        V2BusError::Unavailable(said) => (Why::Unavailable, said),
+        V2BusError::Timeout(said) => (Why::Timeout, said),
+        V2BusError::Conflict(said) => (Why::Conflict, said),
+        V2BusError::Internal(said) => (Why::Internal, said),
+    };
+    words::Refused::new(why, said)
+}
+
+/// One call of the larger screen. Every check is in [`crate::providers::screen`].
+async fn screen(
+    state: &Arc<Mutex<ComponentState>>,
+    call: serde_json::Value,
+    bytes: Vec<u8>,
+    input: ReadHold,
+) -> V2Result<Finished> {
+    let screen = {
+        let state = locked(state);
+        if state.sealed {
+            return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
+        }
+        state.screen.clone()
+    };
+    let screen = screen.ok_or_else(|| V2BusError::Unavailable("this app has no screen".into()))?;
+    let call: words::Call = serde_json::from_value(call)
+        .map_err(|_| V2BusError::Invalid("this is no call of the screen".into()))?;
+    let rights: Arc<dyn crate::providers::screen::Rights> = Arc::new(RunRights(state.clone()));
+    let answered = screen.call(&rights, call, bytes).await;
+    drop(input);
+    let (reply, bytes) = answered.map_err(larger::refused)?;
+    let reply = serde_json::to_value(&reply)
+        .map_err(|_| V2BusError::Internal("the answer was not encoded".into()))?;
+    Ok((Answer::Screen { reply }, bytes, None))
+}
+
+/// The same call from an app in this process, which only a test build has. Such
+/// an app holds no grants, so every call that needs one is refused.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) async fn screen_here(
+    screen: &Arc<crate::providers::screen::AppScreen>,
+    call: words::Call,
+    bytes: Vec<u8>,
+) -> V2Result<(words::Reply, Vec<u8>)> {
+    let nothing = ComponentState::new(None, String::new(), None);
+    let rights: Arc<dyn crate::providers::screen::Rights> =
+        Arc::new(RunRights(Arc::new(Mutex::new(nothing))));
+    let answered = screen.call(&rights, call, bytes).await;
+    answered.map_err(larger::refused)
+}
+
+pub(super) fn locked(state: &Mutex<ComponentState>) -> std::sync::MutexGuard<'_, ComponentState> {
     state.lock().expect("app state")
 }
 
@@ -1011,6 +1133,28 @@ async fn next_message(
     ))
 }
 
+/// A command or a frame, with the grant that the app names.
+async fn carry_out(
+    state: &Mutex<ComponentState>,
+    service: Option<command_set::Service>,
+    capability: &str,
+    asked: Asked,
+) -> Finished {
+    let pending = locked(state).begin_asked(service, capability, asked);
+    let outcome = match pending {
+        Ok(pending) => {
+            let raw = pending.answer().await;
+            locked(state).finish_asked(&pending, raw)
+        }
+        Err(refusal) => Err(refusal),
+    };
+    let answer = match outcome {
+        Ok(outcome) => Answer::Commanded(outcome),
+        Err(command_set::Refusal { error: why, words }) => Answer::CommandRefused { why, words },
+    };
+    (answer, Vec::new(), None)
+}
+
 /// Home ends its check itself, or the app is stopped: see the in-process call.
 async fn access_proof(state: &Mutex<ComponentState>, nonce: Vec<u8>) -> V2Result<Finished> {
     let refused = |err| match err {
@@ -1037,7 +1181,7 @@ async fn grant(
             reason,
         })
         .map_err(v2_error)?;
-    let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
+    let raw = await_v2_bridge(&pending.bridge, HOME_ENDS_IT).await;
     let (grant, end, person_did) = {
         let mut state = locked(state);
         let grant = state.finish_grant(pending, raw);
@@ -1058,6 +1202,28 @@ async fn grant(
         id: grant.id,
         expires_at_ms: grant.expires_at_ms,
         person_did,
+    };
+    Ok((answer, Vec::new(), None))
+}
+
+/// The right to a file that this run got already, by the name in Home's answer.
+/// Nobody is asked again.
+fn given_file(
+    state: &Arc<Mutex<ComponentState>>,
+    name: &str,
+    actions: &[String],
+) -> V2Result<Finished> {
+    let screen = locked(state).screen.clone();
+    let rights: Arc<dyn crate::providers::screen::Rights> = Arc::new(RunRights(state.clone()));
+    if actions != ["read"] || !screen.is_some_and(|screen| screen.has_given(&rights, name)) {
+        return Err(V2BusError::Denied(
+            "this app was not given such a file".into(),
+        ));
+    }
+    let answer = Answer::Granted {
+        id: name.into(),
+        expires_at_ms: None,
+        person_did: None,
     };
     Ok((answer, Vec::new(), None))
 }
@@ -1090,6 +1256,17 @@ async fn invoke(
     body: Vec<u8>,
     input: ReadHold,
 ) -> V2Result<Finished> {
+    let deadline = provider_host_deadline(&request.resource, &request.operation);
+    invoke_within(state, request, body, input, deadline).await
+}
+
+async fn invoke_within(
+    state: &Mutex<ComponentState>,
+    request: InvokeRequest,
+    body: Vec<u8>,
+    input: ReadHold,
+    deadline: Duration,
+) -> V2Result<Finished> {
     let pending = {
         let state = locked(state);
         state.provider_invoke_grant(&request)?;
@@ -1102,7 +1279,6 @@ async fn invoke(
         drop(body);
         state.begin_provider_invoke(&request, value, input)?
     };
-    let deadline = provider_host_deadline(&request.resource, &request.operation);
     let raw = await_v2_bridge(&pending.bridge, deadline).await;
     let done = locked(state).finish_provider_invoke(pending, raw)?;
     let answer = Answer::Invoked {
@@ -1115,8 +1291,8 @@ async fn invoke(
 async fn present(state: &Mutex<ComponentState>, blocks: Vec<Block>) -> V2Result<Finished> {
     let prepared = locked(state).present_parts(blocks);
     let (frame, raws, checks) = present_checks(prepared).await?;
-    locked(state).store_present(frame, &raws, checks)?;
-    Ok((Answer::Presented {}, Vec::new(), None))
+    let revision = locked(state).store_present(frame, &raws, checks)?;
+    Ok((Answer::Presented { revision }, Vec::new(), None))
 }
 
 #[cfg(test)]

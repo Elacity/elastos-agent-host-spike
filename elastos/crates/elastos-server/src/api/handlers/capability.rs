@@ -26,7 +26,7 @@ use crate::provider_resource::{
     ensure_generic_wallet_capability, request_target, RequestTarget, BROWSER_INTERNET_DENIAL,
     OPENED_ARCHIVE_DENIAL,
 };
-use crate::resource_bridge::reject_localhost_user_area_root;
+use crate::resource_bridge::{only_for_homes_own_app, reject_localhost_user_area_root};
 
 /// Shared state for capability handlers
 #[derive(Clone)]
@@ -81,7 +81,8 @@ pub struct RequestCapabilityInput {
 
 #[derive(Debug, Serialize)]
 pub struct RequestCapabilityOutput {
-    /// Status: "pending", "granted", or "auto_denied"
+    /// Status: "pending", "granted", "auto_denied", or "unavailable" when there
+    /// is no room for another question
     pub status: String,
     /// Request ID (if pending)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,8 +197,10 @@ pub async fn request_capability(
             }));
         }
     };
-    // This session is not a person's app.
-    if let Some(reason) = crate::principal_did::why_it_cannot_ask(resource.as_str(), action, None) {
+    // This session is not a person's app, nor one of Home's own.
+    if let Some(reason) = crate::principal_did::why_it_cannot_ask(resource.as_str(), action, None)
+        .or_else(|| only_for_homes_own_app(resource.as_str()))
+    {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: None,
@@ -220,11 +223,11 @@ pub async fn request_capability(
     )
     .await;
 
-    // A request that the store has no room for is refused with the store's reason.
+    // The store says why it has no room for a request. No person said no to it.
     if let RequestStatus::Denied { reason, .. } = request.status {
         return Ok(Json(RequestCapabilityOutput {
-            status: "denied".to_string(),
-            request_id: Some(request.id.to_string()),
+            status: "unavailable".to_string(),
+            request_id: None,
             token: None,
             reason: Some(reason),
         }));
@@ -382,7 +385,8 @@ pub struct RequestStatusOutput {
 
 /// GET /api/capability/request/:id
 ///
-/// Check the status of a capability request.
+/// Check the status of a capability request. Whoever looks is there and waits,
+/// so the time of an open request begins anew with each look.
 pub async fn request_status(
     State(state): State<CapabilityState>,
     Extension(session): Extension<Session>,
@@ -413,13 +417,16 @@ pub async fn request_status(
         status => status,
     };
     match status {
-        RequestStatus::Pending => Ok(Json(RequestStatusOutput {
-            status: "pending".to_string(),
-            token: None,
-            max_uses: None,
-            expires_at_ms: None,
-            reason: None,
-        })),
+        RequestStatus::Pending => {
+            state.pending_store.asker_is_there(&request_id).await;
+            Ok(Json(RequestStatusOutput {
+                status: "pending".to_string(),
+                token: None,
+                max_uses: None,
+                expires_at_ms: None,
+                reason: None,
+            }))
+        }
         RequestStatus::Granted { token, .. } => Ok(Json(RequestStatusOutput {
             status: "granted".to_string(),
             token: Some(crate::app_grant_id::id_for_app(token).unwrap_or_default()),
@@ -441,7 +448,7 @@ pub async fn request_status(
             token: None,
             max_uses: None,
             expires_at_ms: None,
-            reason: Some("Request timed out".to_string()),
+            reason: Some(say!("server.request_timed_out").to_string()),
         })),
     }
 }
@@ -459,6 +466,9 @@ pub struct PendingRequestOutput {
     pub reason: String,
     pub requested_at: u64,
     pub expires_at: u64,
+    /// The app went on. It gets the answer when it asks again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stands: bool,
     #[serde(flatten)]
     pub(crate) asking: crate::runtime::AskingApp,
 }
@@ -495,6 +505,7 @@ pub async fn list_pending(
             reason: r.reason,
             requested_at: r.requested_at.unix_secs,
             expires_at: r.expires_at.unix_secs,
+            stands: r.stands,
         });
     }
 
@@ -575,14 +586,21 @@ pub async fn grant_request(
     };
 
     // Use session ID as capsule ID for now
-    let token = state.capability_manager.grant_for_principal_did(
-        &request.session_id.to_string(),
-        request.principal_did.clone(),
-        request.resource.clone(),
-        request.action,
-        constraints,
-        None, // A shell grant has no unix expiry. It stays until revoke.
-    );
+    let token = state
+        .capability_manager
+        .issue_for_principal_did(
+            &request.session_id.to_string(),
+            request.principal_did.clone(),
+            request.resource.clone(),
+            request.action,
+            constraints,
+            None, // A shell grant has no unix expiry. It stays until revoke.
+        )
+        // The request still waits, so the person can say yes again.
+        .map_err(|_| {
+            let why = "nobody could sign the permission; try again".to_string();
+            (StatusCode::SERVICE_UNAVAILABLE, why)
+        })?;
 
     // Mark request as granted
     if let Err(error) = state
@@ -872,7 +890,7 @@ async fn live_capabilities(state: &CapabilityState) -> ListCapabilitiesOutput {
 }
 
 /// One session's granted requests, projected from the Runtime's global list.
-async fn session_granted(
+pub(crate) async fn session_granted(
     store: &PendingRequestStore,
     session_id: &str,
 ) -> Vec<PendingCapabilityRequest> {
@@ -914,6 +932,78 @@ pub async fn list_capabilities(
         scope: None,
         capabilities,
     }))
+}
+
+// === What Running Apps May Do (Shell Only) ===
+
+#[derive(Debug, Serialize)]
+pub struct AppRightOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
+    pub request_id: String,
+    pub session_id: String,
+    pub resource: String,
+    pub action: String,
+    pub reason: String,
+    pub duration: String,
+    pub granted_at: u64,
+    #[serde(flatten)]
+    pub(crate) asking: crate::runtime::AskingApp,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppRightsOutput {
+    pub rights: Vec<AppRightOutput>,
+}
+
+/// GET /api/capability/apps
+///
+/// The live grants of every session, each with the app that holds it, so that
+/// Home can show them to the person they belong to (shell only).
+pub async fn app_rights(
+    State(state): State<CapabilityState>,
+    Extension(_session): Extension<Session>, // Shell check done by middleware
+    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
+) -> Json<AppRightsOutput> {
+    let guests = state.host_state.as_deref();
+    let mut rights = Vec::new();
+    for r in state.pending_store.list_requests().await {
+        let RequestStatus::Granted { duration, .. } = &r.status else {
+            continue;
+        };
+        if !is_live(&state.capability_manager, guests, &r).await {
+            continue;
+        }
+        let asking = match &runtime {
+            Some(runtime) => {
+                let (session, resource) = (r.session_id.as_str(), r.resource.as_str());
+                runtime.asking_app(session, resource).await
+            }
+            None => Default::default(),
+        };
+        // The right to a file that a person gave to be changed says so.
+        let changes = match (&runtime, r.action) {
+            (Some(runtime), Action::Read) => {
+                let (session, resource) = (r.session_id.as_str(), r.resource.as_str());
+                runtime.changes_file(session, resource).await
+            }
+            _ => false,
+        };
+        let action = if changes { Action::Write } else { r.action };
+        rights.push(AppRightOutput {
+            asking,
+            principal_did: r.principal_did.clone(),
+            request_id: r.id.to_string(),
+            session_id: r.session_id.to_string(),
+            resource: r.resource.to_string(),
+            action: action.to_string(),
+            reason: r.reason.clone(),
+            duration: duration.to_string(),
+            granted_at: r.requested_at.unix_secs,
+        });
+    }
+    rights.sort_by(|a, b| (&a.session_id, &a.request_id).cmp(&(&b.session_id, &b.request_id)));
+    Json(AppRightsOutput { rights })
 }
 
 // === Session Request Records (Shell Only) ===
@@ -1086,8 +1176,14 @@ pub struct RevokeAllOutput {
 pub async fn revoke_all_capabilities(
     State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
+    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
     Json(input): Json<RevokeAllInput>,
 ) -> Result<Json<RevokeAllOutput>, (StatusCode, String)> {
+    // No app gets back what it had because of an answer given before. First, so
+    // that a right given meanwhile ends with the epoch or finds no answer.
+    if let Some(Extension(runtime)) = &runtime {
+        runtime.forget_kept_answers();
+    }
     let held = state.pending_store.list_requests().await;
     let new_epoch = state
         .capability_manager
@@ -1125,18 +1221,18 @@ fn revoke_all_error(error: std::io::Error) -> (StatusCode, String) {
     use std::io::ErrorKind;
     let message = match error.kind() {
         ErrorKind::WouldBlock => {
-            "The capability store is busy. Try revoking all grants again.".into()
+            say!("server.the_capability_store_is_busy_try_revoking_all").into()
         }
         ErrorKind::Unsupported => {
             return (
                 StatusCode::NOT_IMPLEMENTED,
-                "This platform cannot safely save a revocation epoch.".into(),
+                say!("server.this_platform_cannot_safely_save_a_revocation").into(),
             )
         }
-        ErrorKind::InvalidData => format!("Cannot revoke all grants. {error}."),
-        _ => {
-            "Home could not save the revocation epoch. Check the capability store and retry.".into()
+        ErrorKind::InvalidData => {
+            format!(say!("server.cannot_revoke_all_grants_error"), error = error)
         }
+        _ => say!("server.home_could_not_save_the_revocation_epoch").into(),
     };
     (StatusCode::SERVICE_UNAVAILABLE, message)
 }
@@ -1758,6 +1854,7 @@ mod tests {
             revoke_all_capabilities(
                 State(state.clone()),
                 Extension(Session::new_shell("shell".into())),
+                None,
                 Json(RevokeAllInput {
                     reason: "reset".into(),
                 }),
@@ -1924,7 +2021,12 @@ mod tests {
         let body = serde_json::to_value(body.unwrap().0).unwrap();
         let ids = body["capabilities"].as_array().unwrap().iter();
         let ids = ids.map(|c| c["request_id"].as_str().unwrap().to_owned());
-        let ids = ids.collect();
+        let ids: Vec<String> = ids.collect();
+        // The list for "Who may do what" holds exactly the same grants.
+        let shell = Extension(Session::new_shell("shell-vm".to_string()));
+        let named = app_rights(State(state.clone()), shell, None).await.0;
+        let named = named.rights.into_iter().map(|right| right.request_id);
+        assert_eq!(named.collect::<Vec<_>>(), ids);
         (body, ids)
     }
 
@@ -2736,8 +2838,9 @@ mod tests {
             assert_eq!(asked.status, "pending");
         }
         let refused = ask(40).await.unwrap().0;
-        assert_eq!(refused.status, "denied");
-        let many = "Too many pending requests for this session";
+        assert_eq!(refused.status, "unavailable", "nobody said no");
+        assert_eq!(refused.request_id, None, "Home kept no question");
+        let many = "Many questions of this app wait in Inbox already. Answer some of them, then try again.";
         assert_eq!(refused.reason.as_deref(), Some(many));
     }
 
@@ -3188,7 +3291,8 @@ mod tests {
     #[tokio::test]
     async fn ns1_http_refuses_reserved_aliases_before_pending() {
         let state = test_state();
-        let browser = "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+        let browser =
+            "An admin of this Home can allow Browser web access from its request in Inbox.";
         let wallet = "generic Wallet access is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations";
         for (resource, reason) in [
             ("localhost://browser/internet", browser),
@@ -3214,6 +3318,45 @@ mod tests {
             assert_eq!(output.status, "denied", "{resource}");
             assert_eq!(output.reason.as_deref(), Some(reason));
             assert!(output.request_id.is_none() && output.token.is_none());
+        }
+        assert!(state.pending_store.list_pending().await.is_empty());
+    }
+
+    /// Home answers these for one app of its own, and a right to them opens
+    /// nothing for anybody else. So no card asks the owner for one.
+    #[tokio::test]
+    async fn nobody_is_asked_over_http_for_what_only_homes_apps_have() {
+        let state = test_state();
+        for resource in [
+            "localhost://system/home",
+            "elastos://system/home",
+            "localhost://system/*",
+            "localhost:///./system/home",
+            "localhost://services/offers",
+            "elastos://services/*",
+            "elastos://home/wallet",
+            "localhost://people/app/*",
+            "localhost://people/*",
+            "localhost://chat/app/*",
+            "localhost://chat/*",
+            "elastos:///./chat/*",
+        ] {
+            for action in ["read", "write"] {
+                let output = request_capability(
+                    State(state.clone()),
+                    Extension(Session::new_capsule("guest".into())),
+                    Json(RequestCapabilityInput {
+                        resource: resource.into(),
+                        action: action.into(),
+                        reason: "test".into(),
+                    }),
+                )
+                .await
+                .unwrap()
+                .0;
+                assert_eq!(output.status, "denied", "{action} {resource}");
+                assert!(output.request_id.is_none() && output.token.is_none());
+            }
         }
         assert!(state.pending_store.list_pending().await.is_empty());
     }
@@ -3427,8 +3570,7 @@ mod tests {
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: elastos_common::CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = guests.load_admitted(bytes, manifest).await.unwrap();
         ComputeProvider::start(guests.as_ref(), &handle)
             .await
@@ -3825,8 +3967,7 @@ mod tests {
             .join("../../tests/fixtures/components/bus-v1/capsule.json");
         let mut manifest: elastos_common::CapsuleManifest =
             serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        elastos_common::name_app_interfaces(&mut manifest);
         let handle = guests.load_admitted(bytes, manifest).await.unwrap();
         let state = CapabilityState {
             pending_store: std::sync::Arc::new(PendingRequestStore::new(audit.clone())),

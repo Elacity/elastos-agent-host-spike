@@ -53,8 +53,8 @@ CASES = [
      "run_calls_dispatch_with_the_bus_caller"),
     # This test code stands in for the Runtime's launch by CID, which does not exist yet.
     ("stand-in loaded instance recorded after start", "lib.rs",
-     "    record_loaded_instance(&mut bridge.lock().unwrap(), &handle.id.0);\n    let result = provider.start(&handle).await.map_err(|err| err.to_string());",
-     "    let result = provider.start(&handle).await.map_err(|err| err.to_string());\n    record_loaded_instance(&mut bridge.lock().unwrap(), &handle.id.0);",
+     "    record_loaded_instance(&mut bridge.lock().unwrap(), &handle.id.0);\n    let started = provider.start_resident(&handle).await;",
+     "    let started = provider.start_resident(&handle).await;\n    record_loaded_instance(&mut bridge.lock().unwrap(), &handle.id.0);",
      "run_records_the_loaded_instance_before_start"),
 ]
 

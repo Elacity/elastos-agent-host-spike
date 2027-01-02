@@ -180,7 +180,7 @@ impl DidProvider {
             Request::SetNickname { nickname } => self.set_nickname(&nickname),
             Request::GetPersonaDid { name } => self.get_persona_did(&name),
             Request::Shutdown => {
-                Response::ok(serde_json::json!({"message": "DID provider shutting down"}))
+                Response::ok(serde_json::json!({"message": "Identity provider shutting down"}))
             }
         }
     }
@@ -735,6 +735,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../elastos/crates/elastos-server/src/api/method_examples.rs"]
+mod method_examples;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
@@ -774,7 +778,7 @@ mod tests {
     ];
 
     /// The repository root; this crate, its test targets and the one runner's
-    /// `examples/agent-host` folder all sit below it.
+    /// `capsules/agent-host` folder all sit below it.
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -810,13 +814,14 @@ mod tests {
     /// The compiled target owns registration and ignore status, including
     /// attributes applied through `cfg_attr`, for each full selector.
     fn harness_tests(executable: &Path) -> HarnessTests {
+        use elastos_common::test_process::TestCommand as _;
         let list = |ignored| {
             let mut command = Command::new(executable);
             command.args(["--list", "--format", "terse"]);
             if ignored {
                 command.arg("--ignored");
             }
-            let output = command.output().unwrap_or_else(|err| {
+            let output = command.test_output().unwrap_or_else(|err| {
                 panic!(
                     "test executable {} must list its tests: {err}",
                     executable.display()
@@ -933,10 +938,10 @@ mod tests {
             root.join("capsules/did-provider/src/main.rs").is_file(),
             "the repository root must own capsules/did-provider"
         );
-        // The one runner applies every edit relative to examples/agent-host, so
+        // The one runner applies every edit relative to capsules/agent-host, so
         // the list names files by that rule and this test resolves them by the
         // same rule (P10).
-        let edit_base = root.join("examples/agent-host");
+        let edit_base = root.join("capsules/agent-host");
 
         let mut ids: Vec<&str> = Vec::new();
         for entry in entries {
@@ -983,12 +988,12 @@ mod tests {
                 assert!(
                     !Path::new(file).is_absolute(),
                     "{id}: {file} must not be absolute; \
-                     edit paths are relative to examples/agent-host"
+                     edit paths are relative to capsules/agent-host"
                 );
                 let source_path = edit_base.join(file);
                 let source = fs::read_to_string(&source_path).unwrap_or_else(|err| {
                     panic!(
-                        "{id}: {file}: edit paths are relative to examples/agent-host; \
+                        "{id}: {file}: edit paths are relative to capsules/agent-host; \
                          the edit file must exist and be readable: {err}"
                     )
                 });
@@ -1122,7 +1127,7 @@ mod tests {
                     .as_str()
                     .unwrap_or_else(|| panic!("{id}: every edit needs a file"));
                 let repository_relative = file.strip_prefix("../../").unwrap_or_else(|| {
-                    panic!("{id}: {file} must start with ../../ (relative to examples/agent-host)")
+                    panic!("{id}: {file} must start with ../../ (relative to capsules/agent-host)")
                 });
                 edit["file"] = serde_json::Value::String(repository_relative.to_owned());
             }
@@ -1133,7 +1138,7 @@ mod tests {
             .downcast_ref::<String>()
             .unwrap_or_else(|| panic!("the refusal must be a formatted reason"));
         let expected = "DID01: capsules/did-provider/src/main.rs: \
-                        edit paths are relative to examples/agent-host";
+                        edit paths are relative to capsules/agent-host";
         assert!(
             message.contains(expected),
             "the refusal must name DID01, its file and the runner's path rule; got: {message}"
@@ -2078,6 +2083,33 @@ mod tests {
                 );
             }
             other => panic!("Expected nickname read refusal, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn method_examples_nickname() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = init_provider(dir.path().to_str());
+        method_examples::check("did-provider", "set_nickname", |mut input| {
+            input["op"] = "set_nickname".into();
+            serde_json::from_value::<Request>(input).is_ok()
+        });
+        for request in [
+            Request::SetNickname {
+                nickname: "Alex".into(),
+            },
+            Request::GetNickname,
+        ] {
+            let op = if matches!(&request, Request::GetNickname) {
+                "get_nickname"
+            } else {
+                "set_nickname"
+            };
+            let Response::Ok { data: Some(data) } = provider.handle(request) else {
+                panic!("{op} failed")
+            };
+            assert_eq!(data["nickname"], "Alex");
+            method_examples::check_output(&format!("did-provider/{op}"), &[data]);
         }
     }
 

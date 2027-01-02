@@ -103,6 +103,7 @@ pub fn checked_host_executable(data: &Path, name: &str, path: &Path) -> Result<C
 mod tests {
     use super::*;
     use ed25519_dalek::Signer as _;
+    use elastos_common::test_process::TestCommand as _;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -119,7 +120,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test])
             .env(ISOLATED, &test)
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -253,7 +254,7 @@ mod tests {
             let prepared = fixture.admit("debugfs").unwrap().verify_at_spawn().unwrap();
             let mut command = std::process::Command::new(prepared.exec_path());
             let _executable = prepared.bind_command(&mut command).unwrap();
-            assert!(command.status().unwrap().success());
+            assert!(command.test_status().unwrap().success());
         }
         let publisher = elastos_common::localhost::publisher_root_path(fixture.root.path());
         fs::create_dir_all(publisher.parent().unwrap()).unwrap();
@@ -367,6 +368,41 @@ mod tests {
         }
     }
 
+    /// Browser's machine checks its programs from inside its box, wherever this
+    /// Home has its signed release.
+    #[test]
+    fn the_box_of_browsers_machine_lets_it_check_its_programs() {
+        const BOXED: &str = "ELASTOS_HOST_EXECUTABLE_BOXED_HOME";
+        let name = "provider::host_executable::tests::the_box_of_browsers_machine_lets_it_check_its_programs";
+        if let Some(home) = std::env::var_os(BOXED) {
+            let home = Path::new(&home);
+            checked_host_executable(home, "debugfs", &home.join("bin/debugfs")).unwrap();
+            return;
+        }
+        if ran_in_isolated_child("the_box_of_browsers_machine_lets_it_check_its_programs") {
+            return;
+        }
+        let checksum = hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"));
+        for earlier in [false, true] {
+            let fixture = Fixture::new("debugfs", Some(&format!("sha256:{checksum}")));
+            let home = fixture.root.path().canonicalize().unwrap();
+            if earlier {
+                let publisher = elastos_common::localhost::publisher_root_path(&home);
+                fs::create_dir_all(publisher.parent().unwrap()).unwrap();
+                for way in publisher.ancestors().skip(1).take(2) {
+                    fs::set_permissions(way, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                fs::rename(home.join("installation"), publisher).unwrap();
+            }
+            let plan = crate::provider::FencePlan::vm_host(&home, vec![], vec![]).unwrap();
+            let mut machine = plan.command(&std::env::current_exe().unwrap()).unwrap();
+            machine.args(["--exact", name]).env(BOXED, &home);
+            let checked = machine.test_output().unwrap();
+            let said = String::from_utf8_lossy(&checked.stdout);
+            assert!(said.contains("1 passed;"), "{earlier} {checked:?}");
+        }
+    }
+
     #[test]
     fn installed_helpers_refuse_missing_or_changed_head_and_unsafe_files() {
         let checksum = format!(
@@ -465,7 +501,7 @@ print(json.dumps(manifest))
                 .arg(fixture.root.path())
                 .arg(name)
                 .arg(&platform)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -515,8 +551,14 @@ print(json.dumps(manifest))
                 // until exec. Retry only the launch of this same verified copy.
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let status = loop {
-                    match command.status() {
-                        Ok(status) => break status,
+                    match command.spawn() {
+                        Ok(mut child) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            let output =
+                                elastos_common::test_process::finish_within(&mut child, None, left)
+                                    .unwrap();
+                            break output.status;
+                        }
                         Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -642,7 +684,10 @@ print(json.dumps(manifest))
             "verified copy lost before reap"
         );
         assert!(
-            child.wait().unwrap().success(),
+            elastos_common::test_process::finish(&mut child, None)
+                .unwrap()
+                .status
+                .success(),
             "the swapped executable ran"
         );
         let path = executable.exec_path().to_path_buf();

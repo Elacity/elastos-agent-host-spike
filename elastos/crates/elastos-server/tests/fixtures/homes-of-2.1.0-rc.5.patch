@@ -1,0 +1,326 @@
+diff -ruN a/elastos/crates/elastos-server/src/api/gateway_tests/library.rs b/elastos/crates/elastos-server/src/api/gateway_tests/library.rs
+--- a/elastos/crates/elastos-server/src/api/gateway_tests/library.rs
++++ b/elastos/crates/elastos-server/src/api/gateway_tests/library.rs
+@@ -15929,7 +15929,7 @@
+     elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+     String,
+ ) {
+-    let minter = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
++    let minter = elastos_identity::load_existing_did(asset._runtime_a.path()).unwrap().0;
+     keep_market_pool_with_minter(asset, buyer, now, minter.verifying_key()).await
+ }
+
+@@ -16008,7 +16008,7 @@
+         // The sale and KID stay the same. A valid signature for another rights
+         // contract cannot authorize adoption of either content type.
+         let set_signed_origin = |contract| {
+-            let minter = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
++            let minter = elastos_identity::load_existing_did(asset._runtime_a.path()).unwrap().0;
+             let statement = PoolMintShareStatementV2::new(
+                 *descriptor.pool(),
+                 RuntimeOperationIssuerKeyV1::new(minter.verifying_key().to_bytes()).unwrap(),
+@@ -21944,3 +21944,118 @@
+ // AUDIT-REPRO J1 (red tests, no fix).
+ #[cfg(unix)]
+ mod audit_j1_mint;
++
++/// A pool member that answers a description of the item's pool.
++struct Rc5HomesDescribe(elastos_protected_content_contracts::SignedPoolDescriptorAnyV1);
++
++#[async_trait::async_trait]
++impl elastos_runtime::provider::ProviderCarrierInvoker for Rc5HomesDescribe {
++    async fn invoke_carrier_provider(
++        &self,
++        _: &elastos_runtime::provider::ProviderCarrierRoute,
++        invocation: &elastos_runtime::provider::ProviderInvocation,
++        _: Value,
++    ) -> Result<Value, ProviderError> {
++        use elastos_protected_content_contracts::CanonicalContract as _;
++        if invocation.op != elastos_protected_content_runtime::POOL_OP_DESCRIBE {
++            return Err(ProviderError::Provider("only descriptions".into()));
++        }
++        let descriptor = base64::engine::general_purpose::STANDARD
++            .encode(self.0.canonical_bytes().unwrap());
++        Ok(json!({"status":"ok","data":{"descriptor_b64":descriptor}}))
++    }
++}
++
++/// Two buyers of a film: one published with this candidate's share, one with the older share.
++#[cfg(unix)]
++#[tokio::test]
++async fn rc5_homes_buyers() {
++    use elastos_protected_content_contracts::{
++        CanonicalContract as _, KeyEnvelopeIdentityV1, ProtectionExecutionPolicyV1,
++        RightsPolicyBodyV1, RuntimeOperationIssuerKeyV1,
++    };
++    let _guard = protected_content_gateway_mock_test_guard().lock().await;
++    for (name, policy) in [
++        ("buyer-v3", ProtectionExecutionPolicyV1::LocalProviderV1),
++        ("buyer-v2", ProtectionExecutionPolicyV1::PoolServedV2),
++    ] {
++        reset_mock_chain_raw_requests();
++        reset_mock_protected_content_chain_mode();
++        reset_mock_protected_content_purchase_fixture();
++        set_mock_protected_content_purchase_native();
++        let asset = publish_two_runtime_market_asset().await;
++        let package = &asset.package;
++        let buyer = adoption_buyer_on(&asset, BuyerPool::None).await;
++        // The setting is absent, as on a Home that never changed it.
++        std::fs::write(buyer.runtime.path().join("config.toml"), "").unwrap();
++        assert!(crate::protected_content_runtime::protected_content_enabled(buyer.runtime.path()));
++        let minter = elastos_identity::load_existing_did(asset._runtime_a.path()).unwrap().0;
++        let issuer = RuntimeOperationIssuerKeyV1::new(minter.verifying_key().to_bytes()).unwrap();
++        let descriptor =
++            crate::protected_content_runtime::tests::process_fixture_pool_descriptor_for_test(
++                &asset.process_fixture,
++                issuer,
++                crate::auth::now_ts(),
++            );
++        let b64 = base64::engine::general_purpose::STANDARD;
++        let key = KeyEnvelopeIdentityV1::from_canonical_bytes(
++            &b64.decode(&package.key_envelope_identity_base64).unwrap(),
++        )
++        .unwrap();
++        let seal = RightsPolicyBodyV1::from_canonical_bytes(
++            &b64.decode(package.sealed_rights_policy_base64.as_ref().unwrap()).unwrap(),
++        )
++        .unwrap();
++        let sign = move |bytes: &[u8]| ed25519_dalek::Signer::sign(&minter, bytes).to_bytes();
++        let share = elastos_protected_content_runtime::sign_pool_mint_share_with_policy(
++            &descriptor,
++            &key,
++            seal.content_access_id(),
++            seal.chain_id(),
++            *seal.contract_address().as_bytes(),
++            policy,
++            issuer,
++            &sign,
++        )
++        .unwrap();
++        assert_eq!(share.execution_policy(), policy);
++        {
++            let mut folders = asset.shared_content.lock().unwrap();
++            let folder = folders.get_mut(&package.metadata_cid).unwrap();
++            let mut doc: Value = serde_json::from_slice(&folder["metadata.json"]).unwrap();
++            doc["asset"]["protections"][0]["pool_mint_share_base64"] =
++                json!(b64.encode(share.canonical_bytes().unwrap()));
++            folder.insert("metadata.json".into(), serde_json::to_vec(&doc).unwrap());
++        }
++        buyer
++            .registry
++            .set_carrier_invoker(std::sync::Arc::new(Rc5HomesDescribe(descriptor)))
++            .await;
++        let complete = complete_adoption_market_purchase(&buyer, package).await;
++        let (_, download) = post_library(
++            buyer.app.clone(),
++            &buyer.library_token,
++            "download_owned_copy",
++            json!({ "item": adoption_buy_offer_body(package)["item"] }),
++        )
++        .await;
++        eprintln!("{name} {complete} {download}");
++        assert_eq!(download["status"], "ok", "{download}");
++        assert!(buyer
++            .runtime
++            .path()
++            .join("protected-content/custody-resolved-pools.json")
++            .is_file());
++        crate::rc5_homes::keep(buyer.runtime.path(), name);
++        crate::protected_content_runtime::tests::rc5_homes_keep_nodes(
++            &asset.process_fixture,
++            &share,
++            &format!("{name}-nodes"),
++        );
++        for (cid, files) in asset.shared_content.lock().unwrap().iter() {
++            for (path, bytes) in files {
++                crate::rc5_homes::bytes(&format!("{name}-content/{cid}/{path}"), bytes);
++            }
++        }
++    }
++}
+diff -ruN a/elastos/crates/elastos-server/src/lib.rs b/elastos/crates/elastos-server/src/lib.rs
+--- a/elastos/crates/elastos-server/src/lib.rs
++++ b/elastos/crates/elastos-server/src/lib.rs
+@@ -106,3 +106,6 @@
+ pub mod update;
+ pub mod update_controller;
+ pub mod vm_provider;
++
++#[cfg(test)]
++pub(crate) mod rc5_homes;
+diff -ruN a/elastos/crates/elastos-server/src/protected_content_pool_open/local_open_tests.rs b/elastos/crates/elastos-server/src/protected_content_pool_open/local_open_tests.rs
+--- a/elastos/crates/elastos-server/src/protected_content_pool_open/local_open_tests.rs
++++ b/elastos/crates/elastos-server/src/protected_content_pool_open/local_open_tests.rs
+@@ -326,6 +326,16 @@
+         .unwrap();
+     let _ = cek;
+     let _ = bundle;
++    crate::rc5_homes::keep(&temp.path().join("node-1"), "direct/node-1");
++    crate::rc5_homes::bytes("direct/share.bin", &share.canonical_bytes().unwrap());
++    crate::rc5_homes::bytes("direct/operation.bin", &signed_op.canonical_bytes().unwrap());
++    crate::rc5_homes::bytes("direct/receipt.bin", &receipt.canonical_bytes().unwrap());
++    for (index, contribution) in contributions.iter().enumerate() {
++        crate::rc5_homes::bytes(
++            &format!("direct/contribution-{index}.bin"),
++            &contribution.canonical_bytes().unwrap(),
++        );
++    }
+ }
+
+ #[test]
+diff -ruN a/elastos/crates/elastos-server/src/protected_content_runtime/tests/owner_member_mint.rs b/elastos/crates/elastos-server/src/protected_content_runtime/tests/owner_member_mint.rs
+--- a/elastos/crates/elastos-server/src/protected_content_runtime/tests/owner_member_mint.rs
++++ b/elastos/crates/elastos-server/src/protected_content_runtime/tests/owner_member_mint.rs
+@@ -1151,6 +1151,10 @@
+         assert!(remote_copy.prelisting);
+         assert_eq!(remote_copy.pool_fingerprint, pool_fp);
+         assert_eq!(remote_copy.bytes, local_copy.bytes);
++        if initially_offline {
++            crate::rc5_homes::keep(&owner_dir, "share-owner");
++            crate::rc5_homes::keep(&member_b_dir, "share-member");
++        }
+         return;
+     }
+     assert!(persisted.quorum_evidence().is_none());
+diff -ruN a/elastos/crates/elastos-server/src/protected_content_runtime/tests/support.rs b/elastos/crates/elastos-server/src/protected_content_runtime/tests/support.rs
+--- a/elastos/crates/elastos-server/src/protected_content_runtime/tests/support.rs
++++ b/elastos/crates/elastos-server/src/protected_content_runtime/tests/support.rs
+@@ -5202,6 +5202,9 @@
+     }
+
+     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
++        if request["op"] == "provision_node_share" {
++            crate::rc5_homes::provisioned(request.clone());
++        }
+         let registry = self.node_registry(request)?;
+         registry
+             .send_runtime_provider_target_raw(CUSTODY_PROVIDER_ID, request)
+@@ -8289,4 +8292,70 @@
+             registry: Arc::downgrade(registry),
+         }))
+         .await;
++}
++
++/// Keeps the three custody nodes of a fixture with the share of a pool mint.
++#[cfg(unix)]
++pub(crate) fn rc5_homes_keep_nodes(
++    fixture: &RuntimeCustodyProcessProviderFixture,
++    share: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
++    name: &str,
++) {
++    use elastos_protected_content_contracts::{
++        CustodyNodeProvisioningRecordV1, SignedRuntimeCustodyProvisioningV1,
++    };
++    use elastos_protected_content_custody::{NodeCustodySecretKeyV1, NodeLocalShareStoreV1};
++    let out = crate::rc5_homes::folder(name);
++    for index in 1..=3 {
++        let node = format!("node-{index}");
++        crate::rc5_homes::keep(&fixture._nodes_temp.path().join(&node), &format!("{name}/{node}"));
++        let root = inactive_custody_state_root(&out.join(&node));
++        let key = |file: &str| -> [u8; 32] {
++            let text = fs::read_to_string(root.join(file)).unwrap();
++            let text = text.trim().trim_start_matches("0x");
++            hex::decode(text).unwrap().try_into().unwrap()
++        };
++        let signing = SigningKey::from_bytes(&key("node-signing-key"));
++        let public = NodePublicKey::new(signing.verifying_key().to_bytes()).unwrap();
++        let secret = NodeCustodySecretKeyV1::from_guarded_bytes(zeroize::Zeroizing::new(key(
++            "node-custody-secret",
++        )))
++        .unwrap();
++        let dir = custody_provider::node_share_store_dir(&root);
++        for entry in fs::read_dir(&dir).unwrap() {
++            let path = entry.unwrap().path();
++            if path.extension().is_none() {
++                fs::remove_file(path).unwrap();
++            }
++        }
++        let request = crate::rc5_homes::provisions()
++            .into_iter()
++            .map(|request| {
++                let bytes = |field: &str| serde_json::from_value::<Vec<u8>>(request[field].clone()).unwrap();
++                (
++                    CustodyNodeProvisioningRecordV1::from_canonical_bytes(&bytes(
++                        "custody_node_provisioning_record",
++                    ))
++                    .unwrap(),
++                    SignedRuntimeCustodyProvisioningV1::from_canonical_bytes(&bytes(
++                        "signed_runtime_custody_provisioning",
++                    ))
++                    .unwrap(),
++                )
++            })
++            .find(|(record, _)| {
++                record.selected_node_public_key() == public
++                    && record.key_envelope_identity() == share.key_envelope()
++            })
++            .unwrap();
++        let store = NodeLocalShareStoreV1::new(public, &dir);
++        let at = request.1.statement().issued_at();
++        let kept = store
++            .provision_pool_node_share_classified(&request.0, &request.1, share, &secret, at)
++            .unwrap();
++        assert_eq!(
++            kept.provisioned().node_share().execution_policy(),
++            share.execution_policy()
++        );
++    }
+ }
+diff -ruN a/elastos/crates/elastos-server/src/rc5_homes.rs b/elastos/crates/elastos-server/src/rc5_homes.rs
+--- a/elastos/crates/elastos-server/src/rc5_homes.rs
++++ b/elastos/crates/elastos-server/src/rc5_homes.rs
+@@ -0,0 +1,54 @@
++//! Keeps the files that the tests of this candidate wrote, for the tests of a later version.
++use std::path::{Path, PathBuf};
++
++fn out() -> Option<PathBuf> {
++    std::env::var_os("RC5_HOMES").map(PathBuf::from)
++}
++
++pub(crate) fn keep(from: &Path, name: &str) {
++    let Some(out) = out() else {
++        return;
++    };
++    let to = out.join(name);
++    let _ = std::fs::remove_dir_all(&to);
++    copy(from, &to);
++}
++
++pub(crate) fn bytes(name: &str, bytes: &[u8]) {
++    let Some(out) = out() else {
++        return;
++    };
++    let to = out.join(name);
++    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
++    std::fs::write(to, bytes).unwrap();
++}
++
++fn copy(from: &Path, to: &Path) {
++    std::fs::create_dir_all(to).unwrap();
++    std::fs::set_permissions(to, from.metadata().unwrap().permissions()).unwrap();
++    for entry in std::fs::read_dir(from).unwrap() {
++        let entry = entry.unwrap();
++        let (kind, to) = (entry.file_type().unwrap(), to.join(entry.file_name()));
++        if kind.is_dir() {
++            copy(&entry.path(), &to);
++        } else if kind.is_file() {
++            std::fs::copy(entry.path(), to).unwrap();
++        }
++    }
++}
++
++pub(crate) fn folder(name: &str) -> PathBuf {
++    let to = out().unwrap().join(name);
++    std::fs::create_dir_all(&to).unwrap();
++    std::fs::canonicalize(to).unwrap()
++}
++
++static PROVISIONS: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
++
++pub(crate) fn provisioned(request: serde_json::Value) {
++    PROVISIONS.lock().unwrap().push(request);
++}
++
++pub(crate) fn provisions() -> Vec<serde_json::Value> {
++    PROVISIONS.lock().unwrap().clone()
++}

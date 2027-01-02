@@ -7,12 +7,14 @@
 
 use std::time::{Duration, Instant};
 
-use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::gateway_home_system as home;
+use super::gateway_people_contacts as contacts;
+use super::people_service;
 use super::{GatewayState, HomeLaunchTokenContext};
+use crate::collaboration_direct_messages::numbers::OwnNumber;
 
 /// The name of the app in Home's release. No other app can be installed with it.
 pub(crate) const NAME: &str = "people";
@@ -21,7 +23,6 @@ const ROWS: usize = 200;
 /// How long Home waits for something new before it says that nothing is.
 const WAIT: Duration = Duration::from_secs(25);
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
-const ANSWER_MAX: usize = 1024 * 1024;
 
 /// The closed list. What a call may do is decided by who the app runs for, and
 /// a field that is not listed here refuses the call.
@@ -38,6 +39,9 @@ pub(crate) enum PeopleCall {
         /// Only contacts with this in their name.
         #[serde(default)]
         find: String,
+        /// Whoever is blocked, in place of the contacts.
+        #[serde(default)]
+        blocked: bool,
     },
     Profile {
         name: String,
@@ -54,21 +58,35 @@ pub(crate) enum PeopleCall {
     Look {
         id: String,
     },
-    /// Ask somebody by their ID.
+    /// Ask somebody by their ID, or by their number. `person` is whom `Look`
+    /// named behind the number.
     Add {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        person: Option<String>,
     },
     Remove {
         contact: String,
     },
+    /// Somebody who is blocked is so no more.
+    Unblock {
+        contact: String,
+    },
+    /// The digits of a contact who waits with a new key, as that person read
+    /// them out.
+    Confirm {
+        contact: String,
+        digits: String,
+    },
 }
 
 impl PeopleCall {
-    /// An app's operation with its parameters. The question about the app
-    /// itself is Home's and no operation.
+    /// An app's operation with its parameters. The names are those that have a
+    /// right in the list of the Bus, so Home reads no call that an app cannot
+    /// make. The question about the app itself is Home's and not on that list.
     pub(crate) fn read(operation: &str, params: Value) -> Option<Self> {
-        let call = serde_json::from_value(json!({ operation: params })).ok()?;
-        (!matches!(call, Self::Opened {})).then_some(call)
+        crate::provider_resource::provider_operation_action(NAME, operation)?;
+        serde_json::from_value(json!({ operation: params })).ok()
     }
 
     pub(in crate::api) fn changes(&self) -> bool {
@@ -81,8 +99,8 @@ impl PeopleCall {
     /// What the app says when Home had this call and gave no answer in time.
     pub(in crate::api) fn no_answer(&self) -> &'static str {
         match self.changes() {
-            true => "Home needs longer than usual. Look here again before you repeat this.",
-            false => "Home did not answer. Try again.",
+            true => say!("server.home_needs_longer_than_usual_look_here_again"),
+            false => say!("server.home_did_not_answer_try_again"),
         }
     }
 }
@@ -101,154 +119,102 @@ pub(in crate::api) async fn answer(
     over: impl Fn() -> bool,
     looks: impl Fn() -> bool,
 ) -> Value {
-    let (response, done) = match call {
+    use elastos_compute::providers::screen::words::Service::{Contacts, Profile};
+    let (service, operation, params) = match call {
         PeopleCall::Opened {} => return json!({ "status": "ok" }),
-        PeopleCall::Summary { seen, find } => {
-            return news(state, context, seen.as_deref(), find, since, over, looks).await;
+        PeopleCall::Summary {
+            seen,
+            find,
+            blocked,
+        } => {
+            let asked = (find.as_str(), *blocked);
+            return news(state, context, seen.as_deref(), asked, since, over, looks).await;
         }
         // The page's routes refuse a visitor's changes before they get here.
         _ if !state.keeps_reads(context) => {
-            return refused("denied", "Guests cannot save on this Home.");
-        }
-        PeopleCall::Profile { name } => {
-            if crate::collaboration_profile_authority::clean_profile_display_name(name).is_err() {
-                return refused("refused", ANOTHER_NAME);
-            }
-            let had = home::profile_to_open_home(&state.data_dir, context).is_some();
-            let (state, context, name) = (state.clone(), context.clone(), name.clone());
-            let saved = tokio::task::spawn_blocking(move || {
-                home::people_profile_update_for(&state, context, &name)
-            });
-            let Ok(response) = saved.await else {
-                return refused("unavailable", PROFILE_NOT_SAVED);
-            };
-            (
-                response,
-                ["Profile created.", "Profile saved."][usize::from(had)],
-            )
-        }
-        PeopleCall::Public { enabled } => {
-            let changed = home::people_discovery_update_for(state, context, *enabled).await;
-            (changed, "")
-        }
-        PeopleCall::Refresh {} => (home::people_discovery_refresh_for(state, context).await, ""),
-        PeopleCall::Request { visible } => {
-            let asked = home::people_discovery_request_for(state, context, visible).await;
-            (asked, "Request sent.")
+            return refused("denied", say!("server.guests_cannot_save_on_this_home"));
         }
         PeopleCall::Look { id } => {
-            let found = home::people_contact_look_for(state, context, id).await;
-            (found, "")
+            let instead = say!("server.could_not_complete_that_try_again");
+            let found = contacts::people_contact_look_for(state, context, id).await;
+            return match people_service::settled(found, instead).await {
+                Ok(said) => {
+                    let message = said["message"].as_str().unwrap_or_default();
+                    // `new` says that a request to this person may go out.
+                    let mut data = json!({
+                        "message": people_service::plain(message),
+                        "new": said["status"] == "new",
+                    });
+                    if said["person"].is_string() {
+                        data["person"] = said["person"].clone();
+                    }
+                    json!({ "status": "ok", "data": data })
+                }
+                Err(refusal) => refused_by(refusal),
+            };
         }
-        PeopleCall::Add { id } => {
-            let asked = home::people_contact_request_for(state, context.clone(), id).await;
-            (asked, "")
-        }
-        PeopleCall::Remove { contact } => {
-            let removed = home::people_contact_remove_for(state, context.clone(), contact).await;
-            (removed, "Removed from People.")
+        PeopleCall::Profile { name } => (Profile, "rename", json!({ "name": name })),
+        PeopleCall::Public { enabled } => (Profile, "public", json!({ "on": enabled })),
+        PeopleCall::Refresh {} => (Contacts, "refresh", json!({})),
+        PeopleCall::Request { visible } => (Contacts, "ask", json!({ "id": visible })),
+        PeopleCall::Add { id, person } => (Contacts, "add", json!({ "id": id, "person": person })),
+        PeopleCall::Remove { contact } => (Contacts, "remove", json!({ "id": contact })),
+        PeopleCall::Unblock { contact } => (Contacts, "unblock", json!({ "id": contact })),
+        PeopleCall::Confirm { contact, digits } => {
+            let params = json!({ "id": contact, "digits": digits });
+            (Contacts, "confirm", params)
         }
     };
-    told(call, response, done).await
-}
-
-const PROFILE_NOT_SAVED: &str = "Could not save your Profile. Try again.";
-/// Too long, empty, with a slash, or a word that Home uses itself.
-const ANOTHER_NAME: &str = "Choose another name: a short one of your own, without a slash.";
-
-/// A page's response as the app hears it.
-async fn told(call: &PeopleCall, response: Response, done: &str) -> Value {
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), ANSWER_MAX).await;
-    let body = body.unwrap_or_default();
-    let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let said = |field: &str| json[field].as_str().unwrap_or_default().trim().to_string();
-    if status.is_success() {
-        let message = match done {
-            "" if matches!(call, PeopleCall::Add { .. } | PeopleCall::Look { .. }) => {
-                plain(&said("message"))
-            }
-            done => done.to_string(),
-        };
-        // `new` says that a request to this person may go out.
-        let data = match call {
-            PeopleCall::Look { .. } => {
-                json!({ "message": message, "new": said("status") == "new" })
-            }
-            _ => json!({ "message": message }),
-        };
-        return json!({ "status": "ok", "data": data });
-    }
-    let words = [
-        said("error"),
-        said("message"),
-        String::from_utf8_lossy(&body).trim().to_string(),
-    ];
-    let words = words
-        .into_iter()
-        .find(|words| !words.is_empty())
-        .unwrap_or_default();
-    let instead = match call {
-        PeopleCall::Profile { .. } => PROFILE_NOT_SAVED,
-        PeopleCall::Add { .. } | PeopleCall::Request { .. } => {
-            "Could not send the request. Try again."
+    match people_service::answer(state, context, true, service, operation, params).await {
+        Ok(done) => {
+            // The screen itself says whether Public is on.
+            let told = operation != "public";
+            let message = done["message"]
+                .as_str()
+                .filter(|_| told)
+                .unwrap_or_default();
+            json!({ "status": "ok", "data": { "message": message } })
         }
-        _ => "Could not complete that. Try again.",
-    };
-    // A refusal that is meant for the person says so by its status. Others
-    // describe Home's own parts and stay in its log.
-    let for_the_person = matches!(status.as_u16(), 400 | 409 | 429) && !words.is_empty();
-    match for_the_person && !technical(&words) {
-        true => refused("refused", plain(&words)),
-        false => {
-            tracing::warn!(%status, "People could not make a change");
-            refused("unavailable", instead)
-        }
+        Err(refusal) => refused_by(refusal),
     }
 }
 
-fn technical(words: &str) -> bool {
-    let words = words.to_lowercase();
-    [
-        "schema",
-        "projection",
-        "provider",
-        "capability",
-        "launch token",
-        "carrier",
-        "network",
-    ]
-    .iter()
-    .any(|word| words.contains(word))
-}
-
-/// People calls it an ID.
-fn plain(words: &str) -> String {
-    words
-        .replace("a DID", "an ID")
-        .replace("DID", "ID")
-        .replace("A ID", "An ID")
+fn refused_by(refusal: elastos_compute::providers::screen::words::Refused) -> Value {
+    use elastos_compute::providers::screen::words::Why;
+    let code = match refusal.why {
+        Why::Denied => "denied",
+        Why::Invalid | Why::Conflict | Why::NotFound => "refused",
+        Why::Unavailable | Why::Timeout | Why::Internal => "unavailable",
+    };
+    refused(code, refusal.said)
 }
 
 async fn news(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     seen: Option<&str>,
-    find: &str,
+    asked: (&str, bool),
     since: Instant,
     over: impl Fn() -> bool,
     looks: impl Fn() -> bool,
 ) -> Value {
     loop {
         if over() {
-            return refused("stopped", "People is closing.");
+            return refused("stopped", say!("server.people_is_closing"));
         }
         if seen.is_none() || looks() {
             let picture = match home::people_for(state, context.clone()).await {
-                Ok(found) => picture(found, find, shown_in_community(state, context)),
+                Ok(found) => {
+                    let numbers = own_number(state, context, seen.is_none());
+                    let in_community = shown_in_community(state, context);
+                    picture(found, asked, in_community, numbers)
+                }
                 Err(error) => {
                     tracing::warn!("People could not be read: {error:#}");
-                    return refused("unavailable", "People could not load. Try again.");
+                    return refused(
+                        "unavailable",
+                        say!("server.people_could_not_load_try_again"),
+                    );
                 }
             };
             if seen != picture["seen"].as_str() {
@@ -267,7 +233,8 @@ async fn news(
 fn standing(contact: &super::HomePeopleContactSummary) -> u8 {
     match contact.relationship.as_str() {
         "connected" | "conversation" => 0,
-        "requested" => 1,
+        // One who waits for the digits still is a contact.
+        "requested" | "on_hold" => 1,
         _ => 2,
     }
 }
@@ -285,25 +252,54 @@ fn place(contact: &super::HomePeopleContactSummary) -> (u8, bool, String) {
 fn with_name<'a>(
     all: &[&'a super::HomePeopleContactSummary],
     find: &str,
+    called: impl Fn(&super::HomePeopleContactSummary) -> String,
 ) -> Vec<&'a super::HomePeopleContactSummary> {
     let plain =
         |text: &str| crate::letter_forms::composed(&text.trim().to_lowercase()).into_owned();
     let wanted = plain(find);
     let mut found = all.to_vec();
     if !wanted.is_empty() {
-        found.retain(|contact| plain(&contact.display_name).contains(&wanted));
-        found.sort_by_cached_key(|contact| plain(&contact.display_name) != wanted);
+        found.retain(|contact| plain(&called(contact)).contains(&wanted));
+        found.sort_by_cached_key(|contact| plain(&called(contact)) != wanted);
     }
     found
 }
 
-fn shown_in_community(state: &GatewayState, context: &HomeLaunchTokenContext) -> bool {
+pub(super) fn shown_in_community(state: &GatewayState, context: &HomeLaunchTokenContext) -> bool {
     let presence = super::gateway_collaboration_presence::community_presence_state(state, context);
     matches!(presence, Some("always" | "while_open"))
 }
 
+/// `None` when a number means nothing here, else the one that this person has.
+pub(super) fn own_number(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    opened: bool,
+) -> Option<OwnNumber> {
+    let people = state.collaboration_discovery_service.as_ref()?;
+    let numbers = people.direct_message_service();
+    let person = context.principal_id();
+    numbers.own_number(&state.data_dir, person, opened, Instant::now())
+}
+
+/// Another text when People shows another number, or should have Home ask for it
+/// again. This asks nobody.
+pub(super) async fn number_signature(state: &GatewayState, profile: &str) -> Option<String> {
+    let people = state.collaboration_discovery_service.as_ref()?;
+    let numbers = people.direct_message_service();
+    let news = numbers.number_news(&state.data_dir, profile, Instant::now());
+    let (own, due) = news.await?;
+    let number = own.number.unwrap_or_default();
+    Some(format!("number:{number}:{}:{due}", own.known))
+}
+
 /// What the app shows, under a name that changes with it.
-fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
+fn picture(
+    found: home::PeopleFound,
+    (find, blocked): (&str, bool),
+    in_community: bool,
+    numbers: Option<OwnNumber>,
+) -> Value {
     let ready = found.identity.profile_readiness.as_ref();
     let name = found
         .identity
@@ -320,19 +316,39 @@ fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
     let shown = |contact: &&super::HomePeopleContactSummary| {
         !contact.display_name.trim().is_empty() || contact.relationship == "requested"
     };
-    let mut all: Vec<_> = found.people.contacts.iter().filter(shown).collect();
+    let mut all: Vec<_> = match blocked {
+        true => found.people.blocked.iter().collect(),
+        false => found.people.contacts.iter().filter(shown).collect(),
+    };
     all.sort_by_cached_key(|contact| place(contact));
     let connected = all.iter().filter(|contact| standing(contact) == 0);
-    let matches = with_name(&all, find);
+    // Somebody can be blocked by their ID before Home has a name for them.
+    let called = |contact: &super::HomePeopleContactSummary| {
+        let name = contact.display_name.clone();
+        match contact.remote_profile_did.as_deref() {
+            Some(id) if blocked && name.trim().is_empty() => {
+                format!("ID ending in {}", &id[id.len().saturating_sub(6)..])
+            }
+            _ => name,
+        }
+    };
+    let matches = with_name(&all, find, called);
     let rows = matches.iter().take(ROWS).map(|contact| {
-        json!({
+        let mut row = json!({
             "id": contact.contact_id,
-            "name": contact.display_name,
+            "name": called(contact),
             "relationship": contact.relationship,
             "reachable": contact.reachable,
             "undelivered": contact.delivery_detail.is_some(),
             "can_message": contact.can_message && contact.conversation_id.is_some(),
-        })
+        });
+        if contact.relationship == "connected" {
+            if let Some(id) = &contact.remote_profile_did {
+                // The one to hand on names the key they have now.
+                row["public_id"] = json!(found.shared_ids.get(id).unwrap_or(id));
+            }
+        }
+        row
     });
     let rows: Vec<_> = rows.collect();
     let waiting = |contact: &&super::HomePeopleContactSummary| {
@@ -348,6 +364,9 @@ fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
         "id": found.profile_id.unwrap_or_default(),
         "requests": public.request_count,
         "in_community": in_community,
+        "numbers": numbers.is_some(),
+        "number_unknown": numbers.as_ref().is_some_and(|own| !own.known),
+        "number": numbers.and_then(|own| own.number).unwrap_or_default(),
         "profile": {
             "state": state,
             "name": name.unwrap_or_default(),
@@ -360,6 +379,7 @@ fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
             "undelivered": all.iter().any(waiting),
             "rows": rows,
         },
+        "blocked": { "all": found.people.blocked.len(), "shown": blocked },
         "public": {
             "configured": public.configured,
             "enabled": public.enabled,
@@ -434,7 +454,7 @@ mod tests {
             ["Anna", "Joann", "Bob", "Ann", "Anne\u{301}"].map(|name| contact(name, "connected"));
         let all: Vec<_> = rows.iter().collect();
         let found = |find: &str| {
-            let found = with_name(&all, find).into_iter();
+            let found = with_name(&all, find, |contact| contact.display_name.clone()).into_iter();
             found
                 .map(|row| row.display_name.as_str())
                 .collect::<Vec<_>>()

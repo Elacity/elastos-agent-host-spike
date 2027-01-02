@@ -24,12 +24,12 @@ runtime-owned facts, not as a new authority layer and not as a browser-only API.
 | ESP descriptor and route registry | Trusted runtime edge: `elastos/crates/elastos-server/src/api/` | Shells need a runtime-owned handshake. The route may be HTTP today, but the product contract is the fact/verb schema, not HTTP. |
 | Capability checks, consent gates, request binding, token mint/spend, audit writes | Trusted core/runtime crates plus gateway enforcement | These are authority. They must not live in shell capsules, UI packages, or optional providers. |
 | Capsule catalog, interface registry, launch/session state | Runtime/server API, backed by manifests and runtime state | These are authoritative projections of installed and running capsules. Shells render them; they do not invent them. |
-| Inspector mirror over runtime state | Runtime-owned System provider surface | It needs privileged runtime visibility. It should expose a provider-shaped `elastos://inspect/*` contract without becoming an ordinary app capsule with broad hidden powers. |
+| Inspector mirror over runtime state | Runtime-owned System provider surface | It needs privileged runtime visibility. It should expose a provider-shaped `localhost://inspect/*` contract without becoming an ordinary app capsule with broad hidden powers. |
 | Provider-specific operations such as wallet, content, DID, decrypt, exit, browser engine | Provider capsules under `capsules/*-provider` | Providers own service semantics after a scheme. Runtime routes and audits; providers perform narrow effects. |
 | ESP TypeScript fact/projection package | Outside the trusted core, under `elastos/esp/` | This is shared client/projection code for shells and tests. It must be pure, read-only, and carry no authority. |
-| Home shell / second shell / visual shell UX | Shell-role capsules, currently `capsules/home-gui` and `capsules/home-cli` | Shells are replaceable projection and consent surfaces. They may ask; runtime decides. |
+| Home shell / second shell / visual shell UX | Shell-role capsules, currently `capsules/home-desk` and `capsules/home-cli` | Shells are replaceable projection and consent surfaces. They may ask; runtime decides. |
 | Home shell host contract | Runtime-owned front door | `docs/HOME_SHELL_HOST_CONTRACT.md` defines the front-door contract for unlock, active-shell selection, one root-shell mount, child intents, and recovery. |
-| System Inspector UX | App capsule, currently `capsules/system` | System is an admin/app surface over runtime facts, not part of the TCB. |
+| System Inspector UX | App capsule `capsules/system`, and Home's own page `capsules/home/browser/settings` | System is an admin/app surface over runtime facts, not part of the TCB. |
 | Standalone Capsule Inspector | Optional app capsule | A standalone capsule-inspector is optional until System Inspector and shared `elastos/esp` projections are coherent. It must not vendor `spend_audit.js` or duplicate custody/audit projection logic. |
 | Shell picker active-shell setting | Runtime-owned setting plus shell/app UI | Candidate shells come from catalog facts. Selection must not be stored only in UI state because it affects shell-role launch authority. |
 | Visual components and render tests | Outside runtime, bundled into shell/app capsules | Pixels are not authority. UI components must consume facts and emit intents only. |
@@ -63,9 +63,10 @@ while still letting `localhost` serve the local browser UI during development.
 | ESP contract docs | `docs/ESP_V0.md` | Current served schema, fact, verb, and invariant contract. |
 | ESP tests | `elastos/crates/elastos-server/src/api/gateway_tests/esp.rs` | Keeps initialize negotiation and no-authority claims pinned. |
 | ESP type package | `elastos/esp/` | Private non-TCB TypeScript shapes and pure projections. |
-| System Inspector | `capsules/system` plus runtime inspect routes | Reference mirror/gate-preview UI over Runtime facts. |
+| System Inspector | `capsules/system` and `capsules/home/browser/settings` plus runtime inspect routes | Reference mirror/gate-preview UI over Runtime facts. |
 | Terminal view | `capsules/home-cli/src/view` drawn by `capsules/home/browser/home-view-frame.js` | Sealed Bus v2 app. Home sends it the words to show; it holds no right, and Home's page does what a person presses. |
-| Home GUI shell | `capsules/home-gui` | Graphical root shell over the same Runtime Home facts and shell host contract. |
+| Desktop view | `capsules/home-desk` drawn by `capsules/home/browser/gui/desk` | Sealed app with an interface of its own ([The Desktop](HOME_DESK.md)). It decides what is on the desktop and holds no right; Home's page starts apps and does what needs the session. |
+| Desktop | `capsules/home-desk`, drawn by `capsules/home/browser/gui` | Graphical root shell over the same Runtime Home facts and shell host contract. |
 
 ## UI Framework Rule
 

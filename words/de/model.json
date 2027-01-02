@@ -1,0 +1,21 @@
+{
+  "model.hosted_external_https_is_paused": "HTTPS zum Anbieter ruht gerade.",
+  "model.not_enough_memory_for_this_model_it_needs_the": "Zu wenig Arbeitsspeicher für dieses Modell: Es braucht {the_true} GB, frei sind {the_false} GB. Schließe andere Apps und versuche es noch einmal.",
+  "model.not_enough_memory_for_this_model_your_mac": "Zu wenig Arbeitsspeicher für dieses Modell: Dein Mac meldet, dass er sehr knapp ist. Schließe andere Apps und versuche es noch einmal.",
+  "model.your_mac_ran_critically_low_on_memory_so_the": "Der Arbeitsspeicher deines Macs wurde sehr knapp, deshalb wurde das Modell beendet. Schließe andere Apps und versuche es noch einmal.",
+  "model.the_local_model_engine_could_not_start_check": "Die örtliche Modell-Engine ließ sich nicht starten. Prüfe ihre Installation und versuche es noch einmal.",
+  "model.home_could_not_confirm_that_the_previous_model": "Home konnte nicht bestätigen, dass das vorherige Modell angehalten wurde. Warte einen Moment und frage dann noch einmal.",
+  "model.model_run_was_cancelled": "Der Lauf des Modells wurde abgebrochen.",
+  "model.this_home_does_not_allow_web_access_for_this": "Dieses Home erlaubt für diesen Dienst keinen Web-Zugriff. Der Eigentümer kann ihn unter System > Modelle > Web-Zugriff erlauben.",
+  "model.hosted_access_ended_during_this_reply_approve": "Der Zugriff auf den Online-Dienst endete während dieser Antwort. Erlaube die neue Anfrage im Eingang, um ihn wieder zu nutzen.",
+  "model.hosted_access_is_waiting_for_approval_in": "Der Zugang zum Anbieter wartet auf deine Erlaubnis im Eingang.",
+  "model.hosted_access_was_denied_in_inbox": "Der Zugang zum Anbieter wurde im Eingang abgelehnt.",
+  "model.hosted_access_ended_approve_the_new_request": "Der Zugang zum Anbieter ist zu Ende. Erlaube die neue Anfrage im Eingang, um ihn wieder zu nutzen.",
+  "model.runtime_refused_the_hosted_request_before": "Die Runtime hat die Anfrage abgelehnt, bevor sie den Anbieter erreichte.",
+  "model.home_keeps_too_many_answers_at_the_moment": "Home bewahrt gerade zu viele Antworten auf. Versuche es später noch einmal.",
+  "model.model_history_was_recovered_the_previous": "Der Verlauf der Läufe ist wiederhergestellt. Das vorige Ergebnis ist unbekannt.",
+  "model.home_has_to_put_away_answers_of_an_earlier": "Home muss zuerst Antworten einer früheren Version wegräumen. Entferne unter „Dieses Home“ > Modelle die Modelle auf diesem Home und hole sie dann neu.",
+  "model.model_is_busy": "Das Modell ist beschäftigt.",
+  "model.this_linux_keeps_a_model_from_starting_an": "Dieses Linux lässt kein Modell starten. Ein Admin dieses Computers muss in den Einstellungen dieses Linux Benutzer-Namensräume ohne Rechte erlauben.",
+  "model.this_online_model_has_sent_all_the_requests": "Dieses Online-Modell hat alle Anfragen gesendet, die sein Eigentümer an einem Tag erlaubt. Der Eigentümer von Home kann unter System > Modelle mehr erlauben."
+}

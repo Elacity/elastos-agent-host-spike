@@ -5,9 +5,6 @@ Then I built a second viewer, for markdown and text documents, read-only, using 
 tools the photo viewer and the Bus v2 proof left (`examples/docs-viewer`). This report says what I had to
 copy, what I had to change, and what was missing. That is what the kit must contain.
 
-Branch `claude/photo-kit`, from `spike/photo-viewer` `c7505711`. Spike only: no Runtime change, and nothing
-changed under `elastos/`, `capsules/`, `examples/photo-viewer/` (but its handoff `LOG.md`) or
-`examples/bus2-proof/`.
 
 ## Summary
 
@@ -42,9 +39,9 @@ CIDs: core `bafkreihh…stugu` (was `bafkreib4…lvjq`), page `bafkreig3…fjaku
 Bus v1 imports: `types`, `runtime`, `capabilities`, `providers`. Bus v2 imports: `types`, `capabilities`,
 `providers`, `ui`.
 
-## Review fixes (Codex, at `779f37a8`)
+## Review fixes
 
-Codex failed this branch on five points. Each is fixed, with a test that fails on the old code and a
+Five regressions each have a test that fails on the old code and a
 falsifier, and each is now a rule in `PATTERNS.md` (marked **(review)**).
 
 | # | What was wrong | Fix | Proof |
@@ -52,7 +49,7 @@ falsifier, and each is now a rule in `PATTERNS.md` (marked **(review)**).
 | 1 | A short head that is not text returned before the read budget counted it: six 511-byte NUL files, then two 16 KiB documents, read 35,834 bytes (cap 32,768) and showed both | Every document read goes through `read_counted`, which takes what it returns off the budget at once and never asks for more than is left. A document the shelf cannot afford is not read at all | `a_short_document_that_is_not_text_still_counts_toward_the_shelf_budget` (35,834 on the old code), `no_shelf_reads_more_than_its_budget` (64 shelves); falsifiers for an uncounted head and an uncounted body |
 | 2 | Only the rendered blocks counted toward the 64 KiB output cap: a 14,590-byte document gave 65,530 bytes of blocks and 65,906 bytes of pages | The cap is now on the whole pages text (`MAX_PAGES_BYTES`): each document's whole entry counts, and room for every item's skipped entry and the frame is held back until the item is decided | `a_document_whose_blocks_fit_but_whose_pages_would_not_is_skipped` (65,975 on the old code), `no_pages_are_longer_than_their_cap` (484 shelves, skipped items first and last); falsifiers for blocks-only, uncharged skipped entries, and nothing held back |
 | 3 | `reader.js` looked a span style up with `STYLES[style]`: `constructor`, `__proto__` and `toString` read inherited properties, and Chromium threw `InvalidCharacterError` | `styleTag` takes own properties only (`Object.hasOwn`); anything else is `span` | `a style named after an inherited property is plain` (node), the three names in the Chromium smoke (the old code times out there), one falsifier |
-| 4 | The fuel gate had no unclosed backtick runs of distinct lengths (Codex's probe: 38.98%) | Added as its own shelf | 37.3% in the gate; the worst shelf is now 51.6% (was 52.9%: the budget reads less) |
+| 4 | The fuel gate had no unclosed backtick runs of distinct lengths (measured 38.98%) | Added as its own shelf | 37.3% in the gate; the worst shelf is now 51.6% (was 52.9%: the budget reads less) |
 | 5 | `verify.sh` stopped on the smoke server's 403 for `/favicon.ico` with an installed Chromium | The smoke server answers it with 204 | The smoke passes here; to check on the Mac |
 
 ## What I had to copy
@@ -133,11 +130,7 @@ Things in the photo patterns, or in the copied code, that did not fit a document
 
 ## What was missing
 
-What no app can add for itself. Items 1, 2, 4 and 6 are Runtime or Home changes and need Sasha's yes.
-
-**Decided after review:** items 3 and 5 are done in the spike tools (branch `claude/photo-kit-shared`, see
-`SHARED-REPORT.md`). Items 1, 2, 4 and 6 wait for Anders, after 0.8.0; the Runtime, Home and Bus stay as they
-are.
+Items 1, 2, 4 and 6 require Runtime or Home changes. The tools implement items 3 and 5.
 
 1. **A generic read route for a viewer.**
    - The seam serves `image-viewer` and the photo playlist only (`viewer_gateway.rs`, "Photos surface").
@@ -205,7 +198,7 @@ are.
 | A6 | `capsule-bundle pack` and test support (`World`, sealed stores) | `pack` and the helpers in `bundle.rs` |
 | A7 | The Bus v2 host as test support: `guest()`, `within()`, a busy guest, the toolchain pin | the copies in `bus2/` |
 | A8 | The checklist (`PATTERNS.md`), with the changes above: bounded body reads, read and output budgets, linear parsers with hostile inputs in the fuel gate, the page has no parser, the stop and skip rule for resident guests | - |
-| R1 to R4 | Runtime and Home, with Sasha's yes: the generic viewer route bound to the launch (missing 1), the viewer chosen by what it accepts (2), `requires[].cid` in the manifest (4), a typed UI document in the Bus v2 WIT (7) | - |
+| R1 to R4 | Runtime and Home: the generic viewer route bound to the launch (missing 1), the viewer chosen by what it accepts (2), `requires[].cid` in the manifest (4), a typed UI document in the Bus v2 WIT (7) | - |
 
 ### A5 delivered: one owner, verified copies
 

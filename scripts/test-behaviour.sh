@@ -4,8 +4,9 @@
 #   test-behaviour.sh inputs  installs the pinned Browser and wallet test inputs (network)
 #   test-behaviour.sh         runs the suite offline; the spec reporter ends
 #                             with the failing tests by name
-#   test-behaviour.sh 1/2     runs every second file, and 2/2 runs the others: CI's two rows.
-#                             From three parts on, the slowest file has the first one alone
+#   test-behaviour.sh 1/2     runs every second file, and 2/2 runs the others.
+#                             From three parts on, the two slowest files have the first one
+#                             alone: CI's six rows, 1/6 to 6/6
 #   test-behaviour.sh --shard=1/2  the same; the suite is divided once, so only one of the two
 #   --bail (or ELASTOS_TEST_BAIL=1) stops after the first failed file
 #   --list                    only names the files that would run
@@ -43,14 +44,14 @@ if [ "${1:-}" = inputs ]; then
     "${repeat[@]}" npm ci --prefix "$walletconnect" --ignore-scripts --no-audit --no-fund
   fi
   # Tests use both SDK pins; keep both browser builds in the shared cache.
-  # The 1.60 pin installs the headless shell. Default headless launches use it.
+  # The 1.60 pin installs WebKit and the Chromium headless shell.
   # The core pin installs full Chromium. Product smokes click through that binary.
   # The same install keeps the matching headless shell. Launches that do not
   # name an executable use that shell.
   export PLAYWRIGHT_SKIP_BROWSER_GC=1
   # --with-deps installs Linux system libraries and needs root; CI only.
   # Jobs using scripts/ci-apt-prerequisites.sh set PLAYWRIGHT_SYSTEM_DEPS=installed.
-  args=(install chromium --only-shell)
+  args=(install chromium webkit --only-shell)
   if [ -n "${CI:-}" ] && [ "${PLAYWRIGHT_SYSTEM_DEPS:-}" != installed ]; then
     args+=(--with-deps)
   fi
@@ -89,9 +90,14 @@ all_files=(
   elastos/esp/projections.test.mjs
   scripts/*.test.mjs
   scripts/build/*.test.mjs
+  scripts/developer-site/public.test.mjs
+  scripts/home-icon/page.test.mjs
   scripts/lib/*.test.mjs
   capsules/*/browser/*.test.mjs
-  capsules/*/browser/src/*.test.mjs
+  capsules/file-viewer/browser/reading/reading.test.mjs
+  capsules/home/browser/gui/screen/request-question.test.mjs
+  scripts/fixtures/former-pages/*/browser/*.test.mjs
+  scripts/fixtures/former-pages/*/browser/src/*.test.mjs
   scripts/home-frame-choice-headless-smoke.mjs
   scripts/home-fixture-contracts-smoke.mjs
   scripts/home-owner-enrollment-smoke.mjs
@@ -108,7 +114,6 @@ all_files=(
   scripts/wallet-connectors-uiux-layout-smoke.mjs
   scripts/wallet-inbox-account-consent-smoke.mjs
   scripts/wallet-connector-transaction-smoke.mjs
-  scripts/home-single-selection-smoke.mjs
   scripts/home-library-picker-smoke.mjs
   scripts/browser-library-picker-smoke.mjs
   scripts/home-recovery-save-smoke.mjs
@@ -116,12 +121,19 @@ all_files=(
   scripts/home-shell-unavailable-shell-fallback-smoke.mjs
   scripts/assistant-convergence-browser-smoke.mjs
   scripts/model-selection-browser-smoke.mjs
+  scripts/home-share-person-smoke.mjs
+  scripts/file-viewer-smoke.mjs
+  scripts/home-outside-copy-smoke.mjs
   scripts/chat-room-layout-smoke.mjs
-  scripts/home-browser-context-smoke.mjs
   scripts/home-clipboard-headless-smoke.mjs
   scripts/system-uiux-behavior-smoke.mjs
   scripts/wallet-product-behavior-smoke.mjs
+  elastos/crates/elastos-household/tests/place.test.mjs
 )
+# The last pages with tests under browser/src moved to the fixtures.
+shopt -s nullglob
+all_files+=(capsules/*/browser/src/*.test.mjs)
+shopt -u nullglob
 
 selected_files=()
 if [ -n "$shard" ]; then
@@ -135,13 +147,14 @@ if [ -n "$shard" ]; then
     echo "invalid part: $shard (expected K/N with 1 <= K <= N)" >&2
     exit 2
   fi
-  # release-publish.test.mjs (~9.6m) dominates serial wall time. When running 3+
-  # shards, dedicate shard 1 to it and round-robin every other file across 2..N.
-  heavy_file="scripts/release-publish.test.mjs"
+  # Two files dominate serial wall time: release-publish.test.mjs (~9.6m on a Mac, 1m on Linux)
+  # and walletconnect-window-live.test.mjs (~11.7m on Linux, a third of the longest row of six).
+  # When running 3+ shards, dedicate shard 1 to them and round-robin every other file across 2..N.
+  heavy_files=" scripts/release-publish.test.mjs scripts/walletconnect-window-live.test.mjs "
   rest_idx=0
   for file in "${all_files[@]}"; do
     if [ "$shard_total" -ge 3 ]; then
-      if [ "$file" = "$heavy_file" ]; then
+      if [[ "$heavy_files" == *" $file "* ]]; then
         [ "$shard_index" -eq 1 ] && selected_files+=("$file")
       else
         target_shard=$(( (rest_idx % (shard_total - 1)) + 2 ))

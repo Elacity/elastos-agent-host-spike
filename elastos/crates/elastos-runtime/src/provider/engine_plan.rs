@@ -138,11 +138,10 @@ pub(super) fn with_copy(
     lib_dir: &Path,
     staged: &StagedLibraries,
 ) -> Result<EngineInputs, String> {
-    use sha2::{Digest, Sha256};
-    use std::{
-        io::{Seek, SeekFrom},
-        os::unix::fs::OpenOptionsExt,
-    };
+    use super::checked_executable::digest_of;
+    use elastos_common::program_copy::copy_program;
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut copies = std::collections::BTreeMap::new();
     for (name, index) in &staged.entries {
         if name.is_empty()
@@ -171,12 +170,11 @@ pub(super) fn with_copy(
                 .mode(0o700)
                 .open(&dest)
                 .map_err(|error| error.to_string())?;
-            std::io::copy(&mut source, &mut copy).map_err(|error| error.to_string())?;
+            copy_program(&mut source, &mut copy).map_err(|error| error.to_string())?;
             copy.seek(SeekFrom::Start(0))
                 .map_err(|error| error.to_string())?;
-            let mut hash = Sha256::new();
-            std::io::copy(&mut copy, &mut hash).map_err(|error| error.to_string())?;
-            if format!("sha256:{:x}", hash.finalize()) != *digest {
+            let copied = digest_of(&mut copy).map_err(|error| error.to_string())?;
+            if format!("sha256:{}", hex::encode(copied)) != *digest {
                 return Err("engine start refused: changed library copy digest".into());
             }
             copies.insert(*index, dest);
@@ -216,18 +214,26 @@ pub(super) fn socket_path(bind_dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Create only this engine's bind directory; existing directories pass the same check.
-pub fn ensure_bind_dir(path: &Path) -> Result<(), String> {
-    socket_path(path)?;
+/// Whether nobody else can put another folder in the place of one that we make here.
+pub(super) fn keeps_an_owned_child(folder: &Path) -> Result<bool, String> {
     // Root-owned sticky ancestors (for example /private/tmp) protect each
     // owned child. Other ancestors must keep writes with their trusted owner.
-    for parent in path.ancestors().skip(1) {
+    for parent in folder.ancestors() {
         let meta = checked_path("ENGINE_BIND parent", parent, true)?;
         let trusted_owner = meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() };
         let protected = meta.mode() & 0o022 == 0 || (meta.uid() == 0 && meta.mode() & 0o1000 != 0);
         if !trusted_owner || !protected {
-            return Err("engine start refused: ENGINE_BIND parent requires trusted ownership and protected writes".into());
+            return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+/// Create only this engine's bind directory; existing directories pass the same check.
+pub fn ensure_bind_dir(path: &Path) -> Result<(), String> {
+    socket_path(path)?;
+    if !keeps_an_owned_child(path.parent().unwrap_or(path))? {
+        return Err("engine start refused: ENGINE_BIND parent requires trusted ownership and protected writes".into());
     }
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}

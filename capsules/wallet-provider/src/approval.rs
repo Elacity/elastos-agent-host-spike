@@ -224,6 +224,13 @@ impl WalletProvider {
         if let Err(response) = self.ensure_managed_account_can_sign(&account) {
             return response;
         }
+        // A payment ends with the hash that its wallet gives, never with a signature.
+        if account.proof_type == "siwe_erc1271" && input.intent != "transaction_intent" {
+            return Response::error(
+                "unsupported_erc1271_signature",
+                "this Home cannot check a contract account signature",
+            );
+        }
         if is_managed_proof_type(&account.proof_type)
             && !managed_signing_intent_is_supported(&input.intent)
         {
@@ -328,6 +335,7 @@ impl WalletProvider {
             .approval_requests
             .retain(|existing| existing.request_id != input.request_id);
 
+        let principal = input.principal_id.clone();
         let request = WalletApprovalRequest {
             schema: "elastos.wallet.approval_request/v1".to_string(),
             request_id: input.request_id,
@@ -351,7 +359,7 @@ impl WalletProvider {
             reason: input.reason,
             payload_hash: value_hash(&input.payload),
             payload: input.payload,
-            created_at: now,
+            created_at: placed_after_the_last(&self.store, &principal, now),
             expires_at: input.expires_at,
             resolved_at: None,
             rejection_reason: None,
@@ -467,6 +475,7 @@ impl WalletProvider {
         }
         let now = now_ts();
         self.store = prune_store(std::mem::take(&mut self.store), now);
+        let answered_at = placed_after_the_last(&self.store, principal_id, now);
         let Some(request) = self.store.approval_requests.iter_mut().find(|request| {
             request.principal_id == principal_id && request.request_id == request_id
         }) else {
@@ -516,28 +525,28 @@ impl WalletProvider {
                     | elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON
             );
         // A signed payment stays signed: only its reason says that it is over.
-        let number_used = signed_without_outcome(request)
+        let payment_is_over = signed_without_outcome(request)
             && request.connector_id.is_none()
             && request.requested_by_actor == actor
-            && reason == elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON;
+            && elastos_wallet_contract::signed_payment_is_over(reason);
         if request.status != ApprovalStatus::Pending
             && !owner_dismissal
             && !owner_says_not_sent
             && !wallet_decline
-            && !number_used
+            && !payment_is_over
         {
             return Response::error(
                 "invalid_request",
                 "wallet approval request cannot be rejected",
             );
         }
-        if !number_used {
+        if !payment_is_over {
             request.status = ApprovalStatus::Rejected;
         }
         if wallet_decline || owner_says_not_sent {
             request.wallet_outcome = Some(WalletOutcome::Declined);
         }
-        request.resolved_at = Some(now);
+        request.resolved_at = Some(answered_at);
         request.rejection_reason = Some(if owner_dismissal && !owner_says_not_sent {
             elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON.to_string()
         } else {
@@ -708,22 +717,7 @@ impl WalletProvider {
         {
             let request = &mut self.store.approval_requests[request_index];
             expire_approval_if_elapsed(request, now);
-            // The outside wallet sent a payment that it got in time: later than
-            // the request lasts, or after its owner gave it up here. The hash is
-            // the only thing that says so, and it is never refused for that.
-            let given_up = elastos_wallet_contract::payment_given_up_here(
-                request.rejection_reason.as_deref(),
-                request.wallet_outcome.is_some(),
-            );
-            let late_transaction_receipt = (request.status == ApprovalStatus::Expired
-                || request.status == ApprovalStatus::Rejected && given_up)
-                && request.approved_at.is_some()
-                && request.intent == "transaction_intent"
-                && request.connector_id.is_some()
-                && request.signed_result.is_none()
-                && request.expires_at.saturating_add(
-                    elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS,
-                ) > now;
+            let late_transaction_receipt = keeps_late_receipt(request, now);
             if request.status == ApprovalStatus::Expired && !late_transaction_receipt {
                 return Response::error("invalid_request", "wallet approval request expired");
             }
@@ -968,13 +962,14 @@ impl WalletProvider {
             signature_hash,
             completed_at: now,
         };
+        let answered_at = placed_after_the_last(&self.store, &request_snapshot.principal_id, now);
         let request = &mut self.store.approval_requests[request_index];
         // A late phone receipt records the send while preserving the owner's dismissal.
         if request.status != ApprovalStatus::Rejected {
             request.status = ApprovalStatus::Completed;
-            request.resolved_at = Some(now);
+            request.resolved_at = Some(answered_at);
         }
-        request.completed_at = Some(now);
+        request.completed_at = Some(answered_at);
         request.signature_receipt = Some(receipt.clone());
         request.signed_result = signed_result;
         let request = request.clone();
@@ -1112,6 +1107,7 @@ impl WalletProvider {
             signature_hash: bytes_hash(signed.authority.as_bytes()),
             completed_at: now,
         };
+        let answered_at = placed_after_the_last(&self.store, principal_id, now);
         let Some(stored_request) =
             self.store.approval_requests.iter_mut().find(|stored| {
                 stored.principal_id == principal_id && stored.request_id == request_id
@@ -1120,8 +1116,8 @@ impl WalletProvider {
             return Response::error("not_found", "wallet approval request not found");
         };
         stored_request.status = ApprovalStatus::Completed;
-        stored_request.resolved_at = Some(now);
-        stored_request.completed_at = Some(now);
+        stored_request.resolved_at = Some(answered_at);
+        stored_request.completed_at = Some(answered_at);
         stored_request.signature_receipt = Some(signature_receipt.clone());
         stored_request.signed_result = managed_signed_result(&stored_request.clone(), &signed);
         let stored_request = stored_request.clone();

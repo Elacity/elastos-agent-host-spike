@@ -2,7 +2,10 @@
 //! both call these. This crate has no runtime, server, or wasmtime dependency.
 
 mod picture;
-pub use picture::{picture_measures_ok, picture_size, MAX_PICTURE_SIDE};
+pub use picture::{gif_size, picture_measures_ok, picture_size, MAX_PICTURE_SIDE};
+
+/// The larger screen, `elastos:ui@0.3`. What stands in this file is 0.2.
+pub mod v3;
 
 pub const MAX_BUTTONS: usize = 8;
 pub const MAX_ACTION_BYTES: usize = 64;

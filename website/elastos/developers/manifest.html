@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>capsule.json | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html" aria-current="page">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>capsule.json</h1>
+
+<p>The manifest says what the app is and what it may ask for. It is signed with the app. This is the one that a new project has:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init notes
+cat notes/capsule.json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>"author": "local-development",
+"description": "Run the notes app",
+"entrypoint": "notes.component.wasm",
+"execution": "component",
+"name": "notes",
+"projections": [
+"facts"
+"role": "app",
+"runtime_abi": "elastos.component/v1",
+"schema": "elastos.capsule/v1",
+"type": "wasm",
+"version": "0.1.0",
+"wit_interfaces": {
+"elastos:core@0.1": "…",
+"elastos:ui@0.2": "…"</code></pre></figure>
+<h2 id="the-fields-that-you-write"><a href="#the-fields-that-you-write">The fields that you write</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Field</th><th scope="col">What it says</th></tr></thead><tbody>
+<tr><td><code>name</code></td><td>Start with an ASCII letter or digit. Use up to 64 ASCII letters, digits, <code>.</code>, <code>-</code> and <code>_</code>. For a new Rust project, follow the <a href="start.html#make-the-app">naming rules for <code>elastos capsule init</code></a>. Keep the name for updates. A new name gives the app an empty folder.</td></tr>
+<tr><td><code>version</code></td><td>Like <code>1.2.0</code>. Each version that you give to people is higher than the one before.</td></tr>
+<tr><td><code>description</code></td><td>One sentence that people read in Marketplace</td></tr>
+<tr><td><code>author</code></td><td>Your name. Replace <code>local-development</code>.</td></tr>
+<tr><td><code>icon</code></td><td>A picture in your project, for the launcher</td></tr>
+<tr><td><code>asks</code></td><td>What the app may ask for: see <a href="permissions.html">Asking for permissions</a></td></tr>
+<tr><td><code>access</code></td><td>Only for <a href="paid.html">a paid app</a>: the item that a person has to hold</td></tr>
+<tr><td><code>part_makers</code></td><td>Only for an app with <a href="interface-modules.html">parts that somebody else made</a>: each part's name and its maker's ID</td></tr>
+</tbody></table></div>
+<h2 id="the-fields-that-the-tools-write"><a href="#the-fields-that-the-tools-write">The fields that the tools write</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Field</th><th scope="col">What it says</th></tr></thead><tbody>
+<tr><td><code>schema</code>, <code>role</code>, <code>type</code>, <code>execution</code>, <code>runtime_abi</code></td><td>This is an app, made as one component. The values are fixed.</td></tr>
+<tr><td><code>entrypoint</code></td><td>The file of the program. The build writes it.</td></tr>
+<tr><td><code>wit_interfaces</code></td><td>The <a href="interfaces.html">interface packages</a> that the app uses, each by version and digest. The build tells you a line that is missing, and <code>elastos capsule renew</code> renews them.</td></tr>
+<tr><td><code>bus_contract</code>, <code>wit_world_sha256</code></td><td>In place of <code>wit_interfaces</code>, in an app that names the whole interface as one file</td></tr>
+<tr><td><code>projections</code>, <code>resources</code>, <code>window_policy</code>, <code>requires</code></td><td>Where the app shows up, what it expects, how its window behaves, and other apps that it needs. You can leave them as they are.</td></tr>
+</tbody></table></div>
+<p>Any other field stops the install, by its name. So a typing mistake is found at once:</p>
+<figure class="merge"><figcaption>In notes/capsule.json</figcaption><pre tabindex="0"><code>{
+  "asks": [{ "resource": "localhost://Users/self/.AppData/notes/*", "actions": ["raed"] }]
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd notes
+elastos capsule build</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>… ask_invalid: "raed" is not a Runtime action …</code></pre></figure>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "asks": [{ "resource": "localhost://Users/self/.AppData/notes/*", "actions": ["read"] }]
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build
+cd ..</code></pre></figure>
+<p><a href="refusals.html#what-capsulejson-may-say">Every refusal</a> of a field is in the list, with what to do.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="permissions.html">Asking for permissions</a><a class="next" href="limits.html">Limits</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

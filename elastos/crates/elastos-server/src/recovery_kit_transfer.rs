@@ -29,17 +29,16 @@ const PASSWORD: &str = "elastos.full-recovery-bundle.package/v1";
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Prepare a private local copy and a small reference for the file picker.
-    /// Stage a private large copy of an existing Recovery Kit for Home or System.
+    #[command(about = say!("server.prepare_a_private_local_copy_and_a_small"))]
     Stage {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Allow System to save an approved Recovery Kit on this Home.
+    #[command(about = say!("server.allow_system_to_save_an_approved_recovery_kit"))]
     EnableExport,
-    /// List saved Recovery Kits stored on this Home.
+    #[command(about = say!("server.list_saved_recovery_kits_stored_on_this_home"))]
     List,
-    /// Remove saved Recovery Kits from this Home after copying them offline.
+    #[command(about = say!("server.remove_saved_recovery_kits_from_this_home"))]
     Remove {
         #[arg(long, conflicts_with = "all", required_unless_present = "all")]
         sha256: Option<String>,
@@ -70,7 +69,7 @@ pub fn run(command: Command, data_dir: &Path) -> anyhow::Result<()> {
             let filename = descriptor["sha256"]
                 .as_str()
                 .context("missing archive digest")?;
-            println!("Select this private reference in Home or System:");
+            tell!("server.select_this_private_reference_in_home_or");
             println!(
                 "{}",
                 data_dir
@@ -78,18 +77,18 @@ pub fn run(command: Command, data_dir: &Path) -> anyhow::Result<()> {
                     .join(format!("{filename}.reference.json"))
                     .display()
             );
-            println!("Keep the original Recovery Kit for your offline backup.");
+            tell!("server.keep_the_original_recovery_kit_for_your");
         }
         Command::EnableExport => {
             enable_export(data_dir)?;
-            println!("In System, open Recovery Kit and choose the option to save the archive on this Home.");
+            tell!("server.in_system_open_recovery_kit_and_choose_the");
         }
         Command::List => {
             let archives = list_saved_archives(data_dir, None)?;
             if archives.is_empty() {
-                println!(
-                    "No saved Recovery Kits found in {}.",
-                    data_dir.join(DIRECTORY).display()
+                tell!(
+                    "server.no_saved_recovery_kits_found_in_directory",
+                    directory = data_dir.join(DIRECTORY).display()
                 );
             } else {
                 for archive in archives {
@@ -98,9 +97,12 @@ pub fn run(command: Command, data_dir: &Path) -> anyhow::Result<()> {
                     } else {
                         "plain text (NOT encrypted; no password set)"
                     };
-                    println!(
-                        "{}  {}  {} bytes  {}  [remove: elastos recovery-kit remove --sha256 {}]",
-                        archive.sha256, archive.filename, archive.bytes, protection, archive.sha256
+                    tell!(
+                        "server.sha256_filename_bytes_bytes_protection_remove",
+                        sha256 = archive.sha256,
+                        filename = archive.filename,
+                        bytes = archive.bytes,
+                        protection = protection
                     );
                 }
             }
@@ -108,15 +110,24 @@ pub fn run(command: Command, data_dir: &Path) -> anyhow::Result<()> {
         Command::Remove { sha256, all } => {
             if all {
                 let removed = remove_all_saved_archives(data_dir, None)?;
-                println!("Removed {removed} saved Recovery Kit(s) from this Home.");
+                tell!(
+                    "server.removed_removed_saved_recovery_kit_s_from",
+                    removed = removed
+                );
             } else if let Some(sha256) = sha256 {
                 if remove_saved_archive(data_dir, &sha256, None)? {
-                    println!("Removed saved Recovery Kit {sha256} from this Home.");
+                    tell!(
+                        "server.removed_saved_recovery_kit_sha256_from_this",
+                        sha256 = sha256
+                    );
                 } else {
-                    println!("No saved Recovery Kit found for {sha256}.");
+                    tell!(
+                        "server.no_saved_recovery_kit_found_for_sha256",
+                        sha256 = sha256
+                    );
                 }
             } else {
-                bail!("Specify --sha256 <digest> or --all.");
+                bail!(say!("server.specify_sha256_or_all"));
             }
         }
     }
@@ -180,7 +191,7 @@ impl Header {
         match self.schema.as_str() {
             PLAIN => Ok("bundle"),
             PASSWORD => Ok("package"),
-            _ => bail!("Select a full Recovery Kit archive."),
+            _ => bail!(say!("server.select_a_full_recovery_kit_archive")),
         }
     }
 }
@@ -189,8 +200,26 @@ pub(crate) fn is_reference(value: &Value) -> bool {
     value["schema"].as_str() == Some(REFERENCE)
 }
 
+/// A lock that ends with this guard. A program that Home starts meanwhile keeps
+/// the open file until it runs, so closing ours alone would hold it longer.
+struct Locked(File);
+
+impl std::ops::Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct TransferPermit {
-    _home_lock: File,
+    _home_lock: Locked,
     budget: usize,
 }
 
@@ -208,7 +237,7 @@ fn observed_memory(_dir: &Path) -> io::Result<HostMemory> {
     observe_host_memory(std::env::consts::OS)
 }
 
-fn open_locked_transfer_dir(data_dir: &Path, exclusive: bool) -> anyhow::Result<Option<File>> {
+fn open_locked_transfer_dir(data_dir: &Path, exclusive: bool) -> anyhow::Result<Option<Locked>> {
     let dir_path = data_dir.join(DIRECTORY);
     let file = match OpenOptions::new()
         .read(true)
@@ -222,12 +251,12 @@ fn open_locked_transfer_dir(data_dir: &Path, exclusive: bool) -> anyhow::Result<
     validate_owner_only_directory(&dir_path, &file.metadata()?)?;
     if exclusive {
         file.try_lock()
-            .context("Another process is using this Home's local Recovery Kit storage.")?;
+            .context(say!("server.another_process_is_using_this_homes_local"))?;
     } else {
         file.try_lock_shared()
-            .context("Another process is using this Home's local Recovery Kit storage.")?;
+            .context(say!("server.another_process_is_using_this_homes_local"))?;
     }
-    Ok(Some(file))
+    Ok(Some(Locked(file)))
 }
 
 fn c_component(name: &str) -> io::Result<CString> {
@@ -255,9 +284,12 @@ fn open_regular_at(dir: &File, filename: &str) -> anyhow::Result<File> {
     // SAFETY: `fd` was just returned as an open descriptor by `openat`.
     let file = unsafe { File::from_raw_fd(fd) };
     let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "Select a regular Recovery Kit file.");
+    ensure!(
+        metadata.is_file(),
+        say!("server.select_a_regular_recovery_kit_file")
+    );
     validate_owner_only_regular_file(Path::new(filename), &metadata)
-        .map_err(|_| anyhow::anyhow!("Local Recovery Kit storage needs owner-only access."))?;
+        .map_err(|_| anyhow::anyhow!(say!("server.local_recovery_kit_storage_needs_owner_only")))?;
     Ok(file)
 }
 
@@ -272,6 +304,8 @@ fn read_dir_names_at(dir: &File) -> io::Result<Vec<String>> {
         unsafe { libc::close(duplicate) };
         return Err(error);
     }
+    // The duplicate goes on where the last list through `dir` ended.
+    unsafe { libc::rewinddir(stream) };
     let mut names = Vec::new();
     loop {
         let entry = unsafe { libc::readdir(stream) };
@@ -294,7 +328,7 @@ fn read_key_at(dir: &File) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let mut file = open_regular_at(dir, KEY_NAME)?;
     ensure!(
         file.metadata()?.len() == 32,
-        "Invalid local Recovery Kit possession key."
+        say!("server.invalid_local_recovery_kit_possession_key")
     );
     file.read_exact(key.as_mut())?;
     Ok(key)
@@ -328,12 +362,12 @@ fn unlink_owner_regular_at(dir: &File, filename: &str, missing_ok: bool) -> anyh
     }
     ensure!(
         (st.st_mode & libc::S_IFMT) == libc::S_IFREG,
-        "Refusing to remove non-regular Recovery Kit file."
+        say!("server.refusing_to_remove_non_regular_recovery_kit")
     );
     let euid = unsafe { libc::geteuid() };
     ensure!(
         st.st_uid == euid && (st.st_mode & 0o077) == 0,
-        "Local Recovery Kit storage needs owner-only access."
+        say!("server.local_recovery_kit_storage_needs_owner_only")
     );
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         let err = io::Error::last_os_error();
@@ -345,6 +379,36 @@ fn unlink_owner_regular_at(dir: &File, filename: &str, missing_ok: bool) -> anyh
     Ok(())
 }
 
+/// A save that was stopped leaves the whole kit under the name that `tempfile`
+/// gave it, and no list shows that. The caller has the folder alone, so nobody
+/// writes there now. Every other file stays.
+fn remove_unfinished(dir: &File) -> anyhow::Result<()> {
+    let mut removed = false;
+    for name in read_dir_names_at(dir)? {
+        let random = name.strip_prefix(".tmp").unwrap_or_default();
+        if random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            unlink_owner_regular_at(dir, &name, true)?;
+            removed = true;
+        }
+    }
+    if removed {
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Home starts. A folder that another program uses is cleared at its next use.
+pub(crate) fn clear_unfinished(data_dir: &Path) {
+    let cleared = match open_locked_transfer_dir(data_dir, true) {
+        Ok(Some(dir)) => remove_unfinished(&dir),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = cleared {
+        tracing::warn!("an unfinished Recovery Kit may be left: {error:#}");
+    }
+}
+
 fn admit(dir: &Path) -> anyhow::Result<TransferPermit> {
     let home_lock = OpenOptions::new()
         .read(true)
@@ -353,15 +417,19 @@ fn admit(dir: &Path) -> anyhow::Result<TransferPermit> {
     validate_owner_only_directory(dir, &home_lock.metadata()?)?;
     home_lock
         .try_lock()
-        .context("Another process is using this Home's local Recovery Kit storage.")?;
-    let memory = observed_memory(dir)
-        .context("Cannot measure memory available for a local Recovery Kit.")?;
+        .context(say!("server.another_process_is_using_this_homes_local"))?;
+    let home_lock = Locked(home_lock);
+    if let Err(error) = remove_unfinished(&home_lock) {
+        tracing::warn!("an unfinished Recovery Kit is left: {error:#}");
+    }
+    let memory =
+        observed_memory(dir).context(say!("server.cannot_measure_memory_available_for_a_local"))?;
     ensure!(
         matches!(
             memory.pressure,
             MemoryPressure::Normal | MemoryPressure::NotReported
         ),
-        "Free memory on this Home and try the Recovery Kit again."
+        say!("server.free_memory_on_this_home_and_try_the_recovery")
     );
     // One whole-message v1 decryption/validation at a time. Reserve room for
     // the gateway and allow for concurrent wire, JSON, AEAD and rollback data.
@@ -379,7 +447,7 @@ fn admit(dir: &Path) -> anyhow::Result<TransferPermit> {
 fn private_dir(data_dir: &Path) -> anyhow::Result<PathBuf> {
     let path = data_dir.join(DIRECTORY);
     validate_owner_only_directory(&path, &fs::symlink_metadata(&path)?).map_err(|_| {
-        anyhow::anyhow!("The local Recovery Kit directory needs owner-only access.")
+        anyhow::anyhow!(say!("server.the_local_recovery_kit_directory_needs_owner"))
     })?;
     Ok(path)
 }
@@ -390,10 +458,14 @@ fn open_regular(path: &Path, private: bool) -> anyhow::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "Select a regular Recovery Kit file.");
+    ensure!(
+        metadata.is_file(),
+        say!("server.select_a_regular_recovery_kit_file")
+    );
     if private {
-        validate_owner_only_regular_file(path, &metadata)
-            .map_err(|_| anyhow::anyhow!("Local Recovery Kit storage needs owner-only access."))?;
+        validate_owner_only_regular_file(path, &metadata).map_err(|_| {
+            anyhow::anyhow!(say!("server.local_recovery_kit_storage_needs_owner_only"))
+        })?;
     }
     Ok(file)
 }
@@ -403,7 +475,7 @@ fn read_key(dir: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
     let mut file = open_regular(&dir.join(KEY_NAME), true)?;
     ensure!(
         file.metadata()?.len() == 32,
-        "Invalid local Recovery Kit possession key."
+        say!("server.invalid_local_recovery_kit_possession_key")
     );
     file.read_exact(key.as_mut())?;
     Ok(key)
@@ -430,6 +502,9 @@ fn initialize(data_dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 pub(crate) fn enable_export(data_dir: &Path) -> anyhow::Result<()> {
+    ensure_owner_only_directory(&data_dir.join(DIRECTORY))?;
+    // Whoever has the folder alone removes unfinished files. These are not.
+    let _alone = open_locked_transfer_dir(data_dir, true)?;
     let dir = initialize(data_dir)?;
     let marker = NamedTempFile::new_in(&dir)?;
     let digest = file_hash(marker.as_file())?;
@@ -442,7 +517,7 @@ pub(crate) fn export_available(data_dir: &Path) -> bool {
             let marker = open_regular(&dir.join(ENABLED), true)?;
             ensure!(
                 marker.metadata()?.len() == 0,
-                "Invalid local export setting."
+                say!("server.invalid_local_export_setting")
             );
             read_key(&dir)
         })
@@ -452,7 +527,7 @@ pub(crate) fn export_available(data_dir: &Path) -> bool {
 pub(crate) fn begin_export(data_dir: &Path) -> anyhow::Result<TransferPermit> {
     ensure!(
         export_available(data_dir),
-        "Enable local archive export on this Home first."
+        say!("server.enable_local_archive_export_on_this_home")
     );
     admit(&private_dir(data_dir)?)
 }
@@ -489,8 +564,10 @@ fn check_disk(dir: &Path, needed: u64) -> anyhow::Result<()> {
 }
 
 fn fit(bytes: u64, permit: &TransferPermit) -> anyhow::Result<()> {
-    ensure!(bytes > 0 && bytes <= permit.budget as u64,
-        "This Home has too little available memory for this Recovery Kit. Free memory or stage the original file on a Home with more memory.");
+    ensure!(
+        bytes > 0 && bytes <= permit.budget as u64,
+        say!("server.this_home_has_too_little_available_memory_for")
+    );
     Ok(())
 }
 
@@ -501,7 +578,7 @@ fn file_hash(mut file: &File) -> anyhow::Result<[u8; 32]> {
     let copied = io::copy(&mut (&mut file).take(bytes.saturating_add(1)), &mut digest)?;
     ensure!(
         copied == bytes,
-        "The Recovery Kit changed while it was being read."
+        say!("server.the_recovery_kit_changed_while_it_was_being")
     );
     file.rewind()?;
     Ok(digest.finalize().into())
@@ -521,7 +598,7 @@ fn persist(dir: &Path, staged: NamedTempFile, name: &str, digest: &[u8]) -> anyh
                     let prior = open_regular(&target, true)?;
                     prior.metadata()?.len() == bytes && file_hash(&prior)? == digest
                 },
-                "A different private file already occupies this archive location."
+                say!("server.a_different_private_file_already_occupies")
             );
         }
         Err(e) => return Err(e.error.into()),
@@ -554,7 +631,8 @@ fn finish_staging(dir: &Path, staged: NamedTempFile, header: Header) -> anyhow::
 }
 
 pub(crate) fn stage_file(data_dir: &Path, original: &Path) -> anyhow::Result<Value> {
-    let source = open_regular(original, false).context("Cannot open the selected Recovery Kit.")?;
+    let source = open_regular(original, false)
+        .context(say!("server.cannot_open_the_selected_recovery_kit"))?;
     let bytes = source.metadata()?.len();
     let dir = data_dir.join(DIRECTORY);
     ensure_owner_only_directory(&dir)?;
@@ -564,7 +642,7 @@ pub(crate) fn stage_file(data_dir: &Path, original: &Path) -> anyhow::Result<Val
     let mut staged = NamedTempFile::new_in(&dir)?;
     ensure!(
         io::copy(&mut source.take(bytes + 1), &mut staged)? == bytes,
-        "The selected Recovery Kit changed. Stage it again."
+        say!("server.the_selected_recovery_kit_changed_stage_it")
     );
     staged.rewind()?;
     let header: Header = serde_json::from_reader(BufReader::new(staged.as_file()))?;
@@ -579,7 +657,7 @@ pub(crate) fn open_reference(
 ) -> anyhow::Result<(Value, TransferPermit)> {
     let fields = value
         .as_object()
-        .context("Invalid Recovery Kit reference.")?;
+        .context(say!("server.invalid_recovery_kit_reference"))?;
     ensure!(
         fields.len() == 9
             && fields.iter().all(|(key, value)| match key.as_str() {
@@ -591,38 +669,36 @@ pub(crate) fn open_reference(
                     value.as_str().is_some_and(|s| s.len() <= 96),
                 _ => false,
             }),
-        "Invalid Recovery Kit reference."
+        say!("server.invalid_recovery_kit_reference")
     );
     let reference = Reference::deserialize(value)
-        .map_err(|_| anyhow::anyhow!("Invalid Recovery Kit reference."))?;
+        .map_err(|_| anyhow::anyhow!(say!("server.invalid_recovery_kit_reference")))?;
     ensure!(
         reference.schema == REFERENCE
             && reference.sha256.len() == 64
             && reference.capability.len() == 64,
-        "Invalid Recovery Kit reference."
+        say!("server.invalid_recovery_kit_reference")
     );
     let hash: [u8; 32] = hex::decode(&reference.sha256)?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid archive digest."))?;
+        .map_err(|_| anyhow::anyhow!(say!("server.invalid_archive_digest")))?;
     let filename = format!("{}.json", hex::encode(hash));
     ensure!(
         reference.filename == filename && hex::encode(hash) == reference.sha256,
-        "Invalid archive filename."
+        say!("server.invalid_archive_filename")
     );
     let dir = private_dir(data_dir)?;
     possession(&dir, &hash)?
         .verify_slice(&hex::decode(&reference.capability)?)
         .map_err(|_| {
-            anyhow::anyhow!(
-                "Stage the original Recovery Kit on this Home before using its reference."
-            )
+            anyhow::anyhow!(say!("server.stage_the_original_recovery_kit_on_this_home"))
         })?;
     let permit = admit(&dir)?;
     fit(reference.bytes, &permit)?;
     let file = open_regular(&dir.join(filename), true)?;
     ensure!(
         file.metadata()?.len() == reference.bytes,
-        "The staged Recovery Kit has changed."
+        say!("server.the_staged_recovery_kit_has_changed")
     );
     // The digest covers the same snapshot that is parsed. A concurrent file
     // replacement cannot substitute material after passkey approval.
@@ -631,20 +707,20 @@ pub(crate) fn open_reference(
     file.take(reference.bytes + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 == reference.bytes && Sha256::digest(&bytes).as_slice() == hash,
-        "The staged Recovery Kit has changed."
+        say!("server.the_staged_recovery_kit_has_changed")
     );
     let document: Value = serde_json::from_slice(&bytes)?;
     let expected = match reference.kind.as_str() {
         "bundle" => PLAIN,
         "package" => PASSWORD,
-        _ => bail!("Invalid Recovery Kit kind."),
+        _ => bail!(say!("server.invalid_recovery_kit_kind")),
     };
     ensure!(
         Header::deserialize(&document)?.has_profile() == reference.has_profile
             && document["schema"].as_str() == Some(expected)
             && document["principal_id"].as_str() == Some(&reference.principal_id)
             && document["localhost_root"].as_str() == Some(&reference.localhost_root),
-        "The Recovery Kit account or format does not match the reference."
+        say!("server.the_recovery_kit_account_or_format_does_not")
     );
     Ok((document, permit))
 }
@@ -690,11 +766,12 @@ pub(crate) fn validate_archive_sha256(sha256: &str) -> anyhow::Result<[u8; 32]> 
             && sha256
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "Invalid Recovery Kit archive identifier."
+        say!("server.invalid_recovery_kit_archive_identifier")
     );
-    let raw = hex::decode(sha256).context("Invalid Recovery Kit archive identifier.")?;
+    let raw =
+        hex::decode(sha256).context(say!("server.invalid_recovery_kit_archive_identifier"))?;
     raw.try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid Recovery Kit archive identifier."))
+        .map_err(|_| anyhow::anyhow!(say!("server.invalid_recovery_kit_archive_identifier")))
 }
 
 fn read_verified_reference_at(
@@ -708,10 +785,10 @@ fn read_verified_reference_at(
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= MAX_REFERENCE_BYTES,
-        "Invalid Recovery Kit reference size."
+        say!("server.invalid_recovery_kit_reference_size")
     );
     let reference: Reference = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("Invalid Recovery Kit reference."))?;
+        .map_err(|_| anyhow::anyhow!(say!("server.invalid_recovery_kit_reference")))?;
     let hash = validate_archive_sha256(&reference.sha256)?;
     ensure!(
         reference.schema == REFERENCE
@@ -721,11 +798,11 @@ fn read_verified_reference_at(
             && reference.capability.len() == 64
             && !reference.principal_id.is_empty()
             && !reference.localhost_root.is_empty(),
-        "Invalid Recovery Kit reference."
+        say!("server.invalid_recovery_kit_reference")
     );
     possession_at(dir, &hash)?
         .verify_slice(&hex::decode(&reference.capability)?)
-        .map_err(|_| anyhow::anyhow!("Invalid Recovery Kit reference capability."))?;
+        .map_err(|_| anyhow::anyhow!(say!("server.invalid_recovery_kit_reference_capability")))?;
     Ok((reference, hash))
 }
 
@@ -864,6 +941,8 @@ fn remove_all_saved_archives_in_locked_dir(
     if removed > 0 {
         dir.sync_all()?;
     }
+    // Only then nothing is left.
+    remove_unfinished(dir)?;
     Ok(removed)
 }
 
@@ -881,6 +960,59 @@ pub(crate) fn remove_all_saved_archives(
 mod dirfd_race_tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// Home starts a program while a person looks at the saved kits. The program
+    /// has the open folder until it runs, and nobody else is kept out by that.
+    #[test]
+    fn a_program_that_starts_meanwhile_holds_no_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(DIRECTORY);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let locked = open_locked_transfer_dir(home.path(), true)
+            .unwrap()
+            .unwrap();
+        let of_the_child = locked.try_clone().unwrap();
+        assert!(list_saved_archives(home.path(), None).is_err());
+        drop(locked);
+        assert!(list_saved_archives(home.path(), None).unwrap().is_empty());
+        drop(of_the_child);
+    }
+
+    /// The power went while a kit was saved. Its bytes have no name in any list, so
+    /// the next start, the next save and "Remove all" take them away. A save that
+    /// still runs, and a file that Home did not make, lose nothing.
+    #[test]
+    fn a_kit_that_was_cut_off_does_not_stay() {
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path();
+        enable_export(data_dir).unwrap();
+        let dir = data_dir.join(DIRECTORY);
+        let other = dir.join(".tmp-of-a-person");
+        fs::write(&other, b"mine").unwrap();
+        type Clears = fn(&Path);
+        let ways: [(&str, Clears); 3] = [
+            ("the start", clear_unfinished),
+            ("the next save", |home| drop(begin_export(home))),
+            ("remove all", |home| {
+                assert_eq!(remove_all_saved_archives(home, None).unwrap(), 0);
+            }),
+        ];
+        for (way, clears) in ways {
+            // What a stop leaves: the file is there, and nobody deletes it.
+            let mut staged = NamedTempFile::new_in(&dir).unwrap();
+            staged.write_all(b"a whole kit without a password").unwrap();
+            let (_, left) = staged.keep().unwrap();
+            let saving = open_locked_transfer_dir(data_dir, true).unwrap();
+            clear_unfinished(data_dir);
+            assert!(left.exists(), "{way}: somebody still saves");
+            drop(saving);
+            clears(data_dir);
+            assert!(!left.exists(), "{way}");
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"mine");
+        assert!(export_available(data_dir));
+    }
 
     #[test]
     fn dirfd_operations_resist_parent_rename_and_symlink_replacement() {

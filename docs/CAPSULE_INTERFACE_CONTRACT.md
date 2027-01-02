@@ -42,11 +42,10 @@ and approval state can authorize an effect.
 
 ## Shell Rules
 
-- `home-gui` and `home-cli` are sibling shell capsules with the same Runtime
-  facts, launch validation and common host intents. `home-gui` runs in an opaque
-  frame; `home-cli` is a sealed app that Home's page draws.
-- `home-gui` renders desktop, windows, launcher, taskbar, and app chrome from
-  its opaque sandboxed frame.
+- `home-desk` and `home-cli` are sibling shell capsules with the same Runtime
+  facts, launch validation and common host intents. Both are sealed apps that
+  Home's page draws ([The Desktop](HOME_DESK.md)). The files that draw the
+  desktop, its windows and the Dock are in `capsules/home/browser/gui`.
 - In the browser `home-cli` shows apps, news and people, and names buttons that
   Home's page acts on. As the program of `elastos home` it renders commands,
   context, capsule facts, affordances, gates, and approval hints. It lists and accepts generic invoke commands only when
@@ -54,7 +53,7 @@ and approval state can authorize an effect.
   descriptions or move through their owning capability/approval surface.
 - Shells may ask Home to open a visible capsule with a typed host intent.
 - Shell changes are separate explicit intents. Running a normal CLI command
-  must not switch to `home-gui`; opening a GUI-only projection from CLI must be
+  must not switch to the Desktop; opening a GUI-only projection from CLI must be
   presented and authorized as `switch shell and open`.
 - Shells must not call providers directly for authority-bearing effects.
 - Shells must not use ambient same-origin state to switch shells or dispatch
@@ -72,7 +71,7 @@ and approval state can authorize an effect.
 Browser-hosted shells and capsule projections use source-, origin-, target-,
 and token-checked host messages such as `home:launch-target`,
 `home:open-target`, `home:close-self`, and `home:refresh-summary`. The Home host
-accepts common shell lifecycle and launch requests from either `home-gui` or
+accepts common shell lifecycle and launch requests from either `home-desk` or
 `home-cli`; projection-specific presentation remains inside the selected shell.
 
 Those messages are local adapter details. The durable model is:
@@ -81,6 +80,27 @@ Those messages are local adapter details. The durable model is:
 
 Future Carrier transport must preserve the same schemas, gates, consent path,
 dispatch path, and audit semantics.
+
+### Opening a file in another program
+
+Viewer (`file-viewer`) and Library can offer the second way to open a file.
+The app frame posts exactly `{type: "home:open-outside", name, blob, homeToken}`
+to Home, with the file it already has. Home then:
+
+- refuses, with an undetailed log line, a message from any other app, extra or
+  missing keys, a `name` that is no text of at most 1,024 characters, or a
+  `blob` that is no Blob;
+- shows its own question over every frame: the file's name, that a copy leaves
+  Home, that Home does not lock it, and that changes stay outside. Focus starts
+  on Cancel. One question at a time, never over another one of Home;
+- acts only on a trusted press made at least 500 ms after the question
+  appeared. On a computer the person's browser saves the copy, so the computer
+  marks and checks it as every download. On a phone or a tablet Home offers the
+  device's own apps, and saves the copy where the device has no such offer.
+
+Home starts no program, and the app is never told what the person chose. The
+module is `capsules/home/browser/home-outside-copy.js`; its `load` can fetch the
+file for an app that has only a name for it.
 
 ### Web links (#430)
 
@@ -115,6 +135,32 @@ Home's Clipboard prompt never stack: a link request is dropped while the
 Clipboard prompt is on screen, and a Clipboard request is refused as `busy`
 while the link sheet is on screen.
 
+### Sharing one file with one person
+
+A launched Library frame asks Home to share a file with exactly
+`{type: "home:share-file", uri, homeToken}`, and for the list of everything the
+person shares with exactly `{type: "home:shared-files", homeToken}`. Home
+ignores both, with an undetailed log line, from any other app or frame, with a
+token not bound to the sending frame, with extra or missing keys, or with a
+`uri` that is not `localhost://` or is over 4096 characters.
+
+Home then shows its own sheet over every frame and does the rest with its own
+authority (`POST /api/apps/home/share-file/look`, `send`, `stop` and `list`,
+which refuse an app's token). Only a trusted press made at least 500 ms after
+the sheet appeared or changed counts. Choosing a face sends nothing; the button
+with that person's name does. The file goes to that contact as a message, and
+only that contact's Home gets it from this one, until **Stop** ends it.
+Shares with single people and with all contacts stand side by side: each has
+its own **Stop**, and the sheet names who can still open the file. The app
+is told nothing: not who the contacts are, not whom the person chose. Library
+learns the names of the people who can open a file from the file's own
+`shared_with`.
+
+One sheet is shown at a time, and it never stacks with the link sheet or
+Home's Clipboard prompt. Closing, reloading or reconnecting the app closes its
+sheet; a message that is on its way still arrives. Switching shells or signing
+out closes it always.
+
 ## Invocation Bindings
 
 Every declared method remains visible in `/api/capsules/interfaces`, alongside
@@ -134,6 +180,40 @@ call `ProviderRegistry` directly. Provider operations retain their existing
 capability token, action mapping, approval, Carrier routing, and audit path.
 Home CLI uses the same binding records for both `invoke list` and command
 acceptance, and fails closed when a record is absent.
+
+## Describing a call
+
+Each method in `interfaces[].methods[]` uses the existing `description`,
+`input_schema` and `output_schema` fields. Describe the action, what changes,
+any charge, who receives data and what the action removes. Runtime keeps
+ownership of the checks above. Home and agents read the same method record.
+
+The signature covers all three fields, including the original text and viewer
+filters. Keep the expanded descriptions in the manifest for apps with a
+nonempty `asks` list. Otherwise, put the extra text and
+schema fields in [the method examples](legacy-capsule-methods.json) under
+`folder/method`. Only the source inventory and parser tests read that file.
+Runtime uses the signed manifest for discovery, viewer selection and calls.
+
+Use JSON Schema for the arguments the caller supplies and the successful
+result the handler returns. Leave out transport fields and values that Home
+adds for the caller. An empty object describes a call with no arguments, or
+an empty success object. A result of type `null` describes a call that returns
+no data. Keep `input_schema.accepts` for viewer selection. For example,
+Documents accepts one local address as UTF-8 text and draws the file in its view.
+
+Use the [method inventory](CAPSULE_METHODS.md) to find the reader for each
+variant. One reader can accept more than one request shape. For example,
+sealed Library's `list` reads `id` for a folder or `find` for a search. Its
+`objects.browse` input describes both with `oneOf`. An app can also draw
+details from a previous result, as Marketplace does for `capsule.inspect`.
+
+When a method changes, check the reader and the result, update the manifest or examples
+and its source link in `scripts/capsule-methods.mjs`, then run
+`node scripts/capsule-methods.mjs` and `node --test scripts/capsule-methods.test.mjs`.
+Run the parser examples with `cargo test -p elastos-server --lib method_examples`
+from `elastos/` and `cargo test --manifest-path capsules/documents/Cargo.toml --lib method_examples`
+from the repository root.
 
 ## Product And Development Inventory
 
@@ -190,10 +270,10 @@ remain visible; they are not reported as generically executable.
 
 The first manifest-declared affordance descriptors now cover all first-party
 app, viewer, shell, connector, content, and provider surfaces. The Home-facing
-set includes `home`, `home-gui`, `home-cli`, `browser`, `wallet`, `wallet-metamask`,
-`wallet-unisat`, `wallet-walletconnect`, `inbox`, `services`, `system`,
-`library`, `documents`, `archive-manager`, `chat-room`, `assistant`,
-`marketplace`, `gba-emulator`, and `gba-ucity`.
+set includes `home`, `home-desk`, `home-cli`, `browser`, `wallet`,
+`wallet-walletconnect`, `inbox`, `services`, `system`,
+`library`, `documents`, `archive-manager`, `file-viewer`, `chat-room`, `assistant`,
+`marketplace`, `media-viewer`, `gba-emulator`, and `gba-nonogram`.
 
 These descriptors give shells a shared way to answer "what can this capsule ask
 for, and what risk/approval/audit shape does that imply?" The descriptors are

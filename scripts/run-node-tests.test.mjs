@@ -152,10 +152,10 @@ test("the suite is divided once, and --list names what that part runs", () => {
   assert.equal(new Set(all).size, all.length);
   assert.deepEqual(named("1/2"), all.filter((_, index) => index % 2 === 0));
   assert.deepEqual(named("--shard=2/2"), named("2/2"));
-  for (const parts of [1, 2, 3, 4]) {
+  for (const parts of [1, 2, 3, 4, 6]) {
     const divided = Array.from({ length: parts }, (_, index) => named(`${index + 1}/${parts}`));
     assert.deepEqual(divided.flat().sort(), [...all].sort(), `${parts} parts name every file once`);
-    if (parts > 2) assert.deepEqual(divided[0], ["scripts/release-publish.test.mjs"]);
+    if (parts > 2) assert.deepEqual(divided[0], ["scripts/release-publish.test.mjs", "scripts/walletconnect-window-live.test.mjs"]);
   }
   for (const wrong of [["3/2"], ["0/2"], ["2/0"], ["1/2x"], ["--shard=3/2"], ["--shard="], ["1/2", "--shard=1/2"], ["--shard=1/2", "2/2"], ["1/2", "1/2"]]) {
     const result = list(...wrong);

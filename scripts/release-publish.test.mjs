@@ -46,6 +46,11 @@ function run(command, args, options = {}) {
   return result;
 }
 
+// Python is there wherever a release is prepared (release-publish.sh runs it); a `zip` program is not.
+function packZip(cwd, zip, names) {
+  run('python3', ['-I', '-m', 'zipfile', '-c', zip, ...names], { cwd });
+}
+
 // Let independent fixtures make progress while publication waits for its tools.
 // Keep failures as results: refusal tests inspect the real script's exit status.
 function runCommand(command, args, options = {}) {
@@ -130,7 +135,7 @@ console.log(JSON.stringify({ schema: 'elastos.collaboration.operator-receipt/v1'
     writeFileSync(join(parts, 'provenance.jsonl'), '{}');
     writeFileSync(join(parts, 'SHA256SUMS'), `${sha(part)}  release-inputs.tar.gz.partaaa\n${sha(Buffer.from('{}'))}  provenance.jsonl\n`);
     const zip = join(root, `${platform}.zip`);
-    run('zip', ['-q', zip, 'SHA256SUMS', 'release-inputs.tar.gz.partaaa', 'provenance.jsonl'], { cwd: parts });
+    packZip(parts, zip, ['SHA256SUMS', 'release-inputs.tar.gz.partaaa', 'provenance.jsonl']);
     const prefix = platform === 'aarch64-darwin' ? 'release-mac' : `release-${platform}`;
     config.artifacts[prefix] = { id: String(index + 1), digest: sha(readFileSync(zip)), zip, attempt: changes.nativeAttempt || 1 };
     proofFixture(prefix, index + 101, platform, input);
@@ -150,7 +155,7 @@ console.log(JSON.stringify({ schema: 'elastos.collaboration.operator-receipt/v1'
     const names = ['elastos', 'ipfs-provider', 'source.tar.gz', 'seed-input.json', 'provenance.jsonl'];
     writeFileSync(join(parts, 'SHA256SUMS'), names.map(name => `${sha(readFileSync(join(parts, name)))}  ${name}\n`).join(''));
     const zip = join(root, 'seed.zip');
-    run('zip', ['-q', zip, 'SHA256SUMS', ...names], { cwd: parts });
+    packZip(parts, zip, ['SHA256SUMS', ...names]);
     config.artifacts['release-seed'] = { id: '901', digest: sha(readFileSync(zip)), zip, attempt: changes.nativeAttempt || 1 };
     proofFixture('release-seed', 902, 'seed', parts);
   }
@@ -169,7 +174,7 @@ console.log(JSON.stringify({ schema: 'elastos.collaboration.operator-receipt/v1'
     }
     writeFileSync(join(proof, 'provenance.jsonl'), '{}');
     const zip = join(root, `proof-${platform}.zip`);
-    run('zip', ['-q', zip, ...names, 'provenance.jsonl'], { cwd: proof });
+    packZip(proof, zip, [...names, 'provenance.jsonl']);
     config.artifacts[prefix.replace('release-', 'release-proof-')] = { id: String(id), digest: sha(readFileSync(zip)), zip, attempt };
   }
   if (changes.badDigest) config.artifacts['release-aarch64-linux'].digest = '0'.repeat(64);
@@ -275,6 +280,13 @@ fi
   const approvalPath = join(root, 'approval.json');
   writeFileSync(approvalPath, JSON.stringify(approval), { mode: 0o600 });
   writeFileSync(join(bin, 'sha256sum'), '#!/bin/sh\nexec shasum -a 256 "$@"\n', { mode: 0o755 });
+  // The seed has `unzip`. A machine without it tries the printed commands with this one, which knows that call only.
+  if (spawnSync('unzip', ['-v']).error) {
+    writeFileSync(join(bin, 'unzip'), `#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = -qo ] && [ "$3" = -d ] || exit 2
+exec /usr/bin/env python3 -I -m zipfile -e "$2" "$4"
+`, { mode: 0o755 });
+  }
   writeFileSync(join(repo, 'scripts/release-platform-input.py'), `import json, os, pathlib, sys
 p = pathlib.Path(sys.argv[2])
 receipt = json.loads((p / 'platform-input.json').read_text())

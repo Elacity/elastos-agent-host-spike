@@ -19,6 +19,7 @@ use elastos_common::localhost::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::changed_part::{ChangedPart, Differs};
 use crate::install_transaction::{InstallTransaction, InstallationGuard};
 use crate::sources::TrustedSource;
 
@@ -27,12 +28,18 @@ const MAX_COMPONENTS: u64 = 4 * 1024 * 1024;
 const MIGRATION: &str = ".elastos.installation-migrate";
 const HEAD: &str = "release-head.json";
 const RELEASE: &str = "release.json";
-pub(crate) const REPAIR: &str = concat!(
-    "Installed release inputs require repair. Keep the installation files and ask for help at ",
-    help_address!(),
-    "."
-);
-const SETUP: &str = "Installed component manifest verification failed. The program of Home and its other parts are not from the same release, for example after an installation that did not finish. Close Home, run `elastos setup`, then start Home again.";
+pub(crate) const REPAIR: &str = say!("cli.installed_release_inputs_require_repair_keep_2");
+const SETUP: &str = say!("cli.installed_component_manifest_verification_2");
+
+/// A refusal that names its part says what to do about it, and stays the first
+/// that a person reads. Every other one gets `context` in front.
+fn unless_named(error: anyhow::Error, context: &'static str) -> anyhow::Error {
+    if error.is::<ChangedPart>() {
+        error
+    } else {
+        error.context(context)
+    }
+}
 
 /// How one check reads the installed pair and the program it names.
 #[derive(Clone, Copy)]
@@ -190,6 +197,38 @@ pub(crate) fn read_signed_release(
     repair_version: bool,
     for_host_start: bool,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    read_signed_installation(data, binary, source, repair_version, for_host_start)
+        .map(|(installed, components)| (installed.release, components))
+}
+
+/// The digest of the installed program, which its signed release names.
+pub(crate) fn read_signed_program(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<String> {
+    read_signed_installation(data, binary, source, false, true)
+        .map(|(installed, _)| installed.binary_sha256)
+}
+
+/// The two signed files of the installed release, as they were signed: the head
+/// and the envelope.
+pub(crate) fn read_signed_pair(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    read_signed_installation(data, binary, source, false, true)
+        .map(|(installed, _)| (installed.head, installed.release))
+}
+
+fn read_signed_installation(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+    repair_version: bool,
+    for_host_start: bool,
+) -> Result<(InstalledRelease, Vec<u8>)> {
     if for_host_start {
         crate::install_transaction::authorize_host_start(data, binary)?;
     } else {
@@ -197,7 +236,7 @@ pub(crate) fn read_signed_release(
     }
     require_current_source(data, source)?;
     read_signed_release_after_gate(data, binary, source, repair_version, for_host_start)
-        .map(|(installed, components, _)| (installed.release, components))
+        .map(|(installed, components, _)| (installed, components))
 }
 
 #[cfg(unix)]
@@ -260,7 +299,7 @@ fn read_signed_release_after_gate(
             launch: for_host_start,
         },
     )
-    .context("Installed release envelope verification failed")?;
+    .map_err(|error| unless_named(error, say!("cli.installed_release_envelope_verification")))?;
     let components =
         read_regular(&data.join("components.json"), MAX_COMPONENTS, false).context(SETUP)?;
     admit_descriptor(
@@ -350,7 +389,7 @@ fn require_source_match(
             .is_some_and(
                 |stored| serde_json::to_value(stored).ok() == serde_json::to_value(source).ok()
             ),
-        "Installed trusted source changed. Check the update again."
+        say!("cli.installed_trusted_source_changed_check_the")
     );
     Ok(())
 }
@@ -359,8 +398,7 @@ fn require_source_match(
 #[derive(Debug)]
 pub(crate) struct PendingRecoveryOwner;
 
-const PENDING_RECOVERY_OWNER: &str =
-    "An interrupted update requires its original recovery owner before installed-input migration.";
+const PENDING_RECOVERY_OWNER: &str = say!("cli.an_interrupted_update_requires_its_original");
 
 impl std::fmt::Display for PendingRecoveryOwner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -374,7 +412,8 @@ fn require_no_pending(binary: &Path) -> Result<()> {
     if InstallTransaction::has_pending_recovery(binary) {
         let next = crate::install_transaction::recovery_instruction(binary).unwrap_or_default();
         return Err(anyhow::Error::from(PendingRecoveryOwner).context(format!(
-            "An interrupted update must be finished before installed-input migration. {next}"
+            say!("cli.an_interrupted_update_must_be_finished_before"),
+            next = next
         )));
     }
     Ok(())
@@ -395,19 +434,27 @@ fn read_pair(
     };
     let (installed, release) =
         read_pair_and_binary(data, binary, source, head, release, private, reading)?;
-    admit_complete_support(data, binary, &release).context(REPAIR)?;
+    admit_complete_support(data, binary, &release).map_err(|error| unless_named(error, REPAIR))?;
     Ok(installed)
+}
+
+fn changed_list(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    let part = ChangedPart::list(path, &error);
+    error.context(part)
 }
 
 fn admit_complete_support(data: &Path, binary: &Path, release: &serde_json::Value) -> Result<()> {
     let platform = &release["payload"]["platforms"][crate::update::detect_release_platform()];
-    let components = read_regular(&data.join("components.json"), MAX_COMPONENTS, false)?;
+    let list = data.join("components.json");
+    let components =
+        read_regular(&list, MAX_COMPONENTS, false).map_err(|error| changed_list(&list, error))?;
     let components_sha256 = hex::encode(Sha256::digest(&components));
     admit_descriptor(
         &platform["components"],
         &components_sha256,
         components.len() as u64,
-    )?;
+    )
+    .map_err(|error| changed_list(&list, error))?;
     // The signed descriptor binds chunked artifact bytes by checksum and size;
     // the head/release envelopes additionally have reconstructible metadata CIDs.
     admit_support(data, binary, &components)
@@ -434,7 +481,8 @@ fn read_pair_and_binary(
             read_regular(release, MAX_METADATA, private)?,
         )
     };
-    admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, reading).context(REPAIR)
+    admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, reading)
+        .map_err(|error| unless_named(error, REPAIR))
 }
 
 fn admit_pair_and_binary(
@@ -448,11 +496,17 @@ fn admit_pair_and_binary(
     anyhow::ensure!(
         fs::symlink_metadata(&source.install_path)?.is_file()
             && fs::canonicalize(&source.install_path)? == binary,
-        "Installed source binary path differs from its writer"
+        say!("cli.installed_source_binary_path_differs_from_its")
     );
     let platform = &release["payload"]["platforms"][crate::update::detect_release_platform()];
-    let (binary_sha256, binary_size) = program_digest(binary, reading.launch)?;
-    admit_descriptor(&platform["binary"], &binary_sha256, binary_size)?;
+    let checked = program_digest(binary, reading.launch).and_then(|(sha256, size)| {
+        crate::release_program::admit(platform, &sha256, size)?;
+        Ok(sha256)
+    });
+    let binary_sha256 = checked.map_err(|error| {
+        let part = ChangedPart::program(binary, &error);
+        error.context(part)
+    })?;
     Ok((
         InstalledRelease {
             head: head_bytes.to_vec(),
@@ -492,11 +546,11 @@ pub(crate) fn admit_candidate(
     )?;
     anyhow::ensure!(
         Path::new(&source.install_path) == binary,
-        "Installer source binary path differs from its writer"
+        say!("cli.installer_source_binary_path_differs_from_its")
     );
     let platform = &release["payload"]["platforms"][crate::update::detect_release_platform()];
-    admit_descriptor(
-        &platform["binary"],
+    crate::release_program::admit(
+        platform,
         &hex::encode(Sha256::digest(executable)),
         executable.len() as u64,
     )
@@ -518,7 +572,7 @@ fn admit_pair(
     )?;
     let signed_version = release["payload"]["version"]
         .as_str()
-        .context("Installed signed version missing")?;
+        .context(say!("cli.installed_signed_version_missing"))?;
     semver::Version::parse(signed_version)?;
     if !(repair_version
         && !source.installed_version.is_empty()
@@ -526,7 +580,7 @@ fn admit_pair(
     {
         anyhow::ensure!(
             signed_version == source.installed_version,
-            "Installed signed version differs from its source record"
+            say!("cli.installed_signed_version_differs_from_its")
         );
         semver::Version::parse(&source.installed_version)?;
     }
@@ -541,28 +595,28 @@ pub(crate) fn admit_descriptor(
     let cid = cid::Cid::try_from(
         descriptor["cid"]
             .as_str()
-            .context("Installed artifact CID is missing")?,
+            .context(say!("cli.installed_artifact_cid_is_missing"))?,
     )?;
     anyhow::ensure!(
         cid.hash().code() == 0x12
             && cid.hash().digest().len() == 32
             && matches!(cid.codec(), 0x55 | 0x70),
-        "Installed artifact CID is unsupported"
+        say!("cli.installed_artifact_cid_is_unsupported")
     );
-    anyhow::ensure!(
+    Differs::check(
         descriptor["sha256"].as_str() == Some(hash),
-        "Installed artifact differs from its signed checksum"
-    );
+        say!("cli.installed_artifact_differs_from_its_signed"),
+    )?;
     if cid.codec() == 0x55 {
         anyhow::ensure!(
             cid.hash().digest() == hex::decode(hash)?.as_slice(),
-            "Installed raw artifact CID differs from its checksum"
+            say!("cli.installed_raw_artifact_cid_differs_from_its")
         );
     }
-    anyhow::ensure!(
+    Differs::check(
         descriptor["size"].as_u64() == Some(size),
-        "Installed artifact differs from its signed size"
-    );
+        say!("cli.installed_artifact_differs_from_its_signed_2"),
+    )?;
     Ok(())
 }
 
@@ -590,46 +644,54 @@ fn admit_support(data: &Path, binary: &Path, components: &[u8]) -> Result<()> {
     for (name, component) in &manifest.external {
         let info = crate::setup::resolve_platform_info(component, &platform);
         let relative = crate::setup::resolve_install_path(component, info);
+        let every_home = required.is_some_and(|names| names.contains(name));
         if component.provider_runtime.is_some() {
             crate::setup::validate_provider_runtime(name, component)?;
-            // A provider outside the Home profile (for example custody-provider)
-            // is optional: verify it when installed, never require it.
-            let path = relative.map(|relative| data.join(relative));
-            let present = path
-                .as_ref()
-                .is_some_and(|path| fs::symlink_metadata(path).is_ok());
-            if present || required.is_some_and(|names| names.contains(name)) {
-                let path = path.context("Installed native provider path is missing")?;
-                check_parents(data, path.parent().context(REPAIR)?, false)?;
-                file_digest(&path)?;
-                crate::setup::verify_installed_component_binary(data, name, &path)?;
-            }
-        } else if let (Some(info), Some(relative)) = (info, relative) {
-            if info.extract_path.is_none() && name != "home" {
-                let path = data.join(relative);
-                let state = fs::symlink_metadata(&path);
-                if state.is_ok() || required.is_some_and(|names| names.contains(name)) {
-                    check_parents(data, path.parent().context(REPAIR)?, false)?;
-                    let (hash, _) = file_digest(&path)?;
-                    anyhow::ensure!(
-                        info.checksum.as_deref() == Some(format!("sha256:{hash}").as_str()),
-                        "Installed component differs from its signed checksum"
-                    );
-                }
-            }
+            anyhow::ensure!(
+                relative.is_some() || !every_home,
+                say!("cli.installed_native_provider_path_is_missing")
+            );
+        } else if name == "home" || info.is_none_or(|info| info.extract_path.is_some()) {
+            continue;
         }
+        let Some(path) = relative.map(|relative| data.join(relative)) else {
+            continue;
+        };
+        // A part outside the Home profile (for example custody-provider) is
+        // optional: verify it when installed, never require it.
+        let checked = present(&path).and_then(|present| {
+            if !present && !every_home {
+                return Ok(());
+            }
+            check_parents(data, path.parent().context(REPAIR)?, false)?;
+            let (hash, _) = file_digest(&path)?;
+            if component.provider_runtime.is_some() {
+                crate::setup::verify_installed_component_binary(data, name, &path)?;
+                return Ok(());
+            }
+            let signed = info.and_then(|info| info.checksum.as_deref());
+            Differs::check(
+                signed == Some(format!("sha256:{hash}").as_str()),
+                say!("cli.installed_component_differs_from_its_signed"),
+            )?;
+            Ok(())
+        });
+        checked.map_err(|error| {
+            let part = ChangedPart::listed(name, &path, info, every_home, &error);
+            error.context(part)
+        })?;
     }
     // The pinned catalogue is not Home's to require: Local AI verifies it on every
     // read, and Update/Undo repair it before admission.
     if manifest.external.contains_key("home") || manifest.capsules.contains_key("home") {
         let document = crate::api::browser_capsules::installed_home_document(data)
-            .context("Installed Home document is unavailable")?;
+            .context(say!("cli.installed_home_document_is_unavailable"))?;
         read_regular(&document, 2 * 1024 * 1024, false)?;
     }
     Ok(())
 }
 
-fn present(path: &Path) -> Result<bool> {
+pub(crate) fn present(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -717,7 +779,7 @@ fn read_regular(path: &Path, limit: u64, private: bool) -> Result<Vec<u8>> {
     read_capped(
         open_regular(path, private)?,
         limit,
-        "Installed input exceeds its byte bound",
+        say!("cli.installed_input_exceeds_its_byte_bound"),
     )
 }
 
@@ -739,11 +801,11 @@ pub(crate) static MARKETPLACE_DIGESTS: std::sync::OnceLock<(
 pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     let mut file = open_regular(path, false)?;
     let before = file.metadata()?;
-    let digest = crate::running_executable::sha256_of_all(&mut file)?;
+    let digest = crate::running_executable::sha256_of_file(&mut file)?;
     let after = file.metadata()?;
     anyhow::ensure!(
         before.len() == after.len() && before.modified()? == after.modified()?,
-        "Installed artifact changed during admission"
+        say!("cli.installed_artifact_changed_during_admission")
     );
     #[cfg(all(test, unix))]
     note_marketplace_check(path);
@@ -1132,13 +1194,16 @@ pub(crate) fn sign_recorded_test_install(
         .unwrap()
     };
     let runtime = data_dir.join("fixture-runtime-bin");
-    let runtime_bytes = b"fixture runtime";
-    std::fs::write(&runtime, runtime_bytes).unwrap();
+    // A test whose Home starts its app Runtime puts a copy of itself there.
+    if !runtime.exists() {
+        std::fs::write(&runtime, b"fixture runtime").unwrap();
+    }
+    let runtime_bytes = std::fs::read(&runtime).unwrap();
     let components = std::fs::read(data_dir.join("components.json")).unwrap();
     let mut payload = serde_json::json!({
         "schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
         "platforms":{(crate::update::detect_release_platform()):{
-            "binary":descriptor(runtime_bytes), "components":descriptor(&components)
+            "binary":descriptor(&runtime_bytes), "components":descriptor(&components)
         }}
     });
     if let Some(records) = capsule_records {

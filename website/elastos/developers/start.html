@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Build and preview your first app | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html" aria-current="page">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Build and preview your first app</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#what-you-need">What you need</a></li><li><a href="#make-the-app">Make the app</a></li><li><a href="#build-it-sign-it-look-at-it">Build it, sign it, look at it</a></li><li><a href="#change-it">Change it</a></li><li><a href="#where-to-go-now">Where to go now</a></li></ul></nav>
+<p>You make an app with a button and a text field, look at it in a preview, and change it. The preview does not start Home, and nobody else sees your app. <code>sign</code> keeps <a href="publish.html#your-publisher-key">your publisher key</a> in the ElastOS folder on this computer, where Home has its files too: it is in <code>publisher</code>, and the files that are there already stay as they are.</p>
+<h2 id="what-you-need"><a href="#what-you-need">What you need</a></h2>
+<p>Use a Mac with Apple silicon or a computer running Linux 6.2 or newer on x86-64 or ARM64 with Landlock enabled. On Linux, Rust needs a C compiler named <code>cc</code>. Run <code>cc --version</code> to check. If it is missing on Ubuntu or Debian, run <code>sudo apt install build-essential</code> before you start.</p>
+<p>The test script has ten minutes to reach the preview on a computer with Rust and the build tools installed. Your setup and first run can take longer.</p>
+<p>You need the <code>elastos</code> release program. If you have it already, go to the Rust step. Otherwise, install ElastOS with this command.</p>
+<figure class="install"><figcaption>Terminal</figcaption><pre tabindex="0"><code>curl -fsSL https://elastos.elacitylabs.com/install.sh | bash</code></pre></figure>
+<p>Rust makes the program out of your source. If you do not have it, this brings Rust and its part for apps:</p>
+<figure class="setup"><figcaption>Terminal</figcaption><pre tabindex="0"><code>curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --target wasm32-unknown-unknown</code></pre></figure>
+<p>Then open a new terminal. If you have Rust already, run <code>rustup target add wasm32-unknown-unknown</code>.</p>
+<h2 id="make-the-app"><a href="#make-the-app">Make the app</a></h2>
+<p>For a Rust project, start the name with a lowercase letter from <code>a</code> to <code>z</code>. Use up to 64 lowercase letters, digits and hyphens. End with a letter or digit. Home reserves names that start with <code>home</code> or <code>wallet</code> and the names of its own apps.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init my-app
+cd my-app</code></pre></figure>
+<p>You now have a project of its own. <code>src/lib.rs</code> is your app, <code>capsule.json</code> says what it is called and what it may ask for, and <code>lib/</code> and <code>wit/</code> hold what the app needs from ElastOS.</p>
+<h2 id="build-it-sign-it-look-at-it"><a href="#build-it-sign-it-look-at-it">Build it, sign it, look at it</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;app-id&gt;
+  signer_did:     &lt;your-key&gt;
+  fingerprint:    &lt;fingerprint&gt;</code></pre></figure>
+<p>The first build downloads the packages your app needs. <code>sign</code> made your publisher key, if you had none yet, and it stays on this computer. <code>bundle_cid</code> is the ID of exactly this app: one changed byte gives another ID. <code>build</code> printed one too, for the app without your signature. The one from <code>sign</code> counts.</p>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>'my-app' is running in a preview, on this computer only.
+Open: &lt;preview&gt;
+App: &lt;app-id&gt;
+Signed by: &lt;your-key&gt;</code></pre></figure>
+<p>Your browser opens and shows the app. Press the button, and write a note.</p>
+<p>Press Ctrl-C in the terminal to end the preview.</p>
+<h2 id="change-it"><a href="#change-it">Change it</a></h2>
+<p>Give the app a title of its own.</p>
+<figure class="replace"><figcaption>In src/lib.rs, change this</figcaption><pre tabindex="0"><code>page.heading(1, "Starter")?;</code></pre></figure>
+<figure class="with"><figcaption>to this</figcaption><pre tabindex="0"><code>page.heading(1, "My first app")?;</code></pre></figure>
+<p>Change the button label to match the new count.</p>
+<figure class="replace"><figcaption>In src/lib.rs, change this</figcaption><pre tabindex="0"><code>page.button("increment", "Add one")?;</code></pre></figure>
+<figure class="with"><figcaption>to this</figcaption><pre tabindex="0"><code>page.button("increment", "Add ten")?;</code></pre></figure>
+<p>Add ten each time you press the button.</p>
+<figure class="replace"><figcaption>In src/lib.rs, change this</figcaption><pre tabindex="0"><code>self.presses = self.presses.saturating_add(1);</code></pre></figure>
+<figure class="with"><figcaption>to this</figcaption><pre tabindex="0"><code>self.presses = self.presses.saturating_add(10);</code></pre></figure>
+<p><code>cargo test</code> runs the app's own tests on your computer. The project came with one, and it now finds a mistake:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>test tests::a_press_adds_one ... FAILED
+test result: FAILED. 0 passed; 1 failed; …</code></pre></figure>
+<p>The test still says what you wanted before. Tell it what you want now:</p>
+<figure class="replace"><figcaption>In src/lib.rs, change this</figcaption><pre tabindex="0"><code>assert_eq!(app.presses, 1);</code></pre></figure>
+<figure class="with"><figcaption>to this</figcaption><pre tabindex="0"><code>assert_eq!(app.presses, 10);</code></pre></figure>
+<p>Give the test the same name as the behavior it checks.</p>
+<figure class="replace"><figcaption>In src/lib.rs, change this</figcaption><pre tabindex="0"><code>fn a_press_adds_one() {</code></pre></figure>
+<figure class="with"><figcaption>to this</figcaption><pre tabindex="0"><code>fn a_press_adds_ten() {</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build --replace
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<p>That is the whole round: change, test, build, sign, look.</p>
+<h2 id="where-to-go-now"><a href="#where-to-go-now">Where to go now</a></h2>
+<ul><li><a href="app.html">How an app works</a> explains the two functions in <code>src/lib.rs</code>.</li><li><a href="files.html">Files and saved data</a> lets the app remember something.</li><li><a href="publish.html">Publish an app</a> brings it to other people.</li></ul>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="index.html">Make an app for ElastOS</a><a class="next" href="app.html">How an app works</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

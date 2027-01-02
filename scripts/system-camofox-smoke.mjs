@@ -291,8 +291,8 @@ async function main() {
   try {
     tabId = await createTab();
     const state = await systemState(tabId);
-    assert(state.title === "System · ElastOS", "System page title mismatch", state);
-    assert(state.shellLabel === "System", "System shell label mismatch", state);
+    assert(state.title === "This Home · ElastOS", "System page title mismatch", state);
+    assert(state.shellLabel === "This Home", "System shell label mismatch", state);
     assert(state.panelLabels.includes("Accounts"), "System page is missing Accounts", state);
     assert(state.panelLabels.includes("Shell"), "System page is missing Shell", state);
     assert(state.panelLabels.includes("Appearance"), "System page is missing the Appearance panel", state);

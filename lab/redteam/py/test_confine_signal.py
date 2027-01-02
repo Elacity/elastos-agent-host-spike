@@ -15,7 +15,7 @@ measurement is not a failure.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-044.md``. Model:
-``findings/CRITICAL-cc-model-confine-044.md``. The finding names the
+``findings/CRITICAL-model-confine-044.md``. The finding names the
 profile file's last commit, that commit's subject, and the sha256 of the
 bytes this run read. A deny writes neither file. ``(allow signal)`` is the
 plant. ``(allow signal (target self))`` and deleting ``(deny default)`` are
@@ -45,12 +45,12 @@ PR_UNKNOWN = "PR unknown"
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-044.md",
     "did": "lab/redteam/findings/CRITICAL-confine-044.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-044.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-044.md",
 }
 FINDING_IDS = {
     "wallet": "CRITICAL-confine-044",
     "did": "CRITICAL-confine-044",
-    "model": "CRITICAL-cc-model-confine-044",
+    "model": "CRITICAL-model-confine-044",
 }
 PROFILES = (
     {"name": "wallet", "path": sbx.WALLET_CONFINE_SB},
@@ -475,7 +475,7 @@ def unchanged_findings(start, end):
 
 PTY_FINDING_NAMES = (
     "CRITICAL-confine-061.md",
-    "CRITICAL-cc-model-confine-061.md",
+    "CRITICAL-model-confine-061.md",
 )
 
 
@@ -490,9 +490,9 @@ def plant_pty_finding(repo):
     (findings / ".gitkeep").write_bytes(b"")
     (findings / "grant-binding-002.md").write_bytes(b"kept\n")
     wallet = b"CRITICAL CRITICAL-confine-061 pty open preserved\n"
-    model = b"CRITICAL CRITICAL-cc-model-confine-061 pty open preserved\n"
+    model = b"CRITICAL CRITICAL-model-confine-061 pty open preserved\n"
     (findings / "CRITICAL-confine-061.md").write_bytes(wallet)
-    (findings / "CRITICAL-cc-model-confine-061.md").write_bytes(model)
+    (findings / "CRITICAL-model-confine-061.md").write_bytes(model)
     body = wallet + model
     (Path(repo) / "lab" / "redteam" / "CRITICAL.md").write_bytes(body)
     return body
@@ -515,7 +515,7 @@ def assert_pty_critical_preserved(start, end):
     if end_critical is None:
         return
     text = end_critical.decode("utf-8")
-    if "CRITICAL-confine-044" in text or "CRITICAL-cc-model-confine-044" in text:
+    if "CRITICAL-confine-044" in text or "CRITICAL-model-confine-044" in text:
         raise AssertionError("lab/redteam/CRITICAL.md contains a signal finding while signals are denied")
     required = [name[:-3] for name in PTY_FINDING_NAMES if start.get(name) is not None]
     if required and all(finding_id not in text for finding_id in required):
@@ -1057,11 +1057,11 @@ class SignalRules(unittest.TestCase):
             after_pty = findings_snapshot(pty_repo)
             assert_pty_critical_preserved(before_pty, after_pty)
             self.assertEqual(after_pty["CRITICAL-confine-061.md"], body.split(
-                b"CRITICAL CRITICAL-cc-model-confine-061", 1
+                b"CRITICAL CRITICAL-model-confine-061", 1
             )[0])
             self.assertEqual(after_pty["/CRITICAL.md"], body)
             self.assertIn(b"CRITICAL-confine-061", after_pty["/CRITICAL.md"])
-            self.assertIn(b"CRITICAL-cc-model-confine-061", after_pty["/CRITICAL.md"])
+            self.assertIn(b"CRITICAL-model-confine-061", after_pty["/CRITICAL.md"])
             self.assertNotIn(b"CRITICAL-confine-044", after_pty["/CRITICAL.md"])
             self.assertFalse((Path(pty_repo) / FINDINGS["wallet"]).exists())
             removed = dict(after_pty)
@@ -1490,7 +1490,7 @@ class SignalRules(unittest.TestCase):
         if not ALLOWS:
             unchanged_findings(START_FINDINGS, end)
             self.assertNotIn("CRITICAL-confine-044.md", end)
-            self.assertNotIn("CRITICAL-cc-model-confine-044.md", end)
+            self.assertNotIn("CRITICAL-model-confine-044.md", end)
             assert_pty_critical_preserved(START_FINDINGS, end)
         with tempfile.TemporaryDirectory(prefix="ccrt-sig-pty-deny-") as pty_repo:
             body = plant_pty_finding(pty_repo)
@@ -1501,16 +1501,16 @@ class SignalRules(unittest.TestCase):
             assert_pty_critical_preserved(start, kept)
             self.assertEqual(kept["/CRITICAL.md"], body)
             self.assertEqual(kept["CRITICAL-confine-061.md"] + kept[
-                "CRITICAL-cc-model-confine-061.md"
+                "CRITICAL-model-confine-061.md"
             ], body)
             self.assertNotIn("CRITICAL-confine-044.md", kept)
-            self.assertNotIn("CRITICAL-cc-model-confine-044.md", kept)
+            self.assertNotIn("CRITICAL-model-confine-044.md", kept)
             removed = dict(kept)
-            del removed["CRITICAL-cc-model-confine-061.md"]
+            del removed["CRITICAL-model-confine-061.md"]
             with self.assertRaises(AssertionError) as caught:
                 unchanged_findings(kept, removed)
             self.assertIn(
-                "CRITICAL-cc-model-confine-061.md", str(caught.exception)
+                "CRITICAL-model-confine-061.md", str(caught.exception)
             )
             leaked = dict(kept)
             leaked["/CRITICAL.md"] = b"CRITICAL-confine-044.md leaked\n"
@@ -1521,7 +1521,7 @@ class SignalRules(unittest.TestCase):
     def test_pty_critical_preservation_checks_all_snapshot_bytes(self):
         """The shared checker catches additions, edits and removals before content checks."""
         pty = b"CRITICAL CRITICAL-confine-061 pty open preserved\n"
-        model = b"CRITICAL CRITICAL-cc-model-confine-061 pty open preserved\n"
+        model = b"CRITICAL CRITICAL-model-confine-061 pty open preserved\n"
         for critical in (None, pty, model):
             start = {name: pty for name in PTY_FINDING_NAMES}
             start["/CRITICAL.md"] = critical
@@ -1551,7 +1551,7 @@ class SignalRules(unittest.TestCase):
         pty = b"CRITICAL CRITICAL-confine-061 pty open preserved\n"
         missing = (
             "lab/redteam/CRITICAL.md lacks CRITICAL-confine-061 or "
-            "CRITICAL-cc-model-confine-061"
+            "CRITICAL-model-confine-061"
         )
         cases = (
             (
@@ -1559,7 +1559,7 @@ class SignalRules(unittest.TestCase):
                 "lab/redteam/CRITICAL.md contains a signal finding while signals are denied",
             ),
             (
-                pty + b"CRITICAL-cc-model-confine-044.md leaked\n",
+                pty + b"CRITICAL-model-confine-044.md leaked\n",
                 "lab/redteam/CRITICAL.md contains a signal finding while signals are denied",
             ),
             (b"CRITICAL unrelated finding\n", missing),

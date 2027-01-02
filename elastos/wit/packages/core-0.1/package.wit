@@ -1,51 +1,108 @@
-// Modular core bus package. Digests are pinned in elastos-common wit_pins.
-// Its interfaces say the same as elastos/wit-bus-v2/elastos-bus-v2.wit until
-// ElastOS 3.0 is released. After that release it is frozen: a change gets a
-// new version beside it.
+// Core: what every app gets. Digests are pinned in elastos-common wit_pins.
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it. docs/BUS_V2.md says what Home
+// checks at each call.
 
 package elastos:core@0.1.0;
 
 interface types {
   type resource-uri = string;
-  type grant-id = string;
   type request-id = string;
   variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }
-  record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }
-  record invoke-request { %resource: resource-uri, operation: string, grant: option<grant-id>, params: list<u8> }
-  record invoke-status { status: string, audit: option<request-id> }
-  variant event {
-    stop-requested,
-    user-input(list<u8>),
-    message(list<u8>),
-    grant-revoked(grant-id),
-    opened,
-    closed,
-    pressed(string),
-    text-submitted(tuple<string, string>), // action, text
-    tab-selected(string), // declared tab action
-    confirmed(string), // declared confirmation action
-    toggle-changed(tuple<string, bool>),
-    select-changed(tuple<string, string>),
-    cancelled(string), // file-picker action
-    file-picked(tuple<string, grant-id>), // action, grant; read via elastos://picker/selection
+}
+
+// What only Home can give out. An app cannot make a handle, write one down or
+// pass it to another app. A handle is good for this app in this session. It is
+// worth nothing after the app has ended, after Home has started again, and
+// from the moment at which the person takes the right back.
+interface handles {
+  use types.{bus-error, resource-uri};
+
+  // Names a right in `grant-revoked`. It is no right itself: no call takes it.
+  type grant-key = u64;
+
+  // A right: one thing, and what the app may do with it.
+  resource grant {
+    key: func() -> grant-key;
+    %resource: func() -> resource-uri;
+    actions: func() -> list<string>;
+    // Milliseconds since 1970, to show it. Home itself decides when it is over.
+    expires-at-ms: func() -> option<u64>;
   }
+
+  // Somebody whom this person chose for the app, or who wrote to it. Who they
+  // are and how they are reached stays in Home. It is no right to reach them.
+  resource person {
+    // To know the same person again after a restart. Another app gets another
+    // one for them, and nobody can be reached with it.
+    conversation: func() -> string;
+    // What this person calls them, to show it. Two people can have one name.
+    name: func() -> string;
+  }
+
+  // Home asks the person. Exactly one action for now.
+  request: async func(%resource: resource-uri, actions: list<string>, reason: string) -> result<grant, bus-error>;
 }
-interface capabilities {
-  use types.{grant, bus-error};
-  request: async func(%resource: string, actions: list<string>, reason: string) -> result<grant, bus-error>;
-}
+
+// The general call: files, and the services in the closed list of
+// docs/BUS_V2.md. Without a right there is no call. What has an interface of
+// its own, such as messages, is refused here, and so is every name of a network.
 interface providers {
-  use types.{invoke-request, invoke-status, bus-error};
+  use types.{bus-error, request-id, resource-uri};
+  use handles.{grant};
+  record invoke-request { on: borrow<grant>, %resource: resource-uri, operation: string, params: list<u8> }
+  record invoke-status { status: string, audit: option<request-id> }
   invoke: async func(request: invoke-request, body: option<stream<u8>>)
     -> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;
 }
+
 interface clock { now-ms: func() -> u64; sleep-until-ms: async func(deadline: u64); }
 interface random { fill: func(len: u32) -> list<u8>; }
 interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option<string> } info: func() -> runtime-info; }
 interface identity { record identity-context { principal: option<string>, principal-did: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
-interface lifecycle { use types.{event, bus-error}; run: async func(events: stream<event>) -> result<_, bus-error>; }
+
+interface lifecycle {
+  use types.{bus-error};
+  use handles.{grant, grant-key};
+
+  // What a person did on the screen of elastos:ui@0.2.
+  variant deed {
+    pressed,
+    // A text field was sent.
+    text(string),
+    tab-selected,
+    // The yes to a confirmation.
+    confirmed,
+    toggled(bool),
+    selected(string),
+    // A file for the app, read through localhost://picker/selection.
+    file-picked(grant),
+    // The list of files was closed without a choice.
+    cancelled,
+  }
+
+  // `revision` is the screen that the person had in front of them, as
+  // ui.present answered it. Home takes an input only for the screen of that
+  // moment. When the app has shown another one since, this input is not meant
+  // for it.
+  record input { revision: u64, action: string, deed: deed }
+
+  variant event {
+    // Home ends the app now. Nothing comes after it.
+    stop-requested,
+    opened,
+    closed,
+    message(list<u8>),
+    // The right with this key is over. Its handle is worth nothing any more.
+    grant-revoked(grant-key),
+    input(input),
+  }
+
+  run: async func(events: stream<event>) -> result<_, bus-error>;
+}
+
 world core {
-  import runtime; import identity; import capabilities; import providers;
+  import runtime; import identity; import handles; import providers;
   import clock; import random;
   export lifecycle;
 }

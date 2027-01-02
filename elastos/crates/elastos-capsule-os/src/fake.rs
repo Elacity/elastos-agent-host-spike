@@ -6,9 +6,10 @@ use std::future::Future;
 use elastos_frame_rules::action_refusal;
 
 use crate::host::{
-    check_rooted_uri, check_utf8_text, Bus, Call, Grant, HostError, IdentityContext, RuntimeInfo,
-    SHARED_FILE,
+    check_rooted_uri, check_utf8_text, Bus, Call, Grant, HostError, IdentityContext, PassProof,
+    RuntimeInfo, SHARED_FILE,
 };
+use crate::messages::{Delivery, MessageError, MessageEvent, Person, MESSAGE};
 use crate::ui::{Block, Document};
 
 #[derive(Clone, Debug, Default)]
@@ -29,6 +30,20 @@ pub struct FakeHost {
     pub answers: BTreeMap<String, VecDeque<Result<Vec<u8>, HostError>>>,
     /// Every call the app made.
     pub calls: Vec<Call>,
+    /// Home's answers about the pass, in this order. After them Home says no.
+    pub passes: VecDeque<Result<PassProof, HostError>>,
+    pub pass_holder: String,
+    /// The contacts of the person. They choose the first one, or nobody.
+    pub contacts: Vec<Person>,
+    /// What comes to the app next. After that the app waits.
+    pub messages: VecDeque<Result<MessageEvent, MessageError>>,
+    /// Every message that the app sent: the conversation and the text. The IDs
+    /// are "sent-0" and so on.
+    pub sent: Vec<(String, String)>,
+    /// What became of these. The others wait.
+    pub delivery: BTreeMap<String, Delivery>,
+    /// The messages that the app called shown.
+    pub shown: Vec<String>,
     grants: Vec<Grant>,
     presented: Vec<Document>,
 }
@@ -111,6 +126,10 @@ impl Bus for FakeHost {
         std::future::ready(self.show(document))
     }
 
+    fn screens(&self) -> u64 {
+        self.presented.len() as u64
+    }
+
     fn run_part<'a>(
         &'a mut self,
         name: &'a str,
@@ -138,9 +157,98 @@ impl Bus for FakeHost {
     fn identity_context(&self) -> IdentityContext {
         self.identity.clone()
     }
+
+    fn pass_holder(&self) -> String {
+        self.pass_holder.clone()
+    }
+
+    fn pass_proof<'a>(
+        &'a mut self,
+        _nonce: &'a [u8],
+    ) -> impl Future<Output = Result<PassProof, HostError>> + 'a {
+        let no = || HostError::Denied("this person does not hold the paid item".into());
+        std::future::ready(self.passes.pop_front().unwrap_or_else(|| Err(no())))
+    }
+
+    async fn choose_person<'a>(&'a mut self, _reason: &'a str) -> Result<Person, MessageError> {
+        let nobody = || MessageError::NoCapability("the person chose nobody".into());
+        self.contacts.first().cloned().ok_or_else(nobody)
+    }
+
+    async fn person_again<'a>(&'a mut self, conversation: &'a str) -> Result<Person, MessageError> {
+        self.contact(conversation).cloned()
+    }
+
+    async fn send_message<'a>(
+        &'a mut self,
+        conversation: &'a str,
+        grant: &'a str,
+        body: &'a str,
+        _attachments: &'a [String],
+    ) -> Result<String, MessageError> {
+        self.may(grant, crate::messages::MAY_SEND)?;
+        self.contact(conversation)?;
+        self.sent.push((conversation.into(), body.into()));
+        Ok(format!("sent-{}", self.sent.len() - 1))
+    }
+
+    async fn message_state<'a>(
+        &'a mut self,
+        grant: &'a str,
+        message: &'a str,
+    ) -> Result<Delivery, MessageError> {
+        self.may(grant, crate::messages::MAY_RECEIVE)?;
+        let known = (0..self.sent.len()).any(|number| message == format!("sent-{number}"));
+        let state = self.delivery.get(message).cloned();
+        let unknown = || MessageError::Rejected("Home knows no such message of this app".into());
+        known
+            .then(|| state.unwrap_or(Delivery::Waiting))
+            .ok_or_else(unknown)
+    }
+
+    async fn message_shown<'a>(
+        &'a mut self,
+        grant: &'a str,
+        message: &'a str,
+    ) -> Result<(), MessageError> {
+        self.may(grant, crate::messages::MAY_TELL)?;
+        self.shown.push(message.into());
+        Ok(())
+    }
+
+    fn next_message(
+        &mut self,
+        grant: &str,
+    ) -> impl Future<Output = Result<MessageEvent, MessageError>> + 'static {
+        let may = self.may(grant, crate::messages::MAY_RECEIVE);
+        let next = may.map_or_else(|why| Some(Err(why)), |()| self.messages.pop_front());
+        async move {
+            match next {
+                Some(next) => next,
+                None => std::future::pending().await,
+            }
+        }
+    }
 }
 
 impl FakeHost {
+    /// Whether this grant is the right that a call about messages needs.
+    fn may(&self, grant: &str, resource: &str) -> Result<(), MessageError> {
+        let is = |held: &&Grant| {
+            held.id == grant && held.resource == resource && held.actions == [MESSAGE]
+        };
+        let missing = || MessageError::NoCapability("this is no right for that".into());
+        self.grants.iter().find(is).map(|_| ()).ok_or_else(missing)
+    }
+
+    fn contact(&self, conversation: &str) -> Result<&Person, MessageError> {
+        let mut contacts = self.contacts.iter();
+        let nobody = || MessageError::Rejected("this person is not one of your contacts".into());
+        contacts
+            .find(|person| person.conversation == conversation)
+            .ok_or_else(nobody)
+    }
+
     fn grant(
         &mut self,
         resource: &str,

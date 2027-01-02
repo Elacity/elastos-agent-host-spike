@@ -1,0 +1,6438 @@
+{
+  "browser/display.attach": {
+    "description": "Send connection details to the engine to attach sound and picture. No charge or deletion.",
+    "input_schema": {
+      "description": "Use the page ID in the path. Send one signal at a time.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "display_attach"
+              ]
+            },
+            "request_id": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{32}$",
+              "examples": [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            },
+            "display_generation": {
+              "type": "string",
+              "pattern": "^display:[a-f0-9]{32}$",
+              "examples": [
+                "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "request_id",
+            "display_generation"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "offer"
+              ]
+            },
+            "display_generation": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^display:[a-f0-9]{32}$",
+              "examples": [
+                "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "video",
+                "audio"
+              ]
+            },
+            "sdp": {
+              "type": "string",
+              "examples": [
+                "v=0\r\n"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "sdp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "answer"
+              ]
+            },
+            "display_generation": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^display:[a-f0-9]{32}$",
+              "examples": [
+                "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "video",
+                "audio"
+              ]
+            },
+            "sdp": {
+              "type": "string",
+              "examples": [
+                "v=0\r\n"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "sdp"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "candidate"
+              ]
+            },
+            "display_generation": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^display:[a-f0-9]{32}$",
+              "examples": [
+                "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "video",
+                "audio"
+              ]
+            },
+            "candidate": {
+              "type": "object",
+              "examples": [
+                {
+                  "candidate": "candidate:1 1 udp 1 127.0.0.1 4000 typ host"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "candidate"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "end_of_candidates"
+              ]
+            },
+            "display_generation": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^display:[a-f0-9]{32}$",
+              "examples": [
+                "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              ]
+            },
+            "channel": {
+              "type": "string",
+              "enum": [
+                "video",
+                "audio"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "page_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "previous_display_generation": {
+          "type": "string"
+        },
+        "display_generation": {
+          "type": "string"
+        },
+        "initial_offer": {
+          "type": "object"
+        },
+        "audio_offer": {
+          "type": "object"
+        },
+        "type": {
+          "type": "string"
+        },
+        "sdp": {
+          "type": "string"
+        },
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema"
+      ],
+      "additionalProperties": true
+    }
+  },
+  "browser/exit.select": {
+    "description": "Replace the display or connection choice. Home can send the current address again. No charge.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "way_out": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "browser/page.close": {
+    "description": "Tell the engine to close this page. Unsaved changes can be discarded. No charge.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string",
+          "enum": [
+            "elastos.browser.close-request/v2"
+          ]
+        },
+        "cleanup_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9:_-]{1,128}$"
+        },
+        "browser_instance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "cleanup_id"
+      ],
+      "additionalProperties": false,
+      "description": "Use the page ID in the path and the cleanup ID from open."
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "page_id": {
+          "type": "string"
+        },
+        "cleanup_id": {
+          "type": "string"
+        },
+        "closed": {
+          "type": "boolean"
+        },
+        "already_closed": {
+          "type": "boolean"
+        },
+        "terminal_effects": {
+          "type": "object"
+        },
+        "cleanup": {
+          "type": "object"
+        },
+        "browser_instance": {
+          "type": "string"
+        },
+        "profile_durability": {
+          "type": "string"
+        },
+        "transport_proof": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "page_id",
+        "cleanup_id",
+        "closed",
+        "terminal_effects",
+        "cleanup"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "browser/page.input": {
+    "description": "Send an action to the page. Input is free. Actions on a site can cost money, share data or delete items.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "object",
+          "examples": [
+            {
+              "type": "resize",
+              "width": 800,
+              "height": 600
+            }
+          ]
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "additionalProperties": false,
+      "description": "Use the page ID in the path. The selected engine reads the event."
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "page_id": {
+          "type": "string"
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tab": {
+          "type": "string"
+        },
+        "tabs": {
+          "type": "object"
+        },
+        "actual_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "can_go_back": {
+          "type": "boolean"
+        },
+        "can_go_forward": {
+          "type": "boolean"
+        },
+        "download": {
+          "type": "object"
+        },
+        "direct_network": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "page_id",
+        "accepted"
+      ],
+      "additionalProperties": true,
+      "description": "The engine can include page details specific to the event."
+    }
+  },
+  "browser/page.navigate": {
+    "description": "Go to the address in the chosen tab. Home sends the address to the selected services. This call is free and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "tab": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "browser/page.open": {
+    "description": "Open a website or return a way to check progress. Home sends the address to the selected services. This call is free and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "examples": [
+            "https://example.org/"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_exit_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "adapter_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "browser_instance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 320,
+              "maximum": 3840
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 240,
+              "maximum": 2160
+            }
+          },
+          "required": [
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
+        },
+        "viewer": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "time_zone": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "languages": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "display_mode": {
+          "type": "string",
+          "enum": [
+            "webrtc_remote_display"
+          ]
+        },
+        "guarantee_level": {
+          "type": "string",
+          "enum": [
+            "mechanism_microvm"
+          ]
+        },
+        "async_open": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "url",
+        "display_mode",
+        "guarantee_level"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "open_id": {
+              "type": "string"
+            },
+            "status_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema",
+            "status",
+            "open_id",
+            "status_url"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "guarantee_level": {
+              "type": "string"
+            },
+            "stream_session": {
+              "type": "object"
+            },
+            "engine_page": {
+              "type": "object"
+            },
+            "runtime_cleanup": {
+              "type": "object",
+              "properties": {
+                "schema": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "schema",
+                "id"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "schema",
+            "url",
+            "target",
+            "guarantee_level",
+            "stream_session",
+            "engine_page",
+            "runtime_cleanup"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "browser/profile.reset": {
+    "description": "Delete the saved browser profile and cookies on this Home. This is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string"
+            },
+            "storage": {
+              "type": "string"
+            },
+            "storage_posture": {
+              "type": "string"
+            },
+            "protected_storage": {
+              "type": "boolean"
+            },
+            "encrypted": {
+              "type": "boolean"
+            },
+            "recoverable": {
+              "type": "boolean"
+            },
+            "recovery": {
+              "type": "string"
+            },
+            "uri": {
+              "type": "string"
+            },
+            "reset": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema",
+            "scope",
+            "storage",
+            "storage_posture",
+            "protected_storage",
+            "encrypted",
+            "recoverable",
+            "recovery",
+            "uri",
+            "reset"
+          ],
+          "additionalProperties": false
+        },
+        "removed_profile_disk": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "status",
+        "profile",
+        "removed_profile_disk"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/balance": {
+    "description": "Read a balance. The chain service can receive the address. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "block": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "network",
+        "address"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "native_symbol": {
+          "type": "string"
+        },
+        "block": {
+          "type": "string"
+        },
+        "balance_hex": {
+          "type": "string"
+        },
+        "balance_sats": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confirmed_sats": {
+          "type": "integer"
+        },
+        "mempool_sats": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "network",
+        "address",
+        "native_symbol"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/block_number": {
+    "description": "Read the latest block number or height. The chain service can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "block_number_hex": {
+          "type": "string"
+        },
+        "block_number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "block_height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/networks": {
+    "description": "List the configured chains and their public details. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "networks": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "required": [
+        "networks"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/node_lifecycle": {
+    "description": "Record and read the node state. Only the status action is available. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "status"
+          ]
+        }
+      },
+      "required": [
+        "network",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "network": {
+          "type": "object"
+        },
+        "managed": {
+          "type": "boolean"
+        },
+        "control_available": {
+          "type": "boolean"
+        },
+        "control_reason": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "first_seen_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "updated_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "schema",
+        "network",
+        "managed",
+        "control_available",
+        "control_reason",
+        "action",
+        "state",
+        "first_seen_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/proof": {
+    "description": "Read chain status or progress and return a dated hash of the result. The chain service can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "proof_kind": {
+          "type": "string",
+          "enum": [
+            "status",
+            "sync_health"
+          ]
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "proof_kind",
+        "subject"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "network": {
+          "type": "string"
+        },
+        "proof_kind": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "evidence_hash": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "schema",
+        "network",
+        "proof_kind",
+        "subject",
+        "evidence_hash",
+        "created_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/receipt": {
+    "description": "Look up a receipt by transaction hash. The chain service can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "hash"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "receipt": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "network",
+        "hash",
+        "receipt"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/status": {
+    "description": "Read the selected chain and its latest block. The chain service can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "object"
+        },
+        "chain_id_hex": {
+          "type": "string"
+        },
+        "block_number_hex": {
+          "type": "string"
+        },
+        "block_number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "chain": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "block_height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "headers": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "best_block_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "initial_block_download": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "verification_progress": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "timestamp": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tx_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/sync_health": {
+    "description": "Check whether the selected chain is up to date. The chain service can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "object"
+        },
+        "synced": {
+          "type": "boolean"
+        },
+        "syncing": {
+          "type": "boolean"
+        },
+        "sync": {
+          "type": "object"
+        },
+        "block_height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "headers": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "initial_block_download": {
+          "type": "boolean"
+        },
+        "verification_progress": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "backend": {
+          "type": "string"
+        },
+        "best_block_hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "synced",
+        "syncing"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "chain-provider/transaction": {
+    "description": "Look up a transaction by transaction hash. The chain service can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "hash"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "type": "string"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "transaction": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "network",
+        "hash",
+        "transaction"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "creator/content.protect_and_list": {
+    "description": "Supply protection terms to list copies for sale. Others can receive the listing and the sale can cost fees. This deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protection": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "runtime_custody"
+                  ]
+                },
+                "copies": {
+                  "type": "string"
+                },
+                "price": {
+                  "type": "string"
+                },
+                "channel": {
+                  "type": "string"
+                },
+                "pay_token": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "listing": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "category": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "thumbnail": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "mime": {
+                          "type": "string"
+                        },
+                        "bytes_base64": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "mime",
+                        "bytes_base64"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "royalties": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "address": {
+                            "type": "string"
+                          },
+                          "units": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "address",
+                          "units"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "access_method": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "free",
+                        "buy_once",
+                        "buy_and_resell",
+                        null
+                      ]
+                    },
+                    "reseller_cut": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "adult": {
+                      "type": "boolean"
+                    },
+                    "licensing": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "legal_attestation": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "additionalProperties": false
+                },
+                "new_attempt": {
+                  "type": "boolean"
+                },
+                "pool_did": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "mode",
+                "copies",
+                "price",
+                "channel"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "runtime_custody_resume"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "examples": [
+            {
+              "mode": "runtime_custody",
+              "copies": "1",
+              "price": "1",
+              "channel": "art"
+            }
+          ],
+          "description": "For a new protected listing give copies, decimal price and channel. Resume uses the saved terms."
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "uri": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "receipt": {
+          "type": "object"
+        },
+        "availability": {
+          "type": "object"
+        },
+        "content_security": {
+          "type": "object"
+        },
+        "published_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "listing_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "object",
+        "uri",
+        "cid",
+        "receipt",
+        "availability",
+        "content_security",
+        "published_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "creator/library.roots": {
+    "description": "List the places you can open in Library. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "uri": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "metadata": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "schema",
+              "id",
+              "label",
+              "uri",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "roots"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "creator/library.stat": {
+    "description": "Read one item’s details. A remote store can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.known_pools.read": {
+    "description": "List the pools this Home knows and when their records expire. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "pools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pool": {
+                "type": "string"
+              },
+              "address": {
+                "type": "string"
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "members": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "servers": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "expires_at": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "fetched_at": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "pool",
+              "address",
+              "sequence",
+              "members",
+              "servers",
+              "expires_at",
+              "fetched_at"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "pools"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.node.register": {
+    "description": "Register a member on this Home again from the saved card. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "share": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255,
+          "description": "Member number in the path."
+        }
+      },
+      "required": [
+        "share"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "share": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "registered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "share",
+        "registered"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.node_card.fetch": {
+    "description": "Ask the node at this address to send its card. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string"
+        },
+        "view": {
+          "type": "object",
+          "properties": {
+            "run_by": {
+              "type": "string"
+            },
+            "location": {
+              "type": "string"
+            },
+            "home_id": {
+              "type": "string"
+            },
+            "provides": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "fingerprint_full": {
+              "type": "string"
+            },
+            "local": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "run_by",
+            "location",
+            "home_id",
+            "provides",
+            "fingerprint",
+            "fingerprint_full",
+            "local"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "card",
+        "view"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.node_card.read": {
+    "description": "Read a node card or show why Home refused it. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "card"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "run_by": {
+              "type": "string"
+            },
+            "location": {
+              "type": "string"
+            },
+            "home_id": {
+              "type": "string"
+            },
+            "provides": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "fingerprint_full": {
+              "type": "string"
+            },
+            "local": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "run_by",
+            "location",
+            "home_id",
+            "provides",
+            "fingerprint",
+            "fingerprint_full",
+            "local"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "refused": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "refused"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "custody/custody.node_requests.dismiss": {
+    "description": "Remove the approved request from the list without using the card. This is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "dismiss_request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dismiss_request_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "request_sha256": {
+          "type": "string"
+        },
+        "recipient_profile_did": {
+          "type": "string"
+        },
+        "recipient_home": {
+          "type": "string"
+        },
+        "recipient_name": {
+          "type": "string"
+        },
+        "term_days": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "type": "string"
+        },
+        "decided_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "request_id",
+        "request_sha256",
+        "recipient_profile_did",
+        "recipient_home",
+        "recipient_name",
+        "term_days",
+        "created_at",
+        "expires_at",
+        "state",
+        "decided_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.node_requests.send": {
+    "description": "Send a contact a request to join the pool for the selected term. This is free. A full list can discard an old, settled request.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "profile_did": {
+          "type": "string"
+        },
+        "term_days": {
+          "type": "integer",
+          "minimum": 0,
+          "enum": [
+            182,
+            365,
+            730
+          ]
+        }
+      },
+      "required": [
+        "profile_did",
+        "term_days"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "request_sha256": {
+          "type": "string"
+        },
+        "recipient_profile_did": {
+          "type": "string"
+        },
+        "recipient_home": {
+          "type": "string"
+        },
+        "recipient_name": {
+          "type": "string"
+        },
+        "term_days": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "decided_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "request_id",
+        "request_sha256",
+        "recipient_profile_did",
+        "recipient_home",
+        "recipient_name",
+        "term_days",
+        "created_at",
+        "expires_at",
+        "state"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.nodes.find": {
+    "description": "Ask contacts who offers storage. Each contact can receive a request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "contacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "profile_did": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "run_by": {
+                "type": "string"
+              },
+              "location": {
+                "type": "string"
+              },
+              "provides": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "request": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "profile_did",
+              "name",
+              "status"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "contacts"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.offer.read": {
+    "description": "Read this Home’s current hosting offer. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "run_by": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "provides": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "holds_custody_state": {
+          "type": "boolean"
+        },
+        "messages_enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "run_by",
+        "location",
+        "provides",
+        "holds_custody_state",
+        "messages_enabled"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.offer.set": {
+    "description": "Start or stop offering storage. Contacts can see the operator and location while the offer is active. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "run_by": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "run_by",
+        "location"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "run_by": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "provides": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "holds_custody_state": {
+          "type": "boolean"
+        },
+        "messages_enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "run_by",
+        "location",
+        "provides",
+        "holds_custody_state",
+        "messages_enabled"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.pool.check": {
+    "description": "Check the proposed members against the pool rules. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "slots": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "card": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "card"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "this_home": {
+                    "type": "boolean",
+                    "enum": [
+                      true
+                    ]
+                  }
+                },
+                "required": [
+                  "this_home"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "examples": [
+            [
+              {
+                "this_home": true
+              }
+            ]
+          ]
+        }
+      },
+      "required": [
+        "slots"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "result": {
+                "type": "string",
+                "enum": [
+                  "pass",
+                  "fail",
+                  "advice"
+                ]
+              },
+              "names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "result",
+              "names",
+              "detail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "checks"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.pool.health": {
+    "description": "Ask each pool member if it is serving and count the replies. This sends a check to each remote node. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "online": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checked_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "share": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string"
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "route": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "share",
+              "state",
+              "detail"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "status",
+        "online",
+        "required",
+        "total",
+        "checked_at",
+        "members"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.pool.notify": {
+    "description": "Send each member a reminder that it belongs to the installed pool. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "fingerprint_full": {
+          "type": "string"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "share": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "recipient_name": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "share",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "fingerprint_full",
+        "members"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.pool.read": {
+    "description": "List the installed members, the term and how many members are needed. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "share": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "run_by": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "home_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provides": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "this_home": {
+                "type": "boolean"
+              },
+              "registered": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "share",
+              "run_by",
+              "location",
+              "home_id",
+              "provides",
+              "this_home",
+              "registered"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "term": {
+          "type": "object",
+          "properties": {
+            "start": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "days": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "start",
+            "end",
+            "days"
+          ],
+          "additionalProperties": false
+        },
+        "threshold": {
+          "type": "object",
+          "properties": {
+            "required": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "required",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "fingerprint_full": {
+          "type": "string"
+        },
+        "cards_kept": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "members",
+        "term",
+        "threshold",
+        "fingerprint",
+        "fingerprint_full",
+        "cards_kept"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "custody/custody.pool.verify": {
+    "description": "Check the installed pool again and return its fingerprint. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "verified": {
+          "type": "boolean"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "fingerprint_full": {
+          "type": "string"
+        },
+        "checked_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "verified",
+        "fingerprint",
+        "fingerprint_full",
+        "checked_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "did-provider/get_nickname": {
+    "description": "Read the name saved on this Home. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "nickname": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "nickname"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "did-provider/set_nickname": {
+    "description": "Replace the saved name on this Home and return the new name. This is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "nickname": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "nickname"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "nickname": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "nickname"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "documents/document.open": {
+    "description": "Show a text or Markdown file. Only the view changes. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "string",
+      "pattern": "^localhost://[^\\u0000-\\u0008\\u000b-\\u001f]+$",
+      "description": "Send one UTF-8 address as the first message.",
+      "examples": [
+        "localhost://Users/self/notes.md"
+      ]
+    },
+    "output_schema": {
+      "type": "null",
+      "description": "The reader presents the document or a notice on screen. It returns no data."
+    }
+  },
+  "elacity-player/viewer.close": {
+    "description": "End the session. Home can tell the service to release it. No charge or file deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id",
+        "viewer_session_handle"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "closed": {
+          "type": "boolean"
+        },
+        "close_result": {
+          "type": "string",
+          "enum": [
+            "closed",
+            "already_absent"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "closed",
+        "close_result"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "elacity-player/viewer.open": {
+    "description": "Start a protected viewing session. Home can ask other services to check access. Opening is free and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "codecs": {
+              "type": "string"
+            },
+            "segment_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "has_init_segment": {
+              "type": "boolean"
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "mime_type",
+            "codecs",
+            "segment_count",
+            "has_init_segment"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "renditions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "codecs": {
+                    "type": "string"
+                  },
+                  "segment_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "rendition": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mime_type",
+                  "codecs",
+                  "segment_count",
+                  "rendition"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "renditions"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "content_type": {
+              "type": "string"
+            },
+            "plaintext_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chunk_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chunk_plaintext_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "content_type",
+            "plaintext_bytes",
+            "chunk_count",
+            "chunk_plaintext_bytes"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "elacity-player/viewer.read": {
+    "description": "Read one part as base64 text. Home can request it from other stores. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        },
+        "segment_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Media only. Omit for the first initialization data."
+        },
+        "chunk_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Required for files. Give the chunk number."
+        }
+      },
+      "required": [
+        "mint_id",
+        "viewer_session_handle"
+      ],
+      "additionalProperties": false,
+      "description": "Use the selector for the open session. A file has chunks and a video has segments."
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        },
+        "content_kind": {
+          "type": "string"
+        },
+        "chunk_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "base64"
+          ]
+        },
+        "data": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "viewer_session_handle",
+        "encoding",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "elacity-reader/viewer.close": {
+    "description": "End the session. Home can tell the service to release it. No charge or file deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id",
+        "viewer_session_handle"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "closed": {
+          "type": "boolean"
+        },
+        "close_result": {
+          "type": "string",
+          "enum": [
+            "closed",
+            "already_absent"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "closed",
+        "close_result"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "elacity-reader/viewer.open": {
+    "description": "Start a protected viewing session. Home can ask other services to check access. Opening is free and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "codecs": {
+              "type": "string"
+            },
+            "segment_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "has_init_segment": {
+              "type": "boolean"
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "mime_type",
+            "codecs",
+            "segment_count",
+            "has_init_segment"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "renditions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "codecs": {
+                    "type": "string"
+                  },
+                  "segment_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "rendition": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mime_type",
+                  "codecs",
+                  "segment_count",
+                  "rendition"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "renditions"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "content_type": {
+              "type": "string"
+            },
+            "plaintext_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chunk_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chunk_plaintext_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "content_type",
+            "plaintext_bytes",
+            "chunk_count",
+            "chunk_plaintext_bytes"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "elacity-reader/viewer.read": {
+    "description": "Read one part as base64 text. Home can request it from other stores. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        },
+        "segment_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Media only. Omit for the first initialization data."
+        },
+        "chunk_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Required for files. Give the chunk number."
+        }
+      },
+      "required": [
+        "mint_id",
+        "viewer_session_handle"
+      ],
+      "additionalProperties": false,
+      "description": "Use the selector for the open session. A file has chunks and a video has segments."
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        },
+        "content_kind": {
+          "type": "string"
+        },
+        "chunk_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "base64"
+          ]
+        },
+        "data": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "viewer_session_handle",
+        "encoding",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "file-viewer/file.open": {
+    "description": "Show or play one file selected in Library. The original stays in place. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "description": "Give Home the file address in the launch query. Home uses the first nonempty address, uri before objectUri. Use a local file path of at most 4096 bytes.",
+      "properties": {
+        "uri": {
+          "type": "string",
+          "examples": [
+            "localhost://Users/self/report.pdf"
+          ]
+        },
+        "objectUri": {
+          "type": "string",
+          "examples": [
+            "localhost://Users/self/report.pdf"
+          ]
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "uri"
+          ],
+          "properties": {
+            "uri": {
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "objectUri"
+          ],
+          "properties": {
+            "objectUri": {
+              "minLength": 1
+            }
+          }
+        }
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "output_schema": {
+      "type": "null",
+      "description": "Viewer displays the file or a notice in its window. It returns no file data to the caller."
+    }
+  },
+  "gba-nonogram/asset.open": {
+    "description": "Start the game Home supplies. The player can replace saved progress on this Home. Opening is free and sends nothing to others.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "about": {
+              "type": "string"
+            },
+            "saves": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "grant": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 67108864
+                },
+                "sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "size"
+              ],
+              "anyOf": [
+                {
+                  "required": [
+                    "grant"
+                  ]
+                },
+                {
+                  "required": [
+                    "resource"
+                  ]
+                }
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "additionalProperties": false
+        },
+        "games": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "about": {
+                "type": "string"
+              },
+              "saves": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "file": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "grant": {
+                    "type": "string"
+                  },
+                  "resource": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 67108864
+                  },
+                  "sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "size"
+                ],
+                "anyOf": [
+                  {
+                    "required": [
+                      "grant"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "resource"
+                    ]
+                  }
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          }
+        },
+        "more": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "now": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "unix_ms": {
+              "type": "number"
+            },
+            "minutes_east": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "unix_ms",
+            "minutes_east"
+          ],
+          "additionalProperties": false
+        },
+        "problem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "game"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "null"
+    }
+  },
+  "home-cli/capsule.open": {
+    "description": "Open an available app by name and return its launch details. Opening it is free. This sends and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "pattern": "\\S",
+          "examples": [
+            "library"
+          ],
+          "description": "Choose an available target other than Home."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "route": {
+          "type": "string"
+        },
+        "attach_kind": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "target_kind": {
+          "type": "string"
+        },
+        "launch_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "launched",
+            null
+          ]
+        },
+        "launch_detail": {
+          "type": "null"
+        },
+        "capsule_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "app": {
+          "type": "string",
+          "description": "The app that Home draws, of a launch with attach_kind screen."
+        },
+        "run": {
+          "type": "string"
+        },
+        "window": {
+          "type": "integer"
+        },
+        "app_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "title",
+        "route",
+        "attach_kind",
+        "role",
+        "target_kind",
+        "launch_status",
+        "launch_detail",
+        "capsule_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "home-cli/facts.search": {
+    "description": "Searching across apps, services, People and Inbox is not available yet."
+  },
+  "home-cli/shell.switch": {
+    "description": "Choose the Home view to use and list the available views. This replaces your choice for free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "string",
+          "examples": [
+            "home-gui"
+          ]
+        }
+      },
+      "required": [
+        "active"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "active": {
+          "type": "string"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "route": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "launchable": {
+                "type": "boolean"
+              },
+              "trust_state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title",
+              "description",
+              "route",
+              "role",
+              "launchable",
+              "trust_state"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "active",
+        "candidates"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "home-desk/capsule.open": {
+    "description": "Open an available app by name and return its launch details. Opening it is free. This sends and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "pattern": "\\S",
+          "examples": [
+            "library"
+          ],
+          "description": "Choose an available target other than Home."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "route": {
+          "type": "string"
+        },
+        "attach_kind": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "target_kind": {
+          "type": "string"
+        },
+        "launch_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "launched",
+            null
+          ]
+        },
+        "launch_detail": {
+          "type": "null"
+        },
+        "capsule_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "app": {
+          "type": "string",
+          "description": "The app that Home draws, of a launch with attach_kind screen."
+        },
+        "run": {
+          "type": "string"
+        },
+        "window": {
+          "type": "integer"
+        },
+        "app_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "title",
+        "route",
+        "attach_kind",
+        "role",
+        "target_kind",
+        "launch_status",
+        "launch_detail",
+        "capsule_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "home-desk/shell.switch": {
+    "description": "Choose the Home view to use and list the available views. This replaces your choice for free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "string",
+          "examples": [
+            "home-gui"
+          ]
+        }
+      },
+      "required": [
+        "active"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "active": {
+          "type": "string"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "route": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "launchable": {
+                "type": "boolean"
+              },
+              "trust_state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title",
+              "description",
+              "route",
+              "role",
+              "launchable",
+              "trust_state"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "active",
+        "candidates"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "home/shell.switch": {
+    "description": "Choose the Home view to use and list the available views. This replaces your choice for free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "string",
+          "examples": [
+            "home-gui"
+          ]
+        }
+      },
+      "required": [
+        "active"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "active": {
+          "type": "string"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "route": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "launchable": {
+                "type": "boolean"
+              },
+              "trust_state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "title",
+              "description",
+              "route",
+              "role",
+              "launchable",
+              "trust_state"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "active",
+        "candidates"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/add_bytes": {
+    "description": "Store base64 data locally and return its content ID. Wrapping also returns the folder ID. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pin": {
+          "type": "boolean"
+        },
+        "cid_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 255
+        },
+        "raw_leaves": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "wrap": {
+          "type": "boolean"
+        },
+        "data": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "stored_root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/add_directory": {
+    "description": "Store files by relative name and base64 content. Optionally return each file ID. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "data": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "data"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "pin": {
+          "type": "boolean"
+        },
+        "include_file_cids": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "file_cids": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/add_path": {
+    "description": "Store a file from its full local path and return its content ID. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pin": {
+          "type": "boolean"
+        },
+        "cid_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 255
+        },
+        "raw_leaves": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/cat": {
+    "description": "Read local content as base64 text. A limited read reports the range or the complete metadata size. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bounded_read": {
+          "type": "boolean"
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Only for a bounded read of _elastos_object.json."
+        },
+        "whole_max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Only for a whole read."
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "_runtime_applied_range": {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "cid": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "start": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "cid",
+            "path",
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        "_runtime_complete_metadata": {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "cid": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "actual_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "completed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "schema",
+            "cid",
+            "path",
+            "max_bytes",
+            "actual_bytes",
+            "completed"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/cat_to_path": {
+    "description": "Save local content to a path. This can replace the destination. It is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid",
+        "dest"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "null"
+    }
+  },
+  "ipfs-provider/download_directory": {
+    "description": "Copy a local folder and report files and errors. Matching files can be replaced. This is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "dest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid",
+        "dest"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "files",
+        "errors"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/ensure_started": {
+    "description": "Start or reuse the store. A public store can contact other nodes. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "peer_id": {
+          "type": "string"
+        },
+        "swarm_addrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "runtime_store_mode": {
+          "type": "string"
+        },
+        "swarm_port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "preferred_swarm_port": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preferred_port_busy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state",
+        "peer_id",
+        "swarm_addrs"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/get_bytes": {
+    "description": "Read local content as base64 text. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/health": {
+    "description": "Check the local store. A failed check can stop the service. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "healthy": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string"
+        },
+        "api_port": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gateway_port": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "healthy",
+        "state"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/ls": {
+    "description": "List names, sizes, types and content IDs in a local folder. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "hash": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "hash",
+              "size",
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/pin": {
+    "description": "Keep a local copy during cleanup. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "null"
+    }
+  },
+  "ipfs-provider/status": {
+    "description": "Read the local store state and addresses without starting it. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "api_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kubo_pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "peer_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "swarm_addrs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "gateway_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime_store_mode": {
+          "type": "string"
+        },
+        "swarm_port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "preferred_swarm_port": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preferred_port_busy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "state",
+        "api_endpoint",
+        "kubo_pid",
+        "peer_id",
+        "swarm_addrs"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ipfs-provider/unpin": {
+    "description": "Release a local copy so cleanup can delete it. This is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "cid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cid"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "null"
+    }
+  },
+  "model-provider/offers_list": {
+    "description": "Read the available models, supported inputs and limits. This starts no run. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "protocol_version": {
+          "type": "string"
+        },
+        "offers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "input_schemas": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "input_modalities": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "output_modalities": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "stream_output": {
+                "type": "boolean"
+              },
+              "policy": {
+                "type": "object"
+              },
+              "context": {
+                "type": "object",
+                "properties": {
+                  "context_window_tokens": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "max_output_tokens": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "context_window_tokens",
+                  "max_output_tokens"
+                ],
+                "additionalProperties": false
+              },
+              "hosted": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "operation",
+              "input_modalities",
+              "output_modalities",
+              "stream_output",
+              "policy"
+            ]
+          }
+        },
+        "offer_revisions": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "provider",
+        "protocol_version",
+        "offers",
+        "offer_revisions"
+      ]
+    }
+  },
+  "model-provider/runs_cancel": {
+    "description": "Ask the model service to stop a run. Check the returned state. Work already done can still cost money. It deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^run:sha256:[0-9a-f]{64}$",
+          "examples": [
+            "run:sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Use a new request identifier for each call. Keep it for a retry."
+        }
+      },
+      "required": [
+        "run_id",
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "offer_id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "sequence_cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "terminal": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            },
+            "output": {
+              "type": "object"
+            },
+            "error": {
+              "type": "object"
+            },
+            "backend_report": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "run_id",
+        "offer_id",
+        "operation",
+        "status",
+        "sequence_cursor"
+      ]
+    }
+  },
+  "model-provider/runs_create": {
+    "description": "Start a model run and save its progress. A remote model receives the input and can charge for use. It deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "offer_id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object",
+          "description": "Use an input format supported by the selected offer.",
+          "examples": [
+            {
+              "schema": "elastos.model.input.text/v2",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Hello"
+                }
+              ]
+            }
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "description": "For a new run use model-v1, current time in milliseconds and a fresh value, separated by colons."
+        }
+      },
+      "required": [
+        "offer_id",
+        "operation",
+        "input",
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "offer_id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "sequence_cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "terminal": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            },
+            "output": {
+              "type": "object"
+            },
+            "error": {
+              "type": "object"
+            },
+            "backend_report": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "run_id",
+        "offer_id",
+        "operation",
+        "status",
+        "sequence_cursor"
+      ]
+    }
+  },
+  "model-provider/runs_events": {
+    "description": "Read a page of events after the given number. Home can ask the model service for updates. This is free. It deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^run:sha256:[0-9a-f]{64}$",
+          "examples": [
+            "run:sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Use a new request identifier for each call. Keep it for a retry."
+        },
+        "after_sequence": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "run_id",
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "next_cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "has_more": {
+          "type": "boolean"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string"
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string"
+              },
+              "data": {},
+              "terminal": {
+                "type": "boolean"
+              },
+              "backend_report": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "schema",
+              "sequence",
+              "kind",
+              "data",
+              "terminal"
+            ]
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "run_id",
+        "next_cursor",
+        "has_more",
+        "events"
+      ]
+    }
+  },
+  "model-provider/runs_get": {
+    "description": "Check a run and read its result. Home can ask the model service for progress. Checking is free. Earlier charges still apply. It deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^run:sha256:[0-9a-f]{64}$",
+          "examples": [
+            "run:sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Use a new request identifier for each call. Keep it for a retry."
+        }
+      },
+      "required": [
+        "run_id",
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "offer_id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "sequence_cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "terminal": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            },
+            "output": {
+              "type": "object"
+            },
+            "error": {
+              "type": "object"
+            },
+            "backend_report": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "run_id",
+        "offer_id",
+        "operation",
+        "status",
+        "sequence_cursor"
+      ]
+    }
+  },
+  "object-provider/buy": {
+    "description": "Buy a copy of a listed item. Home can pay the seller and record the cost. It deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "content_id": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "availability": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "content_id",
+        "cid",
+        "availability"
+      ]
+    }
+  },
+  "object-provider/close_viewer": {
+    "description": "End the session. Home can tell the service to release it. No charge or file deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id",
+        "viewer_session_handle"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "closed": {
+          "type": "boolean"
+        },
+        "close_result": {
+          "type": "string",
+          "enum": [
+            "closed",
+            "already_absent"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "closed",
+        "close_result"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/copy": {
+    "description": "Copy an item to another folder. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_parent_uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri",
+        "target_parent_uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "links_left_out": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "object",
+        "links_left_out"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/delete_permanently": {
+    "description": "Delete the item for good. A remote store can receive the deletion request. No charge.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "deleted_uri": {
+          "type": "string"
+        },
+        "receipt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "deleted_uri"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/download": {
+    "description": "Read base64 data and, for a local file, its name. A remote store can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "base64"
+          ]
+        },
+        "data": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "object",
+        "encoding",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/empty_trash": {
+    "description": "Permanently delete eligible items from Trash and report what stays. This is free and sends nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stays": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "deleted_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "deleted_count",
+        "kept"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/events": {
+    "description": "Read recent changes, optionally for one place. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string"
+              },
+              "event_id": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string"
+              },
+              "uri": {
+                "type": "string"
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "details": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "schema",
+              "event_id",
+              "op",
+              "uri",
+              "at"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "events"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/list": {
+    "description": "List a folder. A remote store can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "ahead": {
+          "type": "boolean"
+        },
+        "rows": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "objects": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "later": {
+          "type": "boolean"
+        },
+        "object": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "uri",
+        "objects"
+      ]
+    }
+  },
+  "object-provider/list_runtime_custody": {
+    "description": "Read the protected items listed on this Home. This leaves the listings in place. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "listings": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "truncated",
+        "listings"
+      ]
+    }
+  },
+  "object-provider/mkdir": {
+    "description": "Create a folder. A shared store can receive its name. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "parent_uri": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "parent_uri",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "receipt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/move": {
+    "description": "Move the item to a folder. No charge, sharing or permanent deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_parent_uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri",
+        "target_parent_uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "links_left_behind": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stopped_in": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/open_viewer": {
+    "description": "Start a protected viewing session. Home can ask other services to check access. Opening is free and deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mint_id"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "codecs": {
+              "type": "string"
+            },
+            "segment_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "has_init_segment": {
+              "type": "boolean"
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "mime_type",
+            "codecs",
+            "segment_count",
+            "has_init_segment"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "renditions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "mime_type": {
+                    "type": "string"
+                  },
+                  "codecs": {
+                    "type": "string"
+                  },
+                  "segment_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "rendition": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mime_type",
+                  "codecs",
+                  "segment_count",
+                  "rendition"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "renditions"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "mint_id": {
+              "type": "string"
+            },
+            "viewer_session_handle": {
+              "type": "string"
+            },
+            "content_kind": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "content_type": {
+              "type": "string"
+            },
+            "plaintext_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chunk_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "chunk_plaintext_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "read_ahead_segments": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "schema",
+            "mint_id",
+            "viewer_session_handle",
+            "content_kind",
+            "expires_at",
+            "content_type",
+            "plaintext_bytes",
+            "chunk_count",
+            "chunk_plaintext_bytes"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "object-provider/publish": {
+    "description": "Share a file or list protected copies for sale. The service can receive the file or listing. A sale listing can cost fees. The original stays in place without deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protection": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "runtime_custody"
+                  ]
+                },
+                "copies": {
+                  "type": "string"
+                },
+                "price": {
+                  "type": "string"
+                },
+                "channel": {
+                  "type": "string"
+                },
+                "pay_token": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "listing": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "category": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "thumbnail": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "mime": {
+                          "type": "string"
+                        },
+                        "bytes_base64": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "mime",
+                        "bytes_base64"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "royalties": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "address": {
+                            "type": "string"
+                          },
+                          "units": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "address",
+                          "units"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "access_method": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "free",
+                        "buy_once",
+                        "buy_and_resell",
+                        null
+                      ]
+                    },
+                    "reseller_cut": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "adult": {
+                      "type": "boolean"
+                    },
+                    "licensing": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "legal_attestation": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "additionalProperties": false
+                },
+                "new_attempt": {
+                  "type": "boolean"
+                },
+                "pool_did": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "mode",
+                "copies",
+                "price",
+                "channel"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "runtime_custody_resume"
+                  ]
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "examples": [
+            {
+              "mode": "runtime_custody",
+              "copies": "1",
+              "price": "1",
+              "channel": "art"
+            }
+          ],
+          "description": "For a new protected listing give copies, decimal price and channel. Resume uses the saved terms."
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "uri": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "receipt": {
+          "type": "object"
+        },
+        "availability": {
+          "type": "object"
+        },
+        "content_security": {
+          "type": "object"
+        },
+        "published_at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "listing_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "object",
+        "uri",
+        "cid",
+        "receipt",
+        "availability",
+        "content_security",
+        "published_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/read": {
+    "description": "Read a file as base64 text. A remote store can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "base64"
+          ]
+        },
+        "data": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "object",
+        "encoding",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/read_viewer": {
+    "description": "Read one part as base64 text. Home can request it from other stores. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        },
+        "segment_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Media only. Omit for the first initialization data."
+        },
+        "chunk_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Required for files. Give the chunk number."
+        }
+      },
+      "required": [
+        "mint_id",
+        "viewer_session_handle"
+      ],
+      "additionalProperties": false,
+      "description": "Use the selector for the open session. A file has chunks and a video has segments."
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "mint_id": {
+          "type": "string"
+        },
+        "viewer_session_handle": {
+          "type": "string"
+        },
+        "content_kind": {
+          "type": "string"
+        },
+        "chunk_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "base64"
+          ]
+        },
+        "data": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "mint_id",
+        "viewer_session_handle",
+        "encoding",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/rename": {
+    "description": "Change the name. No charge, sharing or permanent deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "links_left_behind": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stopped_in": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/repair": {
+    "description": "Ask the service to restore a shared copy. This can send the file again. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "only_shared": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "uri": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "receipt": {
+          "type": "object"
+        },
+        "availability": {
+          "type": "object"
+        },
+        "content_security": {
+          "type": "object"
+        },
+        "published_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "object",
+        "uri",
+        "cid",
+        "receipt",
+        "availability"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/restore": {
+    "description": "Return the item from Trash. No charge, sharing or permanent deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "links_left_behind": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stopped_in": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/roots": {
+    "description": "List the places you can open in Library. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "roots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "uri": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "metadata": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "schema",
+              "id",
+              "label",
+              "uri",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "roots"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/stat": {
+    "description": "Read one item’s details. A remote store can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/status": {
+    "description": "Check the item and its publication record. A remote store can receive the request. No charge or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "published": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "object",
+        "published"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/trash": {
+    "description": "Move the item to Trash. No charge, sharing or permanent deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "links_left_behind": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stopped_in": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "original_uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "object",
+        "original_uri"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/unpublish": {
+    "description": "Stop sharing the item. Home can tell the store to remove its copy. The original stays. No charge.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "uri": {
+          "type": "string"
+        },
+        "cid": {
+          "type": "string"
+        },
+        "receipt": {
+          "type": "object"
+        },
+        "availability": {
+          "type": "object"
+        },
+        "unpublished_at": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "object",
+        "uri",
+        "cid",
+        "receipt",
+        "availability",
+        "unpublished_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "object-provider/write": {
+    "description": "Save base64 data. This can replace a file and send data to a shared folder. No charge.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string"
+        },
+        "if_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "data": {
+          "type": "string"
+        },
+        "mime": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "create_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "uri",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object"
+        },
+        "receipt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "people/contacts.remove": {
+    "description": "Remove this contact from your list. Home tells the other person when it syncs. This is free.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "contact": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "contact"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ]
+    }
+  },
+  "people/people.summary": {
+    "description": "Read your profile, contacts and public listings. Use the last mark to wait for changes. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "seen": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "find": {
+          "type": "string"
+        },
+        "blocked": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "seen": {
+          "type": "string"
+        },
+        "find": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "in_community": {
+          "type": "boolean"
+        },
+        "numbers": {
+          "type": "boolean"
+        },
+        "number_unknown": {
+          "type": "boolean"
+        },
+        "number": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "object"
+        },
+        "contacts": {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "connected": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "found": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "undelivered": {
+              "type": "boolean"
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            }
+          },
+          "required": [
+            "all",
+            "connected",
+            "found",
+            "undelivered",
+            "rows"
+          ]
+        },
+        "blocked": {
+          "type": "object"
+        },
+        "public": {
+          "type": "object"
+        }
+      },
+      "description": "Only seen is present when the view has not changed.",
+      "required": [
+        "seen"
+      ]
+    }
+  },
+  "people/presence.read": {
+    "description": "Read who is online and when each entry expires. No charge, sharing or deletion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "string"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "as_of": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "online_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "online": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "profile_did": {
+                "type": "string"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "handle": {
+                "type": "string"
+              },
+              "last_seen_at": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "expires_at": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "profile_did",
+              "display_name",
+              "last_seen_at",
+              "expires_at"
+            ]
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "configured",
+        "as_of",
+        "online_count",
+        "online"
+      ]
+    }
+  },
+  "people/profile.update": {
+    "description": "Save your display name. People you connect with can see it. This is free. It deletes nothing.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ]
+    }
+  }
+}

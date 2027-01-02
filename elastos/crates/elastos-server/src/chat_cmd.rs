@@ -1,3 +1,5 @@
+mod output;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -8,6 +10,8 @@ use anyhow::Context;
 use elastos_server::carrier::live_source_bootstrap_ticket;
 use elastos_server::sources::{default_data_dir, load_trusted_sources, TrustedSourcesConfig};
 use sha2::{Digest, Sha256};
+
+use output::{redraw_chat_input, render_chat_event, render_chat_message};
 
 const CHAT_TOPIC: &str = "#general";
 const PRESENCE_ATTACH_RETRY_BACKOFF: Duration = Duration::from_secs(12);
@@ -321,7 +325,10 @@ async fn run_native_chat_with_runtime(
             connect_chat_bootstrap(&client, api, &shell_token, ticket)
                 .await
                 .map_err(|err| {
-                    anyhow::anyhow!("Chat could not connect through Carrier: {}", err)
+                    anyhow::anyhow!(
+                        say!("cli.chat_could_not_connect_through_carrier_err"),
+                        err = err
+                    )
                 })?;
         }
     }
@@ -341,7 +348,12 @@ async fn run_native_chat_with_runtime(
     {
         Ok(_) => {}
         Err(err) if is_already_joined_error(&err) => {}
-        Err(err) => return Err(anyhow::anyhow!("Chat room join failed: {}", err)),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                say!("cli.chat_room_join_failed_err"),
+                err = err
+            ))
+        }
     }
 
     if using_bootstrap_rendezvous {
@@ -361,16 +373,19 @@ async fn run_native_chat_with_runtime(
             Ok(_) => {}
             Err(err) if is_already_joined_error(&err) => {}
             Err(err) => {
-                return Err(anyhow::anyhow!("Carrier rendezvous join failed: {}", err));
+                return Err(anyhow::anyhow!(
+                    say!("cli.carrier_rendezvous_join_failed_err"),
+                    err = err
+                ));
             }
         }
     }
 
-    eprintln!(
-        "Chat {} as {}.\nWaiting for someone else to join.\nType a message and press Enter. {}\n",
-        CHAT_TOPIC,
-        nick,
-        native_chat_exit_hint(std::env::var("ELASTOS_PARENT_SURFACE").ok().as_deref())
+    tell_error!(
+        "cli.chat_chat_topic_as_nick_waiting_for_someone",
+        chat_topic = CHAT_TOPIC,
+        nick = nick,
+        ok = native_chat_exit_hint(std::env::var("ELASTOS_PARENT_SURFACE").ok().as_deref())
     );
 
     let recv_client = client.clone();
@@ -842,7 +857,7 @@ async fn process_presence_messages(
                         if first_presence {
                             render_chat_event(
                                 tty_ui.as_ref(),
-                                &format!("{} joined.", presence.nick),
+                                &format!(say!("cli.nick_joined"), nick = presence.nick),
                             );
                         }
                     }
@@ -1652,31 +1667,6 @@ fn report_chat_send_outcome(
     }
 }
 
-fn render_chat_message(tty_ui: Option<&ChatTerminalUi>, sender: &str, content: &str) {
-    let rendered = format!("<{}> {}", sender, content);
-    if let Some(ui) = tty_ui {
-        ui.print_event(&rendered);
-    } else {
-        println!("{}", rendered);
-    }
-}
-
-fn render_chat_event(tty_ui: Option<&ChatTerminalUi>, line: &str) {
-    if let Some(ui) = tty_ui {
-        ui.print_event(line);
-    } else {
-        eprintln!("{}", line);
-    }
-}
-
-fn redraw_chat_input(output: &mut dyn Write, current: &str) {
-    let _ = write!(output, "\r\x1b[2K");
-    if !current.is_empty() {
-        let _ = write!(output, "> {}", current);
-    }
-    let _ = output.flush();
-}
-
 async fn connect_chat_bootstrap(
     client: &reqwest::Client,
     api: &str,
@@ -1859,9 +1849,9 @@ fn return_to_home_if_requested(data_dir: &Path, home_requested: bool) -> anyhow:
 
 fn native_chat_exit_hint(parent_surface: Option<&str>) -> &'static str {
     if parent_surface == Some("home") {
-        "Type /home to return Home, or /quit to leave chat and return Home."
+        say!("cli.type_home_to_return_home_or_quit_to_leave")
     } else {
-        "Type /home to return Home, or /quit to exit to the terminal."
+        say!("cli.type_home_to_return_home_or_quit_to_exit_to")
     }
 }
 

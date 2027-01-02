@@ -1,0 +1,12 @@
+{
+  "format": "two-shelves/shelf@1",
+  "books": [
+    { "title": "The Salt Road of Ambermouth", "author": "Ines Okafor-Lind", "subjects": ["salt", "trade"], "place": "Ambermouth", "year": 1931, "open": true },
+    { "title": "Harbour Sums for Patient People", "author": "Teodor Vance", "subjects": ["numbers", "ships"], "year": 1952, "open": true },
+    { "title": "A Clock for the Lighthouse", "author": "Maren Osei", "subjects": ["lighthouses", "time"], "place": "Cape Ferrow", "year": 1968, "open": true },
+    { "title": "Letters to a Beekeeper", "author": "Paolo Grenwick", "subjects": ["bees", "letters"], "year": 1977, "open": true },
+    { "title": "The Map That Forgot", "author": "Ines Okafor-Lind", "subjects": ["maps", "memory"], "year": 1938, "open": true },
+    { "title": "Soup in Nine Winters", "author": "Dalia Brandt", "subjects": ["cooking", "winter"], "year": 1990, "open": true },
+    { "title": "How to Leave a Job", "author": "R. Halloway", "subjects": ["work"], "year": 2004, "open": false }
+  ]
+}

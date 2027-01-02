@@ -3,49 +3,22 @@ import assert from "node:assert/strict";
 import { readFile, mkdir } from "node:fs/promises";
 import { chromium, makeSystemSummary, makeAppearanceRecord, startSystemFixtureServer, jsonResponse } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { spoken } from "./words.mjs";
+import { pageFolder } from "./lib/app-page-folder.mjs";
 
 const root = new URL("../", import.meta.url);
 // Wording belongs to the real summary. Fixtures and assertions read that source.
-const source = await readFile(new URL("elastos/crates/elastos-server/src/api/gateway_update_notice.rs", root), "utf8");
+const source = spoken(await readFile(new URL("elastos/crates/elastos-server/src/api/gateway_update_notice.rs", root), "utf8"));
 const copy = name => JSON.parse(source.match(new RegExp(`const ${name}: &str =\\s*("[^"\\n]*");`))[1]);
 const preference = (enabled, readable = true) => ({ enabled, readable, label:copy("SWITCH_LABEL"), save_error:copy("SAVE_ERROR"), message:copy(!readable ? "UNREADABLE_TEXT" : enabled ? "ON_TEXT" : "OFF_TEXT") });
 const release = "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const notice = () => ({ id:`home-update:${release}`, kind:"home_update_available", source_app:"system", severity:"info", read:false,
   title:copy("NOTICE_TITLE"), body:copy("NOTICE_BODY").replace("{version}","0.7.1"), created_at:1794826800, action_ref:null });
-const notes = ["# Home improvements", "Home tells you when a newer version was found.", "Review the release in System before installation.", "Read release notes before you approve.", "Keep your saved files through the update.", "Control update checks in System."];
+const notes = ["# Home improvements", "Home tells you when a newer version was found.", "Review the release in This Home before installation.", "Read release notes before you approve.", "Keep your saved files through the update.", "Control update checks in This Home."];
 
 async function fixture() {
   const state = { settings:preference(true), entry:notice(), actions:[], writes:[], approvals:[], holdReads:true, releases:[], guest:false, failWrite:false };
   const server = await startSystemFixtureServer({ title:"Home update notice", async onApiRequest({request,response,url}) {
-    const html = body => {response.writeHead(200,{"content-type":"text/html"});response.end(body);};
-    if (url.pathname === "/notice") {
-      html(`<style>html,body,iframe{margin:0;border:0;width:100%;height:100%}</style><script>
-        window.messages=[];
-        addEventListener('message',e=>{messages.push(e.data);if(e.data?.type==='home:open-target')document.querySelector('iframe').contentWindow.postMessage({fixtureOpen:e.data},'*');});
-        </script><iframe id="gui" sandbox="allow-scripts allow-forms allow-modals" src="/notice-gui"></iframe>`);return true;
-    }
-    if (url.pathname === "/notice-gui") {
-      const template = await readFile(new URL("capsules/home-gui/browser/home-gui-template.html", root), "utf8");
-      html(`<link rel="stylesheet" href="/apps/home-gui/elastos-ui.css"><link rel="stylesheet" href="/apps/home-gui/style.css">${template}<script src="/apps/home-gui/elastos-theme.js"></script><script type="module">
-        import * as core from '/apps/home-gui/shell-core.js?v=home-20261101d';
-        import * as windows from '/apps/home-gui/shell-windows.js?v=home-20261101d';
-        import * as surface from '/apps/home-gui/shell-surface.js?v=home-20261101d';
-        let serial=0;
-        for(const node of document.querySelectorAll('[data-home-gui-hidden-by-host]')) {node.hidden=false;node.inert=false;}
-        import * as control from '/apps/home-gui/shell-control-centre.js';
-        const summary={targets:[{target:'system',title:'System',window_policy:'single'},{target:'inbox',title:'Inbox',window_policy:'single'}],notifications:{entries:[],unread_count:0,attention_count:0}};
-        core.shellState.currentSummary=summary;
-        core.pinTargetToTaskbar('system');core.pinTargetToTaskbar('inbox');
-        windows.configureWindowHooks({clearIdentitySurface(){},refreshLauncherIfVisible(){},hideLauncher(){},renderDesktop(){},renderTaskbar(){surface.renderTaskbar(summary)},updateTaskbarState(){},syncMenubar(){},launchTarget:async(target,query={})=>({target,title:target==='system'?'System':'Inbox',attach_kind:'iframe',launch_status:'launched',route:'/apps/'+target+'/?'+new URLSearchParams({...query,home_origin:location.origin})+'#home_token='+btoa(JSON.stringify({payload:{launch_id:'launch:'+String(++serial).padStart(32,'0')}})).replace(/=+$/,'')})});
-        control.bindControlCentre();
-        window.refreshFixture=async()=>{const data=await fetch('/api/apps/inbox/summary').then(r=>r.json());summary.notifications=data.notifications;surface.renderTaskbar(summary);surface.renderInboxBadge(summary);control.syncControlCentre(summary);};
-        addEventListener('message',e=>{
-          if(e.source!==window.top)return;
-          if(e.data.fixtureOpen)windows.openTarget(e.data.fixtureOpen.target,{query:e.data.fixtureOpen.query});
-        });
-        window.fixture={core,windows,surface,control};await refreshFixture();
-      </script>`);return true;
-    }
     if (url.pathname === "/api/apps/inbox/summary") {
       const entries = state.entry ? [state.entry] : [];
       if(state.approval)entries.push({id:"contact-request:fixture",kind:"contact_request",source_app:"people",severity:"attention",read:false,action_ref:{app:"inbox",action_id:"contact-accept-request:fixture"}});
@@ -82,14 +55,14 @@ async function fixture() {
       else{state.settings=preference(input.enabled);jsonResponse(response,state.settings);}return true;
     }
     if(url.pathname.startsWith("/icons/")) {
-      const bytes=await readFile(new URL(`capsules/home-gui/browser${url.pathname}`,root));
+      const bytes=await readFile(new URL(`capsules/home/browser/gui${url.pathname}`,root));
       response.writeHead(200,{"content-type":"image/png","access-control-allow-origin":"*"});response.end(bytes);return true;
     }
     const match=url.pathname.match(/^\/apps\/(inbox|home-gui|home)\/(.*)$/);
     if(match && !["home-background-image.js","home-clipboard-client.js","home-clipboard-protocol.js"].includes(match[2])) {
       assert.ok(!match[2].includes(".."));
       const name=match[2]||"index.html";
-      const bytes=await readFile(new URL(`capsules/${match[1]}/browser/${name}`,root));
+      const bytes=await readFile(new URL(`${pageFolder(match[1])}/${name}`,root));
       const type=name.endsWith(".js")||name.endsWith(".mjs")?"text/javascript":name.endsWith(".css")?"text/css":name.endsWith(".html")?"text/html":name.endsWith(".svg")?"image/svg+xml":"application/octet-stream";
       response.writeHead(200,{"content-type":type,"access-control-allow-origin":"*"});response.end(bytes);return true;
     }
@@ -97,10 +70,6 @@ async function fixture() {
   }});
   return {...server,state,async close(){state.releases.splice(0).forEach(r=>r());await server.close();}};
 }
-
-// The card can have the focus from System's start while Home's own request to
-// show it is still on its way. Whoever leaves the card first waits for its end.
-const systemRequestEnded = gui => gui.waitForFunction(()=>![...fixture.core.shellState.windows.values()].some(entry=>entry.systemRequest));
 
 // System looks at Home every five seconds, and news that comes during a look waits for the next one. Whoever has
 // news for it at once waits until the look is over.
@@ -128,136 +97,12 @@ async function screen(page,name,wording=false) {
   await page.screenshot({path:`${screenshots}/${name}.png`});
 }
 
-test("update notice uses real Inbox, bell and System navigation; switch saves and recovers", async () => {
+// How an update stands in Inbox and behind the bell, and how it opens System, is
+// the desktop's (home-desk-journeys-smoke.mjs) and Inbox's own (its view tests).
+test("the update switch in This Home saves, and says what became of a change that did not", async () => {
   const f=await fixture();const browser=await chromium.launch({headless:true,...productSmokeLaunchOptions()});
   try {
-    for(const theme of ["light","dark"]) {
-      f.state.entry=notice();f.state.holdReads=true;f.state.settings=preference(true);
-      const page=await browser.newPage({viewport:{width:1280,height:950}});page.setDefaultTimeout(8000);
-      const errors=[];page.on("pageerror",e=>errors.push(e.message));
-      await page.goto(f.baseUrl+"/notice");
-      const gui=page.frames().find(frame=>frame.url().endsWith("/notice-gui")) || await page.waitForSelector("#gui").then(h=>h.contentFrame());
-      await gui.waitForFunction(()=>window.fixture, null, {timeout:5000}).catch(e=>{throw new Error(e.message+JSON.stringify({errors,failures:f.requestFailures}));});
-      await gui.evaluate(theme=>window.elastosTheme?.set(theme),theme);
-      const badge=gui.locator("#toolbar-inbox-count");
-      await badge.waitFor();assert.equal(await badge.textContent(),"1");
-      assert.equal(await gui.locator("#control-centre-approvals-detail").textContent(),"None","information is excluded from approvals");
-      f.state.approval=true;await gui.evaluate(()=>refreshFixture());
-      assert.equal(await badge.textContent(),"1","the bell retains attention-first counting");
-      assert.equal(await gui.locator("#control-centre-approvals-detail").textContent(),"1 pending");
-      f.state.approval=false;await gui.evaluate(()=>refreshFixture());
-      await gui.evaluate(()=>fixture.windows.openTarget("inbox"));
-      const inbox=gui.frameLocator('iframe.window-frame[title="Inbox"]');
-      await inbox.getByRole("button",{name:"Open System",exact:true}).waitFor();
-      assert.deepEqual(await inbox.locator("#entry-detail button").allTextContents(), ["Open System", "Dismiss"]);
-      assert.equal(await inbox.locator("#pending-count").textContent(),"0");
-      assert.equal(await inbox.locator("#review-count").textContent(),"0");
-      await inbox.getByRole("button",{name:"Needs Review"}).click();
-      assert.equal(await inbox.getByRole("button",{name:"Open System",exact:true}).count(),0);
-      await inbox.getByRole("button",{name:/^All/}).click();
-      assert.equal(await inbox.locator(".entry-row-unread").count(),1);
-      await screen(page,`${theme}-inbox-unread`);
-      f.state.holdReads=false;f.state.releases.splice(0).forEach(r=>r());
-      await page.waitForFunction(()=>true);
-      await inbox.locator(".entry-row-unread").waitFor({state:"hidden"});
-      await gui.evaluate(()=>refreshFixture());await badge.waitFor({state:"hidden"});
-      await screen(page,`${theme}-inbox-read`);
-      await inbox.getByRole("button",{name:"Open System",exact:true}).click();
-      await page.waitForFunction(()=>messages.some(m=>m?.type==="home:open-target"));
-      assert.deepEqual(await page.evaluate(()=>messages.filter(m=>m.type==="home:open-target").at(-1)).then(m=>({target:m.target,query:m.query})), {target:"system",query:{settings:"about",focus:"update"}});
-      const system=gui.frameLocator('iframe.window-frame[title="System"]');
-      await system.locator("#runtime-update").waitFor();
-      await system.locator("#update-background-choice").waitFor();
-      await system.getByRole("button",{name:"Update and restart Home",exact:true}).waitFor();
-      assert.equal(await system.locator("#update-background-message").textContent(),copy("ON_TEXT"));
-      await system.locator("#runtime-update:focus").waitFor(); // The update card receives focus.
-      await systemRequestEnded(gui);
-      await system.locator("#update-background").evaluate(node=>{
-        const button=document.querySelector('#runtime-update-apply');
-        assertLayout(node, button);
-        function assertLayout(row, button) {
-          if(row.parentElement===button.parentElement)throw new Error('switch remains inside offer');
-          if(row.getBoundingClientRect().top<button.getBoundingClientRect().bottom)throw new Error('switch must be below button');
-          const label=document.querySelector('#update-background-label');
-          const neighbour=document.querySelector('[data-field="update-heading"]');
-          if(getComputedStyle(label).fontSize!==getComputedStyle(neighbour).fontSize)throw new Error('switch label differs from settings size');
-        }
-      });
-      await screen(page,`${theme}-system-from-entry-on`);
-      await system.locator("label.system-switch:has(#update-background-choice)").click();
-      await system.getByText(copy("OFF_TEXT"),{exact:true}).waitFor({timeout:3000});
-      assert.deepEqual(f.state.writes.at(-1).input,{enabled:false});
-      assert.ok(f.state.writes.at(-1).token);
-      await screen(page,`${theme}-switch-off`);
-      await system.locator("label.system-switch:has(#update-background-choice)").click();
-      await system.getByText(copy("ON_TEXT"),{exact:true}).waitFor();
-      await screen(page,`${theme}-switch-on`);
-      // The same live System window navigates from another tab to About.
-      await system.locator("button[data-settings=account]").click();
-      await gui.evaluate(()=>fixture.windows.openTarget("inbox"));
-      await inbox.getByRole("button",{name:"Open System",exact:true}).click();
-      await system.locator("#runtime-update").waitFor();
-      assert.equal(await gui.locator('iframe.window-frame[title="System"]').count(),1);
-      await system.locator("#runtime-update:focus").waitFor(); // The existing card receives focus.
-      await systemRequestEnded(gui);
-      await screen(page,`${theme}-system-already-open`);
-      // Control Centre uses its real This device handler, both with System
-      // open and with a fresh window. About keeps its ordinary focus.
-      for (const fresh of [false,true]) {
-        if(fresh)await gui.evaluate(()=>{
-          const entry=[...fixture.core.shellState.windows.values()].find(e=>e.targetId==='system');
-          fixture.windows.closeWindow(entry.id);
-        });
-        else {
-          await system.locator("button[data-settings=account]").click();
-          await system.locator('#runtime-update:focus').waitFor({state:'detached'});
-        }
-        await page.waitForTimeout(800); // Home suppresses repeated launch gestures.
-        await gui.locator('#control-centre-this-device').evaluate(node=>node.click());
-        await system.locator('#runtime-update').waitFor();
-        await system.locator('#runtime-update').evaluate(node=>{
-          if(document.activeElement===node)throw new Error('ordinary About focused update card');
-        });
-        await screen(page,`${theme}-system-control-centre-${fresh?'closed':'open'}`);
-      }
-      await system.locator("button[data-settings=account]").click();
-      await gui.evaluate(()=>fixture.windows.openTarget('system',{query:{settings:'about',focus:'unknown'}}));
-      await system.locator('#runtime-update').waitFor();
-      await system.locator('#runtime-update').evaluate(node=>{
-        if(document.activeElement===node)throw new Error('unknown focus marker focused the card');
-      });
-      assert.deepEqual(errors,[]);
-      await page.close();
-    }
-    // Exercise the entry and ordinary About journey at phone width as well.
-    {
-      f.state.entry=notice();f.state.holdReads=false;f.state.settings=preference(true);
-      const phone=await browser.newPage({viewport:{width:390,height:844}});
-      phone.setDefaultTimeout(8000);
-      await phone.goto(f.baseUrl+"/notice");
-      const gui=await phone.locator('#gui').elementHandle().then(h=>h.contentFrame());
-      await gui.waitForFunction(()=>window.fixture);
-      await gui.evaluate(()=>fixture.windows.openTarget('inbox'));
-      const inbox=gui.frameLocator('iframe.window-frame[title="Inbox"]');
-      await inbox.locator('.entry-row').first().click();
-      await inbox.getByRole('button',{name:'Open System',exact:true}).click();
-      const system=gui.frameLocator('iframe.window-frame[title="System"]');
-      await system.locator('#runtime-update').waitFor();
-      await system.locator('#runtime-update:focus').waitFor(); // The phone entry focuses the update.
-      await systemRequestEnded(gui);
-      await gui.waitForFunction(()=>[...document.querySelectorAll('.window-traffic-lights img')].every(img=>img.complete&&img.naturalWidth>0));
-      await screen(phone,'phone-system-from-entry');
-      await system.locator('button[data-settings=account]').evaluate(node=>node.click());
-      // A card that was hidden keeps the focus until the next frame is drawn.
-      await system.locator('#runtime-update:focus').waitFor({state:'detached'});
-      await gui.locator('#control-centre-this-device').evaluate(node=>node.click());
-      await system.locator('#runtime-update').waitFor();
-      await system.locator('#runtime-update').evaluate(node=>{
-        if(document.activeElement===node)throw new Error('phone About focused update');
-      });
-      await screen(phone,'phone-system-control-centre');
-      await phone.close();
-    }
+    f.state.entry=notice();f.state.holdReads=false;
     const page=await browser.newPage({viewport:{width:390,height:844}}),lookIsOver=systemLooks(page);
     await page.goto(f.baseUrl+"/fixture?settings=about&focus=unknown");
     const system=page.frameLocator("#system-frame");
@@ -285,7 +130,7 @@ test("update notice uses real Inbox, bell and System navigation; switch saves an
     for(const status of [401,403]) {
       f.state.failStatus=status;
       await system.locator("label.system-switch:has(#update-background-choice)").click();
-      await system.getByText("Sign in as an admin of this Home, then open System again from Home.",{exact:true}).waitFor();
+      await system.getByText("Sign in as an admin of this Home, then open This Home again from Search.",{exact:true}).waitFor();
       await system.locator('#update-background-choice:not(:disabled)').waitFor({state:'attached'});
     }
     for(const status of [500,'drop','saved-drop']) {
@@ -378,7 +223,7 @@ test("the update switch tells an owner who signed in with a wallet to use the pa
     await system.getByRole('switch',{name:copy('SWITCH_LABEL')}).waitFor();
     f.state.failWrite=true;f.state.failStatus=403;
     for(const [answer,shown] of [["Sign in with your passkey to do this.","Sign in with your passkey to do this."],
-      ["Ask an admin of this Home to change this.","Sign in as an admin of this Home, then open System again from Home."]]) {
+      ["Ask an admin of this Home to change this.","Sign in as an admin of this Home, then open This Home again from Search."]]) {
       f.state.failText=answer;
       await system.locator("label.system-switch:has(#update-background-choice)").click();
       await system.getByText(shown,{exact:true}).waitFor({timeout:8000});
@@ -414,7 +259,7 @@ test("System preserves failed-update feedback when the installed version is unre
   try {
     browser=await chromium.launch(productSmokeLaunchOptions());
     f.state.settings={...preference(false),message:copy("INVALID_VERSION_TEXT")};
-    f.state.updateController={phase:"failed",message:"Home could not finish the update. Open System again to check its status."};
+    f.state.updateController={phase:"failed",message:"Home could not finish the update. Open This Home again to check its status."};
     const page=await browser.newPage({viewport:{width:390,height:844}});
     await page.goto(f.baseUrl+"/fixture?settings=about");
     const system=page.frameLocator("#system-frame");

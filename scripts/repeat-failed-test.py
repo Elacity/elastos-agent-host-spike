@@ -65,8 +65,8 @@ RUST_TEST = re.compile(r"^\s*#\[(?:\w+::)*test\b")
 
 # The arguments this script understands. With any other one there is no repeat.
 CARGO_FLAGS = {"--workspace", "--locked", "--offline", "--frozen", "--lib", "--release", "--no-fail-fast",
-               "--no-default-features", "--all-features"}
-CARGO_VALUES = {"-p", "--package", "--features", "-F", "--test", "--bin", "--manifest-path", "--target-dir",
+               "--no-default-features", "--all-features", "--bins", "--doc"}
+CARGO_VALUES = {"-p", "--package", "--exclude", "--features", "-F", "--test", "--bin", "--manifest-path", "--target-dir",
                 "--target", "--profile", "--color"}
 TEST_FLAGS = {"--ignored", "--include-ignored", "--nocapture", "--no-capture"}
 # --skip: the names that a job leaves to the job beside it. The test that failed is not one of them.

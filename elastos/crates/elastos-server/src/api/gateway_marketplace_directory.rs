@@ -21,9 +21,55 @@ static MARKET_CHANNELS_CACHE: OnceLock<tokio::sync::Mutex<Option<MarketChannelsC
     OnceLock::new();
 
 struct MarketChannelsCache {
-    as_of: u64,
+    data_dir: PathBuf,
+    read: DirectoryRead,
     channels: Vec<MarketChannelEntry>,
 }
+
+impl MarketChannelsCache {
+    fn is_recent_for(&self, data_dir: &FsPath, now: u64) -> bool {
+        self.data_dir == data_dir && self.read.is_recent(now)
+    }
+}
+
+/// When a list of the directory was asked for. The clock can be put back, and
+/// the time that a Home counts itself stands still while the computer sleeps:
+/// a list is recent only by both.
+#[derive(Clone, Copy)]
+pub(in crate::api::gateway) struct DirectoryRead {
+    pub(in crate::api::gateway) as_of: u64,
+    pub(in crate::api::gateway) at: std::time::Instant,
+}
+
+impl DirectoryRead {
+    pub(in crate::api::gateway) fn now(as_of: u64) -> Self {
+        let at = std::time::Instant::now();
+        Self { as_of, at }
+    }
+
+    /// The longer of the two, for a page that counts on from here.
+    fn age_secs(&self, now: u64) -> u64 {
+        now.saturating_sub(self.as_of)
+            .max(self.at.elapsed().as_secs())
+    }
+
+    pub(in crate::api::gateway) fn is_recent(&self, now: u64) -> bool {
+        self.at.elapsed().as_secs() <= MARKETPLACE_DIRECTORY_CACHE_TTL_SECS
+            && now
+                .checked_sub(self.as_of)
+                .is_some_and(|age| age <= MARKETPLACE_DIRECTORY_CACHE_TTL_SECS)
+    }
+}
+
+/// The market's items as they were read last. The index needs about 6 s for
+/// them, and Explore is empty that long. So a page that only opens again gets
+/// these, up to the age of the channels beside them.
+/// Kept by this Home's folder, the index and the coins that priced them.
+type KeptMarketCatalogs =
+    BTreeMap<(PathBuf, String, Vec<(String, u8)>), (DirectoryRead, Vec<MarketCatalogItem>)>;
+
+static MARKET_CATALOGS: std::sync::Mutex<KeptMarketCatalogs> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// The Marketplace's view of the shared read-only public directory grant.
 pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDirectory {
@@ -51,8 +97,8 @@ pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDi
         },
     ],
     audit_prefix: "marketplace.market_directory",
-    request_title: "Marketplace requests the channel list",
-    request_body: "Marketplace asks to fetch the list of channels that publish protected items. Buying, opening and listing all work without it.",
+    request_title: say!("server.marketplace_requests_the_channel_list"),
+    request_body: say!("server.marketplace_asks_to_fetch_the_list_of"),
     user_agent: "ElastOS-Marketplace/0.1",
 };
 
@@ -85,18 +131,27 @@ pub(in crate::api::gateway) async fn marketplace_channels(
     }
 }
 
+/// A list that Home keeps for some minutes is shown only while it might be read
+/// again: the person's yes and the owner's web access list are asked each time,
+/// so a right that ended ends at once.
+async fn may_read_market_channels(data_dir: &FsPath) -> bool {
+    let endpoint = MARKET_DIRECTORY.endpoint();
+    let allowed = owner_web_access(data_dir, &endpoint, async { Ok(()) });
+    MARKET_DIRECTORY.validate_source(data_dir).is_ok() && allowed.await.is_ok()
+}
+
 pub(in crate::api::gateway) async fn market_channels_response(
     data_dir: &FsPath,
     context: Option<&HomeLaunchTokenContext>,
 ) -> anyhow::Result<MarketChannelsResponse> {
     let now = now_ts();
     let cache = MARKET_CHANNELS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    {
+    if may_read_market_channels(data_dir).await {
         let guard = cache.lock().await;
         if let Some(current) = guard.as_ref() {
-            if now.saturating_sub(current.as_of) <= MARKETPLACE_DIRECTORY_CACHE_TTL_SECS {
+            if current.is_recent_for(data_dir, now) {
                 return Ok(MarketChannelsResponse {
-                    as_of: current.as_of,
+                    as_of: current.read.as_of,
                     stale: false,
                     unavailable: false,
                     needs_approval: false,
@@ -107,6 +162,7 @@ pub(in crate::api::gateway) async fn market_channels_response(
         }
     }
 
+    let read = DirectoryRead::now(now);
     let fetch_request_id = format!("{MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID}:channels:{now}");
     if let Some(context) = context {
         let _ = MARKET_DIRECTORY.append_fetch_audit(
@@ -130,7 +186,8 @@ pub(in crate::api::gateway) async fn market_channels_response(
             }
             let mut guard = cache.lock().await;
             *guard = Some(MarketChannelsCache {
-                as_of: now,
+                data_dir: data_dir.to_path_buf(),
+                read,
                 channels: channels.clone(),
             });
             Ok(MarketChannelsResponse {
@@ -283,7 +340,7 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
             // A shelf without this shows base units, which is honest and
             // useless rather than wrong.
             tracing::debug!(%error, "marketplace pay tokens unavailable");
-            Json(serde_json::json!({ "payTokens": [] })).into_response()
+            Json(serde_json::json!({ "payTokens": [], "unavailable": true })).into_response()
         }
     }
 }
@@ -413,16 +470,31 @@ fn market_hex_quantity_digits(value: &str) -> Option<String> {
 /// come from the index. What this Home already holds is merged over them by
 /// the capsule, which knows its own listings: the index says what exists, and
 /// Runtime says what this person may do about it.
+///
+/// `?kept=1` is a page that opens, or shows what the person holds now: a list
+/// of the last five minutes will do. Whoever refreshes gets a new one.
 pub(in crate::api::gateway) async fn marketplace_catalog_items(
     State(state): State<GatewayState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
+) -> Response {
+    market_items(&state, query.as_deref() == Some("kept=1"), &headers, true).await
+}
+
+/// `marked`: the rows say what this person holds or bought. Without it they are
+/// as the index has them, for an app that the person let see the market only.
+pub(in crate::api::gateway) async fn market_items(
+    state: &GatewayState,
+    kept: bool,
+    headers: &HeaderMap,
+    marked: bool,
 ) -> Response {
     if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
         return super::gateway_custody::custody_refusal_response("protected_content_off", None);
     }
     let context = match require_home_launch_token_for_any_context(
         &state.data_dir,
-        &headers,
+        headers,
         &[MARKETPLACE_CAPSULE_ID, SYSTEM_CAPSULE_ID],
     ) {
         Ok(context) => context,
@@ -433,7 +505,7 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
     // local configuration; an index being reachable does not make it so.
     // The same source names the chain the index answers for, which is the
     // chain this Home's holdings are joined on.
-    let source = resolve_runtime_custody_creator_mint_source(&state)
+    let source = resolve_runtime_custody_creator_mint_source(state)
         .await
         .map_err(|error| {
             tracing::warn!(error = %format!("{error:#}"), "market catalog: market source unreadable");
@@ -446,6 +518,23 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
         .collect();
     let chain_namespace = source.as_ref().map(|source| source.chain_namespace.clone());
     let now = now_ts();
+    let endpoint = MARKET_DIRECTORY.endpoint();
+    let mark = |items: &mut [MarketCatalogItem]| {
+        if marked {
+            let chain = chain_namespace.as_deref();
+            mark_held_market_catalog_items(&state.data_dir, context.principal_id(), chain, items);
+        }
+    };
+    if kept {
+        if let Some((read, mut items)) =
+            kept_market_catalog(&state.data_dir, &pay_tokens, &endpoint, now)
+        {
+            mark(&mut items);
+            let mut answer = market_catalog_items_answer(read.as_of, &items);
+            answer["ageSecs"] = read.age_secs(now).into();
+            return Json(answer).into_response();
+        }
+    }
     let fetch_request_id = format!("{MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID}:catalog:{now}");
     let _ = MARKET_DIRECTORY.append_fetch_audit(
         &state.data_dir,
@@ -454,14 +543,10 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
         "requested",
         "Marketplace requested approved external HTTP catalog fetch",
     );
-    match fetch_market_catalog(&state.data_dir, &pay_tokens).await {
+    let timeouts = OnchainDirectoryTimeouts::DEFAULT;
+    match fetch_market_catalog_at(&state.data_dir, &pay_tokens, &endpoint, timeouts).await {
         Ok(mut items) => {
-            mark_held_market_catalog_items(
-                &state.data_dir,
-                context.principal_id(),
-                chain_namespace.as_deref(),
-                &mut items,
-            );
+            mark(&mut items);
             let _ = MARKET_DIRECTORY.append_fetch_audit(
                 &state.data_dir,
                 &context,
@@ -504,7 +589,9 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
 /// the chain uses. Done here because the channel an item lives on is not
 /// published to a surface, so a surface could not make this join.
 ///
-/// A listing this Home holds answers first, with its mint. An item this
+/// A listing this Home holds answers first, with its mint. A copy that only
+/// another person here holds says nothing: its mint would sell on the terms
+/// that this person paid, beside the market's own. An item this
 /// person completed a market purchase of is `purchased` too, even when no
 /// listing exists for it -- a foreign asset, or one whose adoption has not
 /// finished yet: they own it either way.
@@ -535,13 +622,21 @@ pub(in crate::api::gateway) fn mark_held_market_catalog_items(
         crate::protected_content_market::completed_runtime_market_purchases(data_dir, principal_id);
     for item in items.iter_mut() {
         if let Some(local) = held.iter().find(|entry| {
-            entry.chain_namespace == chain_namespace
+            !entry.of_others
+                && entry.chain_namespace == chain_namespace
                 && entry.ledger.eq_ignore_ascii_case(&item.ledger)
                 && entry.token_id.eq_ignore_ascii_case(&item.token_id)
         }) {
             item.mint_id = local.mint_id.clone();
             item.content_kind = held_listing_content_kind(data_dir, &local.mint_id);
             item.access_state = local.access_state.clone();
+            // Whoever buys a mint buys on the terms of its listing, so a row
+            // with a mint for sale names those and not the index's.
+            if local.access_state == "available" {
+                item.price = gateway_marketplace_pass::decimal(&local.price).unwrap_or_default();
+                item.pay_token = local.pay_token.clone();
+                item.seller_address = local.seller_address.clone();
+            }
         }
         if matches!(
             item.access_state.as_str(),
@@ -554,6 +649,52 @@ pub(in crate::api::gateway) fn mark_held_market_catalog_items(
             item.access_state = "purchased".to_string();
         }
     }
+}
+
+/// What this person bought on the market and `held`, the rows of what they
+/// hold here, does not have: no copy could be made yet, or the item opens
+/// elsewhere. They paid for it, so it is named also when the index does not
+/// list it or cannot be read (D4). The passes of apps are not items. The second
+/// value says whether there are more. Only `gateway_catalog_service` asks, so
+/// this is compiled where that is.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(in crate::api::gateway) fn market_purchases_without_a_copy(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    held: &serde_json::Value,
+) -> (Vec<serde_json::Value>, bool) {
+    /// How many purchases one answer names, the newest first.
+    const MOST: usize = 128;
+    let mut bought =
+        crate::protected_content_market::completed_runtime_market_purchases(data_dir, principal_id);
+    bought.retain(|record| {
+        let same = |row: &serde_json::Value, name: &str, value: &str| {
+            row[name]
+                .as_str()
+                .is_some_and(|known| known.eq_ignore_ascii_case(value))
+        };
+        let here = held.as_array().into_iter().flatten().any(|row| {
+            row["access_state"] != "available"
+                && same(row, "chain_namespace", &record.item.chain_namespace)
+                && same(row, "ledger", &record.item.ledger)
+                && same(row, "token_id", &record.item.token_id)
+        });
+        !here && record.app_pass().is_none()
+    });
+    bought.sort_by_key(|record| std::cmp::Reverse(record.created_at));
+    let cut = bought.len() > MOST;
+    bought.truncate(MOST);
+    let rows = bought.iter().map(|record| {
+        serde_json::json!({
+            "chain_namespace": record.item.chain_namespace,
+            "ledger": record.item.ledger.to_ascii_lowercase(),
+            "token_id": record.item.token_id.to_ascii_lowercase(),
+            "metadata_cid": record.asset_uri.strip_prefix("elastos://"),
+            "seller_address": record.offer.seller.to_ascii_lowercase(),
+            "bought_at": record.created_at,
+        })
+    });
+    (rows.collect(), cut)
 }
 
 /// The kind of the listing this Home holds under `mint_id`, as its shelf row
@@ -579,21 +720,37 @@ fn held_listing_content_kind(data_dir: &std::path::Path, mint_id: &str) -> Strin
     }
 }
 
-pub(in crate::api::gateway) async fn fetch_market_catalog(
+/// The items kept from the last read of the same index with the same coins,
+/// and when that read began. Nothing is given after the approval is gone, or
+/// after the owner took the address of the index off the web access list.
+pub(in crate::api::gateway) fn kept_market_catalog(
     data_dir: &FsPath,
     pay_tokens: &[(String, u8)],
-) -> anyhow::Result<Vec<MarketCatalogItem>> {
-    fetch_market_catalog_at(
-        data_dir,
-        pay_tokens,
-        &MARKET_DIRECTORY.endpoint(),
-        OnchainDirectoryTimeouts::DEFAULT,
-    )
-    .await
+    endpoint: &str,
+    now: u64,
+) -> Option<(DirectoryRead, Vec<MarketCatalogItem>)> {
+    MARKET_DIRECTORY.validate_source(data_dir).ok()?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let index = url::Url::parse(endpoint).ok()?;
+        if !crate::carrier_www::allows_host(data_dir, index.host_str()?) {
+            return None;
+        }
+    }
+    let asked = (
+        data_dir.to_path_buf(),
+        endpoint.to_string(),
+        pay_tokens.to_vec(),
+    );
+    let kept = MARKET_CATALOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (read, items) = kept.get(&asked)?;
+    read.is_recent(now).then(|| (*read, items.clone()))
 }
 
-/// `fetch_market_catalog` from `endpoint`, each request bounded by
-/// `timeouts`.
+/// The market's items from `endpoint`, each request bounded by `timeouts`. An
+/// answer is kept for [`kept_market_catalog`]; a failure leaves what was kept.
 pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     data_dir: &FsPath,
     pay_tokens: &[(String, u8)],
@@ -601,6 +758,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     timeouts: OnchainDirectoryTimeouts,
 ) -> anyhow::Result<Vec<MarketCatalogItem>> {
     MARKET_DIRECTORY.validate_source(data_dir)?;
+    let read = DirectoryRead::now(now_ts());
     let payload = MARKET_DIRECTORY
         .post_graphql_at(
             data_dir,
@@ -613,7 +771,30 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
             timeouts,
         )
         .await?;
-    market_catalog_from_payload(&payload, pay_tokens)
+    let items = market_catalog_from_payload(&payload, pay_tokens)?;
+    keep_market_catalog(data_dir, pay_tokens, endpoint, read, &items);
+    Ok(items)
+}
+
+pub(in crate::api::gateway) fn keep_market_catalog(
+    data_dir: &FsPath,
+    pay_tokens: &[(String, u8)],
+    endpoint: &str,
+    read: DirectoryRead,
+    items: &[MarketCatalogItem],
+) {
+    let asked = (
+        data_dir.to_path_buf(),
+        endpoint.to_string(),
+        pay_tokens.to_vec(),
+    );
+    let mut kept = MARKET_CATALOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Two reads can end in the other order: the one that began last stays.
+    if kept.get(&asked).is_none_or(|(kept, _)| kept.at <= read.at) {
+        kept.insert(asked, (read, items.to_vec()));
+    }
 }
 
 /// The catalog's answer when the index was read.
@@ -687,8 +868,9 @@ pub(in crate::api::gateway) fn market_catalog_from_payload(
     pay_tokens: &[(String, u8)],
 ) -> anyhow::Result<Vec<MarketCatalogItem>> {
     let entries = MARKET_DIRECTORY.rows(payload, "result")?;
-    let mut items = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let mut items = Vec::new();
+    // No more than was asked for, whatever came.
+    for entry in entries.iter().take(MARKET_CATALOG_PAGE_LIMIT as usize) {
         // An item the index has withdrawn is not on anyone's shelf.
         if entry
             .get("unpublished")
@@ -724,11 +906,19 @@ fn market_catalog_item(
     let content_access_id =
         content_access_id(metadata.and_then(|value| value.get("kid"))).unwrap_or_default();
     let operative = entry.get("operative");
+    let left = |listing: &serde_json::Value| {
+        listing
+            .get("quantity")
+            .and_then(whole_number)
+            .unwrap_or_default()
+    };
+    // The first seller who has a copy left. A sold-out one speaks for the item
+    // only when nobody else sells it.
     let listing = operative
         .and_then(|value| value.get("access"))
         .and_then(|value| value.get("listings"))
         .and_then(serde_json::Value::as_array)
-        .and_then(|listings| listings.first());
+        .and_then(|all| all.iter().find(|listing| left(listing) > 0).or(all.first()));
     // The listing's own terms when the index has them, and the item's
     // headline price when it does not. Both are the index's claim and neither
     // is what a purchase is signed against.
@@ -737,25 +927,27 @@ fn market_catalog_item(
     // price is already in base units -- 200000 for 0.2 USDC -- while the
     // item's headline price is in token units -- 0.2. Scaling both multiplied
     // every listed item by a million and put $200000 on a twenty-cent card.
-    let pay_token = evm_address(
-        listing
-            .and_then(|value| value.get("payToken"))
-            .or_else(|| entry.get("paymentToken")),
-    )
-    .unwrap_or_else(|| RUNTIME_CUSTODY_NATIVE_PAY_TOKEN.to_string());
-    let decimals = pay_tokens
-        .iter()
-        .find(|(address, _)| address == &pay_token)
-        .map(|(_, decimals)| *decimals);
-    let price = listing
-        .and_then(|value| value.get("price"))
-        .and_then(whole_digits)
-        .or_else(|| {
-            entry
-                .get("price")
-                .and_then(|value| base_units(value, decimals))
-        })
-        .unwrap_or_default();
+    //
+    // A price and its coin come from the same place: half an ETH from the one
+    // and USDC from the other is a price that nobody asks for.
+    let listed = listing.and_then(|value| {
+        let coin = evm_address(value.get("payToken"))?;
+        let price = value.get("price").and_then(whole_digits)?;
+        Some((coin, price))
+    });
+    let (pay_token, price) = listed.unwrap_or_else(|| {
+        let coin = evm_address(entry.get("paymentToken"))
+            .unwrap_or_else(|| RUNTIME_CUSTODY_NATIVE_PAY_TOKEN.to_string());
+        let decimals = pay_tokens
+            .iter()
+            .find(|(address, _)| address == &coin)
+            .map(|(_, decimals)| *decimals);
+        let price = entry
+            .get("price")
+            .and_then(|value| base_units(value, decimals))
+            .unwrap_or_default();
+        (coin, price)
+    });
     let access_state = if price.is_empty() {
         "price_unavailable"
     } else {
@@ -789,10 +981,7 @@ fn market_catalog_item(
         .to_ascii_lowercase(),
         price,
         pay_token,
-        quantity: listing
-            .and_then(|value| value.get("quantity"))
-            .and_then(whole_number)
-            .unwrap_or_default(),
+        quantity: listing.map(left).unwrap_or_default(),
         op_type: operative
             .and_then(|value| value.get("opType"))
             .and_then(serde_json::Value::as_u64)
@@ -868,12 +1057,17 @@ fn base_units(value: &serde_json::Value, decimals: Option<u8>) -> Option<String>
 /// unchanged.
 ///
 /// Digits are moved, never multiplied: the point of reading a price as text
-/// is that no step of it goes through a float.
+/// is that no step of it goes through a float. The largest number of a chain
+/// has 78 digits, so an exponent beyond that is no price and nothing is written
+/// out for it.
 fn expand_exponent(text: &str) -> Option<String> {
     let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
         return Some(text.to_string());
     };
     let exponent: i32 = exponent.parse().ok()?;
+    if !(-78..=78).contains(&exponent) {
+        return None;
+    }
     let (whole, fraction) = match mantissa.split_once('.') {
         Some((whole, fraction)) => (whole.to_string(), fraction.to_string()),
         None => (mantissa.to_string(), String::new()),
@@ -1064,8 +1258,8 @@ pub(in crate::api::gateway) fn market_channels_from_directory_payload(
     payload: &serde_json::Value,
 ) -> anyhow::Result<Vec<MarketChannelEntry>> {
     let entries = MARKET_DIRECTORY.rows(payload, "result")?;
-    let mut channels = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let mut channels = Vec::new();
+    for entry in entries.iter().take(MARKET_CHANNELS_PAGE_LIMIT as usize) {
         let Some(address) = entry
             .get("address")
             .and_then(serde_json::Value::as_str)
@@ -1109,9 +1303,8 @@ pub(in crate::api::gateway) fn market_channels_from_directory_payload(
 /// A channel picture, but only when the index answered with something this
 /// Home can fetch for itself.
 ///
-/// The index's own URL fields are unusable and must not be followed. Live
-/// answers include `imageURL: "http://10.132.0.5:8080/ipfs/initials:W"` -- an
-/// RFC1918 address, their internal gateway leaked into a public API -- and
+/// The index's own URL fields are unusable and must not be followed. An
+/// answer can include an internal gateway address in `imageURL` and
 /// `coverImageURL: "thumbnail:1789921246918.jpg"`, which is not a URL at all
 /// but an instruction to their thumbnail service. Following either would have
 /// this Home fetching from a private network or depending on someone else's
@@ -1222,4 +1415,56 @@ pub(in crate::api::gateway) struct MarketChannelsResponse {
     pub channels: Vec<MarketChannelEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_channel_list_belongs_to_one_home() {
+        let now = now_ts();
+        let cached = MarketChannelsCache {
+            data_dir: PathBuf::from("first-home"),
+            read: DirectoryRead::now(now),
+            channels: Vec::new(),
+        };
+        assert!(cached.is_recent_for(&cached.data_dir, now));
+        assert!(!cached.is_recent_for(FsPath::new("second-home"), now));
+        let expired = now + MARKETPLACE_DIRECTORY_CACHE_TTL_SECS + 1;
+        assert!(!cached.is_recent_for(&cached.data_dir, expired));
+    }
+
+    /// The person's yes ends, or the owner takes the address back. What Home
+    /// fetched before is not shown any more, and nothing goes out.
+    #[tokio::test]
+    async fn a_kept_channel_list_ends_with_the_right_to_read_it() {
+        let home = tempfile::tempdir().unwrap();
+        let keep = || async {
+            let cache = MARKET_CHANNELS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+            *cache.lock().await = Some(MarketChannelsCache {
+                data_dir: home.path().to_path_buf(),
+                read: DirectoryRead::now(now_ts()),
+                channels: Vec::new(),
+            });
+        };
+        keep().await;
+        let without = market_channels_response(home.path(), None).await.unwrap();
+        assert!(without.unavailable && without.needs_approval);
+        assert!(!may_read_market_channels(home.path()).await);
+
+        MARKET_DIRECTORY
+            .store_policy(home.path(), "owner", now_ts())
+            .unwrap();
+        // The yes is there again, and the web access list still names nobody.
+        assert!(!may_read_market_channels(home.path()).await);
+        let endpoint = reqwest::Url::parse(&MARKET_DIRECTORY.endpoint()).unwrap();
+        let host = endpoint.host_str().unwrap().to_string();
+        crate::carrier_www::set_policy(home.path(), true, Some(vec![host])).unwrap();
+        keep().await;
+        let with = market_channels_response(home.path(), None).await.unwrap();
+        assert!(!with.unavailable && with.note.is_none());
+        let cache = MARKET_CHANNELS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+        *cache.lock().await = None;
+    }
 }

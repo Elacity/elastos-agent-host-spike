@@ -8,6 +8,9 @@
 !/core/src/
 !/core/src/lib.rs
 !/core/src/tests.rs
+!/core/wit/
+!/core/wit/core-0.1/
+!/core/wit/core-0.1/package.wit
 !/derive_manifest.py
 !/falsify.py
 !/journey/
@@ -15,7 +18,8 @@
 !/journey/falsify-journey.sh
 !/journey/journey-browser.mjs
 !/journey/run-journey.sh
-!/LOG.md
+!/page/
+!/page/**
 !/prepare_bundles.py
 !/rows_test.py
 !/verify.sh

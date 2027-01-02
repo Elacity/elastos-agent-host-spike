@@ -23,7 +23,7 @@ use wasm_capsule_tools::{bundle_identity, CAPSULE_MANIFEST};
 /// The smallest core Wasm module: the magic and version 1, no sections.
 const MODULE: &[u8] = b"\0asm\x01\0\0\0";
 
-/// The finding's code, copied to this lane's INBOX for Flint.
+/// Stable code for the ABI check.
 const NO_ABI: &str = "NO_ABI_FOR_BARE_CAPSULE";
 
 /// Every `CapsuleRuntimeAbi` value. [`abi_rule`]'s `match` has no wildcard
@@ -106,9 +106,9 @@ fn manifest_with(key: &str, value: Value) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "NO_ABI_FOR_BARE_CAPSULE: elastos.capsule/v1 has no runtime_abi for a bare core Wasm module (not a Component); gap for Anders, https://github.com/Elacity/elastos-runtime/issues/463"]
+#[ignore = "NO_ABI_FOR_BARE_CAPSULE: elastos.capsule/v1 has no runtime_abi for a bare core Wasm module (not a Component); https://github.com/Elacity/elastos-runtime/issues/463"]
 fn bare_capsule_runtime_abi_is_recorded_as_skipped() {
-    panic!("NO_ABI_FOR_BARE_CAPSULE: elastos.capsule/v1 has no runtime_abi for a bare core Wasm module (not a Component); gap for Anders, https://github.com/Elacity/elastos-runtime/issues/463");
+    panic!("NO_ABI_FOR_BARE_CAPSULE: elastos.capsule/v1 has no runtime_abi for a bare core Wasm module (not a Component); https://github.com/Elacity/elastos-runtime/issues/463");
 }
 
 #[test]

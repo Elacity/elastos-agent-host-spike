@@ -73,8 +73,8 @@ WIT files.
 ## Falsifiers
 
 [falsifiers.json](falsifiers.json) is the crate's one falsifier file. Its paths
-are relative to `examples/agent-host/`. Each `old` text occurs exactly once.
-The canonical `examples/agent-host/falsify.py` runner awaits R1 support for
+are relative to `capsules/agent-host/`. Each `old` text occurs exactly once.
+The canonical `capsules/agent-host/falsify.py` runner awaits R1 support for
 `"command": "lab"`; its current loader refuses that command. Until R1 is fixed,
 apply and verify each entry by hand in this workspace.
 

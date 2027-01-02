@@ -14,7 +14,9 @@ import {
   isPhone,
   relayKeyboardInset,
   syncFormFactor,
-} from "../capsules/home-gui/browser/shell-form-factor.js";
+} from "../capsules/home/browser/gui/shell-form-factor.js";
+import { px, rulesOf, saysOf } from "./lib/css-lengths.mjs";
+import { bindDrawer } from "../capsules/home/browser/settings/drawer.js";
 
 function fakeView({ width = 1280, height = 800, coarse = false, hover = true, visual = null } = {}) {
   const listeners = new Map();
@@ -90,10 +92,57 @@ test("a phone held sideways stays a phone; a short desktop window does not", () 
 });
 
 test("the CSS phone media list mirrors classifyFormFactor", () => {
-  const css = readFileSync(new URL("../capsules/home-gui/browser/style.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../capsules/home/browser/gui/style.css", import.meta.url), "utf8");
   const landscape = `(max-height: ${PHONE_LANDSCAPE_MAX_HEIGHT}px) and (max-width: ${TABLET_MAX_WIDTH}px)`;
   const list = `@media (max-width: ${PHONE_MAX_WIDTH}px), (pointer: coarse) and ${landscape}, (hover: none) and ${landscape} {`;
   assert.ok(css.includes(list), `style.css keeps the phone media list ${list}`);
+});
+
+test("phone names wrap within their own column and the Dock can grow below the icons", () => {
+  const css = readFileSync(new URL("../capsules/home/browser/gui/style.css", import.meta.url), "utf8");
+  const phone = css.slice(css.indexOf("@media (max-width: 640px),"), css.indexOf("/* Dock under an open window"));
+  const rule = (name) => phone.split(`.${name} {`).slice(1).map((part) => part.split("}")[0]).join("\n");
+  const label = rule("taskbar-item-name");
+  assert.match(label, /white-space: normal;/);
+  assert.match(label, /overflow-wrap: anywhere;/);
+  assert.match(label, /font-size: max\(12px,/);
+  assert.match(label, /line-height: 1\.25;/);
+  assert.match(rule("taskbar-item"), /grid-template-rows: [^;]+ auto;/);
+  assert.match(rule("taskbar-entry"), /height: auto;/);
+  assert.match(rule("phone-home-app"), /grid-template-columns: minmax\(0, 1fr\);/);
+  assert.doesNotMatch(rule("phone-home-title"), /-webkit-line-clamp:\s*1\b/, "landscape names can wrap");
+  assert.match(css, /--dock-room: calc\(var\(--phone-dock-height,/);
+  assert.match(css, /--stage-bottom: max\(var\(--dock-room\),/);
+});
+
+test("a growing phone Dock sets its height before asking for new rows", () => {
+  const mount = readFileSync(new URL("../capsules/home/browser/gui/desk/mount.js", import.meta.url), "utf8");
+  const start = mount.indexOf('const dock = root.querySelector(".taskbar")');
+  const end = mount.indexOf('window.addEventListener("resize", measure)');
+  assert.ok(start >= 0 && end > start, "the desktop observes the Dock");
+  const dock = { offsetHeight: 104 }, heights = [];
+  const style = { setProperty(name, value) { this[name] = value; } };
+  const root = { querySelector: () => dock, style };
+  let resize;
+  class ResizeObserver {
+    constructor(callback) { this.callback = callback; }
+    observe(node) { assert.equal(node, dock); resize = this.callback; }
+  }
+  const watch = new Function("root", "ResizeObserver", "isPhone", "painter", "measure", "life", mount.slice(start, end));
+  watch(root, ResizeObserver, () => true, { scene: () => ({ home: { shown: true } }) },
+    () => heights.push(style["--phone-dock-height"]), { ends() {} });
+  resize();
+  dock.offsetHeight = 133;
+  resize();
+  assert.deepEqual(heights, ["104px", "133px"]);
+});
+
+test("only a fine pointer above phone width can enlarge Dock icons and expose names", () => {
+  const css = readFileSync(new URL("../capsules/home/browser/gui/desk/desk.css", import.meta.url), "utf8");
+  const guard = `@media (min-width: ${PHONE_MAX_WIDTH + 1}px) and (hover: hover) and (pointer: fine) {`;
+  const desktop = css.split(guard)[1]?.split("\n}")[0] || "";
+  assert.match(desktop, /:hover \.taskbar-icon\s*\{[^}]*scale\(/);
+  assert.match(desktop, /:is\(:hover, :focus-visible\) \.taskbar-item-name\s*\{[^}]*overflow: visible;/);
 });
 
 test("formFactor and isPhone read width, height and pointer from the view", () => {
@@ -148,42 +197,6 @@ test("a coarse tablet takes no keyboard inset; the phone does", () => {
   assert.deepEqual(relayKeyboardInset(336, doc, tablet), { factor: "tablet", coarse: true, inset: 0 });
   assert.equal(doc.vars.get("--keyboard-inset"), "0px");
   relayKeyboardInset(0, doc, tablet);
-});
-
-test("touch and narrow shell changes key on the phone class, never pointer or width alone", () => {
-  const read = (path) => readFileSync(new URL(`../capsules/${path}`, import.meta.url), "utf8");
-  const expose = read("home-gui/browser/shell-expose.js");
-  assert.doesNotMatch(expose, /data(set)?\.pointer|coarse/i, "Mission Control reads isPhone(), not the pointer");
-  const caption = expose.slice(expose.indexOf("function mountExposeCaption"), expose.indexOf("function clearExposeCaption"));
-  assert.match(caption, /if \(!isPhone\(\)\) \{\s*caption\.textContent = text;\s*entry\.node\.appendChild\(caption\);\s*return;/,
-    "off the phone the caption is the desktop's plain text and no card Close");
-  assert.match(expose, /if \(isPhone\(\)\) \{\s*node\.style\.setProperty\("--expose-card-scale"/);
-
-  const spotlight = read("home-gui/browser/shell-spotlight.js");
-  assert.match(spotlight, /openOnClick = event\.pointerType === "touch" && isPhone\(\);/,
-    "only a phone defers Spotlight touch activation to click");
-
-  const css = read("home-gui/browser/style.css");
-  const phoneList = css.indexOf("@media (max-width: 640px), (pointer: coarse)");
-  const outside = css.slice(0, phoneList);
-  assert.doesNotMatch(outside, /data-pointer|\(pointer: coarse\)|\(hover: none\)/, "no pointer-keyed shell CSS outside the phone list");
-  // Below the list only the window buttons, and the title bar that holds them, follow the pointer.
-  assert.deepEqual(css.slice(phoneList).split("\n").filter((line) => line.includes("data-pointer")), [
-    ".window-head .window-traffic-lights", ".window-action-btn", ".window-action-btn::after", ".window-action-btn img",
-    ".window:not(.window-chrome-unified-sidebar) .window-head", ".window-body", ".window-head-balance",
-  ].map((selector) => `body[data-pointer="coarse"]:not([data-form-factor="phone"]) ${selector} {`));
-  for (const declaration of ["overscroll-behavior: none", "touch-action: manipulation", "-webkit-touch-callout: none", "translateX(-50%) scale(calc(1 / var(--expose-card-scale"]) {
-    for (let at = outside.indexOf(declaration); at !== -1; at = outside.indexOf(declaration, at + 1)) {
-      const rule = outside.slice(outside.lastIndexOf("}", at) + 1, at);
-      assert.match(rule, /body\[data-form-factor="phone"\]/, `${declaration} outside a phone-scoped rule`);
-    }
-  }
-  assert.match(css, /\.expose-caption \{[^}]*transform: translateX\(-50%\);/, "desktop caption keeps its plain transform");
-
-  const inbox = read("inbox/browser/index.html");
-  assert.match(inbox, /\n\s*\.entry-split \{\s*grid-template-columns: 1fr;\s*grid-template-rows: minmax\(160px, 42%\) minmax\(0, 1fr\);/);
-  assert.match(inbox, /html\[data-el-form-factor="phone"\] \.entry-rows \{\s*max-height: 40dvh;/);
-  assert.doesNotMatch(inbox.replace(/html\[data-el-form-factor="phone"\] \.entry-rows \{[^}]*\}/, ""), /40dvh/);
 });
 
 test("bindFormFactor syncs now and on resize, and unbinds cleanly", () => {
@@ -245,40 +258,9 @@ test("crossing the phone boundary is one stage reset; the form factor changes on
   unbind();
 });
 
-test("Notification Centre and Control Centre keep their base roles off a phone", () => {
-  const node = () => {
-    const attrs = new Map();
-    return {
-      attrs,
-      setAttribute: (name, value) => attrs.set(name, value),
-      removeAttribute: (name) => attrs.delete(name),
-    };
-  };
-  const nodes = { "#notification-center": node(), "#control-centre": node(), "#clock": node() };
-  const doc = { ...fakeDocument(), querySelector: (selector) => nodes[selector] || null };
-  const view = fakeView({ width: 390, height: 844 });
-  syncFormFactor(doc, view);
-  assert.equal(nodes["#notification-center"].attrs.get("role"), "dialog");
-  assert.equal(nodes["#control-centre"].attrs.get("aria-modal"), "false");
-  assert.equal(nodes["#clock"].attrs.get("aria-haspopup"), "dialog");
-  view.innerWidth = 1280;
-  syncFormFactor(doc, view);
-  for (const selector of ["#notification-center", "#control-centre"]) {
-    assert.equal(nodes[selector].attrs.get("role"), "group", selector);
-    assert.equal(nodes[selector].attrs.has("aria-modal"), false, selector);
-  }
-  assert.equal(nodes["#clock"].attrs.get("aria-haspopup"), "true");
-  const template = readFileSync(new URL("../capsules/home-gui/browser/home-gui-template.html", import.meta.url), "utf8");
-  for (const id of ["notification-center", "control-centre"]) {
-    assert.match(template, new RegExp(`id="${id}"\\s+class="${id}"\\s+role="group"\\s+aria-label=`), `${id} ships its base role`);
-  }
-  const search = template.slice(template.indexOf('id="toolbar-spotlight"'), template.indexOf("</button>", template.indexOf('id="toolbar-spotlight"')));
-  assert.doesNotMatch(search, /aria-(haspopup|expanded|controls)/, "Search ships its base markup; only the phone adds popup semantics (shell-spotlight.js)");
-});
-
 test("the bar's clock writes the time as the sign-in picture does, in the person's language", () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
-  const chrome = read("../capsules/home-gui/browser/shell-chrome.js");
+  const chrome = read("../capsules/home/browser/gui/desk/paint.js");
   const signIn = read("../capsules/home/browser/shell-auth.js");
   const between = (source, from, to) => {
     const start = source.indexOf(from);
@@ -292,9 +274,9 @@ test("the bar's clock writes the time as the sign-in picture does, in the person
         return new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
       },
     };
-    const make = (code, name) => new Function("Intl", `${code}; return ${name};`)(OwnIntl);
+    const make = (code, name) => new Function("Intl", "elastosWords", `${code}; return ${name};`)(OwnIntl, { locale: () => locale });
     return {
-      bar: make(between(chrome, "export function formatMenubarClock", "export function updateClock"), "formatMenubarClock"),
+      bar: (date) => { const { day, time } = make(chrome.match(/const clock = \(date\) => \{[\s\S]*?\n  };/)[0], "clock")(date); return `${day} ${time}`; },
       signIn: make(between(signIn, "function formatUnlockTime", "function toCreationOptions"), "formatUnlockTime"),
     };
   };
@@ -307,6 +289,143 @@ test("the bar's clock writes the time as the sign-in picture does, in the person
     }
     assert.notEqual(clock.bar(at(0)), clock.bar(at(12)), `${locale}: midnight does not read like noon`);
   }
-  assert.match(formats("de").bar(at(15)), /^Mo 20 Juli? 15:05$/);
+  assert.match(formats("de").bar(at(15)), /^Mo 20\. Juli? 15:05$/);
   assert.match(formats("en-US").bar(at(15)), /^Mon 20 Jul 3:05\sPM$/);
+});
+
+test("System has the sizes for a finger and for a mouse of every page, without asking for the body of one", () => {
+  const read = (name) => readFileSync(new URL(`../capsules/home/browser/settings/${name}`, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const flat = (css) => css.replace(/\s+/g, " ").trim();
+  // Each rule as its media, its selector and what it says.
+  const rules = (css) => {
+    const found = [];
+    for (const [, media, own, selector, body] of css.matchAll(/(@media [^{]+)\{((?:[^{}]*\{[^{}]*\})*)\s*\}|([^{}@]+)\{([^{}]*)\}/g)) {
+      if (media) for (const [, inner, says] of own.matchAll(/([^{}]+)\{([^{}]*)\}/g)) found.push([flat(media), flat(inner), flat(says)]);
+      else found.push(["", flat(selector), flat(body)]);
+    }
+    return found;
+  };
+  // In the tree in which Home draws System there is no body (settings/here.js).
+  const body = /^(?::where\(body:not\(\[data-home-gui\]\)\)|body:not\(\[data-home-gui\]\)) /;
+  const everywhere = rules(read("elastos-ui.css")).filter(([, selector]) => body.test(selector));
+  assert.equal(everywhere.length, 5);
+  const system = rules(read("style.css"));
+  for (const [media, selector, says] of everywhere) {
+    const same = system.filter(([where, what]) => where === media && what === selector.replace(body, ""));
+    for (const one of says.split(";").map((line) => line.trim()).filter(Boolean)) {
+      assert.ok(same.some(([, , has]) => has.includes(one)), `${media} ${selector}: ${one}`);
+    }
+  }
+  const fields = system.find(([media, selector]) => media === "@media (pointer: coarse)" && selector.includes(".pc2-input"));
+  assert.match(fields?.[1] ?? "", /\.settings-search/);
+  assert.match(fields?.[2] ?? "", /font-size: 16px/, "a smaller field enlarges the page of an iPad");
+});
+
+test("what is pressed at the edge of the desktop takes a finger, on a phone and on a tablet", () => {
+  const rules = ["elastos-ui.css", "gui/style.css", "gui/desk/desk.css"]
+    .flatMap((name) => rulesOf(new URL(`../capsules/home/browser/${name}`, import.meta.url)));
+  const PHONE = "@media (max-width: 640px),", TABLET = 'body[data-pointer="coarse"]:not([data-form-factor="phone"]) ';
+  const size = (says, side) => Math.max(...[says[side], says[`min-${side}`]].filter((one) => /^\d+px$/.test(one ?? "")).map(parseFloat), 0);
+  const cell = [".desk-cell", ".desk-rail-buttons .desk-cell"], swatch = ".el-accent-picker-swatch";
+  for (const [where, media, places] of [
+    ["a phone", PHONE, { "a button of Wallet or Inbox": [...cell, ".desk-rail-buttons button.desk-cell"], "the own colour": [swatch, `.desk-accent-picker ${swatch}`] }],
+    ["a tablet", null, { "a button of Wallet or Inbox": [...cell, `${TABLET}:is(.desk-panel, .desk-rail, .desk-toast, .desk-note) button.desk-cell.desk-cell`], "the own colour": [swatch, `${TABLET}.desk-accent-picker ${swatch}`] }],
+  ]) {
+    for (const [what, selectors] of Object.entries(places)) for (const side of ["width", "height"]) {
+      assert.ok(size(saysOf(rules, selectors, media), side) >= 44, `${what} on ${where}: ${side}`);
+    }
+    const field = saysOf(rules, [".desk-panel-field input", ".desk-panel .desk-cell-label", `${TABLET}.desk-panel-field input`].slice(0, where === "a phone" ? 2 : 3), media);
+    assert.ok(size(field, "height") >= 44, `the field of Search on ${where}`);
+    assert.equal(field["font-size"], "16px", `the field of Search on ${where} enlarges the page`);
+  }
+  // Close keeps its small sign, and takes the finger around it.
+  for (const close of [".desk-panel-close", ".desk-toast-close"]) {
+    const says = saysOf(rules, close), reach = saysOf(rules, `${close}::after`);
+    assert.match(says.position, /^(?:absolute|relative)$/, close);
+    assert.deepEqual([reach.content, reach.position], ['""', "absolute"], close);
+    assert.ok(size(says, "height") - 2 * parseFloat(reach.inset) >= 44, `${close}: ${says.height} and ${reach.inset} around it`);
+  }
+});
+
+test("in System a label that looks like a button, a file and a choice take a finger too", () => {
+  const rules = rulesOf(new URL("../capsules/home/browser/settings/style.css", import.meta.url));
+  const FINGER = "@media (pointer: coarse)", screen = { width: 820, height: 1180, vars: { "--el-touch-target": "44px" } };
+  const says = (selector, what) => {
+    const value = saysOf(rules.filter(({ media }) => media === FINGER), selector, FINGER)[what];
+    return value === undefined ? 0 : px(value, screen);
+  };
+  assert.ok(says(".pc2-btn", "min-height") >= 44, "Import Recovery Kit is a label");
+  assert.ok(says('input[type="file"]:not(.visually-hidden)', "padding-block") >= 12, "the browser's own button for a file is about 21 px high");
+  assert.ok(says("select", "height") >= 44, "Safari takes only a height for a choice");
+});
+
+// Home's own page for System goes by its own width, and by what counts as a phone everywhere in Home.
+function systemPanel(view, own = {}) {
+  const node = (more = {}) => ({ dataset: {}, attributes: {}, inert: false, listeners: {},
+    addEventListener(type, act) { this.listeners[type] = act; },
+    setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; },
+    focus() { root.activeElement = this; }, contains: (other) => other === search, ...more });
+  const search = node();
+  const drawer = node({ id: "system-sidebar", querySelector: () => search });
+  const toggle = node(), room = node();
+  const documentElement = { dataset: {} };
+  const panel = { dataset: {}, get clientWidth() { return own.width ?? view.innerWidth; }, ownerDocument: { documentElement, defaultView: view } };
+  const parts = { ".home-system": panel, ".sidebar-toggle": toggle, "[data-el-drawer]": drawer, "[data-el-drawer-room]": room };
+  const root = { activeElement: null, querySelector: (selector) => parts[selector] ?? null, addEventListener() {} };
+  return { root, panel, drawer, toggle, documentElement };
+}
+
+test("System keeps its phone form on a large phone held sideways, and its drawer when the phone is turned", () => {
+  const before = [globalThis.ResizeObserver, globalThis.MutationObserver];
+  const watching = [];
+  globalThis.ResizeObserver = class { constructor(act) { watching.push(act); } observe() {} disconnect() {} };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  const open = (view, own) => {
+    const place = systemPanel(view, own), end = new AbortController();
+    bindDrawer(place.root, end.signal);
+    return { ...place, resized: watching.pop(), end };
+  };
+  try {
+    const view = fakeView({ width: 915, height: 412, coarse: true, hover: false });
+    const place = open(view);
+    assert.equal(place.panel.dataset.elFormFactor, "phone");
+    assert.equal(place.drawer.inert, true, "the list is away until its button is pressed");
+    place.toggle.listeners.click();
+    assert.equal(place.drawer.dataset.elDrawerState, "open");
+    for (const [width, height] of [[412, 915], [915, 412]]) {
+      Object.assign(view, { innerWidth: width, innerHeight: height });
+      place.resized();
+      assert.equal(place.panel.dataset.elFormFactor, "phone", `${width}x${height}`);
+      assert.equal(place.drawer.dataset.elDrawerState, "open", `${width}x${height}`);
+    }
+    // Chat reads this mark before the size of the screen, and Return would add a line in a small window on a computer.
+    assert.deepEqual(place.documentElement.dataset, {});
+    place.end.abort();
+    for (const [what, size] of [["a tablet", { width: 820, height: 1180, coarse: true, hover: false }],
+      ["a low window with a mouse", { width: 915, height: 412 }], ["a computer", { width: 1280, height: 800 }]]) {
+      const { panel, drawer, end } = open(fakeView(size));
+      assert.equal(panel.dataset.elFormFactor, undefined, what);
+      assert.equal(drawer.inert, false, what);
+      end.abort();
+    }
+    // Its own window can be narrow on a large screen, and wide again.
+    const own = { width: 600 };
+    const narrow = open(fakeView({ width: 1440, height: 900 }), own);
+    assert.equal(narrow.panel.dataset.elFormFactor, "phone", "a narrow window on a computer");
+    assert.equal(narrow.drawer.inert, true);
+    own.width = 900;
+    narrow.resized();
+    assert.equal(narrow.panel.dataset.elFormFactor, undefined, "a window that has become wide");
+    narrow.end.abort();
+    // The screen can become low around a window that keeps its size.
+    const screen = fakeView({ width: 1000, height: 700, coarse: true, hover: false });
+    const floating = open(screen, { width: 900 });
+    assert.equal(floating.panel.dataset.elFormFactor, undefined);
+    screen.innerHeight = 480;
+    screen.fire("window", "resize");
+    assert.equal(floating.panel.dataset.elFormFactor, "phone", "the screen is that of a phone now");
+    floating.end.abort();
+  } finally {
+    [globalThis.ResizeObserver, globalThis.MutationObserver] = before;
+  }
 });

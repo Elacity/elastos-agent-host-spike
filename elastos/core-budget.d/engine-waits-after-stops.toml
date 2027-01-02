@@ -1,0 +1,2 @@
+delta = 11
+reason = "After three quick stops the next start of the local engine waits for its turn, and a Stop is heard meanwhile. Only an engine that failed by itself is still refused (89f44869d5)."

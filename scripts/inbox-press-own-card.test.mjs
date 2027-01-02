@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import http from "node:http";
+import * as http from "./lib/stand-in.mjs";
 import { extname } from "node:path";
 import test from "node:test";
 import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
@@ -8,7 +8,7 @@ import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 // A press on Approve decides the request that the person read. The Inbox page
 // is the real one, and the mouse is a real mouse. The page's clock stands
 // still, so "at once" and "a moment later" are exact on any machine.
-const root = new URL("../capsules/inbox/browser/", import.meta.url);
+const root = new URL("../scripts/fixtures/former-pages/inbox/browser/", import.meta.url);
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".svg": "image/svg+xml" };
 const A_MOMENT = 500;
 
@@ -210,6 +210,30 @@ test("window: a list that the person asks for opens its first request", async (t
   assert.deepEqual(await shown(), ["capability-request:notes"]);
   await inbox.getByRole("button", { name: "Needs Review" }).click();
   assert.deepEqual(await shown(), ["capability-request:stranger"]);
+});
+
+test("a request about one folder can be answered for longer, and both answers weigh the same", async (t) => {
+  const answers = ["always", "once", "deny"].map((answer, index) => ({
+    action_id: `capability-${answer}-request:notes`,
+    label: ["Always, for this folder", "Only this time", "No"][index],
+  }));
+  for (const view of ["rail", "window"]) {
+    const { home, inbox, moment, settled } = await openInbox(t, view, [{ ...request("notes", 10), answers }]);
+    const actions = inbox.locator(".entry-actions[data-entry-id]");
+    const button = (name) => actions.getByRole("button", { name, exact: true });
+    await moment();
+    assert.equal(await button("Allow").count(), 0);
+    const look = (name) => button(name).evaluate((node) => [node.className, getComputedStyle(node).backgroundColor]);
+    assert.deepEqual(await look("Always, for this folder"), await look("Only this time"));
+    await button("Always, for this folder").click();
+    await settled();
+    assert.deepEqual(home.decided, ["capability-always-request:notes"], view);
+  }
+  // Anything but Home's own three answers leaves the card with its two buttons.
+  const odd = [...answers, { action_id: "app-update-approve:bafy", label: "Always" }];
+  const { inbox } = await openInbox(t, "rail", [{ ...request("notes", 10), answers: odd }]);
+  assert.equal(await inbox.getByRole("button", { name: "Allow", exact: true }).count(), 1);
+  assert.equal(await inbox.getByRole("button", { name: "Always", exact: true }).count(), 0);
 });
 
 test("a request that arrives while Inbox still reads its list is shown right after", async (t) => {

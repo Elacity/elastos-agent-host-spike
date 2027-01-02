@@ -24,6 +24,7 @@ KINDS = ("heading paragraph code quote list rule table card status_badge toggle 
 # What a person can do, as Home's page sends it, and what the app then shows.
 INPUTS = (("press", "nested", {}, "asked, refused"),
           ("submit", "note", {"text": "a\tb"}, 'TextSubmitted { action: \\"note\\", text: \\"a\\\\tb\\" }'),
+          ("submit", "note", {"text": "n" * 1000}, "n" * 200),  # as long as a note can be
           ("change", "alerts", {"value": True}, "ToggleChanged"),
           ("change", "mode", {"value": "loud"}, "SelectChanged"),
           ("press", "second", {}, 'TabSelected(\\"second\\")'),
@@ -69,7 +70,8 @@ def make_every_block(program, folder):
 def every_block(program, folder):
     with sign_and_open(program, make_every_block(program, folder)) as shown:
         app, token = session(shown)
-        frame = shown.screen("Every block")
+        # The app draws again as soon as it hears that it was opened. A press on the screen before that is one too late.
+        frame = shown.screen("Every block", "Opened")
         kinds = [node["kind"] for node in frame["nodes"]]
         assert set(KINDS) == set(kinds), f"kinds that differ: {set(KINDS) ^ set(kinds)}"
         for kind, action, more, seen in INPUTS:
@@ -86,7 +88,8 @@ def in_home(people):
     up for the next."""
     routes = {"press": "/api/apps/home/press", "submit": "/api/apps/home/frame/submit", "change": "/api/apps/home/frame/change"}
     for window, app in people:
-        frame = window.frame(app, "Every block")
+        frame = window.frame(app, "Opened")  # as above
+        assert "Every block" in json.dumps(frame), "Home shows another app"
         assert not changed(frame) and "Submitted" not in json.dumps(frame), "a person sees what somebody else did in the app"
         assert set(KINDS) == {node["kind"] for node in frame["nodes"]}, "Home does not show every kind of block"
         for kind, action, more, seen in INPUTS:
@@ -101,6 +104,22 @@ def in_home(people):
             frame = window.frame(app, seen)
             assert frame["revision"] == after["revision"], f"{action} for an earlier screen changed the app"
         assert changed(frame), "the app forgot what was changed"
+
+
+def own_record(program):
+    """The signed record that a program or a part carries as its last section, and the bytes without that section."""
+    name, at = b"elastos.module.v1", 8
+    while at < len(program):
+        start, size, shift, at = at, 0, 0, at + 1
+        while True:
+            byte, at = program[at], at + 1
+            size, shift = size | (byte & 0x7F) << shift, shift + 7
+            if byte < 0x80:
+                break
+        if program[start] == 0 and program[at] == len(name) and program[at + 1:at + 1 + len(name)] == name:
+            return json.loads(program[at + 1 + len(name):at + size]), program[:start] + program[at + size:]
+        at += size
+    raise AssertionError("it carries no signed record")
 
 
 def with_part(program, folder):
@@ -121,6 +140,13 @@ def with_part(program, folder):
         shown.stop()
     bundle = project / "dist/bundle"
     assert (bundle / "modules/words.wasm").is_file(), "the part is not in the app"
+    signed = (bundle / "modules/words.wasm").read_bytes()
+    record, bare = own_record(signed)
+    app_record, _ = own_record(next(bundle.glob("*.wasm")).read_bytes())
+    assert record["name"] == "words" and record["module_sha256"] == hashlib.sha256(bare).hexdigest() \
+        and record["creator_did"] == app_record["creator_did"], f"the part does not carry its maker's signature: {record}"
+    assert app_record["dependencies"] == [{"name": "words", "sha256": hashlib.sha256(signed).hexdigest()}], \
+        f"the app's list does not name the signed part: {app_record}"
     assert not (project / "modules").exists(), "the build wrote into the project"
     # A part that breaks the rule, or does not compile, stops the build, by name.
     source = project / "parts/words/src/lib.rs"
@@ -139,7 +165,10 @@ def with_part(program, folder):
     ready.write_bytes(b"\0asm\1\0\0\0")
     code, _, err = program.command(project, "capsule", "build", "--replace")
     assert code != 0 and "the part ready" in err, f"a ready part without memory, alloc and run was signed: {err}"
-    ready.write_bytes((bundle / "modules/words.wasm").read_bytes())
+    ready.write_bytes(signed)
+    code, _, err = program.command(project, "capsule", "build", "--replace")
+    assert code != 0 and "the part ready has a signature already" in err, f"a part that was signed as another one: {err}"
+    ready.write_bytes(bare)
     program.run(project, "capsule", "build", "--replace")
     # Nobody signs an app whose part is gone or changed: Home would refuse it.
     part = bundle / "modules/ready.wasm"
@@ -157,23 +186,14 @@ def with_part(program, folder):
     return project
 
 
-def write_version(project, version):
-    """lib/VERSION as an earlier elastos wrote it for the files that lie there now."""
-    paths = sorted(str(path.relative_to(project))
-                   for folder in ("lib/elastos-capsule-os", "lib/elastos-frame-rules", "wit")
-                   for path in (project / folder).rglob("*") if path.is_file())
-    digest = hashlib.sha256(b"lib/VERSION\0" + hashlib.sha256(version.encode()).digest())
-    for path in paths:
-        digest.update(path.encode() + b"\0" + hashlib.sha256((project / path).read_bytes()).digest())
-    file = project / "lib/VERSION"
-    file.write_text("\n".join([version, digest.hexdigest(), *file.read_text().split("\n")[2:]]))
+PASS = app_interfaces.PASS
 
 
 def renew(program, project):
     """An older copy of the library: build names it, renew replaces it, and a changed copy stays."""
     lib, version = project / "lib/elastos-frame-rules/src/lib.rs", project / "lib/VERSION"
     wit, manifest = project / "wit/core-0.1/package.wit", project / "capsule.json"
-    now = {path: path.read_bytes() for path in (lib, version, wit, manifest)}
+    now = {path: path.read_bytes() for path in (lib, version, wit, manifest, project / PASS[1] / "src/lib.rs")}
     said = version.read_text()
     assert said.startswith("elastos ") and "elastos capsule renew" in said, said
 
@@ -181,7 +201,7 @@ def renew(program, project):
         assert "elastos 1.0" in err and "elastos capsule renew" in err, f"build does not name the older copy: {err}"
 
     lib.write_bytes(now[lib] + b"// earlier\n")
-    write_version(project, "elastos 1.0")
+    app_interfaces.write_version(project, "elastos 1.0")
     earlier = version.read_text()
     code, _, err = program.command(project, "capsule", "build", "--replace")
     hint(err)
@@ -198,23 +218,22 @@ def renew(program, project):
     wit.write_bytes(now[wit] + b"// earlier\n")
     pins = [hashlib.sha256(text).hexdigest().encode() for text in (now[wit], wit.read_bytes())]
     manifest.write_bytes(now[manifest].replace(*pins))
-    write_version(project, "elastos 1.0")
+    app_interfaces.write_version(project, "elastos 1.0")
     code, _, err = program.command(project, "capsule", "build", "--replace")
     hint(err)
     assert code != 0, "an app with an older interface was built"
     program.run(project, "capsule", "renew")
     for path, text in now.items():
         assert path.read_bytes() == text, f"renew did not bring this program's {path.name}"
-    # A project from before the interface packages, with one file for all and one digest: renew gives it the packages
+    # A project of a test version of 3.0, with one file for all interfaces and one digest: renew gives it the packages
     # and names the ones it uses.
-    shutil.rmtree(project / "wit")
-    (project / "wit").mkdir()
-    app_interfaces.whole_interface(project)
-    write_version(project, "elastos 1.0")
+    for folder in PASS:
+        shutil.rmtree(project / folder)
+    whole = app_interfaces.whole_interface(project)
     program.run(project, "capsule", "renew")
     for path, text in now.items():
         assert path.read_bytes() == text, f"renew did not bring this program's {path.name} to an older project"
-    assert not app_interfaces.WHOLE.name in [path.name for path in (project / "wit").iterdir()], "two kinds of interface"
+    assert not whole.exists(), "two kinds of interface"
     program.run(project, "capsule", "build", "--replace")
 
 

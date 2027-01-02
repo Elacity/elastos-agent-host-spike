@@ -42,6 +42,8 @@ const VM_LOG_NAMES = [
 ];
 const MAX_WEBSOCKET_FRAME_BYTES = 16 * 1024 * 1024;
 const MAX_BROWSER_FILE_UPLOAD_BYTES = 16 * 1024 * 1024;
+// Home waits 5 s for an Engine on another computer, with the way there and back.
+const PAGE_ANSWER_MS = 3000;
 export const browserX11GeometrySource = String.raw`"""Native Chromium geometry. The control service owns the writer gate and timeout."""
 import ctypes as C
 from collections import deque
@@ -1305,7 +1307,6 @@ function createBrowserFileChooserState() {
   return {
     pending: null,
     events: [],
-    serial: 0,
   };
 }
 
@@ -1330,11 +1331,13 @@ function cleanupBrowserUploadTempFiles(browserPage) {
 
 function summarizeBrowserFileChooser(browserPage) {
   const state = browserPage?.file_chooser || null;
-  const pending = state?.pending || null;
+  // Until its address is known a request is told to nobody.
+  const pending = state?.pending?.address === undefined ? null : state.pending;
   return {
     schema: "elastos.browser.file-chooser/v1",
     pending: Boolean(pending),
     request_id: pending?.request_id || null,
+    address: pending ? pending.address : null,
     mode: pending?.mode || null,
     multiple: pending?.multiple === true,
     opened_at: pending?.opened_at || null,
@@ -1342,11 +1345,13 @@ function summarizeBrowserFileChooser(browserPage) {
   };
 }
 
+// No other request has this name: not of another tab, and not of another run.
+// A file and a no come with it, and the page that asked may be behind by then.
 function noteBrowserFileChooserOpened(state, params) {
-  state.serial += 1;
   const pending = {
     schema: "elastos.browser.file-chooser-request/v1",
-    request_id: `file-chooser:${state.serial}`,
+    request_id: `file-chooser:${crypto.randomBytes(8).readBigUInt64BE()}`,
+    address: undefined,
     mode: typeof params?.mode === "string" ? params.mode : "",
     multiple: params?.mode === "selectMultiple",
     backend_node_id: Number.isInteger(params?.backendNodeId)
@@ -1370,6 +1375,27 @@ function noteBrowserFileChooserOpened(state, params) {
   return pending;
 }
 
+// Who gets the file: the page, or the part of it that asked, as Chromium knows
+// it in this moment. A document without an address of its own belongs to the
+// website that wrote it. Null is one that nobody can name, and it gets no file.
+async function addressThatAsks(cdp, frameId) {
+  const website = (address) => {
+    const url = URL.canParse(address || "") ? new URL(address) : null;
+    return url && ["http:", "https:"].includes(url.protocol) && url.hostname ? url.href : null;
+  };
+  const find = ({ frame, childFrames = [] }) => (frame.id === frameId ? frame : childFrames.map(find).find(Boolean));
+  const { frameTree } = await (cdp.connection || cdp).request("Page.getFrameTree", {}, 5000);
+  const frame = frameTree && find(frameTree);
+  if (!frame) return null;
+  const context = [...cdp.scriptContexts.values()].find(({ auxData }) => auxData?.isDefault === true && auxData.frameId === frameId);
+  return website(frame.url) || website(context?.origin);
+}
+
+// The document that asked is gone, and its request goes with it.
+function endBrowserFileRequest(state, frameId, wholePage) {
+  if (state.pending && (wholePage || frameId === state.pending.frame_id)) state.pending = null;
+}
+
 async function ensureBrowserFileChooserInterception(cdp, browserPage) {
   const state = browserFileChooserState(browserPage);
   if (cdp.fileChooserInterceptionInstalled) {
@@ -1379,6 +1405,7 @@ async function ensureBrowserFileChooserInterception(cdp, browserPage) {
   await cdp.request("DOM.enable").catch(() => {});
   cdp.onEvent("Page.fileChooserOpened", (params) => {
     const pending = noteBrowserFileChooserOpened(state, params);
+    addressThatAsks(cdp, pending.frame_id).catch(() => null).then((address) => { pending.address = address; });
     logControlEvent("file_chooser_opened", {
       request_id: pending.request_id,
       mode: pending.mode,
@@ -1387,6 +1414,8 @@ async function ensureBrowserFileChooserInterception(cdp, browserPage) {
       frame_id: pending.frame_id || null,
     });
   });
+  cdp.onEvent("Page.frameNavigated", ({ frame }) => endBrowserFileRequest(state, frame.id, !frame.parentId));
+  cdp.onEvent("Page.frameDetached", ({ frameId }) => endBrowserFileRequest(state, frameId, false));
   cdp.fileChooserInterceptionInstalled = true;
 }
 
@@ -1549,11 +1578,28 @@ export function walletInitScript(wallet) {
           window.location.assign(href);
           return true;
         };
-        window.open = (url) => {
+        // The functions themselves: a field called "getAttribute" hides that of its form, and
+        // an image called "querySelector" that of the document.
+        const { Element, ShadowRoot, HTMLFormElement: Form } = globalThis;
+        const [getAttribute, setAttribute, removeAttribute, matches, querySelector] = [
+          Element.prototype.getAttribute, Element.prototype.setAttribute, Element.prototype.removeAttribute,
+          Element.prototype.matches, Document.prototype.querySelector,
+        ].map((native) => Function.prototype.call.bind(native));
+        const countFrames = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(window, "length")?.get);
+        const nativeOpen = window.open;
+        window.open = function (url, name, features) {
+          if (globalThis.${BROWSER_TABS_FLAG} === true) {
+            // A new page is a tab, whatever size a website asks for.
+            const kept = String(features || "").split(",").map((part) => part.trim().toLowerCase())
+              .filter((part) => /^(noopener|noreferrer)(=(yes|1|true))?$/.test(part));
+            return nativeOpen.call(window, url, name, kept.join(","));
+          }
+          if (name && !opensWindow(String(name))) return nativeOpen.call(window, url, name);
           return navigateElastosBrowserInPlace(url) ? window : null;
         };
-        document.addEventListener("click", (event) => {
+        const pressedLink = (event) => {
           if (
+            globalThis.${BROWSER_TABS_FLAG} === true ||
             event.defaultPrevented ||
             event.button !== 0 ||
             event.metaKey ||
@@ -1561,19 +1607,21 @@ export function walletInitScript(wallet) {
             event.shiftKey ||
             event.altKey
           ) {
-            return;
+            return null;
           }
-          const anchor =
-            event.target && typeof event.target.closest === "function"
-              ? event.target.closest("a[target]")
-              : null;
+          const anchor = event.composedPath().find((node) => node instanceof Element && matches(node, "a, area"));
           // Chromium saves a file only from the page's own site. It ignores
           // the word "download" on any other link and would open a new window.
-          if (!anchor || (anchor.hasAttribute("download") && anchor.origin === window.location.origin)) {
-            return;
-          }
+          return !anchor || (anchor.hasAttribute("download") && anchor.origin === window.location.origin) ? null : anchor;
+        };
+        document.addEventListener("click", (event) => {
+          watchParts(event);
+          const anchor = pressedLink(event);
+          if (!anchor) return;
           const target = String(anchor.target || "").toLowerCase();
-          if (target !== "_blank" && target !== "blank") {
+          if (target !== "_blank") {
+            // The page may still do something of its own with this press.
+            stayOnPage(anchor, "target");
             return;
           }
           if (!navigateElastosBrowserInPlace(anchor.href)) {
@@ -1582,6 +1630,89 @@ export function walletInitScript(wallet) {
           event.preventDefault();
           event.stopImmediatePropagation();
         }, true);
+        // A page can still choose a new window while it hears of the press.
+        window.addEventListener("click", (event) => {
+          const anchor = pressedLink(event);
+          if (anchor) stayOnPage(anchor, "target");
+        });
+        // Read Window's named properties past any variable with the same name.
+        // A cross-origin window exposes its frames directly. Check the indexed
+        // children too, since an element ID can look like a frame name.
+        const hasNamedFrame = (page, name) => {
+          const prototype = Object.getPrototypeOf(page);
+          let named;
+          try {
+            // On a cross-origin window a number is the place of a frame, not its name.
+            if (prototype || !/^(0|[1-9]\\d*)$/.test(name)) named = (prototype ? Object.getPrototypeOf(prototype) : page)[name];
+          } catch {
+            // This origin hides unknown names. Its children can still match.
+          }
+          // A page can give "length" a meaning of its own, and also a number after its last
+          // frame. A window of another origin always tells the true count.
+          let frames;
+          try { frames = countFrames(page); } catch { frames = page.length; }
+          for (let i = 0; i < frames; i++) {
+            const child = page[i];
+            let own;
+            // A name like "toString" is hidden there. The frame itself tells it to its own origin.
+            try { own = child.name; } catch {}
+            if (child === named || own === name || hasNamedFrame(child, name)) return true;
+          }
+          return false;
+        };
+        // Whether Chromium would need another window, which nobody sees on an
+        // Engine with one page. It takes a name with a line end and "<" for "_blank".
+        const opensWindow = (target) => !/^(_self|_top|_parent)?$/i.test(target) &&
+          (/^_blank$/i.test(target) || (/[\\t\\r\\n]/.test(target) && target.includes("<")) || !hasNamedFrame(window.top, target));
+        const pendingTargets = new WeakMap();
+        // Keep the native submission and its body. Only an extra window needs
+        // a different destination on an Engine with one page.
+        const stayOnPage = (element, attr) => {
+          const original = getAttribute(element, attr);
+          if (!opensWindow(original || querySelector(document, "base[target]")?.target || "")) return;
+          setAttribute(element, attr, "_top");
+          // Capture and bubble share one timer. Restore the handler's latest target.
+          const pending = pendingTargets.has(element);
+          pendingTargets.set(element, original);
+          if (pending) return;
+          setTimeout(() => {
+            const restore = pendingTargets.get(element);
+            pendingTargets.delete(element);
+            if (getAttribute(element, attr) !== "_top") return;
+            if (restore === null) removeAttribute(element, attr);
+            else setAttribute(element, attr, restore);
+          }, 0);
+        };
+        const targetForm = (form, button) => {
+          if (globalThis.${BROWSER_TABS_FLAG} === true) return;
+          if (button?.hasAttribute("formtarget")) stayOnPage(button, "formtarget");
+          else stayOnPage(form, "target");
+        };
+        const onSubmit = (event) => {
+          if (!event.defaultPrevented && event.target instanceof Form) {
+            targetForm(event.target, event.submitter);
+          }
+        };
+        // Capture before a form can stop propagation. Recheck after document handlers.
+        document.addEventListener("submit", onSubmit, true);
+        window.addEventListener("submit", onSubmit);
+        // A form in a shadow root tells only that root. A press or a key passes it first.
+        const watched = new WeakSet();
+        const watchParts = (event) => {
+          for (const part of event.composedPath()) {
+            if (!(part instanceof ShadowRoot) || watched.has(part)) continue;
+            watched.add(part);
+            part.addEventListener("submit", onSubmit, true);
+            part.addEventListener("submit", onSubmit);
+          }
+        };
+        document.addEventListener("keydown", watchParts, true);
+        // form.submit() skips the submit event.
+        const nativeSubmit = Form.prototype.submit;
+        Form.prototype.submit = function () {
+          targetForm(this, null);
+          return nativeSubmit.call(this);
+        };
       }
       const nextState = ${JSON.stringify(initialState)};
       if (globalThis.ethereum?.isElastOS) {
@@ -2805,20 +2936,24 @@ export class MinimalWebSocketClient {
     this.closeHandler = handler;
   }
 
-  sendText(text) {
-    this.sendFrame(0x1, Buffer.from(text));
+  sendText(text, isPaste = false) {
+    this.sendFrame(0x1, Buffer.from(text), isPaste);
   }
 
-  sendFrame(opcode, payload) {
+  sendFrame(opcode, payload, isPaste = false) {
     if (!this.socket || this.socket.destroyed || this.closed) {
       throw new Error("Selkies WebSocket is closed");
     }
-    const header = [];
-    header.push(0x80 | opcode);
+    const header = [0x80 | opcode];
     if (payload.length < 126) {
       header.push(0x80 | payload.length);
     } else if (payload.length <= 0xffff) {
       header.push(0x80 | 126, (payload.length >> 8) & 0xff, payload.length & 0xff);
+    } else if (isPaste && payload.length <= MAX_WEBSOCKET_FRAME_BYTES) {
+      // JSON escaping can take a valid paste past the 16-bit frame length.
+      const size = Buffer.alloc(8);
+      size.writeBigUInt64BE(BigInt(payload.length));
+      header.push(0x80 | 127, ...size);
     } else {
       throw new Error("Selkies WebSocket message is too large");
     }
@@ -3825,6 +3960,7 @@ export class SelkiesPage {
     this.ws?.close();
     this.markAudioClosed();
     this.audioWs?.close();
+    await this.tabs?.close().catch(() => {});
     if (this.browserPage) {
       await closeBrowserPage(this.config.browserControl, this.browserPage).catch(() => {});
     }
@@ -3887,8 +4023,9 @@ function browserPageQuestion(params) {
 }
 
 class CdpClient {
-  constructor(webSocketUrl, defaultTimeoutMs = 15000, { maxIncomingBytes, retainEvents = true } = {}) {
-    this.ws = new MinimalWebSocketClient(new URL(webSocketUrl), { maxIncomingBytes });
+  constructor(webSocketUrl, defaultTimeoutMs = 15000, { maxIncomingBytes, retainEvents = true, socket = null } = {}) {
+    this.ws = socket || new MinimalWebSocketClient(new URL(webSocketUrl), { maxIncomingBytes });
+    this.sessions = new Map();
     this.retainEvents = retainEvents;
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.nextId = 1;
@@ -3945,6 +4082,7 @@ class CdpClient {
         clearTimeout(waiter.timer);
         waiter.reject(new Error(`${reason} while waiting for ${waiter.label}`));
       }
+      for (const session of [...this.sessions.values()]) session.ended();
     };
     this.ws.onError((error) => {
       rejectPending(`browser CDP WebSocket error: ${error instanceof Error ? error.message : String(error)}`);
@@ -3960,7 +4098,7 @@ class CdpClient {
     }
     if (untilPageAsks && this.question) return Promise.reject(pageAsksError());
     const id = this.nextId++;
-    this.ws.sendText(JSON.stringify({ id, method, params }));
+    this.ws.sendText(JSON.stringify({ id, method, params }), method === "Input.insertText");
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -4008,6 +4146,10 @@ class CdpClient {
     } catch {
       return;
     }
+    if (typeof message.sessionId === "string") {
+      this.sessions.get(message.sessionId)?.text?.(raw);
+      return;
+    }
     if (Number.isInteger(message.id)) {
       const pending = this.pending.get(message.id);
       if (!pending) {
@@ -4037,7 +4179,7 @@ class CdpClient {
     const { context, executionContextId, frame, frameId, url } = message.params || {};
     // Which page the window shows. Chromium reports it by itself, but answers no
     // question about it while that page waits for the next one.
-    if (message.method === "Page.frameNavigated" && !frame.parentId) this.shown = { id: frame.id, url: `${frame.url}${frame.urlFragment || ""}` };
+    if (message.method === "Page.frameNavigated" && !frame.parentId) this.shown = { id: frame.id, url: `${frame.url}${frame.urlFragment || ""}`, unreachable: frame.unreachableUrl || "" };
     if (message.method === "Page.navigatedWithinDocument" && frameId === this.shown?.id) this.shown = { id: frameId, url };
     if (message.method === "Runtime.executionContextsCleared") this.scriptContexts.clear();
     if (message.method === "Runtime.executionContextDestroyed") this.scriptContexts.delete(executionContextId);
@@ -4072,6 +4214,25 @@ class CdpClient {
     this.closed = true;
     this.ws.close();
   }
+}
+
+// One page's own line on the connection to the whole browser.
+function browserCdpSessionSocket(browser, sessionId) {
+  const socket = {
+    text: null, closing: null,
+    connect: async () => {},
+    onText(handler) { socket.text = (raw) => { const { sessionId: _, ...message } = JSON.parse(raw); handler(JSON.stringify(message)); }; },
+    onError() {},
+    onClose(handler) { socket.closing = handler; },
+    sendText(text, isPaste) { browser.ws.sendText(JSON.stringify({ ...JSON.parse(text), sessionId }), isPaste); },
+    close() { browser.request("Target.detachFromTarget", { sessionId }).catch(() => {}); socket.ended(); },
+    ended() {
+      if (!browser.sessions.delete(sessionId)) return;
+      socket.closing?.();
+    },
+  };
+  browser.sessions.set(sessionId, socket);
+  return socket;
 }
 
 async function fetchBrowserControlJson(browserControl, path, { method = "GET" } = {}) {
@@ -4171,20 +4332,23 @@ async function applyBrowserViewport(cdp, config) {
 }
 
 /** The page sees the time zone and the languages of the person's own device,
-    not those of this machine. What Chromium does not know stays as it is. */
+    not those of this machine. What Chromium does not know stays as it is. All
+    goes out at once: a page that waits for its start answers only when it runs. */
 export async function applyViewerSettings(cdp, viewer) {
   const zone = typeof viewer?.time_zone === "string" ? viewer.time_zone : "";
   const languages = Array.isArray(viewer?.languages) ? viewer.languages.filter((language) => typeof language === "string") : [];
-  const set = (method, params) => cdp.request(method, params).catch((error) =>
-    logControlEvent("viewer_setting_refused", { method, message: error instanceof Error ? error.message : String(error) }));
+  const asked = [];
+  const set = (method, params) => asked.push(cdp.request(method, params).catch((error) =>
+    logControlEvent("viewer_setting_refused", { method, message: error instanceof Error ? error.message : String(error) })));
   if (zone) {
-    await set("Emulation.setTimezoneOverride", { timezoneId: zone });
+    set("Emulation.setTimezoneOverride", { timezoneId: zone });
   }
   if (languages.length) {
-    await set("Emulation.setLocaleOverride", { locale: languages[0] });
+    set("Emulation.setLocaleOverride", { locale: languages[0] });
     // An empty user agent leaves Chromium's own in place.
-    await set("Emulation.setUserAgentOverride", { userAgent: "", acceptLanguage: languages.join(",") });
+    set("Emulation.setUserAgentOverride", { userAgent: "", acceptLanguage: languages.join(",") });
   }
+  await Promise.all(asked);
 }
 
 export async function projectRuntimeProxyOnlineState(cdp, runtimeFetchProxyUrl) {
@@ -4573,6 +4737,14 @@ function walletRuntimeSameStringArray(actual, expected) {
   );
 }
 
+// The same question as Home's: a grant is at most twelve hours long, counted
+// from when the site asked. A clock can have been set back since, by an hour at
+// most: one that was days ahead would make it last for those days too.
+function walletRuntimeGrantLengthFits({ asked_at: asked, grant_expires_at: ends }, now) {
+  const since = Number.isInteger(asked) ? asked : now;
+  return since <= now + 60 * 60 && ends <= since + 12 * 60 * 60;
+}
+
 export function walletRuntimeGrantedAccount(
   runtime,
   context,
@@ -4598,7 +4770,7 @@ export function walletRuntimeGrantedAccount(
   if (
     !grant ||
     grant.grant_expires_at <= now ||
-    grant.grant_expires_at > now + 12 * 60 * 60 ||
+    !walletRuntimeGrantLengthFits(grant, now) ||
     grant.principal_id !== runtime.wallet.principal_id ||
     grant.session_id !== runtime.wallet.session_id ||
     grant.launch_id !== runtime.wallet.launch_id ||
@@ -4641,7 +4813,7 @@ export function walletRuntimeRecordAccountAccess(runtime, context, requestId, ac
     String(access?.address || "").toLowerCase() !== pending.address.toLowerCase() ||
     !Number.isInteger(access?.grant_expires_at) ||
     access.grant_expires_at <= Math.floor(Date.now() / 1000) ||
-    access.grant_expires_at > Math.floor(Date.now() / 1000) + 12 * 60 * 60
+    !walletRuntimeGrantLengthFits(access, Math.floor(Date.now() / 1000))
   ) {
     if (pendingMatches) {
       runtime.pendingAccountAccess.delete(requestId);
@@ -4663,6 +4835,7 @@ export function walletRuntimeRecordAccountAccess(runtime, context, requestId, ac
     account_id: access.account_id,
     chain_namespaces: [...access.chain_namespaces],
     address: access.address.toLowerCase(),
+    asked_at: access.asked_at,
     grant_expires_at: access.grant_expires_at,
   });
 }
@@ -4733,7 +4906,32 @@ export function walletRuntimeContextAllowsBinding(context) {
   );
 }
 
-async function dispatchWalletRuntimeBinding(runtime, message, context) {
+// Wallet asks the person for the tab that they have in front of them. Another
+// one waits for that. Its page gives up a minute after it asked. Home can take
+// half of that, and a look at the page five seconds. So nothing is asked for a
+// page that has given up. It is no refusal (4001): the person heard nothing of it.
+const WALLET_WAITS_FOR_ITS_TAB_MS = 20_000;
+const WALLET_NOT_NOW = -32002;
+
+async function walletContextInFront(cdp, caller, since) {
+  const until = since + WALLET_WAITS_FOR_ITS_TAB_MS;
+  for (;;) {
+    // The page that asked can be another one by now.
+    if (![...cdp.scriptContexts.values()].includes(caller)) {
+      throw walletRuntimeHttpError("Runtime wallet execution context is invalid.", 4100);
+    }
+    if (!cdp.closed && (!cdp.inFront || cdp.inFront())) break;
+    if (cdp.closed || performance.now() >= until) {
+      throw walletRuntimeHttpError("Go to this tab to use your wallet.", WALLET_NOT_NOW);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  const context = await walletRuntimeExecutionContext(cdp, caller);
+  if (walletRuntimeContextAllowsBinding(context)) return context;
+  throw walletRuntimeHttpError("Runtime wallet execution context is invalid.", 4100);
+}
+
+async function dispatchWalletRuntimeBinding(runtime, message, context, inFront = async () => context) {
   if (!walletRuntimeContextAllowsBinding(context)) {
     throw walletRuntimeHttpError(
       "Runtime wallet binding is available only to the top-level HTTP(S) document.",
@@ -4776,13 +4974,21 @@ async function dispatchWalletRuntimeBinding(runtime, message, context) {
   }
   if (message.action === "requestAccounts") {
     if (!runtime.wallet.accounts.length) noteForPerson(runtime, context, "address");
-    const account = walletRuntimeRequestedAccount(runtime, message.body || {});
-    const granted = walletRuntimeGrantedAccount(
+    // What the person said yes to before does not wait for their look. The
+    // account and the yes can be others when they come to the tab.
+    let account = walletRuntimeRequestedAccount(runtime, message.body || {});
+    const allowed = () => walletRuntimeGrantedAccount(
       runtime,
       context,
       account.chain_namespace,
       { required: false },
     );
+    let granted = allowed();
+    if (!granted) {
+      context = await inFront();
+      account = walletRuntimeRequestedAccount(runtime, message.body || {});
+      granted = allowed();
+    }
     if (granted) {
       return { accounts: [granted.address], already_granted: true };
     }
@@ -4836,6 +5042,7 @@ async function dispatchWalletRuntimeBinding(runtime, message, context) {
     if (!urlField) {
       throw walletRuntimeHttpError("Unsupported Runtime wallet bridge operation.", 4001);
     }
+    if (["approval", "transaction"].includes(operation)) context = await inFront();
     return walletRuntimeFetchJson(runtime, runtime.wallet[urlField], {
       method: "POST",
       body: walletRuntimeCanonicalPostBody(runtime, operation, message.body, context),
@@ -4930,12 +5137,14 @@ async function handleWalletRuntimeBinding(cdp, runtime, params) {
   }
   const id = typeof message.id === "string" && message.id ? message.id : "";
   const caller = params.context;
+  const since = performance.now();
   if (!safeId(id) || id.length > 160 || !caller?.uniqueId) {
     return;
   }
   try {
     const context = await walletRuntimeExecutionContext(cdp, caller);
-    const result = await dispatchWalletRuntimeBinding(runtime, message, context);
+    const result = await dispatchWalletRuntimeBinding(runtime, message, context,
+      () => walletContextInFront(cdp, caller, since));
     await resolveWalletRuntimeBinding(cdp, caller, id, { ok: true, result });
   } catch (error) {
     await resolveWalletRuntimeBinding(cdp, caller, id, {
@@ -4948,8 +5157,8 @@ async function handleWalletRuntimeBinding(cdp, runtime, params) {
   }
 }
 
-async function installWalletRuntimeBinding(cdp, wallet, timeoutMs) {
-  const runtime = cdp.walletRuntime || {
+function newWalletRuntime(cdp, wallet, timeoutMs) {
+  return {
     wallet: normalizeWalletBridge(wallet),
     timeoutMs,
     runtimeFetchProxyUrl: cdp.runtimeFetchProxyUrl || null,
@@ -4957,6 +5166,10 @@ async function installWalletRuntimeBinding(cdp, wallet, timeoutMs) {
     pendingAccountAccess: new Map(),
     revokedAccountAccess: new Set(),
   };
+}
+
+async function installWalletRuntimeBinding(cdp, wallet, timeoutMs) {
+  const runtime = cdp.walletRuntime || newWalletRuntime(cdp, wallet, timeoutMs);
   runtime.wallet = normalizeWalletBridge({
     ...runtime.wallet,
     ...wallet,
@@ -5151,12 +5364,8 @@ function refreshBrowserPageStateAfterLoad(cdp, browserPage, browserControl) {
 
 function validatePasteText(value) {
   const text = String(value ?? "");
-  if (!text) {
-    throw new Error("browser paste_text input requires non-empty text");
-  }
-  if (text.length > 65536) {
-    throw new Error("browser paste_text input is too large");
-  }
+  if (!text) throw new Error("browser paste_text input requires non-empty text");
+  if (text.length > 65536) throw new Error("browser paste_text input is too large");
   return text;
 }
 
@@ -5211,17 +5420,28 @@ function validateBrowserFileUploadEvent(event) {
 }
 
 export async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, suppliedCdp = null) {
-  if (!browserPage?.debugger_url) {
-    throw new Error("browser page debugger URL is unavailable");
-  }
+  if (!browserPage?.debugger_url) throw new Error("browser page debugger URL is unavailable");
   const text = validatePasteText(event?.text);
-  const insert = async (cdp) => {
+  const key = event.press && printableKey(text, event.press);
+  const insert = async (cdp, stopRetry) => {
     if (!suppliedCdp) {
-    await cdp.request("Page.enable").catch(() => {});
-    await cdp.request("Runtime.enable").catch(() => {});
-    await ensureBrowserFileChooserInterception(cdp, browserPage);
+      await cdp.request("Page.enable").catch(() => {});
+      await cdp.request("Runtime.enable").catch(() => {});
+      await ensureBrowserFileChooserInterception(cdp, browserPage);
     }
-    await cdp.request("Input.insertText", { text });
+    // Retry setup only. A lost reply leaves delivery uncertain.
+    stopRetry?.();
+    // Space repeats add text without clicking again.
+    if (!key || (text === " " && event.press.repeat)) return cdp.request("Input.insertText", { text });
+    const release = async ms => cdp.request("Input.dispatchKeyEvent", { type: "keyUp", ...key }, ms);
+    try {
+      await cdp.request("Input.dispatchKeyEvent", { type: "keyDown", ...key, text, autoRepeat: event.press.repeat });
+    } catch (error) {
+      await release(Math.min(1000, cdp.defaultTimeoutMs ?? 1000, timeoutMs ?? 1000)).catch(() => {});
+      throw error;
+    }
+    // A release can open a dialog. The press determines text delivery.
+    await release().catch(error => { if (error?.code === "page_asks") throw error; });
   };
   if (suppliedCdp) await insert(suppliedCdp);
   else await withBrowserCdp(browserPage, timeoutMs, insert, { untilPageAsks: true });
@@ -5232,6 +5452,31 @@ export async function pasteTextIntoBrowserPage(browserPage, event, timeoutMs, su
     can_go_forward: browserPage.can_go_forward === true,
     file_chooser: summarizeBrowserFileChooser(browserPage),
   };
+}
+
+const TYPING_KEY_CODES = {
+  Space: 32, Semicolon: 186, Equal: 187, Comma: 188, Minus: 189, Period: 190, Slash: 191,
+  Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222,
+  IntlBackslash: 226, IntlRo: 193, IntlYen: 220, NumpadMultiply: 106, NumpadAdd: 107,
+  NumpadComma: 108, NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111, NumpadEqual: 187,
+};
+
+// The layout supplies the character. Only typing keys and Shift belong here.
+function printableKey(key, { code, shift, repeat }) {
+  if (key.length !== 1 || /[\p{C}\p{Extended_Pictographic}\p{Zl}\p{Zp}]/u.test(key) ||
+      typeof code !== "string" || typeof shift !== "boolean" || typeof repeat !== "boolean") return null;
+  let vk;
+  if (/^Key[A-Z]$/.test(code)) vk = code.charCodeAt(3);
+  else if (/^Digit[0-9]$/.test(code)) vk = code.charCodeAt(5);
+  else if (/^Numpad[0-9]$/.test(code)) vk = 96 + Number(code[6]);
+  else if (Object.hasOwn(TYPING_KEY_CODES, code)) vk = TYPING_KEY_CODES[code];
+  else return null;
+  const keypad = code.startsWith("Numpad");
+  if (/^[a-z]$/i.test(key)) vk = key.toUpperCase().charCodeAt(0);
+  else if (!keypad) vk = ({ ",": 188, ".": 190, "-": 189, "+": 187 })[key] ?? vk;
+  const definition = { key, code, windowsVirtualKeyCode: vk, modifiers: shift ? 8 : 0 };
+  if (keypad) definition.isKeypad = true;
+  return definition;
 }
 
 async function browserPageStateFromCdp(browserPage, cdp, timeoutMs) {
@@ -5274,10 +5519,15 @@ function browserPageIsOccupied(error) {
   return error?.code === "page_asks" || /timed out waiting for browser CDP response/.test(error?.message || "");
 }
 
-export async function currentBrowserPageState(browserPage, timeoutMs) {
+// What the deed before it used of the time is gone for the state too.
+function pageAnswerLeft(since) {
+  return Math.max(0, PAGE_ANSWER_MS - (performance.now() - since));
+}
+
+export async function currentBrowserPageState(browserPage, timeoutMs, since = performance.now()) {
   let late = false;
   try {
-    return await withTimeout("browser page state", Math.min(timeoutMs, 5000),
+    return await withTimeout("browser page state", Math.min(timeoutMs, pageAnswerLeft(since)),
       refreshBrowserPageState(browserPage, timeoutMs), () => { late = true; });
   } catch (error) {
     if (!late && !browserPageIsOccupied(error)) throw error;
@@ -5307,6 +5557,7 @@ export async function answerBrowserPageQuestion(browserPage, event, timeoutMs) {
   const question = cdp?.question;
   if (!question || event?.question_id !== question.id) return { accepted: false, ...cachedBrowserPageState(browserPage) };
   const accept = event.accept === true;
+  const since = performance.now();
   await cdp.request("Page.handleJavaScriptDialog", {
     accept,
     ...(accept && question.kind === "prompt" ? { promptText: String(event.text ?? "").slice(0, 65536) } : {}),
@@ -5315,16 +5566,41 @@ export async function answerBrowserPageQuestion(browserPage, event, timeoutMs) {
     if (cdp.question === question) throw error;
   });
   if (cdp.question === question) cdp.question = null;
-  return { accepted: true, ...await currentBrowserPageState(browserPage, timeoutMs) };
+  return { accepted: true, ...await currentBrowserPageState(browserPage, timeoutMs, since) };
+}
+
+// A file for a page on another computer comes in parts, because one message there
+// holds less than most photos. The parts belong to the wish and go with it. The
+// whole file is the answer to the last one.
+function gatherBrowserFilePart(browserPage, event) {
+  const chooser = browserPage?.file_chooser?.pending || null;
+  const { requestId, contentBase64, sizeBytes } = validateBrowserFileUploadEvent(event);
+  const { from, size } = event;
+  if (!chooser?.address || chooser.request_id !== requestId || chooser.upload_started) {
+    throw new Error("Browser file part requires an active Runtime Library file picker request.");
+  }
+  if (from === 0) chooser.gathering = { size, got: 0, parts: [] };
+  const file = chooser.gathering;
+  if (!file || file.got !== from || file.size !== size || !Number.isSafeInteger(size) ||
+      size > MAX_BROWSER_FILE_UPLOAD_BYTES || from + sizeBytes > size) {
+    chooser.gathering = null;
+    throw new Error("This part of the file does not fit the one before");
+  }
+  file.parts.push(Buffer.from(contentBase64, "base64"));
+  file.got += sizeBytes;
+  if (file.got < size) return null;
+  chooser.gathering = null;
+  return Buffer.concat(file.parts).toString("base64");
 }
 
 async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
   if (!browserPage?.debugger_url) {
     throw new Error("browser page debugger URL is unavailable");
   }
+  const since = performance.now();
   const upload = validateBrowserFileUploadEvent(event);
   const chooser = browserPage.file_chooser?.pending || null;
-  if (!Number.isInteger(chooser?.backend_node_id) || chooser.request_id !== upload.requestId || chooser.upload_started) {
+  if (!chooser?.address || !Number.isInteger(chooser.backend_node_id) || chooser.request_id !== upload.requestId || chooser.upload_started) {
     throw new Error("Browser file upload requires an active Runtime Library file picker request.");
   }
   chooser.upload_started = true;
@@ -5333,7 +5609,7 @@ async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
       throw new Error("Browser file picker target is no longer available.");
     }
   };
-  return withBrowserCdp(browserPage, timeoutMs, async (cdp) => {
+  return withBrowserCdp(browserPage, timeoutMs, async (cdp, stopRetry) => {
     await cdp.request("Page.enable");
     await cdp.request("Runtime.enable");
     await ensureBrowserFileChooserInterception(cdp, browserPage);
@@ -5346,59 +5622,41 @@ async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
       browserPage.upload_temp_files = [];
     }
     browserPage.upload_temp_files.push(uploadPath);
-    const asked = Boolean(cdp.question);
-    let uploadResult;
+    let sent = false, given = false;
+    let uploadResult = {};
     try {
-      await cdp.request("DOM.setFileInputFiles", {
+      // The next page can have a field with the same number, but not this object.
+      const objectId = (await cdp.request("DOM.resolveNode", {
         backendNodeId: chooser.backend_node_id,
-        files: [uploadPath],
-      });
-      requireCurrentChooser();
-      const node = await cdp.request("DOM.resolveNode", {
-        backendNodeId: chooser.backend_node_id,
-      });
-      const objectId = node?.object?.objectId;
+      }))?.object?.objectId;
       requireCurrentChooser();
       if (!objectId) {
         throw new Error("Browser file picker target is no longer available.");
       }
+      if (cdp.question) throw pageAsksError();
+      // The site may have the file although its reply is lost.
+      stopRetry?.();
+      sent = true;
+      await cdp.request("DOM.setFileInputFiles", { objectId, files: [uploadPath] });
+      given = true;
+      // DOM.setFileInputFiles takes only a file input, and sent input and change to the page.
       const result = await cdp.request("Runtime.callFunctionOn", {
         objectId,
-        awaitPromise: true,
         returnByValue: true,
         functionDeclaration: `function() {
-          if (!(this instanceof HTMLInputElement) || this.type !== "file") {
-            throw new Error("Browser file picker target is not a file input.");
-          }
-          this.dispatchEvent(new Event("input", { bubbles: true }));
-          this.dispatchEvent(new Event("change", { bubbles: true }));
           const file = this.files && this.files[0];
-          if (!file) {
-            throw new Error("Browser file picker target has no selected file.");
-          }
-          return { ok: true, file_name: file.name, size: file.size, type: file.type };
+          return file ? { file_name: file.name, size: file.size, type: file.type } : {};
         }`,
-      });
-      if (result?.exceptionDetails) {
-        throw new Error(
-          result.exceptionDetails.text || "Browser file picker injection failed.",
-        );
-      }
+      }, pageAnswerLeft(since));
       uploadResult = result?.result?.value || {};
-      if (uploadResult.ok !== true) {
-        throw new Error("Browser file picker did not accept the Library item.");
-      }
     } catch (error) {
-      // A site that asks the person about the file has it already.
-      if (error?.code !== "page_asks" || asked) throw error;
-      uploadResult = { ok: true };
+      // A site that asks the person about the file has it already. So has one
+      // that goes on to its next page at once.
+      if (!given && (!sent || error?.code !== "page_asks")) throw error;
     }
-    requireCurrentChooser();
-    browserPage.file_chooser.pending = null;
-    const state = await browserPageStateFromCdp(browserPage, cdp, timeoutMs).catch((error) => {
-      if (error?.code !== "page_asks") throw error;
-      return cachedBrowserPageState(browserPage);
-    });
+    if (browserPage.file_chooser.pending === chooser) browserPage.file_chooser.pending = null;
+    const state = await withTimeout("browser page state", pageAnswerLeft(since), browserPageStateFromCdp(browserPage, cdp, timeoutMs))
+      .catch(() => cachedBrowserPageState(browserPage));
     return {
       ...state,
       file_upload: {
@@ -5410,7 +5668,10 @@ async function uploadFileIntoBrowserPage(browserPage, event, timeoutMs) {
         object_uri: upload.objectUri || null,
       },
     };
-  }, { untilPageAsks: true });
+  }, { untilPageAsks: true }).catch((error) => {
+    chooser.upload_started = false;
+    throw error;
+  });
 }
 
 export async function refreshBrowserPageState(browserPage, timeoutMs) {
@@ -6280,11 +6541,10 @@ async function browserRefInput(page, event, isCurrent) {
 }
 
 async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = true, untilPageAsks = false } = {}) {
-  if (!browserPage?.debugger_url) {
-    throw new Error("browser page debugger URL is unavailable");
-  }
+  if (!browserPage?.debugger_url) throw new Error("browser page debugger URL is unavailable");
   const prepare = (cdp) => {
     cdp.runtimeFetchProxyUrl = browserPage.runtimeFetchProxyUrl || cdp.runtimeFetchProxyUrl || null;
+    cdp.inFront = browserPage.inFront;
     return cdp;
   };
   const cdpClosed = (error) => {
@@ -6298,11 +6558,13 @@ async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = tr
   if (browserPage._cdp && !browserPage._cdp.closed) {
     const cachedCdp = prepare(browserPage._cdp);
     try {
-      return await action(untilPageAsks ? cachedCdp.untilPageAsks() : cachedCdp);
+      return await action(untilPageAsks ? cachedCdp.untilPageAsks() : cachedCdp, () => {
+        // Nothing has left over a connection that is closed already.
+        if (cachedCdp.closed) throw new Error("browser CDP WebSocket closed");
+        retryAction = false;
+      });
     } catch (error) {
-      if (!cdpClosed(error) && !cachedCdp.closed) {
-        throw error;
-      }
+      if (!cdpClosed(error) && !cachedCdp.closed) throw error;
       cachedCdp.close();
       if (browserPage._cdp === cachedCdp) browserPage._cdp = null;
       if (!retryAction) throw error;
@@ -6316,9 +6578,7 @@ async function withBrowserCdp(browserPage, timeoutMs, action, { retryAction = tr
   } catch (error) {
     if (cdpClosed(error) || cdp.closed) {
       cdp.close();
-      if (browserPage._cdp === cdp) {
-        browserPage._cdp = null;
-      }
+      if (browserPage._cdp === cdp) browserPage._cdp = null;
     }
     throw error;
   }
@@ -6360,7 +6620,9 @@ function keyEventDefinition(key) {
 }
 
 async function dispatchBrowserInputEvent(browserPage, event, timeoutMs, suppliedCdp = null) {
-  const dispatch = async (cdp) => {
+  // From the press on nothing is sent a second time over another connection:
+  // a lost reply may follow a press that sent a form or bought something.
+  const dispatch = async (cdp, stopRetry) => {
     if (!suppliedCdp) {
     await cdp.request("Page.enable");
     await cdp.request("Runtime.enable");
@@ -6378,6 +6640,7 @@ async function dispatchBrowserInputEvent(browserPage, event, timeoutMs, supplied
         buttons: 0,
         pointerType: "mouse",
       });
+      stopRetry?.();
       try {
       await cdp.request("Input.dispatchMouseEvent", {
         type: "mousePressed",
@@ -6414,6 +6677,7 @@ async function dispatchBrowserInputEvent(browserPage, event, timeoutMs, supplied
     if (event?.type === "key") {
       const key = String(event.key || "");
       if (key.length === 1 && key !== "\r" && key !== "\n") {
+        stopRetry?.();
         await cdp.request("Input.insertText", { text: key });
         return;
       }
@@ -6421,6 +6685,7 @@ async function dispatchBrowserInputEvent(browserPage, event, timeoutMs, supplied
       if (!def) {
         throw new Error("unsupported browser key input");
       }
+      stopRetry?.();
       await cdp.request("Input.dispatchKeyEvent", { type: "keyDown", ...def });
       await cdp.request("Input.dispatchKeyEvent", { type: "keyUp", ...def });
       return;
@@ -6455,8 +6720,9 @@ async function applyBrowserCommand(config, browserPage, event, timeoutMs) {
   if (command === "navigate") {
     browserPage.navigationInProgress = true;
   }
+  let entry = null;
   try {
-    await withBrowserCdp(browserPage, timeoutMs, async (cdp) => {
+    await withBrowserCdp(browserPage, timeoutMs, async (cdp, stopRetry) => {
       await cdp.request("Page.enable");
       await cdp.request("Runtime.enable");
       await ensureBrowserFileChooserInterception(cdp, browserPage);
@@ -6473,13 +6739,17 @@ async function applyBrowserCommand(config, browserPage, event, timeoutMs) {
         );
         assertBrowserNavigationSucceeded(navigation, "navigation");
       } else if (command === "reload") {
+        // A page that came from a form sends the form again.
+        stopRetry?.();
         await cdp.request("Page.reload", { ignoreCache: false });
       } else if (command === "back" || command === "forward") {
-        const history = await cdp.request("Page.getNavigationHistory");
-        const currentIndex = Number(history.currentIndex ?? -1);
-        const entries = Array.isArray(history.entries) ? history.entries : [];
-        const nextIndex = command === "back" ? currentIndex - 1 : currentIndex + 1;
-        const entry = entries[nextIndex];
+        // After a lost reply it goes to the same page again, not to one further on.
+        if (!entry) {
+          const history = await cdp.request("Page.getNavigationHistory");
+          const currentIndex = Number(history.currentIndex ?? -1);
+          const entries = Array.isArray(history.entries) ? history.entries : [];
+          entry = entries[command === "back" ? currentIndex - 1 : currentIndex + 1];
+        }
         if (entry?.id != null) {
           const navigation = await cdp.request("Page.navigateToHistoryEntry", { entryId: entry.id });
           assertBrowserNavigationSucceeded(navigation, `${command} navigation`);
@@ -6532,10 +6802,16 @@ function isRecoverableCommandNavigationFailure(error) {
 export async function ownerBrowserInput(config, browserPage, event) {
   const timeoutMs = config.signalTimeoutMs;
   if (event?.type === "page_answer") return answerBrowserPageQuestion(browserPage, event, timeoutMs);
+  if (event?.type === "file_part") {
+    const whole = gatherBrowserFilePart(browserPage, event);
+    if (!whole) return { accepted: true, ...cachedBrowserPageState(browserPage) };
+    event = { ...event, type: "file_upload", content_base64: whole };
+  }
   if (!["browser_command", "paste_text", "file_upload", "click", "wheel", "key"].includes(event?.type)) return null;
   // Behind an open question nothing reaches the page. An input that made the
   // page ask is done, and the question goes to Browser.
   const asked = Boolean(browserPage?._cdp?.question);
+  const since = performance.now();
   try {
     if (asked) throw pageAsksError();
     if (event.type === "browser_command") {
@@ -6548,7 +6824,7 @@ export async function ownerBrowserInput(config, browserPage, event) {
       return { accepted: true, ...await uploadFileIntoBrowserPage(browserPage, event, timeoutMs) };
     }
     await dispatchBrowserInputEvent(browserPage, event, timeoutMs);
-    const state = await currentBrowserPageState(browserPage, timeoutMs);
+    const state = await currentBrowserPageState(browserPage, timeoutMs, since);
     return { accepted: true, ...state, width: browserPage?.width, height: browserPage?.height };
   } catch (error) {
     if (error?.code !== "page_asks") throw error;
@@ -6647,6 +6923,666 @@ async function closeBrowserPage(_browserControl, browserPage) {
     return;
   }
   await resetBrowserPageTarget(browserPage);
+}
+
+// Tabs and downloads. Home asks for them with the input event `tabs`, command
+// `on`. Until then a session has its one page, and nothing here runs.
+//
+// One Chromium window holds every tab, because the display and its size belong
+// to one window. The person sees the tab in front; `page.browserPage` is that
+// tab, so everything else of the session goes on to work with it.
+const MAX_BROWSER_TABS = 20;
+const MAX_BROWSER_DOWNLOADS = 50;
+const MAX_BROWSER_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_BROWSER_DOWNLOADS_KEPT_BYTES = 300 * 1024 * 1024;
+const MAX_BROWSER_DOWNLOAD_PART_BYTES = 512 * 1024;
+const BROWSER_TAB_SETUP_MS = 5000;
+const BROWSER_TABS_FLAG = "__elastosBrowserTabs";
+
+function browserTabRefusal(code, message) {
+  return Object.assign(new Error(message), { tabRefusal: code });
+}
+
+function browserTabId(value) {
+  return typeof value === "string" && /^tab:[1-9][0-9]{0,8}$/.test(value) ? value : null;
+}
+
+function browserDownloadRoot() {
+  for (const folder of ["/var/lib/elastos", os.tmpdir()]) {
+    try {
+      fs.accessSync(folder, fs.constants.W_OK);
+      return folder;
+    } catch {}
+  }
+  throw browserTabRefusal("no_room", "Browser has no place for downloads");
+}
+
+export class BrowserTabs {
+  constructor(page) {
+    this.page = page;
+    this.config = page.config;
+    this.tabs = new Map();
+    this.serial = 0;
+    this.browser = null;
+    this.arrivals = new Map();
+    this.openings = new Set();
+    this.ignored = new Set();
+    this.empty = null;
+    this.notice = null;
+    this.closed = false;
+    this.downloads = new Map();
+    this.downloadSerial = 0;
+    this.downloadDir = null;
+  }
+
+  get timeoutMs() {
+    return this.config.browserControl.timeoutMs;
+  }
+
+  // The tab in front.
+  front() {
+    for (const [id, tab] of this.tabs) if (tab === this.page.browserPage) return id;
+    return null;
+  }
+
+  // Wallet asks for the tab in front alone. Each tab knows that, the first one
+  // too, and over every connection that it gets later.
+  knowsItsPlace(tab) {
+    tab.inFront = () => this.page.browserPage === tab;
+    if (tab._cdp) tab._cdp.inFront = tab.inFront;
+  }
+
+  // A page that another one opened stands beside it.
+  list(tab) {
+    this.knowsItsPlace(tab);
+    const all = [...this.tabs];
+    const beside = all.findIndex(([, other]) => tab.opener_id && other.target_id === tab.opener_id);
+    tab.tab_id = `tab:${++this.serial}`;
+    all.splice(beside < 0 ? all.length : beside + 1, 0, [tab.tab_id, tab]);
+    this.tabs = new Map(all);
+    if (typeof tab._stopWalletBridgeWatch !== "function") {
+      tab._stopWalletBridgeWatch = startWalletBridgeWatch(tab, tab.wallet, this.timeoutMs);
+    }
+  }
+
+  async start() {
+    const version = await fetchBrowserControlJson(this.config.browserControl, "/json/version");
+    if (!version?.webSocketDebuggerUrl) throw browserTabRefusal("unsupported", "Chromium gives no window control");
+    this.browser = new CdpClient(version.webSocketDebuggerUrl, this.timeoutMs, { retainEvents: false });
+    await this.browser.connect(this.timeoutMs);
+    this.browser.onEvent("Target.attachedToTarget", (params) => this.attached(params));
+    this.browser.onEvent("Target.targetInfoChanged", (params) => this.renamed(params.targetInfo));
+    this.browser.onEvent("Target.targetDestroyed", (params) => this.destroyed(params.targetId));
+    this.browser.onEvent("Target.detachedFromTarget", ({ sessionId }) => this.browser.sessions.get(sessionId)?.ended());
+    await this.startDownloads();
+    this.list(this.page.browserPage);
+    this.watch(this.page.browserPage);
+    const pages = [{ type: "page", exclude: false }, { exclude: true }];
+    await this.browser.request("Target.setDiscoverTargets", { discover: true, filter: pages });
+    await this.browser.request("Target.setAutoAttach", {
+      autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: pages,
+    });
+    await this.letThePageOpenTabs(this.page.browserPage._cdp);
+    await this.useOneWindowWithTabs();
+  }
+
+  // Chromium starts with a window that has room for one page only. The page in
+  // it moves to a window that can hold tabs, and the first window goes away.
+  async useOneWindowWithTabs() {
+    const first = this.page.browserPage;
+    const id = this.front();
+    const windowOf = async (targetId) =>
+      (await this.browser.request("Browser.getWindowForTarget", { targetId })).windowId;
+    const address = first._cdp?.shown?.url || first.url;
+    const before = await windowOf(first.target_id);
+    const tab = await this.openTarget();
+    const own = await windowOf(tab.target_id);
+    if (own === before) {
+      await this.closeTarget(tab);
+      return;
+    }
+    await this.browser.request("Browser.setWindowBounds", {
+      windowId: own, bounds: { windowState: "fullscreen" },
+    }).catch((error) => logControlEvent("browser_tabs_window_not_fullscreen", {
+      page_id: this.page.pageId, message: errorDetails(error).message,
+    }));
+    tab.tab_id = id;
+    tab._stopWalletBridgeWatch = startWalletBridgeWatch(tab, tab.wallet, this.timeoutMs);
+    this.tabs.set(id, tab);
+    this.page.browserPage = tab;
+    await this.closeTarget(first);
+    await activateBrowserTarget(this.config.browserControl, tab.target_id);
+    await this.coverTheDisplay();
+    if (/^https?:/.test(address)) this.navigate(tab, address);
+  }
+
+  // Only the machine has this display; elsewhere there is nothing to cover.
+  async coverTheDisplay() {
+    if (!fs.existsSync("/run/elastos/browser-input-writer.sock")) return;
+    try {
+      const seen = await browserNativeGeometry();
+      const root = { width: seen.root.width, height: seen.root.height };
+      const window = { x: 0, y: 0, ...root };
+      if (Object.keys(window).every((key) => seen.window[key] === window[key])) return;
+      await browserNativeGeometry({ identity: seen, root, window, restore: false });
+    } catch (error) {
+      logControlEvent("browser_tabs_window_not_covering", {
+        page_id: this.page.pageId, message: errorDetails(error).message,
+      });
+    }
+  }
+
+  // `window.open` and links to a new page stay in place on a page without tabs.
+  async letThePageOpenTabs(cdp) {
+    const source = `Object.defineProperty(globalThis, ${JSON.stringify(BROWSER_TABS_FLAG)}, { value: true, configurable: true })`;
+    await cdp.request("Page.addScriptToEvaluateOnNewDocument", { source });
+    const contexts = [...cdp.scriptContexts.values()].filter((context) => context.auxData?.isDefault === true && context.uniqueId);
+    await Promise.all(contexts.map((context) => cdp
+      .request("Runtime.evaluate", { expression: source, uniqueContextId: context.uniqueId }, BROWSER_TAB_SETUP_MS)
+      .catch(() => {})));
+  }
+
+  watch(tab) {
+    const cdp = tab._cdp;
+    const main = (params) => !cdp.shown || params.frameId === cdp.shown.id;
+    const moved = () => {
+      cdp.request("Page.getNavigationHistory").then(({ currentIndex, entries }) => {
+        tab.can_go_back = currentIndex > 0;
+        tab.can_go_forward = currentIndex >= 0 && currentIndex < (entries?.length || 0) - 1;
+      }).catch(() => {});
+    };
+    cdp.onEvent("Page.frameNavigated", ({ frame }) => { if (!frame.parentId) moved(); });
+    cdp.onEvent("Page.navigatedWithinDocument", (params) => { if (main(params)) moved(); });
+    cdp.onEvent("Page.frameStartedLoading", (params) => { if (main(params)) tab.loading = true; });
+    cdp.onEvent("Page.frameStoppedLoading", (params) => {
+      if (!main(params)) return;
+      tab.loading = false;
+      cdp.request("Runtime.evaluate", { expression: "document.title", returnByValue: true }, BROWSER_TAB_SETUP_MS)
+        .then((title) => this.renamed({ targetId: tab.target_id, title: title.result?.value }))
+        .catch(() => {});
+    });
+  }
+
+  // A page that Chromium opened: through a link, by a website, or for `openTarget`.
+  // It waits for its start until it has what every page of Browser has.
+  async attached({ sessionId, targetInfo }) {
+    const { targetId, openerId } = targetInfo;
+    const known = [...this.tabs.values()].some((tab) => tab.target_id === targetId);
+    if (this.closed || known || targetInfo.type !== "page" || this.ignored.has(targetId)) {
+      const session = browserCdpSessionSocket(this.browser, sessionId);
+      session.sendText(JSON.stringify({ id: 1, method: "Runtime.runIfWaitingForDebugger", params: {} }));
+      session.close();
+      return;
+    }
+    const prepared = this.prepare(sessionId, targetId, openerId);
+    const tab = await prepared.catch((error) => {
+      logControlEvent("browser_tab_not_adopted", { page_id: this.page.pageId, message: errorDetails(error).message });
+      return null;
+    });
+    const opened = await Promise.all([...this.openings].map((opening) => opening.catch(() => null)));
+    if (opened.includes(targetId)) {
+      this.arrivals.get(targetId)?.(tab);
+      return;
+    }
+    if (!tab) {
+      await closeBrowserTarget(this.config.browserControl, targetId);
+      return;
+    }
+    // A page that a person opens beside the one they read stays behind it.
+    const seen = await tab._cdp.request("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true }, BROWSER_TAB_SETUP_MS)
+      .catch(() => null);
+    await withBrowserInputWriter(this.page, () => !this.closed && !tab._cdp.closed, async () => {
+      if (!await this.add(tab)) return;
+      if (seen?.result?.value !== "hidden") await this.show(tab);
+      await this.keepEmpty();
+    }).catch(() => {});
+  }
+
+  async add(tab) {
+    if (this.tabs.size < MAX_BROWSER_TABS) {
+      this.list(tab);
+      return true;
+    }
+    this.notice = "too_many_tabs";
+    await this.closeTarget(tab);
+    return false;
+  }
+
+  // Everything goes out before the page may start, in this order, and the
+  // answers come when it runs.
+  async prepare(sessionId, targetId, openerId) {
+    const endpoint = new URL(`/devtools/page/${encodeURIComponent(targetId)}`, this.config.browserControl.endpoint);
+    endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
+    const wallet = normalizeWalletBridge(this.page.wallet || {});
+    const cdp = new CdpClient(null, this.timeoutMs, { socket: browserCdpSessionSocket(this.browser, sessionId) });
+    cdp.runtimeFetchProxyUrl = this.config.runtimeFetchProxyUrl;
+    const tab = {
+      page_id: this.page.pageId, target_id: targetId, opener_id: openerId || "", debugger_url: endpoint.toString(),
+      init_script_id: "", wallet, url: "", title: "", loading: false,
+      file_chooser: createBrowserFileChooserState(), runtimeFetchProxyUrl: this.config.runtimeFetchProxyUrl,
+      navigationInProgress: false, _cdp: cdp,
+    };
+    await cdp.connect(this.timeoutMs);
+    this.watch(tab);
+    cdp.walletRuntime = newWalletRuntime(cdp, wallet, cdp.defaultTimeoutMs);
+    this.knowsItsPlace(tab);
+    cdp.onEvent("Runtime.bindingCalled", (params) => handleWalletRuntimeBinding(cdp, cdp.walletRuntime, params));
+    cdp.walletRuntimeBindingInstalled = true;
+    const ask = (method, params = {}) => cdp.request(method, params, BROWSER_TAB_SETUP_MS);
+    const asked = [
+      ask("Page.enable"),
+      ask("Runtime.enable"),
+      ask("Network.enable"),
+      ask("Network.overrideNetworkState", {
+        offline: false, latency: 1, downloadThroughput: -1, uploadThroughput: -1, connectionType: "other",
+      }),
+      this.letThePageOpenTabs(cdp),
+      ask("Runtime.addBinding", { name: WALLET_RUNTIME_BINDING }),
+      ask("Page.addScriptToEvaluateOnNewDocument", { source: walletInitScript(wallet) }),
+      ensureBrowserFileChooserInterception(cdp, tab),
+      applyBrowserViewport(cdp, this.config),
+      applyViewerSettings(cdp, this.page.launchRequest?.viewer),
+    ];
+    ask("Runtime.runIfWaitingForDebugger").catch(() => {});
+    try {
+      const answers = await Promise.all(asked);
+      cdp.walletBridgeInstalled = true;
+      cdp.walletBridgeInitScriptId = tab.init_script_id = answers[6].identifier || "";
+      return tab;
+    } catch (error) {
+      cdp.close();
+      throw error;
+    }
+  }
+
+  // The window ends with its last page, and Browser with it. A page that a website
+  // opened can close itself at any time. So from the first one on an empty page
+  // stands ready behind the others, and it takes the place of the last tab.
+  async keepEmpty() {
+    if (this.empty) return;
+    this.empty = await this.openTarget({ background: true }).catch((error) => {
+      logControlEvent("browser_tab_none_ready", { page_id: this.page.pageId, message: errorDetails(error).message });
+      return null;
+    });
+    await activateBrowserTarget(this.config.browserControl, this.page.browserPage.target_id);
+  }
+
+  async takeEmpty() {
+    const tab = this.empty || await this.openTarget();
+    this.empty = null;
+    this.list(tab);
+    return tab;
+  }
+
+  // A new empty page in the window that holds the tabs. It is on no list yet.
+  async openTarget(place = {}) {
+    const opening = this.browser.request("Target.createTarget", { url: "about:blank", ...place }).then(({ targetId }) => targetId);
+    this.openings.add(opening);
+    let targetId = "";
+    try {
+      targetId = await opening;
+      const tab = await withTimeout("Browser tab", this.timeoutMs, new Promise((resolve) => this.arrivals.set(targetId, resolve)));
+      if (!tab) throw browserTabRefusal("tab_did_not_open", "The tab did not open");
+      return tab;
+    } catch (error) {
+      if (targetId) await closeBrowserTarget(this.config.browserControl, targetId);
+      throw error;
+    } finally {
+      this.arrivals.delete(targetId);
+      this.openings.delete(opening);
+    }
+  }
+
+  async closeTarget(tab) {
+    this.ignored.add(tab.target_id);
+    if (typeof tab._stopWalletBridgeWatch === "function") tab._stopWalletBridgeWatch();
+    tab._stopWalletBridgeWatch = null;
+    cleanupBrowserUploadTempFiles(tab);
+    const inspection = tab._inspection;
+    if (inspection) {
+      clearTimeout(inspection.expiryTimer);
+      inspection.snapshot = null;
+      for (const remove of inspection.removeHandlers || []) remove();
+      inspection.removeHandlers = [];
+    }
+    await closeBrowserTarget(this.config.browserControl, tab.target_id);
+    closeCachedBrowserCdp(tab);
+  }
+
+  async show(tab) {
+    this.page.browserPage = tab;
+    await activateBrowserTarget(this.config.browserControl, tab.target_id);
+    // The window may have a new size since this tab was last in front.
+    await setBrowserPageGeometry(tab._cdp, this.config.displaySurface.stream);
+  }
+
+  find(id) {
+    const tab = this.tabs.get(browserTabId(id));
+    if (!tab) throw browserTabRefusal("tab_gone", "This tab is closed");
+    return tab;
+  }
+
+  async newTab(address) {
+    if (this.tabs.size >= MAX_BROWSER_TABS) throw browserTabRefusal("too_many_tabs", `Browser has at most ${MAX_BROWSER_TABS} tabs`);
+    const url = address ? validateBrowserNavigationUrl(address) : "";
+    const tab = await this.openTarget();
+    this.list(tab);
+    await this.show(tab);
+    if (url) this.navigate(tab, url);
+    return tab.tab_id;
+  }
+
+  // Nobody waits for a website here: `state` says how far it is. When it does
+  // not open, Chromium shows why in its own page, and the session goes on.
+  async navigate(tab, url) {
+    const turn = tab.turn = (tab.turn || 0) + 1;
+    tab.loading = true;
+    tab.navigationInProgress = true;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const { errorText } = await tab._cdp.request("Page.navigate", { url }, this.timeoutMs);
+        if (tab.turn !== turn) return;
+        if (isNavigationAbortedError(errorText)) tab.loading = false;
+        if (!isRetryableRuntimeNavigationError(errorText) || isNavigationAbortedError(errorText)) return;
+      }
+    } catch (error) {
+      if (tab.turn === turn) tab.loading = false;
+      logControlEvent("browser_tab_did_not_open", { page_id: this.page.pageId, message: errorDetails(error).message });
+    } finally {
+      if (tab.turn === turn) tab.navigationInProgress = false;
+    }
+  }
+
+  async go(tab, steps) {
+    const { currentIndex, entries } = await tab._cdp.request("Page.getNavigationHistory");
+    const entry = entries?.[currentIndex + steps];
+    if (!entry) return;
+    tab.turn = (tab.turn || 0) + 1;
+    await tab._cdp.request("Page.navigateToHistoryEntry", { entryId: entry.id });
+  }
+
+  async closeTab(id) {
+    const tab = this.find(id);
+    // The window ends with its last tab, so an empty one takes the place first.
+    if (this.tabs.size === 1) await this.takeEmpty();
+    const next = tab === this.page.browserPage ? this.besides(tab) : null;
+    this.tabs.delete(id);
+    if (next) await this.show(next);
+    await this.closeTarget(tab);
+  }
+
+  // The page that opened this one, or else its neighbour.
+  besides(tab) {
+    const all = [...this.tabs.values()];
+    const at = all.indexOf(tab);
+    return all.find((other) => other !== tab && other.target_id === tab.opener_id) || all[at + 1] || all[at - 1];
+  }
+
+  renamed(info) {
+    const tab = [...this.tabs.values()].find((entry) => entry.target_id === info?.targetId);
+    if (tab && typeof info.title === "string") tab.title = info.title;
+  }
+
+  // A website closed its own page, as a sign-in window does when it is done.
+  destroyed(targetId) {
+    if (this.ignored.delete(targetId) || this.closed) return;
+    if (this.empty?.target_id === targetId) this.empty = null;
+    const tab = [...this.tabs.values()].find((entry) => entry.target_id === targetId);
+    if (!tab) return;
+    withBrowserInputWriter(this.page, () => !this.closed && this.tabs.get(tab.tab_id) === tab, async () => {
+      const next = tab === this.page.browserPage ? this.besides(tab) || await this.takeEmpty() : null;
+      this.tabs.delete(tab.tab_id);
+      closeCachedBrowserCdp(tab);
+      if (typeof tab._stopWalletBridgeWatch === "function") tab._stopWalletBridgeWatch();
+      if (next) await this.show(next);
+    }).catch(() => {});
+  }
+
+  async startDownloads() {
+    this.downloadDir = fs.mkdtempSync(path.join(browserDownloadRoot(), "elastos-browser-downloads-"));
+    this.browser.onEvent("Browser.downloadWillBegin", (params) => this.downloadBegins(params));
+    this.browser.onEvent("Browser.downloadProgress", (params) => this.downloadMoves(params));
+    await this.browser.request("Browser.setDownloadBehavior", {
+      behavior: "allowAndName", downloadPath: this.downloadDir, eventsEnabled: true,
+    });
+  }
+
+  downloadBegins({ guid, suggestedFilename }) {
+    if (typeof guid !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(guid)) return;
+    const download = {
+      id: `download:${++this.downloadSerial}`, guid, name: sanitizeBrowserUploadFileName(suggestedFilename || "download"),
+      size: null, got: 0, state: "running",
+    };
+    if (this.downloads.size >= MAX_BROWSER_DOWNLOADS) {
+      const failed = [...this.downloads.values()].find((entry) => entry.state === "failed");
+      if (!failed) {
+        this.notice = "too_many_downloads";
+        return this.stopDownload(download, "too_many");
+      }
+      this.downloads.delete(failed.id);
+    }
+    this.downloads.set(download.id, download);
+  }
+
+  downloadMoves({ guid, totalBytes, receivedBytes, state }) {
+    const download = [...this.downloads.values()].find((entry) => entry.guid === guid);
+    if (!download || download.state !== "running") return;
+    download.got = Math.max(0, Math.floor(Number(receivedBytes) || 0));
+    if (Number(totalBytes) > 0) download.size = Math.floor(Number(totalBytes));
+    const others = [...this.downloads.values()].filter((entry) => entry !== download && entry.state !== "failed")
+      .reduce((sum, entry) => sum + Math.max(entry.got, entry.size || 0), 0);
+    const wanted = Math.max(download.got, download.size || 0);
+    if (wanted > MAX_BROWSER_DOWNLOAD_BYTES) return this.stopDownload(download, "too_large");
+    if (others + wanted > MAX_BROWSER_DOWNLOADS_KEPT_BYTES) return this.stopDownload(download, "no_room");
+    if (state === "canceled") return this.stopDownload(download, "stopped");
+    if (state !== "completed") return;
+    try {
+      download.size = download.got = fs.statSync(this.downloadPath(download)).size;
+      download.state = "ready";
+    } catch {
+      this.stopDownload(download, "lost");
+    }
+  }
+
+  downloadPath(download) {
+    return path.join(this.downloadDir, download.guid);
+  }
+
+  stopDownload(download, why) {
+    if (download.state === "running") {
+      this.browser.request("Browser.cancelDownload", { guid: download.guid }).catch(() => {});
+    }
+    download.state = "failed";
+    download.why = why;
+    fs.rmSync(this.downloadPath(download), { force: true });
+  }
+
+  findDownload(id) {
+    const download = this.downloads.get(id);
+    if (!download) throw browserTabRefusal("download_gone", "This download is not here");
+    return download;
+  }
+
+  readDownload({ id, from, max }) {
+    const download = this.findDownload(id);
+    if (download.state !== "ready") throw browserTabRefusal("download_not_ready", "This download is not complete");
+    if (!Number.isSafeInteger(from) || from < 0 || from > download.size ||
+        !Number.isSafeInteger(max) || max < 1 || max > MAX_BROWSER_DOWNLOAD_PART_BYTES) {
+      throw browserTabRefusal("invalid", "This is no part of the download");
+    }
+    const part = Buffer.alloc(Math.min(max, download.size - from));
+    const file = fs.openSync(this.downloadPath(download), "r");
+    try {
+      let read = 0;
+      while (read < part.length) {
+        const count = fs.readSync(file, part, read, part.length - read, from + read);
+        if (count === 0) throw browserTabRefusal("download_gone", "This download is not complete any more");
+        read += count;
+      }
+    } finally {
+      fs.closeSync(file);
+    }
+    return { id, from, size: download.size, part: part.toString("base64") };
+  }
+
+  dropDownload(id) {
+    const download = this.findDownload(id);
+    this.stopDownload(download, "stopped");
+    this.downloads.delete(id);
+    if (this.notice === "too_many_downloads") this.notice = null;
+  }
+
+  state() {
+    return {
+      schema: "elastos.browser.tabs/v1",
+      front: this.front(),
+      tabs: [...this.tabs.entries()].map(([id, tab]) => ({
+        id,
+        // An empty tab has no address.
+        url: String(tab._cdp?.shown?.unreachable || tab._cdp?.shown?.url || tab.url || "").replace(/^about:blank$/, ""),
+        title: String(tab.title || "").slice(0, 200),
+        loading: tab.loading === true,
+        failed: isBrowserErrorUrl(tab._cdp?.shown?.url),
+        can_go_back: tab.can_go_back === true,
+        can_go_forward: tab.can_go_forward === true,
+      })),
+      downloads: [...this.downloads.values()].map(({ id, name, size, got, state, why }) => ({ id, name, size, got, state, why })),
+      notice: this.notice,
+    };
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    const others = [...this.tabs.values(), this.empty].filter((tab) => tab && tab !== this.page.browserPage);
+    this.tabs.clear();
+    this.empty = null;
+    for (const tab of others) await this.closeTarget(tab).catch(() => {});
+    this.browser?.close();
+    if (this.downloadDir) fs.rmSync(this.downloadDir, { recursive: true, force: true });
+  }
+}
+
+// The tab a command names, brought to the front when it is not there. Without
+// a name it is the one in front.
+async function inFront(page, event) {
+  const tab = event.tab ? page.tabs.find(event.tab) : page.browserPage;
+  if (tab !== page.browserPage) await page.tabs.show(tab);
+  return tab;
+}
+
+const BROWSER_TAB_COMMANDS = Object.freeze({
+  async on(page) {
+    if (page.tabs) return {};
+    const tabs = new BrowserTabs(page);
+    try {
+      await tabs.start();
+    } catch (error) {
+      await tabs.close();
+      throw error;
+    }
+    page.tabs = tabs;
+    return {};
+  },
+  async new(page, event) {
+    return { tab: await page.tabs.newTab(event.url) };
+  },
+  async show(page, event) {
+    await page.tabs.show(page.tabs.find(event.tab));
+    return {};
+  },
+  async close(page, event) {
+    await page.tabs.closeTab(event.tab);
+    return {};
+  },
+  async navigate(page, event) {
+    const url = validateBrowserNavigationUrl(event.url);
+    page.tabs.navigate(await inFront(page, event), url);
+    return {};
+  },
+  async back(page, event) {
+    await page.tabs.go(await inFront(page, event), -1);
+    return {};
+  },
+  async forward(page, event) {
+    await page.tabs.go(await inFront(page, event), 1);
+    return {};
+  },
+  async reload(page, event) {
+    const tab = await inFront(page, event);
+    const { url, unreachable } = tab._cdp.shown || {};
+    if (unreachable && isBrowserErrorUrl(url)) page.tabs.navigate(tab, unreachable);
+    else await tab._cdp.request("Page.reload", { ignoreCache: false });
+    return {};
+  },
+  async stop(page, event) {
+    const tab = await inFront(page, event);
+    tab.turn = (tab.turn || 0) + 1;
+    await tab._cdp.request("Page.stopLoading");
+    tab.loading = tab.navigationInProgress = false;
+    return {};
+  },
+  async refuse_file(page, event) {
+    const state = browserFileChooserState(page.browserPage);
+    if (state.pending?.request_id !== event.request_id) throw browserTabRefusal("file_request_gone", "The website asks for no file");
+    state.pending = null;
+    return {};
+  },
+  async seen(page) {
+    page.tabs.notice = null;
+    return {};
+  },
+});
+
+const BROWSER_DOWNLOAD_COMMANDS = Object.freeze({
+  read: (tabs, event) => ({ download: tabs.readDownload(event) }),
+  stop: (tabs, { id }) => {
+    if (tabs.findDownload(id).state === "running") tabs.dropDownload(id);
+    return {};
+  },
+  drop: (tabs, event) => { tabs.dropDownload(event.id); return {}; },
+});
+
+async function browserTabResult(page, action) {
+  const base = { schema: "elastos.browser.input-result/v1", page_id: page.pageId, direct_network: false };
+  try {
+    const result = await action();
+    return { ...base, accepted: true, ...result, ...browserPageAnswer(page, cachedBrowserPageState(page.browserPage)) };
+  } catch (error) {
+    if (!error?.tabRefusal) throw error;
+    return { ...base, accepted: false, code: error.tabRefusal, reason: error.message };
+  }
+}
+
+export function browserTabsInput(page, event) {
+  const command = Object.hasOwn(BROWSER_TAB_COMMANDS, event?.command) ? BROWSER_TAB_COMMANDS[event.command] : null;
+  return browserTabResult(page, async () => {
+    if (!command || (!page.tabs && event.command !== "on")) throw browserTabRefusal("invalid", "Browser has no such command for its tabs");
+    return command(page, event);
+  });
+}
+
+export function browserDownloadInput(page, event) {
+  const command = Object.hasOwn(BROWSER_DOWNLOAD_COMMANDS, event?.command) ? BROWSER_DOWNLOAD_COMMANDS[event.command] : null;
+  return browserTabResult(page, async () => {
+    if (!command || !page.tabs) throw browserTabRefusal("invalid", "Browser has no such command for downloads");
+    return command(page.tabs, event);
+  });
+}
+
+// What every answer about the page in front says. Home keeps what an answer leaves
+// out, and a question or a notice of the tab before is not of this one.
+function browserPageAnswer(page, state) {
+  return {
+    actual_url: state.url,
+    title: state.title,
+    can_go_back: state.can_go_back === true,
+    can_go_forward: state.can_go_forward === true,
+    file_chooser: state.file_chooser || summarizeBrowserFileChooser(page.browserPage),
+    page_question: state.page_question || null,
+    wallet_notice: state.wallet_notice || null,
+    ...(page.tabs ? { tabs: page.tabs.state() } : {}),
+  };
 }
 
 function parseSelkiesMessage(raw) {
@@ -7095,6 +8031,7 @@ async function main() {
           can_go_back: browserState.can_go_back === true,
           can_go_forward: browserState.can_go_forward === true,
           file_chooser: browserState.file_chooser || summarizeBrowserFileChooser(page.browserPage),
+          ...(page.tabs ? { tabs: page.tabs.state() } : {}),
           page_question: page.browserPage?._cdp?.question || null,
           wallet_notice: walletNoticeOf(page.browserPage),
           principal_id: page.launchRequest?.principal_id || null,
@@ -7138,6 +8075,10 @@ async function main() {
           )));
           return;
         }
+        if (body?.event?.type === "download") {
+          httpJson(res, 200, await browserDownloadInput(page, body.event));
+          return;
+        }
         const ownerHandoff = !String(body?.event?.type || "").startsWith("operator_") && page.operatorLease;
         if (ownerHandoff) cancelBrowserOperatorLease(page, ownerHandoff.id);
         const inputStarted = performance.now();
@@ -7156,6 +8097,10 @@ async function main() {
           return;
         }
         if (ownerHandoff) await browserOperatorLease(page, { command: "release", admission_id: ownerHandoff.id }, () => pages.get(pageId) === page);
+        if (body?.event?.type === "tabs") {
+          httpJson(res, 200, await browserTabsInput(page, body.event));
+          return;
+        }
         const state = await ownerBrowserInput(config, page.browserPage, body?.event);
         if (state) {
           httpJson(res, 200, {

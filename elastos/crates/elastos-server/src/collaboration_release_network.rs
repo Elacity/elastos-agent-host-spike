@@ -36,7 +36,7 @@ const SOURCE_HOME_COLLABORATION_MODE_ENV: &str = "ELASTOS_COLLABORATION_STARTUP_
 const COMMUNITY_MEMBERSHIP_FILE: &str = "collaboration-community-membership-v1.json";
 const COMMUNITY_MEMBERSHIP_SCHEMA: &str = "elastos.collaboration.community-membership/v1";
 pub(crate) const COMMUNITY_LEFT_DETAIL: &str =
-    "This Home left Community. Rejoin in System → Security, under Community. Contacts, Direct messages and history remain available.";
+    say!("server.this_home_left_community_rejoin_in_system");
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +90,7 @@ impl CommunityMembership {
     /// System checks the current admin before calling this shared operation.
     /// The network-choice lock also serializes this with setup and startup.
     pub(crate) fn set_joined(&self, joined: bool) -> anyhow::Result<()> {
-        crate::collaboration_core::ensure_owner_only_directory(&self.data_dir)?;
+        crate::auth_state_files::ensure_own_data_root(&self.data_dir)?;
         let _choice = lock_network_choice(&self.data_dir)?;
         read_community_membership(&self.data_dir, &self.network_id)?;
         let bytes = serde_json::to_vec(&CommunityMembershipRecord {
@@ -167,18 +167,18 @@ impl ReleaseNetworkOutcome {
     pub fn summary_line(&self) -> Option<String> {
         match self {
             Self::NotPinned | Self::SourceHomeManaged => None,
-            Self::Isolated => Some(
-                "Community: this Home stays isolated, as chosen. It does not join the shared Community room."
-                    .to_string(),
-            ),
+            Self::Isolated => {
+                Some(say!("server.community_this_home_stays_isolated_as_chosen").to_string())
+            }
             Self::Joined { network_id }
             | Self::Unchanged { network_id }
             | Self::Advanced { network_id } => Some(format!(
-                "Community: this Home joins the shared Community room ({network_id}). To keep a new Home isolated, run `elastos setup --isolated` before its first start."
+                say!("server.community_this_home_joins_the_shared"),
+                network_id = network_id
             )),
-            Self::KeptExisting => Some(
-                "Community: this Home keeps its own collaboration network configuration.".to_string(),
-            ),
+            Self::KeptExisting => {
+                Some(say!("server.community_this_home_keeps_its_own").to_string())
+            }
         }
     }
 }
@@ -628,6 +628,34 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+    }
+    /// Leaving and rejoining Community also works in the data folder of an
+    /// earlier installer, which others can read or its group can change.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_of_an_earlier_installer_leaves_and_rejoins_community() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = private_data_dir();
+        let set = |mode| {
+            fs::set_permissions(data.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let saved = || {
+            CommunityMembership::load(data.path(), "network-one")
+                .unwrap()
+                .joined()
+        };
+        let membership = CommunityMembership::load(data.path(), "network-one").unwrap();
+        for loose in [0o755, 0o775] {
+            set(loose);
+            for joined in [false, true] {
+                membership.set_joined(joined).unwrap();
+                assert!(membership.joined() == joined && saved() == joined);
+            }
+        }
+        // Not where everybody can change the folder: the choice stays.
+        set(0o777);
+        assert!(membership.set_joined(false).is_err());
+        assert!(membership.joined() && saved());
     }
     #[cfg(unix)]
     #[test]

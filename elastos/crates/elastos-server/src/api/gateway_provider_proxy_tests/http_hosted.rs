@@ -1,4 +1,7 @@
-#![cfg(all(feature = "prototype-agents", target_os = "macos"))]
+#![cfg(all(
+    feature = "prototype-agents",
+    any(target_os = "macos", target_os = "linux")
+))]
 //! Asks the HTTP hosted gate with a context built for one principal.
 //! The seven hosted rows call this. A featureless build does not compile it.
 

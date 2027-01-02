@@ -13,10 +13,12 @@ cd "$(dirname "$0")/.."
 
 SOURCE_CSS="capsules/_shared/elastos-ui.css"
 SOURCE_JS="capsules/_shared/elastos-theme.js"
+SOURCE_KEYBOARD_JS="capsules/_shared/elastos-keyboard.js"
 SOURCE_PICKER_JS="capsules/_shared/elastos-accent-picker.js"
-SOURCE_FONT="capsules/_shared/fonts/Inter-latin-var.woff2"
+FONT_FILES=(Inter-latin-var.woff2 Inter-SOURCE.txt OFL.txt)
 HEADER="/* GENERATED from ${SOURCE_CSS} — do not edit. Run \`just vendor-ui\`. */"
 JS_HEADER="/* GENERATED from ${SOURCE_JS} — do not edit. Run \`just vendor-ui\`. */"
+KEYBOARD_JS_HEADER="/* GENERATED from ${SOURCE_KEYBOARD_JS} — do not edit. Run \`just vendor-ui\`. */"
 PICKER_JS_HEADER="/* GENERATED from ${SOURCE_PICKER_JS} — do not edit. Run \`just vendor-ui\`. */"
 
 # Capsules that consume the shared tokens today. Extend as apps migrate: a
@@ -24,29 +26,26 @@ PICKER_JS_HEADER="/* GENERATED from ${SOURCE_PICKER_JS} — do not edit. Run \`j
 # so no capsule ships assets it does not use.
 # Entries are the browser-serving dir relative to capsules/ — most apps serve
 # from a browser/ subdir; viewer-style capsules serve straight from their root.
-# home/browser is the shell host (unlock surface); home-gui/browser is the GUI
-# shell package; assistant/browser is the Assistant room Home frames like any
-# capsule. home-cli stays out: it is a sealed app that Home draws, without a
+# home/browser is the shell host (unlock surface), and the
+# desktop and the apps that it draws use the same files. Former pages keep the same assets for regression tests.
+# home-cli stays out: it is a sealed app that Home draws, without a
 # page of its own. The vendored theme runtime owns no browser-profile
 # storage, so it is safe in an opaque capsule; only the host installs a
 # persistence adapter, in its own non-vendored file.
+FORMER=../scripts/fixtures/former-pages
 TARGETS=(
   browser/browser
   home/browser
-  home-gui/browser
-  assistant/browser
-  system/browser
-  inbox/browser
-  chat-room/browser
-  library/browser
+  "$FORMER"/assistant/browser
+  home/browser/settings
+  "$FORMER"/library/browser
   creator/browser
   custody/browser
-  marketplace/browser
+  "$FORMER"/marketplace/browser
   wallet/browser
-  wallet-metamask/browser
-  wallet-unisat/browser
   wallet-walletconnect/browser
-  gba-emulator/browser
+  ../examples/gba-viewer/page/browser
+  file-viewer/browser
 )
 
 MODE="${1:-sync}"
@@ -62,6 +61,11 @@ stamped_js_source() {
   cat "$SOURCE_JS"
 }
 
+stamped_keyboard_js_source() {
+  printf '%s\n' "$KEYBOARD_JS_HEADER"
+  cat "$SOURCE_KEYBOARD_JS"
+}
+
 stamped_picker_js_source() {
   printf '%s\n' "$PICKER_JS_HEADER"
   cat "$SOURCE_PICKER_JS"
@@ -70,8 +74,6 @@ stamped_picker_js_source() {
 for target_dir in "${TARGETS[@]}"; do
   browser_dir="capsules/${target_dir}"
   css_target="${browser_dir}/elastos-ui.css"
-  font_dir="${browser_dir}/assets/fonts"
-  font_target="${font_dir}/Inter-latin-var.woff2"
 
   if [[ ! -d "$browser_dir" ]]; then
     echo "[vendor-ui] MISSING capsule browser dir: ${browser_dir}" >&2
@@ -79,6 +81,7 @@ for target_dir in "${TARGETS[@]}"; do
   fi
 
   js_target="${browser_dir}/elastos-theme.js"
+  keyboard_js_target="${browser_dir}/elastos-keyboard.js"
   picker_js_target="${browser_dir}/elastos-accent-picker.js"
 
   if [[ "$MODE" == "--check" ]]; then
@@ -90,29 +93,72 @@ for target_dir in "${TARGETS[@]}"; do
       echo "[vendor-ui] DRIFT: ${js_target} does not match ${SOURCE_JS}" >&2
       FAILED=1
     fi
+    if [[ ! -f "$keyboard_js_target" ]] || ! diff -q <(stamped_keyboard_js_source) "$keyboard_js_target" >/dev/null 2>&1; then
+      echo "[vendor-ui] DRIFT: ${keyboard_js_target} does not match ${SOURCE_KEYBOARD_JS}" >&2
+      FAILED=1
+    fi
     if [[ ! -f "$picker_js_target" ]] || ! diff -q <(stamped_picker_js_source) "$picker_js_target" >/dev/null 2>&1; then
       echo "[vendor-ui] DRIFT: ${picker_js_target} does not match ${SOURCE_PICKER_JS}" >&2
       FAILED=1
     fi
-    if [[ ! -f "$font_target" ]] || ! cmp -s "$SOURCE_FONT" "$font_target"; then
-      echo "[vendor-ui] DRIFT: ${font_target} does not match ${SOURCE_FONT}" >&2
-      FAILED=1
-    fi
   else
-    mkdir -p "$font_dir"
     stamped_source > "$css_target"
     stamped_js_source > "$js_target"
+    stamped_keyboard_js_source > "$keyboard_js_target"
     stamped_picker_js_source > "$picker_js_target"
-    cp "$SOURCE_FONT" "$font_target"
     echo "[vendor-ui] stamped ${css_target}"
   fi
 done
 
+# Keep the subset and both notices together, including standalone copies.
+font_dirs=(website/elastos/assets)
+for target_dir in "${TARGETS[@]}" "$FORMER"/chat-room/browser "$FORMER"/inbox/browser; do
+  font_dirs+=("capsules/$target_dir/assets/fonts")
+done
+for font_dir in "${font_dirs[@]}"; do
+  files=("${FONT_FILES[@]}")
+  # The example has one UPSTREAM.md for all of its packaged notices.
+  if [[ "$font_dir" == capsules/../examples/gba-viewer/page/browser/assets/fonts ]]; then
+    files=(Inter-latin-var.woff2)
+  fi
+  for file in "${files[@]}"; do
+    source="capsules/_shared/fonts/$file"
+    if [[ "$MODE" == "--check" ]]; then
+      if ! cmp -s "$source" "$font_dir/$file"; then
+        echo "[vendor-ui] DRIFT: $font_dir/$file does not match $source" >&2
+        FAILED=1
+      fi
+    else
+      mkdir -p "$font_dir"
+      cp "$source" "$font_dir/$file"
+    fi
+  done
+done
+
+example_record=examples/gba-viewer/page/browser/UPSTREAM.md
+example_notices() {
+  cat capsules/gba-emulator/engine/UPSTREAM.md
+  printf '\n## MPL-2.0.txt\n\n'
+  cat capsules/gba-emulator/engine/MPL-2.0.txt
+  printf '\n## Inter-SOURCE.txt\n\n'
+  cat capsules/_shared/fonts/Inter-SOURCE.txt
+  printf '\n## OFL.txt\n\n'
+  cat capsules/_shared/fonts/OFL.txt
+}
+if [[ "$MODE" == "--check" ]]; then
+  if ! cmp -s <(example_notices) "$example_record"; then
+    echo "[vendor-ui] DRIFT: $example_record" >&2
+    FAILED=1
+  fi
+else
+  example_notices > "$example_record"
+fi
+
 # File sizes and transfer progress share one source in every consuming capsule.
-for target_dir in home/browser assistant/browser system/browser library/browser marketplace/browser browser/browser; do
+for target_dir in home/browser "$FORMER"/assistant/browser home/browser/settings "$FORMER"/library/browser "$FORMER"/marketplace/browser browser/browser; do
   assets=(byte-format.js)
   case "$target_dir" in
-    assistant/browser|system/browser|library/browser|marketplace/browser) assets+=(transfer-progress.js transfer-progress.css) ;;
+    "$FORMER"/assistant/browser|home/browser/settings|"$FORMER"/library/browser|"$FORMER"/marketplace/browser) assets+=(transfer-progress.js transfer-progress.css) ;;
   esac
   for asset in "${assets[@]}"; do
     source="capsules/_shared/$asset"
@@ -129,7 +175,7 @@ for target_dir in home/browser assistant/browser system/browser library/browser 
 done
 
 # Every page that asks a yes-or-no question uses the one shared helper.
-for target_dir in home/browser wallet/browser library/browser inbox/browser system/browser marketplace/browser creator/browser; do
+for target_dir in home/browser wallet/browser "$FORMER"/library/browser home/browser/settings "$FORMER"/marketplace/browser creator/browser file-viewer/browser; do
   sheet_target="capsules/$target_dir/yes-no-sheet.js"
   if [[ "$MODE" == "--check" ]]; then
     if ! cmp -s capsules/_shared/yes-no-sheet.js "$sheet_target"; then
@@ -141,8 +187,23 @@ for target_dir in home/browser wallet/browser library/browser inbox/browser syst
   fi
 done
 
-# Wallet and Home say what a payment moves in the same words.
-for target_dir in wallet/browser home/browser; do
+# Every drawing of an app's window is held by the same calls, and asks in the same way.
+for target_dir in home/browser; do
+  for asset in drawing-mount.js drawing-layers.js; do
+    drawing_target="capsules/$target_dir/$asset"
+    if [[ "$MODE" == "--check" ]]; then
+      if ! cmp -s "capsules/_shared/$asset" "$drawing_target"; then
+        echo "[vendor-ui] DRIFT: $drawing_target" >&2
+        FAILED=1
+      fi
+    else
+      cp "capsules/_shared/$asset" "$drawing_target"
+    fi
+  done
+done
+
+# The older page of Wallet says what a payment moves.
+for target_dir in wallet/browser; do
   text_target="capsules/$target_dir/transaction-text.js"
   if [[ "$MODE" == "--check" ]]; then
     if ! cmp -s capsules/_shared/transaction-text.js "$text_target"; then
@@ -155,8 +216,8 @@ for target_dir in wallet/browser home/browser; do
 done
 
 # Connection windows and Home use the same pure presentation assets.
-for target_dir in wallet-metamask/browser wallet-unisat/browser wallet-walletconnect/browser home/browser; do
-  for asset in wallet-connection-loading.mjs wallet-connection-view.mjs wallet-connection-screens.mjs wallet-connection-view.css connection-wallet.png connection-walletconnect.png connection-metamask.png connection-unisat.png; do
+for target_dir in wallet-walletconnect/browser home/browser; do
+  for asset in wallet-connection-loading.mjs wallet-connection-view.mjs wallet-connection-screens.mjs wallet-connection-view.css connection-wallet.png connection-walletconnect.png connection-metamask.png connection-unisat.png connection-SOURCE.md; do
     if [[ "$target_dir" == "home/browser" && ( "$asset" == "wallet-connection-view.css" || "$asset" == "wallet-connection-loading.mjs" ) ]]; then continue; fi
     if [[ "$MODE" == "--check" ]]; then
       if ! cmp -s "capsules/_shared/$asset" "capsules/$target_dir/$asset"; then
@@ -181,7 +242,7 @@ else
 fi
 
 # Marketplace uses only the controller; its compact rows take Marketplace's own list styles.
-for model_target in marketplace/browser/model-management.js system/browser/model-management.js system/browser/model-management.css; do
+for model_target in "$FORMER"/marketplace/browser/model-management.js home/browser/settings/model-management.js home/browser/settings/model-management.css; do
   model_source="capsules/_shared/${model_target##*/}"
   model_target="capsules/$model_target"
   if [[ "$MODE" == "--check" ]]; then
@@ -195,8 +256,8 @@ for model_target in marketplace/browser/model-management.js system/browser/model
 done
 
 # Marketplace and Assistant present the same provider-owned model facts.
-model_facts_source="capsules/assistant/browser/model-contract.js"
-model_facts_target="capsules/marketplace/browser/model-contract.js"
+model_facts_source="scripts/fixtures/former-pages/assistant/browser/model-contract.js"
+model_facts_target="scripts/fixtures/former-pages/marketplace/browser/model-contract.js"
 if [[ "$MODE" == "--check" ]]; then
   if ! cmp -s "$model_facts_source" "$model_facts_target"; then
     echo "[vendor-ui] DRIFT: $model_facts_target" >&2
@@ -206,8 +267,23 @@ else
   cp "$model_facts_source" "$model_facts_target"
 fi
 
+# Elacity Reader and Viewer read PDFs and packed files with the same programs.
+for asset in zip.js vendor/pdfjs/LICENSE vendor/pdfjs/README.md vendor/pdfjs/pdf.min.mjs vendor/pdfjs/pdf.worker.min.mjs; do
+  reader_source="capsules/elacity-reader/browser/$asset"
+  reader_target="capsules/file-viewer/browser/reading/$asset"
+  if [[ "$MODE" == "--check" ]]; then
+    if ! cmp -s "$reader_source" "$reader_target"; then
+      echo "[vendor-ui] DRIFT: $reader_target" >&2
+      FAILED=1
+    fi
+  else
+    mkdir -p "$(dirname "$reader_target")"
+    cp "$reader_source" "$reader_target"
+  fi
+done
+
 # The phone push drawer ships only to capsules whose sidebar uses it.
-for target_dir in marketplace/browser system/browser custody/browser; do
+for target_dir in "$FORMER"/marketplace/browser home/browser/settings custody/browser; do
   drawer_target="capsules/$target_dir/elastos-drawer.js"
   if [[ "$MODE" == "--check" ]]; then
     if ! cmp -s capsules/_shared/elastos-drawer.js "$drawer_target"; then
@@ -219,7 +295,7 @@ for target_dir in marketplace/browser system/browser custody/browser; do
   fi
 done
 
-for target_dir in assistant/browser; do
+for target_dir in "$FORMER"/assistant/browser; do
   model_target="capsules/$target_dir/model-selection.js"
   if [[ "$MODE" == "--check" ]]; then
     if ! cmp -s capsules/_shared/model-selection.js "$model_target"; then
@@ -236,5 +312,8 @@ if [[ "$MODE" == "--check" ]]; then
     echo "[vendor-ui] FAIL — run \`just vendor-ui\` and commit the result" >&2
     exit 1
   fi
+  node scripts/check-notices.mjs
   echo "[vendor-ui] OK"
+else
+  node scripts/check-notices.mjs --write
 fi

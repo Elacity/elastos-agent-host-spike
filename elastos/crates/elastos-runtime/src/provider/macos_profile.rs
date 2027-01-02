@@ -358,27 +358,20 @@ mod tests {
     #[test]
     fn macos_reference_files_match_pin_d0dd5693() {
         // Head stays exact in rendered_profiles_match_committed_oracles. Only the tail is a sorted multiset.
-        for path in ["capsules/did-provider/confine.sb", "capsules/wallet-provider/confine.sb", "capsules/did-provider/tests/fixtures/confine/declared-rights.json", "capsules/wallet-provider/tests/fixtures/confine/declared-rights.json"] {
-            let disk = std::fs::read(format!("{}/../../../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap_or_else(|err| panic!("{path}: {err}"));
-            let spec = format!("d0dd5693:{path}");
-            let out = super::super::rights::git_show(&spec);
-            assert!(out.status.success(), "pin {spec} missing: {}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(disk, out.stdout, "moved reference at pin {spec}");
+        for (path, name) in [("capsules/did-provider/confine.sb", "did-confine.sb"), ("capsules/wallet-provider/confine.sb", "wallet-confine.sb"), ("capsules/did-provider/tests/fixtures/confine/declared-rights.json", "did-declared-rights.json"), ("capsules/wallet-provider/tests/fixtures/confine/declared-rights.json", "wallet-declared-rights.json")] {
+            let disk = std::fs::read_to_string(format!("{}/../../../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap_or_else(|err| panic!("{path}: {err}"));
+            assert_eq!(disk, super::super::rights::pinned(name), "moved reference at pin d0dd5693: {path}");
         }
         // The model files grew after the pin. The pin's rules stay the prefix.
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         let sb = std::fs::read_to_string(format!("{root}/capsules/model-provider/confine.sb")).unwrap();
-        let sb_out = super::super::rights::git_show("d0dd5693:capsules/model-provider/confine.sb");
-        assert!(sb_out.status.success(), "pin d0dd5693 model confine.sb");
-        let sb_pin = String::from_utf8(sb_out.stdout).unwrap();
+        let sb_pin = super::super::rights::pinned("model-confine.sb");
         fn paren_lines(text: &str) -> Vec<&str> { text.lines().map(str::trim).filter(|line| line.starts_with('(')).collect() }
         let sb_lines = paren_lines(&sb);
         let sb_pin_lines = paren_lines(&sb_pin);
         assert_eq!(&sb_lines[..sb_pin_lines.len()], sb_pin_lines.as_slice(), "pin d0dd5693 model confine.sb rules");
         let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/capsules/model-provider/tests/fixtures/confine/declared-rights.json")).unwrap()).unwrap();
-        let json_out = super::super::rights::git_show("d0dd5693:capsules/model-provider/tests/fixtures/confine/declared-rights.json");
-        assert!(json_out.status.success(), "pin d0dd5693 model declared-rights");
-        let pinned: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        let pinned: serde_json::Value = serde_json::from_str(&super::super::rights::pinned("model-declared-rights.json")).unwrap();
         assert_eq!(disk["rights"][0], pinned["rights"][0], "pin d0dd5693 model storage");
         assert_eq!(disk["rights"][1], pinned["rights"][1], "pin d0dd5693 model executable");
         assert_eq!(disk["platform_baseline"]["rules"][0], pinned["platform_baseline"]["rules"][0], "pin d0dd5693 model startup root");

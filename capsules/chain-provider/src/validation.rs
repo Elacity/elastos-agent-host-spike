@@ -185,7 +185,7 @@ pub(super) fn value_hash(value: &Value) -> String {
     bytes_hash(&bytes)
 }
 
-pub(super) fn bitcoin_balance_sats(body: &Value, field: &str) -> Result<u64, String> {
+pub(super) fn bitcoin_balance_sats(body: &Value, field: &str) -> Result<i64, String> {
     let stats = body
         .get(field)
         .and_then(Value::as_object)
@@ -198,7 +198,9 @@ pub(super) fn bitcoin_balance_sats(body: &Value, field: &str) -> Result<u64, Str
         .get("spent_txo_sum")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("{field}.spent_txo_sum missing"))?;
-    Ok(funded.saturating_sub(spent))
+    // Pending payments can spend confirmed funds.
+    i64::try_from(i128::from(funded) - i128::from(spent))
+        .map_err(|_| format!("{field} balance out of range"))
 }
 
 pub(super) fn bytes_hash(bytes: &[u8]) -> String {

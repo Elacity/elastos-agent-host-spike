@@ -83,7 +83,7 @@ pub fn dispatch_principal(
     // The stand-in plays a launch through the person's storage names. The
     // Runtime's own launch names are answered as the bridge answers them when
     // there is no content launch.
-    if resource.starts_with("elastos://launch/") {
+    if super::one_name(resource).starts_with("localhost://launch/") {
         return bridge.answer(line);
     }
     let Some(principal) = principal else {

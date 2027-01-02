@@ -60,6 +60,16 @@ test('the Python cache prefix cannot contain bytecode files', async t => {
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
+test("the cache barrier is the device, whatever number a box shows for root's files", async t => {
+  const { browserPythonCommand } = await import('./browser-python.mjs');
+  const lstat = fs.lstatSync;
+  let shown = { uid: 65534 };
+  t.mock.method(fs, 'lstatSync', (file, ...rest) => file === '/dev/null' ? Object.assign(lstat(file, ...rest), shown) : lstat(file, ...rest));
+  assert.equal(browserPythonCommand('/absent-home', 'python3', []).command, 'python3');
+  shown = { isCharacterDevice: () => false };
+  assert.throws(() => browserPythonCommand('/absent-home', 'python3', []), /requires the .dev.null device/);
+});
+
 test('pre-install Python verification leaves an absent Home untouched', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'python-before-home-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

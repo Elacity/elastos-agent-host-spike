@@ -1,16 +1,16 @@
 {
-  "note": "Made on a Mac Studio with elastos capsule build --hermetic. Not a live CI build.",
+  "note": "Local macOS sample from elastos capsule build --hermetic. Not a live CI build.",
   "host_os": "darwin",
   "host_arch": "arm64",
   "github_run": "",
   "commit": "",
-  "starter_source_sha256": "414d1945e24400e96fd39c34273904f01c3a4adc697a7118a1b1b89d07bd1fe7",
+  "starter_source_sha256": "4412364f5bd2ecd284c2cf60837be51e8720cf48f0fa39daba5b11f7be4605dc",
   "cargo_lock_sha256": "39c3e88a3b24752ba71e828dc061a7b0eeb1bcaa3505031367daef37eb89f338",
   "elastos_version": "elastos 3.0.0-dev",
   "builder_pin_sha256": "3aa8c2feaaba39ed6db4407b4e5228ffdc745adebbced1b72ddb2e95c50c385b",
-  "builder_source_sha256": "0844252fcaa4cd0ab0f56dfc32b7375e0cc45edbce1be6b735a1cacc635d9c56",
+  "builder_source_sha256": "f7c1c3646b5fe07520f5c6a8fc6e055cc70c2081058c664fc049c615a0a2a9fb",
   "wasm_std_tree_sha256": "b70df955babe746256000867d493d72d9a3e6eb63eb51aefa5fc11e4ad3ab049",
   "builder_image": "docker.io/library/rust@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb",
-  "bundle_cid": "bafybeifb57ih6cc3lgp2pnlqaw4m4wz32xqxa3rmvkabeqyxut4jefgx6e",
-  "component_sha256": "37082e65f0c6ec01812011233eb9792fac9fc3efedf2fbff54dcfd08390813b5"
+  "bundle_cid": "bafybeigskqlwfltkm63dkechwtpeu2mposcteyhtnfa5vumq6e24ov4544",
+  "component_sha256": "20826c3fb017439e7de86481093f35557fa0cb4976c48d9e7a5b2013e7137f8b"
 }

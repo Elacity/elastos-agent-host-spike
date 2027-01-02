@@ -5,9 +5,12 @@ import shutil
 import subprocess
 import time
 
+import v3home
 from notes_app import APP, NOTE, SAVE, SHOW, build
 from v3home import LIMIT, Case, NotConnected, edit_manifest, one_line, said
 
+# Marketplace is on these Homes too: it offers a new version beside the card in Inbox.
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "marketplace")))
 OTHER, SPARE = "tasks-demo", "spare-demo"
 REASON = "It loses notes"
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes meet on this machine only
@@ -39,7 +42,7 @@ def asked(home, sentence, *args, agree=True):
                                text=True, env=home.env, cwd=home.folder)
     base, deadline, answered = "/api/home/cli-mint/", time.monotonic() + LIMIT, False
     while waiting.poll() is None and time.monotonic() < deadline:
-        cards = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+        cards = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1", "shows_changes": True})["requests"]
         if cards:
             assert cards[0].get("summary") == sentence, f"the owner reads something else: {cards[0]}"
             request = {"request_id": cards[0]["request_id"]}
@@ -47,7 +50,7 @@ def asked(home, sentence, *args, agree=True):
             if not agree:
                 home.ok(base + "cancel", dict(request, schema="elastos.home.cli-mint.cancel/v1"))
                 break
-            begun = home.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
+            begun = home.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1", shown=sentence))
             home.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
                                            response=home.passkey.sign(begun["options"]["publicKey"], home.origin)))
             break
@@ -196,6 +199,31 @@ def wider_updates(home, publisher, did, bundle, running, sequence):
     return wider
 
 
+def tells_by_itself(home, name, version, cid):
+    """Nobody types a command and no page looks. Inbox and Marketplace say that the app has a new version, and Home
+    changes nothing. Only the owner's press on Update brings that version."""
+    inbox, market, kept = home.open_app("inbox"), home.open_app("marketplace"), listed(home, name)
+
+    def offered():
+        rows = home.app("/api/apps/marketplace/capsules", token=market).json["capsules"]
+        return [row["version"] for row in rows if row["name"] == name and row["install_state"] == "update"]
+
+    def cards():
+        entries = home.app("/api/apps/inbox/summary", token=inbox).json["notifications"]["entries"]
+        return [entry for entry in entries if entry["kind"] == "app_update_available"]
+    assert home.until(cards, 120), f"Home did not say by itself that {name} has a new version"
+    card, = cards()
+    assert card["title"] == f"{name} {version} is available" and kept[1] in card["body"], f"Inbox says: {card}"
+    assert offered() == [version], f"Marketplace offers {offered()} of {name}, and Inbox says {card['title']}"
+    assert listed(home, name) == kept, f"Home installed {listed(home, name)} without a yes"
+    done = home.app("/api/apps/inbox/actions", {"action_id": card["action_ref"]["action_id"]}, token=inbox)
+    assert done.status == 200, f"the owner's press on Update was not taken: {done}"
+    assert home.until(lambda: listed(home, name) == (cid, version), 120), \
+        f"after the owner pressed Update, Home lists {listed(home, name)} and Inbox says {cards()}"
+    assert not cards(), f"Inbox still speaks of a version that is here: {cards()}"
+    assert not offered(), f"Marketplace still offers a version that is here: {offered()}"
+
+
 with Case("CC-4") as case:
     with case.check("CC-4") as proven:
         publisher = case.home("publisher").install()
@@ -303,12 +331,21 @@ with Case("CC-4") as case:
         # An update that wants more rights waits for the owner's answer.
         other = wider_updates(home, publisher, did, other_bundle, beside, 6)
 
-        # 6. All of it still holds after Home starts again.
+        # 6. All of it still holds after Home starts again. Meanwhile the publisher has a newer version, and nobody
+        # types a command: Home says so by itself, and the owner takes it with one press.
+        folder = publisher.folder / f"{OTHER}-0.4.0"
+        copy_to_sign(other_bundle, folder)
+        edit_manifest(folder, version="0.4.0", asks=[{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}])
+        newest = publish(publisher, folder, OTHER)[1]["bundle_cid"]
         home.stop()
         home.start(env=DIRECT)
         stays_closed(home, second)
         assert all(app["app_name"] != SPARE for app in home.ok("/api/home/apps")["apps"]), "Home still lists it"
         not_there(home, SPARE)
+        beside = home.open_from_launcher(OTHER, other)
+        home.frame(beside, "The other app")
+        tells_by_itself(home, OTHER, "0.4.0", newest)
+        other = newest
         beside = home.open_from_launcher(OTHER, other)
         home.frame(beside, "The other app")
 
@@ -328,4 +365,5 @@ with Case("CC-4") as case:
                "to open it works, also after a restart, Home shows the reason, and another app of the same publisher "
                "goes on running; an app the owner removes stops, stays away and finds its note when it is installed "
                "again, and no app of another publisher reads that note; and when Home starts, it learns of a "
-               "withdrawal by itself, without a command")
+               "withdrawal and of a new version by itself, without a command: Inbox says so, and the new version comes "
+               "only when the owner presses Update")

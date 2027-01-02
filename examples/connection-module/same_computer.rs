@@ -38,7 +38,10 @@ struct Line {
 }
 
 /// What the reading thread needs of the host. Home keeps it valid until the process ends.
-struct Inbox(*mut c_void, unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize));
+struct Inbox(
+    *mut c_void,
+    unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize),
+);
 unsafe impl Send for Inbox {}
 
 fn port(key: &[u8; 32]) -> u16 {
@@ -57,7 +60,10 @@ unsafe extern "C" fn start(host: *const Host, handle: *mut *mut c_void) -> i32 {
     let Ok(incoming) = socket.try_clone() else {
         return 3;
     };
-    if incoming.set_read_timeout(Some(Duration::from_millis(200))).is_err() {
+    if incoming
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .is_err()
+    {
         return 3;
     }
     let ended = Arc::new(AtomicBool::new(false));
@@ -68,13 +74,21 @@ unsafe extern "C" fn start(host: *const Host, handle: *mut *mut c_void) -> i32 {
         while !stop.load(Ordering::Acquire) {
             if let Ok((length, _)) = incoming.recv_from(&mut buffer) {
                 if length > 32 {
-                    unsafe { (inbox.1)(inbox.0, buffer.as_ptr(), buffer[32..].as_ptr(), length - 32) }
+                    unsafe {
+                        (inbox.1)(inbox.0, buffer.as_ptr(), buffer[32..].as_ptr(), length - 32)
+                    }
                 }
             }
         }
     });
     let reader = Some(reader);
-    *handle = Box::into_raw(Box::new(Line { socket, own, ended, reader })).cast();
+    *handle = Box::into_raw(Box::new(Line {
+        socket,
+        own,
+        ended,
+        reader,
+    }))
+    .cast();
     0
 }
 
@@ -83,7 +97,9 @@ unsafe extern "C" fn send(handle: *mut c_void, peer: *const u8, packet: *const u
     let mut wire = line.own.to_vec();
     wire.extend_from_slice(std::slice::from_raw_parts(packet, length));
     // A packet that cannot be sent is lost. Home sends it again.
-    let _ = line.socket.send_to(&wire, ("127.0.0.1", port(&*peer.cast())));
+    let _ = line
+        .socket
+        .send_to(&wire, ("127.0.0.1", port(&*peer.cast())));
 }
 
 unsafe extern "C" fn stop(handle: *mut c_void) {
@@ -102,7 +118,8 @@ static MODULE: Module = Module {
     stop,
 };
 
-#[no_mangle]
+// `knows_its_home.rs` takes this file with it and has its own function of this name.
+#[cfg_attr(not(knows_its_home), no_mangle)]
 pub extern "C" fn elastos_carrier_library_v1() -> *const Module {
     &MODULE
 }

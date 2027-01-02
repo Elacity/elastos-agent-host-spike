@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use wasmtime::component::{Destination, StreamProducer, StreamResult, VecBuffer};
 use wasmtime::{Result, StoreContextMut};
 
-use crate::elastos::bus::types::InvokeRequest;
+use crate::elastos::core::types::InvokeRequest;
 use crate::{BusError, Grant, HostState};
 
 /// Bytes per chunk the stub provider writes.

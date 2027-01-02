@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>The interface between an app and Home | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html" aria-current="page">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>The interface between an app and Home</h1>
+
+<p>An app is a WebAssembly component. It gives Home one function and calls functions of Home. Small packages say which. Each has its own version, and the files are the ones that your project has in <code>wit/</code>.</p>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Package</th><th scope="col">What it brings</th><th scope="col">Page</th></tr></thead><tbody>
+<tr><td><code>elastos:core@0.1</code></td><td>The start, permissions, calls to files and services, the clock, random bytes, facts about the app and the person</td><td><a href="interface-core.html">Core</a></td></tr>
+<tr><td><code>elastos:ui@0.2</code></td><td>The screen</td><td><a href="interface-ui.html">Screen</a></td></tr>
+<tr><td><code>elastos:modules@0.1</code></td><td>Parts that the app brings along</td><td><a href="interface-modules.html">Parts</a></td></tr>
+<tr><td><code>elastos:messaging@0.1</code></td><td>Messages to a person</td><td><a href="interface-messaging.html">Messages</a></td></tr>
+<tr><td><code>elastos:webspace@0.1</code></td><td>Files by name: read a piece, save, list, remove</td><td><a href="files.html#by-name-with-the-package-for-files">Files</a></td></tr>
+<tr><td><code>elastos:carrier@0.1</code></td><td>A question to an app of a contact, and its answer</td><td><a href="interface-messaging.html#a-question-with-an-answer">Messages</a></td></tr>
+<tr><td><code>elastos:access@0.1</code></td><td>A proof that the person holds a paid item</td><td><a href="interface-access.html">Proof of a paid item</a></td></tr>
+</tbody></table></div>
+<h2 id="the-app-names-what-it-uses"><a href="#the-app-names-what-it-uses">The app names what it uses</a></h2>
+<p><code>capsule.json</code> names each package with its version and the SHA-256 of its file. Home gives the app exactly these and nothing else.</p>
+<ul><li><code>elastos capsule init</code> writes the names for a screen. When your app calls another package, <code>elastos capsule build</code> prints the line to add.</li><li>A change to one package leaves apps alone that do not name it.</li><li><code>elastos capsule renew</code> brings a project to the files of your <code>elastos</code>.</li><li>After the release of ElastOS 3.0 a package no longer changes. A change becomes a new version beside it.</li></ul>
+<h2 id="with-the-library-or-without-it"><a href="#with-the-library-or-without-it">With the library, or without it</a></h2>
+<p>The app library in <code>lib/</code> covers what most apps need. One line, <code>export_app!(MyApp);</code>, connects it.</p>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">You want</th><th scope="col">The library</th><th scope="col">The interface</th></tr></thead><tbody>
+<tr><td>Draw a screen</td><td><code>Document</code> and <code>screen</code></td><td><code>ui.present</code></td></tr>
+<tr><td>Hear what the person did</td><td><code>on_event</code></td><td>the <code>events</code> of <code>lifecycle.run</code></td></tr>
+<tr><td>Ask for a permission</td><td><code>request_grant</code></td><td><code>handles.request</code></td></tr>
+<tr><td>Read a file</td><td><code>read_bytes</code></td><td><code>providers.invoke</code></td></tr>
+<tr><td>Run a part</td><td><code>run_part</code></td><td><code>modules.inputs</code> and <code>modules.instantiate</code></td></tr>
+<tr><td>Facts, random bytes, the clock</td><td><code>runtime_info</code>, <code>identity_context</code>, <code>random_fill</code>, <code>now_ms</code></td><td><code>runtime.info</code>, <code>identity.context</code>, <code>random.fill</code>, <code>clock.now-ms</code></td></tr>
+<tr><td>Sleep</td><td><a href="interface-core.html#clocksleep-until-ms"><code>sleep</code></a></td><td><code>clock.sleep-until-ms</code></td></tr>
+<tr><td>Write a file, use a service</td><td><a href="files.html#write"><code>call</code></a></td><td><code>providers.invoke</code></td></tr>
+<tr><td>Messages</td><td><a href="interface-messaging.html#add-the-package"><code>send_message</code> and <code>on_message</code></a></td><td><code>inbox.send</code> and <code>inbox.next-event</code></td></tr>
+</tbody></table></div>
+<p>To send and receive messages, use <code>export_app!(MyApp, messages);</code>. You can also call an interface directly from a module with <code>wit_bindgen::generate!</code>.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="test.html">Test an app</a><a class="next" href="interface-core.html">The core interface</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

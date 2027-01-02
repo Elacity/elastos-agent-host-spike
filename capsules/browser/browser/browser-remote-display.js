@@ -1,3 +1,4 @@
+import "./words.js";
 import { collectWebrtcStats } from "./browser-status.js?v=browser-20261222a";
 import {
   iceCandidateType,
@@ -22,6 +23,19 @@ const WEBRTC_SIGNAL_TIMEOUT_MS = 15000;
 function isLoopbackCandidate(candidate) {
   const line = String(candidate?.candidate || candidate || "").trim();
   return /^(127\.|::1$)/.test(line.split(/\s+/)[4] || "");
+}
+
+// Why this web browser cannot show any of the picture formats that the Engine offers,
+// or "". What it cannot tell counts as no reason, and the connection itself shows it.
+function viewerPictureFailure(sdp) {
+  if (typeof RTCRtpReceiver !== "function") return "";
+  const known = (RTCRtpReceiver.getCapabilities?.("video")?.codecs || []).map((codec) => codec.mimeType.toLowerCase());
+  const video = sdp.split(/^m=/m).filter((part) => part.startsWith("video ")).join("\n");
+  const offered = [...video.matchAll(/^a=rtpmap:\d+ ([\w.-]+)\//gm)]
+    .map((row) => `video/${row[1].toLowerCase()}`)
+    .filter((codec) => !/\/(?:rtx|red|ulpfec|flexfec.*)$/.test(codec));
+  if (!known.length || !offered.length || offered.some((codec) => known.includes(codec))) return "";
+  return offered.includes("video/h264") ? "viewer_no_h264" : "viewer_no_picture_format";
 }
 
 export function createBrowserRemoteDisplay({
@@ -71,6 +85,9 @@ export function createBrowserRemoteDisplay({
   let latestAudioWebrtcStats = null;
   let remoteAudioExpected = false;
   let remoteAudioUnlocked = false;
+  // The person pressed into the picture of this page. After a cut its sound comes back too.
+  let remoteAudioWanted = false;
+  let remoteAudioPage;
   let browserCandidateCount = 0;
   let engineCandidateCount = 0;
   let audioBrowserCandidateCount = 0;
@@ -375,15 +392,15 @@ export function createBrowserRemoteDisplay({
       : lastBrowserCandidateSummary;
     const mediaRouteUnavailable = engineCandidates > 0 && browserCandidates === 0;
     return [
-      `Remote display negotiated but no video frame arrived (pc=${nextPeerConnection.connectionState}, ice=${nextPeerConnection.iceConnectionState}, reason=${reason}).`,
+      say("browser.remote_display_negotiated_but_no_video_frame", { connectionState: nextPeerConnection.connectionState, iceConnectionState: nextPeerConnection.iceConnectionState, reason }),
       mediaRouteUnavailable
-        ? "The Browser Engine is running, but this device has no secure display relay candidate for it."
-        : "The Browser Engine is running, but the secure display connection is not ready.",
+        ? say("browser.the_browser_engine_is_running_but_this_device")
+        : say("browser.the_browser_engine_is_running_but_the_secure"),
       mediaRouteUnavailable
-        ? "Choose a page display and connection that work together."
+        ? say("browser.choose_a_page_display_and_connection_that")
         : debugMetrics
-        ? `Diagnostics: engine candidates=${engineCandidates}, browser candidates=${browserCandidates}, last browser candidate=${browserCandidateSummary}.`
-        : "Close this page before choosing a different display or connection.",
+        ? say("browser.diagnostics_engine_candidates_engine", { engineCandidates, browserCandidates, browserCandidateSummary })
+        : say("browser.close_this_page_before_choosing_a_different"),
     ].join(" ");
   }
 
@@ -405,7 +422,7 @@ export function createBrowserRemoteDisplay({
       response?.type !== expectedType
     ) {
       throw malformedDisplayResponse(
-        "Browser display signaling returned an invalid response.",
+        say("browser.browser_display_signaling_returned_an_invalid"),
       );
     }
     return response;
@@ -515,7 +532,7 @@ export function createBrowserRemoteDisplay({
     }
     window.clearTimeout(disconnectTimer);
     showStatus(
-      `Browser display interrupted; reconnecting (${reason}).`,
+      say("browser.browser_display_interrupted_reconnecting", { reason }),
       { sticky: true },
     );
     disconnectTimer = window.setTimeout(() => {
@@ -523,7 +540,7 @@ export function createBrowserRemoteDisplay({
         isCurrentDisplayPeer(nextPeerConnection) &&
         getCurrentDisplayMode() === "webrtc_remote_display"
       ) {
-        recover(`Browser display ${reason}; reconnecting.`, {
+        recover(say("browser.browser_display_reason_reconnecting", { reason }), {
           failureKind: "signaling",
         }).catch(() => {});
       }
@@ -591,6 +608,7 @@ export function createBrowserRemoteDisplay({
     if (!remoteAudioExpected || remoteAudioUnlocked || !remoteVideo.srcObject) {
       return;
     }
+    const attempt = connectGeneration;
     remoteAudioUnlocked = true;
     remoteVideo.muted = false;
     remoteVideo.defaultMuted = false;
@@ -601,6 +619,7 @@ export function createBrowserRemoteDisplay({
       remoteAudio.play(),
     ])
       .then(() => {
+        if (attempt !== connectGeneration) return;
         updateMetrics(getLastPageStatus() || {});
         emitMediaDiagnostic("viewer_audio_unlocked", "audio", {
           audio_track_count: mediaDiagnosticNumber(
@@ -608,20 +627,27 @@ export function createBrowserRemoteDisplay({
           ),
           ...mediaDiagnosticStats(latestAudioWebrtcStats),
         });
-        showStatus("Remote audio enabled.");
+        showStatus(say("browser.remote_audio_enabled"));
       })
       .catch(() => {
+        // The sound of a connection that is over says nothing about this one.
+        if (attempt !== connectGeneration) return;
         remoteAudioUnlocked = false;
         remoteVideo.muted = true;
         remoteVideo.defaultMuted = true;
         remoteAudio.muted = true;
         remoteAudio.defaultMuted = true;
+        // Without sound the picture may go on; some browsers had stopped it.
+        remoteVideo.play().catch(() => {});
+        showStatus(say("browser.remote_display_ready_click_the_page_to_enable"));
         updateMetrics(getLastPageStatus() || {});
         // A later user gesture will retry audio unlock; do not pin UI over the page.
       });
   }
 
   function unlockAudioFromGesture() {
+    // "Try again" is pressed where no picture is, and asks for no sound.
+    if (remoteAudioExpected && remoteVideo.srcObject) remoteAudioWanted = true;
     unlockAudio().catch(() => {});
   }
 
@@ -647,7 +673,7 @@ export function createBrowserRemoteDisplay({
     }
     if (payload.candidates != null && !Array.isArray(payload.candidates)) {
       throw malformedDisplayResponse(
-        "Browser display signaling returned invalid candidates.",
+        say("browser.browser_display_signaling_returned_invalid"),
       );
     }
     const candidates = Array.isArray(payload.candidates)
@@ -658,7 +684,7 @@ export function createBrowserRemoteDisplay({
       const normalized = normalizeEngineCandidate(candidate);
       if (!normalized) {
         throw malformedDisplayResponse(
-          "Browser display signaling returned an invalid candidate.",
+          say("browser.browser_display_signaling_returned_an_invalid_2"),
         );
       }
       if (
@@ -666,7 +692,7 @@ export function createBrowserRemoteDisplay({
         iceCandidateType(normalized) !== "relay"
       ) {
         throw malformedDisplayResponse(
-          "Browser display signaling returned a non-relay engine candidate.",
+          say("browser.browser_display_signaling_returned_a_non"),
         );
       }
       if (nextPeerConnection === peerConnection) {
@@ -710,7 +736,7 @@ export function createBrowserRemoteDisplay({
       });
       if (!isCurrentDisplayPeer(connection)) return null;
       if (generation && response?.display_generation !== generation) {
-        throw signalingFailure("Browser display generation changed during signaling.");
+        throw signalingFailure(say.english("browser.browser_display_generation_changed_during"));
       }
       return response;
     } catch (error) {
@@ -730,7 +756,7 @@ export function createBrowserRemoteDisplay({
       !audioOffer?.sdp ||
       (engineRelayOnly && !sdpHasOnlyRelayCandidates(audioOffer.sdp))
     ) {
-      throw malformedDisplayResponse("Browser audio could not connect.");
+      throw malformedDisplayResponse(say("browser.browser_audio_could_not_connect"));
     }
     audioOfferSummary = summarizeSdp(audioOffer.sdp);
     const nextAudioPeerConnection = new RTCPeerConnection({
@@ -763,7 +789,7 @@ export function createBrowserRemoteDisplay({
       });
       if (!isCurrentDisplayPeer(nextAudioPeerConnection)) return;
       if (signalResponse?.accepted === false) {
-        throw signalingFailure("Browser audio signaling was rejected.");
+        throw signalingFailure(say.english("browser.browser_audio_signaling_was_rejected"));
       }
       await applyEngineRemoteSignalsTo(
         nextAudioPeerConnection,
@@ -883,6 +909,7 @@ export function createBrowserRemoteDisplay({
       }
       updateMetrics(getLastPageStatus() || {});
       remoteAudio.play().catch(() => {});
+      if (remoteAudioWanted) void unlockAudio();
     });
     try {
       await nextAudioPeerConnection.setRemoteDescription({
@@ -950,14 +977,14 @@ export function createBrowserRemoteDisplay({
   function displayForRuntimeSignaling(displaySession) {
     const generation = supportsDisplayGeneration() ? displaySession?.display_generation : undefined;
     if (generation !== undefined && (typeof generation !== "string" || !/^display:[a-f0-9]{32}$/.test(generation))) {
-      throw malformedDisplayResponse("Browser display generation is invalid.");
+      throw malformedDisplayResponse(say("browser.browser_display_generation_is_invalid"));
     }
     return { ...displaySession, display_generation: generation };
   }
 
   async function connect(displaySession, enginePage, { signal = null } = {}) {
     if (signal?.aborted) {
-      throw new Error("Browser window is closing.");
+      throw new Error(say.english("browser.browser_window_is_closing"));
     }
     connectAbortSignal = signal;
     try {
@@ -974,25 +1001,28 @@ export function createBrowserRemoteDisplay({
     displaySession = displayForRuntimeSignaling(displaySession);
     if (typeof RTCPeerConnection !== "function") {
       throw new Error(
-        "Remote display is unavailable on this device.",
+        say.english("browser.remote_display_is_unavailable_on_this_device"),
       );
     }
     if (displaySession?.schema !== "elastos.browser.display-session/v1") {
-      throw malformedDisplayResponse("Browser display could not connect.");
+      throw malformedDisplayResponse(say("browser.browser_display_could_not_connect"));
     }
     if (displaySession.mode !== "webrtc_remote_display") {
-      throw malformedDisplayResponse("Browser display is not ready.");
+      throw malformedDisplayResponse(say("browser.browser_display_is_not_ready"));
     }
     if (
       typeof displaySession.signaling_url !== "string" ||
       !displaySession.signaling_url.startsWith("/api/apps/browser/pages/")
     ) {
       throw malformedDisplayResponse(
-        "Browser display could not establish a secure connection.",
+        say("browser.browser_display_could_not_establish_a_secure"),
       );
     }
 
     close();
+    // Nobody has pressed into another page yet.
+    if (enginePage?.page_id !== remoteAudioPage) remoteAudioWanted = false;
+    remoteAudioPage = enginePage?.page_id;
     viewerOwnerActive = ownerActive;
     const attempt = connectGeneration;
     const runtimeLaunchRelayOnly =
@@ -1007,7 +1037,7 @@ export function createBrowserRemoteDisplay({
        ))
     ) {
       throw malformedDisplayResponse(
-        "Browser display returned an invalid Runtime relay policy.",
+        say("browser.browser_display_returned_an_invalid_runtime"),
       );
     }
     trackReady = false;
@@ -1025,7 +1055,7 @@ export function createBrowserRemoteDisplay({
         iceServers = await validateRuntimeLaunchTurn(displaySession, enginePage);
       } catch {
         if (attempt !== connectGeneration || !ownerActive()) return;
-        throw malformedDisplayResponse("Browser display returned an invalid Runtime relay binding.");
+        throw malformedDisplayResponse(say("browser.browser_display_returned_an_invalid_runtime_2"));
       }
       if (attempt !== connectGeneration || !ownerActive()) return;
       const capability = displaySession.runtime_turn;
@@ -1118,10 +1148,11 @@ export function createBrowserRemoteDisplay({
         ...mediaDiagnosticStats(latestVideoWebrtcStats),
       });
       startAudioPeerAfterVideoIce();
+      if (remoteAudioWanted) void unlockAudio();
       showStatus(
-        remoteAudioExpected
-          ? "Remote display ready. Click the page to enable audio."
-          : "Remote display ready.",
+        remoteAudioExpected && !remoteAudioUnlocked
+          ? say("browser.remote_display_ready_click_the_page_to_enable")
+          : say("browser.remote_display_ready"),
       );
     };
 
@@ -1178,13 +1209,13 @@ export function createBrowserRemoteDisplay({
         event.track.addEventListener("mute", () => {
           scheduleFailure(
             nextPeerConnection,
-            `${event.track.kind || "media"} track muted`,
+            say.english("browser.kind_track_muted", { kind: event.track.kind || "media" }),
           );
         });
         event.track.addEventListener("ended", () => {
           scheduleFailure(
             nextPeerConnection,
-            `${event.track.kind || "media"} track ended`,
+            say.english("browser.kind_track_ended", { kind: event.track.kind || "media" }),
           );
         });
       }
@@ -1209,7 +1240,7 @@ export function createBrowserRemoteDisplay({
         )
       ) {
         showStatus(
-          `Browser remote display ${nextPeerConnection.connectionState}.`,
+          say("browser.browser_remote_display_connection_state", { connectionState: nextPeerConnection.connectionState }),
           {
             sticky: true,
           },
@@ -1281,7 +1312,7 @@ export function createBrowserRemoteDisplay({
         candidate ? "candidate" : "end_of_candidates",
       );
       if (signalResponse?.accepted === false) {
-        throw signalingFailure("Browser display signaling was rejected.");
+        throw signalingFailure(say.english("browser.browser_display_signaling_was_rejected"));
       }
       await applyEngineRemoteSignalsTo(nextPeerConnection, signalResponse);
     };
@@ -1354,7 +1385,13 @@ export function createBrowserRemoteDisplay({
           (engineRelayOnly &&
             !sdpHasOnlyRelayCandidates(initialOffer.sdp))
         ) {
-          throw malformedDisplayResponse("Browser display could not connect.");
+          throw malformedDisplayResponse(say("browser.browser_display_could_not_connect"));
+        }
+        const pictureFailure = viewerPictureFailure(initialOffer.sdp);
+        if (pictureFailure) {
+          const error = new Error(say.english("browser.this_web_browser_cannot_show_the_picture"));
+          error.runtimeOwnedFailureKind = pictureFailure;
+          throw error;
         }
         await nextPeerConnection.setRemoteDescription({
           type: "offer",
@@ -1402,7 +1439,7 @@ export function createBrowserRemoteDisplay({
           answer?.type !== "answer" ||
           !answer?.sdp
         ) {
-          throw malformedDisplayResponse("Browser display could not connect.");
+          throw malformedDisplayResponse(say("browser.browser_display_could_not_connect"));
         }
         await nextPeerConnection.setRemoteDescription({
           type: "answer",
@@ -1451,7 +1488,7 @@ export function createBrowserRemoteDisplay({
 
   function sendInputMessages(messages) {
     if (!inputChannelOpen()) {
-      throw new Error("Browser remote-display input channel is not open.");
+      throw new Error(say.english("browser.browser_remote_display_input_channel_is_not"));
     }
     for (const message of messages) {
       inputChannel.send(message);

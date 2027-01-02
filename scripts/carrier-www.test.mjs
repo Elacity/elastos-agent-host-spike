@@ -2,18 +2,20 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
-import { bindWebAccess } from "../capsules/system/browser/www-section.js";
+import { bindWebAccess } from "../capsules/home/browser/settings/www-section.js";
+import { spoken } from "./words.mjs";
+import { pageFolder } from "./lib/app-page-folder.mjs";
 
-const source = app => readFileSync(new URL(`../capsules/${app}/browser/${app}.js`, import.meta.url), "utf8");
+const source = app => spoken(readFileSync(new URL(`../${pageFolder(app)}/${app}.js`, import.meta.url), "utf8"));
 
 function panel() {
   const enabled = { focus() { this.focused = true; } };
   const mode = {}, hosts = {}, save = {}, status = {};
   const fields = { "#www-enabled": enabled, select: mode, textarea: hosts, button: save, "[role=status]": status };
-  const section = {
+  const section = Object.assign(new EventTarget(), {
     hidden: true, querySelector: key => fields[key],
     scrollIntoView() { this.scrolled = true; },
-  };
+  });
   const document = { querySelector: key => key === "#www" ? section : null, querySelectorAll: () => [] };
   const approvals = [], posts = [];
   const api = { reads: 0, policy: { enabled: true, allowed_hosts: null } };
@@ -22,8 +24,9 @@ function panel() {
     assert.equal(init.headers["x-elastos-home-token"], "system");
     if (init.method === "POST") {
       posts.push(JSON.parse(init.body));
+      if (api.pendingPost) return api.pendingPost;
       if (api.saveError) throw Object.assign(new Error(), { status: api.saveError });
-      return posts.at(-1);
+      return { ...posts.at(-1), ...api.saveResult };
     }
     api.reads++;
     if (api.readError) throw Object.assign(new Error(), { status: api.readError });
@@ -65,6 +68,20 @@ test("the owner confirms the switch and exact hosts, including empty and unrestr
   assert.deepEqual(posts[2], { enabled: true, allowed_hosts: null, shown: { enabled: true, allowed_hosts: [] }, step_up_token: "proof" });
 });
 
+test("System distinguishes a saved setting from a skipped publisher update", async () => {
+  const { api, save, status, load, enabled, posts } = panel();
+  await load();
+  api.saveResult = { publisher_list_skipped: true };
+  await save.onclick();
+  assert.equal(status.textContent, "Web access saved. Home could not update the publisher list. Try saving again.");
+  assert.equal(enabled.checked, true);
+  assert.equal(save.disabled, false);
+  api.saveResult = {};
+  await save.onclick();
+  assert.deepEqual(posts[1].shown, api.policy);
+  assert.equal(status.textContent, "Web access saved.");
+});
+
 test("a list that changed meanwhile is shown again and not written over", async () => {
   const { section, enabled, hosts, save, status, api, posts, load } = panel();
   api.policy = { enabled: true, allowed_hosts: ["a.example"] };
@@ -92,6 +109,159 @@ test("a list that changed meanwhile is shown again and not written over", async 
   await load();
   await save.onclick();
   assert.equal("shown" in posts[2], false);
+});
+
+test("a conflict restores the saved list even if it changed back during the read", async () => {
+  const { api, section, hosts, save, status, load } = panel();
+  api.policy = { enabled: true, allowed_hosts: ["old.example"] };
+  await load();
+  hosts.value = "unsaved.example";
+  section.oninput();
+  api.saveError = 409;
+  await save.onclick();
+  assert.match(status.textContent, /The list changed/);
+  assert.equal(hosts.value, "old.example");
+  api.policy = { enabled: true, allowed_hosts: ["later.example"] };
+  await load();
+  assert.equal(hosts.value, "later.example");
+  assert.equal(status.textContent, "");
+});
+
+test("a 409 after the owner hides Web access leaves it closed until the next open", async () => {
+  const { api, section, hosts, save, status, posts, load } = panel();
+  api.policy = { enabled: true, allowed_hosts: ["old.example"] };
+  await load();
+  hosts.value = "draft.example";
+  section.oninput();
+  const pending = Promise.withResolvers();
+  api.pendingPost = pending.promise;
+  api.policy = { enabled: true, allowed_hosts: ["current.example"] };
+  const saving = save.onclick();
+  await new Promise(setImmediate);
+  assert.equal(posts.length, 1);
+  assert.equal(save.disabled, true);
+  section.hidden = true;
+  pending.reject(Object.assign(new Error(), { status: 409 }));
+  await saving;
+  assert.equal(section.hidden, true);
+  assert.equal(api.reads, 1);
+  assert.equal(hosts.value, "draft.example");
+  assert.equal(save.disabled, false);
+  assert.equal(status.textContent, "");
+  await load(true);
+  assert.equal(section.hidden, false);
+  assert.equal(hosts.value, "current.example");
+  assert.equal(status.textContent, "");
+});
+
+for (const hidden of [false, true]) {
+  test(hidden ? "reopening before the conflict read finishes clears the warning"
+    : "clicking Web access twice during the conflict read keeps the warning", async () => {
+    const { api, section, hosts, save, status, load } = panel();
+    await load();
+    const pending = Promise.withResolvers();
+    api.policy = pending.promise;
+    api.saveError = 409;
+    const saving = save.onclick();
+    await new Promise(setImmediate);
+    assert.equal(api.reads, 2);
+    if (hidden) section.hidden = true;
+    const opening = load(true);
+    api.policy = { enabled: true, allowed_hosts: ["current.example"] };
+    await load(true);
+    pending.resolve({ enabled: true, allowed_hosts: ["stale.example"] });
+    await Promise.all([saving, opening]);
+    assert.equal(section.hidden, false);
+    assert.equal(hosts.value, "current.example");
+    if (hidden) assert.equal(status.textContent, "");
+    else assert.match(status.textContent, /The list changed/);
+  });
+}
+
+test("reopening Web access after hiding a pending conflict read starts without a warning", async () => {
+  const { api, section, hosts, save, status, load } = panel();
+  await load();
+  const pending = Promise.withResolvers();
+  api.policy = pending.promise;
+  api.saveError = 409;
+  const saving = save.onclick();
+  await new Promise(setImmediate);
+  assert.equal(api.reads, 2);
+  assert.equal(status.textContent, "Loading…");
+  section.hidden = true;
+  pending.resolve({ enabled: true, allowed_hosts: ["stale.example"] });
+  await saving;
+  assert.equal(section.hidden, true);
+  api.policy = { enabled: true, allowed_hosts: ["current.example"] };
+  await load(true);
+  assert.equal(section.hidden, false);
+  assert.equal(hosts.value, "current.example");
+  assert.equal(status.textContent, "");
+});
+
+for (const code of [503, 403]) {
+  test(`a failed conflict read (${code}) leaves no warning on the next successful read`, async () => {
+    const { api, section, hosts, save, status, load } = panel();
+    await load();
+    api.saveError = 409;
+    api.readError = code;
+    await save.onclick();
+    assert.equal(section.hidden, code !== 503);
+    if (code === 503) assert.match(status.textContent, /cannot read/);
+    api.readError = 0;
+    api.policy = { enabled: true, allowed_hosts: ["current.example"] };
+    await load(section.hidden);
+    assert.equal(section.hidden, false);
+    assert.equal(hosts.value, "current.example");
+    assert.equal(status.textContent, "");
+  });
+}
+
+for (const host of ["old.example", "new.example"]) {
+  test(`a web access change during conflict recovery restores ${host} and explains why`, async () => {
+    const { api, section, hosts, save, status, load } = panel();
+    api.policy = { enabled: true, allowed_hosts: ["old.example"] };
+    await load();
+    hosts.value = "unsaved.example";
+    section.oninput();
+    const pending = Promise.withResolvers();
+    api.policy = pending.promise;
+    api.saveError = 409;
+    const saving = save.onclick();
+    await new Promise(setImmediate);
+    assert.equal(api.reads, 2);
+    assert.doesNotMatch(status.textContent, /passkey/i);
+    api.policy = { enabled: true, allowed_hosts: [host] };
+    await load(); // web-access.changed while the conflict read is pending
+    pending.resolve({ enabled: true, allowed_hosts: ["stale.example"] });
+    await saving;
+    assert.equal(hosts.value, host);
+    assert.match(status.textContent, /The list changed/);
+  });
+}
+
+test("a second edit during conflict recovery still names the last list the owner saw", async () => {
+  const { api, section, hosts, save, posts, status, load } = panel();
+  const shown = { enabled: true, allowed_hosts: ["old.example"] };
+  api.policy = shown;
+  await load();
+  hosts.value = "first.example";
+  section.oninput();
+  const pending = Promise.withResolvers();
+  api.policy = pending.promise;
+  api.saveError = 409;
+  const first = save.onclick();
+  await new Promise(setImmediate);
+  assert.equal(api.reads, 2);
+  hosts.value = "second.example";
+  section.oninput();
+  api.saveError = 0;
+  await save.onclick();
+  pending.resolve(shown);
+  await first;
+  assert.deepEqual(posts[1].shown, shown);
+  assert.equal(hosts.value, "second.example");
+  assert.equal(status.textContent, "Web access saved.");
 });
 
 test("Web access stays hidden for a non-admin and explains storage failures on read and save", async () => {
@@ -138,7 +308,7 @@ test("Inbox renders the host refusal as information and Open System focuses the 
   const entry = { id: "refusal", kind: "carrier_www_refusal", source_app: "system", read: true,
     severity: "info", title: "Web access refused", body };
   // The page loads the shared sheet helper before Inbox.
-  const sheet = readFileSync(new URL("../capsules/inbox/browser/yes-no-sheet.js", import.meta.url), "utf8");
+  const sheet = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/yes-no-sheet.js", import.meta.url), "utf8"));
   await vm.runInNewContext(sheet + "\n" + source("inbox") + "\nstate.refreshInFlight", {
     URLSearchParams, AbortController, window: { location, parent: top, top, addEventListener() {}, setInterval() {} },
     document: { documentElement: { dataset: {} }, getElementById: node, createElement: element,
@@ -165,7 +335,7 @@ test("Inbox renders the host refusal as information and Open System focuses the 
     settingsTypedLast: true, document, window: { parent, top, addEventListener(type, fn) { events[type] = fn; } },
     frameHomeToken: "system", apiHomeToken: "system", initialRecoveryState: Promise.resolve(),
     recoveryDocumentNonce: "nonce", ALLOWED_SETTINGS_TABS: new Set(["models"]),
-    models: { setVisible() {} }, syncSearchHit() {}, loadWebAccess: load, showChainNetworks() {},
+    models: { setVisible() {} }, agents: null, syncSearchHit() {}, loadWebAccess: load, showChainNetworks() {},
   });
   vm.runInContext(handlers.join("\n") + "\nconfigureHomeRecoverySave()", page);
   await events.message({ source: parent, origin: "null", data: { type: "elastos.system.window.request/v1",

@@ -1,6 +1,115 @@
 # Scripts that no job, no gate, no program and no other script with a job runs.
 # scripts-without-a-job.test.mjs reads this list. It only gets shorter: a new
 # script gets a job, and one that gets a job or goes away leaves the list.
+#
+# Separate file-level test inventory. Each reason expires when a gate takes the file.
+# manual capsules/gba-emulator/engine/compare.test.mjs — engine/verify.sh builds a separate WASM harness.
+# manual capsules/gba-emulator/engine/src/calendar.rs — Only engine/verify.sh tests this nested crate. The capsule job stops at the parent.
+# manual capsules/gba-emulator/engine/src/state.rs — Only engine/verify.sh tests this nested crate. The capsule job stops at the parent.
+# manual elastos/capsules/shell/src/main.rs — The Runtime workspace lists localhost-provider alone under elastos/capsules.
+# manual elastos/tools/browser-local-exit/src/main.rs — Only the local just verify recipe tests this standalone tool.
+# manual elastos/tools/browser-local-exit/tests/asker.rs — Only the local just verify recipe tests this standalone tool.
+# manual elastos/tools/browser-native-proxy-engine/src/main.rs — This standalone tool is outside the Runtime workspace and has no separate test step.
+# manual elastos/tools/browser-stream-bridge/src/main.rs — This standalone tool is outside the Runtime workspace and has no separate test step.
+# manual elastos/tools/browser-vm-guest-control-bridge/src/main.rs — This standalone tool is outside the Runtime workspace and has no separate test step.
+# manual elastos/tools/browser-vm-runtime-relay/src/main.rs — This standalone tool is outside the Runtime workspace and has no separate test step.
+# manual elastos/tools/vsock-proxy/src/main.rs — This standalone tool is outside the Runtime workspace and has no separate test step.
+# manual elastos/vendor/iroh-base/src/endpoint_addr.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-base/src/key.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-base/src/relay_url.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/api.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/bin/sim.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/net.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/net/address_lookup.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/net/queue.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/net/util.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto/hyparview.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto/plumtree.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto/sim.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto/state.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto/topic.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/src/proto/util.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/tests/e2e.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/tests/paper.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-gossip/tests/sim.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/client/tls.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/http.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/main.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/protos/handshake.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/protos/relay.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/quic.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/relay_map.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/server.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/server/client.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/server/clients.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/server/http_server.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/src/server/streams.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/tests/relay_axum.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/tests/relay_hyper.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual elastos/vendor/iroh-relay/tests/runtime_auth.rs — The Runtime workspace excludes vendor. Building a dependency leaves its own tests out.
+# manual examples/bus2-proof/guests/resident/src/lib.rs — The nightly gate tests bus2-host alone. It builds the resident as a guest.
+# manual examples/cameras/kit/src/png.rs — The parts journey builds the cameras. Run the kit unit tests in the cameras workspace.
+# manual examples/club-webspace/src/lib.rs — The club rule tests run by hand in the standalone readers-club project.
+# manual examples/exec-image/supervisor/tests/supervisor.rs — The supervisor has its own manifest outside the nightly examples.
+# manual examples/hello/src/lib.rs — The nightly matrix omits hello/verify.sh.
+# manual examples/lasting-goods/perpetual-calendar.rs — Copy the frozen source into a fresh capsule project to test it.
+# manual examples/only-elastos/first-program/src/lease.rs — The image build uses the first program. Its host tests need a separate cargo test.
+# manual examples/only-elastos/first-program/src/linux/address.rs — The image build uses the first program. Its host tests need a separate cargo test.
+# manual examples/only-elastos/first-program/src/record.rs — The image build uses the first program. Its host tests need a separate cargo test.
+# manual examples/only-elastos/first-program/src/state.rs — The image build uses the first program. Its host tests need a separate cargo test.
+# manual examples/only-elastos/first-program/src/statement.rs — The image build uses the first program. Its host tests need a separate cargo test.
+# manual examples/only-elastos/first-program/src/table.rs — The image build uses the first program. Its host tests need a separate cargo test.
+# manual examples/owned-copies/library/src/tests.rs — The library is a standalone project outside the nightly examples.
+# manual examples/people-commands/src/media.rs — The people commands project is outside the nightly examples.
+# manual examples/photo-viewer/bundle/src/admit.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/photo-viewer/bundle/src/cid.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/photo-viewer/bundle/src/pack.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/photo-viewer/bundle/tests/admission.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/photo-viewer/bundle/tests/detached.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/photo-viewer/bundle/tests/pack.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/photo-viewer/bundle/tests/ph6_stand_in.rs — The nightly photo gate tests the viewer and host-test. The bundle tool has its own manifest.
+# manual examples/screen-kit/src/tests.rs — The screen kit has its own manifest outside the nightly examples.
+# manual examples/two-shelves/two_homes_test.py — Needs two installed Homes and a component build.
+# manual examples/vm-smoke/src/lib.rs — The Linux image build uses cargo test --no-run. Run the tests on the guest.
+# manual lab/agent-conformance/src/bin/report.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/agent_host.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/artifact.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/build.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/common/grants.rs — CI selects three grant tests by name. Run the full effects target for the rest.
+# manual lab/agent-conformance/tests/common/host_key.rs — The effects filters omit the host_key fixture test. Run the full effects target.
+# manual lab/agent-conformance/tests/common/parallel.rs — The effects filters omit the process_isolation tests. Run the full effects target.
+# manual lab/agent-conformance/tests/content_cid.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/effects.rs — CI runs standin_ and six exact names. Run the full effects target for the remaining tests.
+# manual lab/agent-conformance/tests/falsifiers.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/harness.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/run_sh.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/runtime.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/standin_grants.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/standin_plan.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/agent-conformance/tests/standin_residents.rs — CI runs the libraries, standin_contract, report and part of effects. Run the other targets with the lab suite.
+# manual lab/redteam/tests/component_kind_import.rs — The hosted red-team step selects Python probes. Run the Rust import tests in the lab.
+# manual lab/redteam/tests/core_kind_import.rs — The hosted red-team step selects Python probes. Run the Rust import tests in the lab.
+# manual lab/redteam/tests/func_import.rs — The hosted red-team step selects Python probes. Run the Rust import tests in the lab.
+# manual lab/redteam/tests/module_import.rs — The hosted red-team step selects Python probes. Run the Rust import tests in the lab.
+# manual lab/redteam/tests/support.rs — The hosted red-team step selects Python probes. Run the Rust import tests in the lab.
+# manual lab/redteam/tests/type_import.rs — The hosted red-team step selects Python probes. Run the Rust import tests in the lab.
+# manual lab/third-party-standin/tests/matrix.rs — The stand-in matrix has its own manifest outside the lab CI steps.
+# manual lab/two-capsule-run/tests/discovery.rs — The discovery test belongs to the separate two-capsule lab.
+# manual lab/useful-task/tests/checker.rs — The checker belongs to the separate useful-task lab.
+# manual lab/wasm-capsule/audit/tests/component_imports.rs — The lab gate tests the root package. The audit crate needs cargo test -p wasm-capsule-audit.
+# manual lab/wasm-capsule/audit/tests/core_imports.rs — The lab gate tests the root package. The audit crate needs cargo test -p wasm-capsule-audit.
+# manual lab/wasm-capsule/audit/tests/skeleton.rs — The lab gate tests the root package. The audit crate needs cargo test -p wasm-capsule-audit.
+# manual scripts/browser-input-writer-gate.test.py — Starts a Unix socket server for input handoff.
+# manual scripts/browser-vm-prewarm-owner.test.py — Starts a persistent control service for two owners.
+# manual scripts/build/browser-gst-python-smoke.test.py — Fails on the obsolete single apt install step. Repair the test first.
+# manual scripts/build/browser-webrtc-send-diagnostic.test.py — Needs the pinned, prepared guest source dump.
+# manual scripts/build/test_build_exec_initrd.py — Needs clang and lld to build the AArch64 probes for a full verdict.
+# manual scripts/carrier-dns-policy-test.py — Requires a Linux namespace and the server test executable.
+# manual scripts/kt3-installed-journey.test.py — Live child cleanup requires a host with process table access.
+# manual scripts/perf1-trial-test.py — Binds real IPv4 and IPv6 listeners.
+# manual scripts/release-fixture-records-test.py — release_signing.rs runs 3 of 15 methods. The full suite needs a compiled bundle-cid helper.
+#
 deploy/custody-host/sign-harness-release-test.py
 elastos/scripts/cache-manage.sh
 elastos/scripts/clean-debug.sh
@@ -43,7 +152,6 @@ scripts/browser-native-proxy-engine-smoke.sh
 scripts/browser-native-youtube-smoke.sh
 scripts/browser-per-launch-selkies-supervisor-smoke.sh
 scripts/browser-per-launch-selkies-supervisor.mjs
-scripts/browser-rootfs-pool-lifetime.test.py
 scripts/browser-runtime-proxy-smoke.sh
 scripts/browser-runtime-turn-capability-smoke.mjs
 scripts/browser-runtime-turn-smoke.mjs
@@ -71,15 +179,9 @@ scripts/browser-wallet-account-consent-smoke.mjs
 scripts/browser-wallet-approval-deadline-smoke.mjs
 scripts/browser-wallet-bridge-smoke.sh
 scripts/browser-window-close-headless-smoke.mjs
-scripts/browser-x11-geometry.test.py
 scripts/browser-youtube-acceptance-smoke.sh
-scripts/build-and-setup-source-home-test.py
-scripts/build-and-setup-source-home.sh
 scripts/build-capsule-builder-image.sh
-scripts/build/browser-audio-queue-diagnostic.test.py
 scripts/build/browser-gst-python-smoke.test.py
-scripts/build/browser-vz-ice-lifetime-repro.py
-scripts/build/browser-vz-ice-lifetime-repro.test.py
 scripts/build/browser-webrtc-send-diagnostic.py
 scripts/build/browser-webrtc-send-diagnostic.test.py
 scripts/build/build-f35-fixture-rootfs.sh
@@ -101,31 +203,22 @@ scripts/chat-room-session-reuse-camofox-smoke.mjs
 scripts/chat-room-session-reuse-camofox-smoke.sh
 scripts/check-first-party-wasi-gate.mjs
 scripts/configure-walletconnect-connector.mjs
-scripts/core1-booking-run-test.py
-scripts/core1-booking-run.py
-scripts/discover-source-bootstrap-test.py
+scripts/developer-site/ten-minutes-on-linux.sh
 scripts/elacity-player-smoke.mjs
 scripts/fetch/fetch-cloudflared.sh
 scripts/fixtures/gba-opaque-frame-browser-proof/cdp-input.mjs
 scripts/fixtures/gba-opaque-frame-browser-proof/product-probe.js
 scripts/fixtures/gba-opaque-frame-browser-proof/proof.js
 scripts/fixtures/gba-opaque-frame-browser-proof/server.py
-scripts/fixtures/home-browser-context-opaque-frame-proof/server.py
-scripts/fixtures/home-gui-sign-out-opaque-frame-proof/server.py
 scripts/gba-demo-smoke.sh
 scripts/gba-live-smoke.mjs
 scripts/gba-opaque-frame-browser-smoke.sh
 scripts/gba-projection-smoke.mjs
-scripts/home-browser-context-opaque-frame-smoke.sh
 scripts/home-camofox-smoke.mjs
 scripts/home-camofox-smoke.sh
-scripts/home-gui-sign-out-opaque-frame-smoke.sh
-scripts/home-gui-sign-out-smoke.mjs
 scripts/home-live-smoke.sh
 scripts/home-shell-post-attach-recovery-smoke.mjs
 scripts/home-smoke.sh
-scripts/home-typed-frame-press-smoke.mjs
-scripts/home-version-list-smoke.mjs
 scripts/install-source-home-runtime-smoke.py
 scripts/installed-home-chat-reuse-smoke.sh
 scripts/installed-native-chat-smoke.sh
@@ -138,17 +231,10 @@ scripts/linux-source-home-restart-smoke.sh
 scripts/local-carrier-chat-smoke.sh
 scripts/local-identity-profile-smoke.sh
 scripts/mac-source-home-restart-smoke.sh
-scripts/media-tools-fetch-cleanup-test.py
 scripts/normalize-gba-engine-imports.mjs
-scripts/p26-three-home-fetch.sh
-scripts/package-browser-vm-image-test.py
 scripts/people-conversations-local-smoke.sh
-scripts/perf1-baseline-test.py
-scripts/perf1-baseline.py
-scripts/perf1-gate-test.py
 scripts/perf1-gate.py
 scripts/perf1-trial-test.py
-scripts/perf1-trial.py
 scripts/protected-content-installed-e2e-proof-smoke.sh
 scripts/protected-content-installed-static-audit-smoke.py
 scripts/protected-home-state-smoke.sh
@@ -157,7 +243,6 @@ scripts/public-root-site-smoke.sh
 scripts/public-user-journey-smoke.sh
 scripts/publisher-bootstrap-integrity-smoke.sh
 scripts/recovery-kit-live-smoke.sh
-scripts/release-upstream-deadline-test.py
 scripts/remote-carrier-exit-artifact-readiness-smoke.sh
 scripts/remote-carrier-exit-artifact-readiness.mjs
 scripts/remote-carrier-exit-operator-report-smoke.sh
@@ -179,7 +264,6 @@ scripts/system-camofox-smoke.sh
 scripts/system-map-check.mjs
 scripts/system/elastos-browser-selkies.sh
 scripts/wallet-product-safety-smoke.sh
-scripts/wallet-round2-real-smoke.mjs
 scripts/walletconnect-connector-config-smoke.sh
 scripts/wci-quorum-installed-journey.py
 scripts/website-truth-check.mjs

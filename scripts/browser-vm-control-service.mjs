@@ -664,7 +664,10 @@ function validateVzTransportSecret(authority, secret) {
       "binding_hash",
       "credential",
       "auth_secret",
+      // The key of the person's sealed profile disk, when their Home has a lock.
+      ...(secret && Object.hasOwn(secret, "profile_disk_key") ? ["profile_disk_key"] : []),
     ]) ||
+    ("profile_disk_key" in secret && !/^[0-9a-f]{128}$/.test(secret.profile_disk_key)) ||
     secret.schema !== VZ_TRANSPORT_SECRET_SCHEMA ||
     secret.binding_hash !== authority.binding_hash ||
     typeof secret.credential !== "string" ||
@@ -770,12 +773,12 @@ function valueContainsTransportSecret(value, secret = null) {
   if (!value || typeof value !== "object") {
     return (
       typeof value === "string" &&
-      (value === secret?.credential || value === secret?.auth_secret)
+      [secret?.credential, secret?.auth_secret, secret?.profile_disk_key].includes(value)
     );
   }
   return Object.entries(value).some(
     ([key, entry]) =>
-      ["credential", "auth_secret", "transport_secret"].includes(key) ||
+      ["credential", "auth_secret", "transport_secret", "profile_disk_key"].includes(key) ||
       valueContainsTransportSecret(entry, secret),
   );
 }

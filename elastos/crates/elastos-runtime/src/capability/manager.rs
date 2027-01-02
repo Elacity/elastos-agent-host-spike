@@ -58,6 +58,7 @@ pub enum ValidationError {
     DelegationNotAllowed,
     DelegationScopeWidened,
     PersistenceFailed(String),
+    NotSigned(String),
 }
 
 impl std::fmt::Display for ValidationError {
@@ -114,6 +115,7 @@ impl std::fmt::Display for ValidationError {
                 write!(f, "delegated token cannot widen scope of parent")
             }
             Self::PersistenceFailed(msg) => write!(f, "capability state persistence failed: {msg}"),
+            Self::NotSigned(msg) => write!(f, "nobody could sign the capability: {msg}"),
         }
     }
 }
@@ -128,10 +130,24 @@ pub struct RecurringPrincipal<'a> {
     pub audit_success: bool,
 }
 
+/// Signs the permissions of a Home whose key another process keeps.
+pub trait TokenSigner: Send + Sync {
+    /// The signature of exactly this token. An error: nobody can sign now.
+    fn sign_token(&self, token: &CapabilityToken) -> io::Result<[u8; 64]>;
+    /// The public half of the key that it signs with now.
+    fn public_key(&self) -> io::Result<[u8; 32]>;
+}
+
+/// The key that signs the tokens, or who has it.
+enum Key {
+    Here(Box<SigningKey>),
+    Kept(Arc<dyn TokenSigner>),
+}
+
 /// Capability manager - the authority for all capability operations
 pub struct CapabilityManager {
     /// Runtime's signing key
-    signing_key: SigningKey,
+    signing_key: Key,
 
     /// Runtime's verifying key (derived from signing key)
     verifying_key: VerifyingKey,
@@ -154,15 +170,7 @@ impl CapabilityManager {
         metrics: Arc<MetricsManager>,
     ) -> Self {
         let signing_key = SigningKey::generate(&mut rand10::rng());
-        let verifying_key = signing_key.verifying_key();
-
-        Self {
-            signing_key,
-            verifying_key,
-            store,
-            audit_log,
-            metrics,
-        }
+        Self::with_key(signing_key, store, audit_log, metrics)
     }
 
     /// Load the signing key from disk, or generate and save a new one.
@@ -176,21 +184,56 @@ impl CapabilityManager {
         audit_log: Arc<AuditLog>,
         metrics: Arc<MetricsManager>,
     ) -> io::Result<Self> {
+        let (signing_key, made) = Self::load_or_make_key(data_dir)?;
+        if made {
+            Self::note_new_key(&audit_log);
+        }
+        Ok(Self::with_key(signing_key, store, audit_log, metrics))
+    }
+
+    /// The saved key of this Home, or a new one that is saved now. True: it is new.
+    pub fn load_or_make_key(data_dir: &Path) -> io::Result<(SigningKey, bool)> {
+        elastos_identity::may_open_keys(data_dir).map_err(io::Error::other)?;
         let key_path = data_dir.join("signing_key");
-        let signing_key = match key_path.symlink_metadata() {
+        match key_path.symlink_metadata() {
             Ok(meta) if meta.is_file() => Self::read_signing_key_file(&key_path)
-                .map_err(|e| key_refusal(&key_path, "could not be read", e))?,
+                .map(|key| (key, false))
+                .map_err(|e| key_refusal(&key_path, "could not be read", e)),
             Ok(_) => {
                 let e = io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
-                return Err(key_refusal(&key_path, "could not be read", e));
+                Err(key_refusal(&key_path, "could not be read", e))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Self::generate_and_persist_key(&key_path, &audit_log)
-                    .map_err(|e| key_refusal(&key_path, "could not be saved", e))?
+                Self::generate_and_persist_key(&key_path)
+                    .map_err(|e| key_refusal(&key_path, "could not be saved", e))
             }
-            Err(e) => return Err(key_refusal(&key_path, "could not be read", e)),
-        };
-        Ok(Self::with_key(signing_key, store, audit_log, metrics))
+            Err(e) => Err(key_refusal(&key_path, "could not be read", e)),
+        }
+    }
+
+    /// The record of a Home whose key was just made.
+    pub fn note_new_key(audit_log: &AuditLog) {
+        audit_log.security_warning(
+            "signing_key_generated",
+            "New capability signing key generated. All previously issued tokens are invalid.",
+        );
+    }
+
+    /// For a Home whose key another process keeps. This one never has it.
+    pub fn with_signer(
+        verifying_key: VerifyingKey,
+        signer: Arc<dyn TokenSigner>,
+        store: Arc<CapabilityStore>,
+        audit_log: Arc<AuditLog>,
+        metrics: Arc<MetricsManager>,
+    ) -> Self {
+        Self {
+            signing_key: Key::Kept(signer),
+            verifying_key,
+            store,
+            audit_log,
+            metrics,
+        }
     }
 
     fn read_signing_key_file(key_path: &Path) -> std::io::Result<SigningKey> {
@@ -220,23 +263,19 @@ impl CapabilityManager {
 
     /// Generate a new signing key and save it. The file appears complete or
     /// not at all, and a key that another process saved first is kept.
-    fn generate_and_persist_key(key_path: &Path, audit_log: &AuditLog) -> io::Result<SigningKey> {
+    fn generate_and_persist_key(key_path: &Path) -> io::Result<(SigningKey, bool)> {
         let data_dir = key_path.parent().expect("joined file path");
         fs::create_dir_all(data_dir)?;
         let signing_key = SigningKey::generate(&mut rand10::rng());
         if let Err(e) = stage(data_dir, signing_key.as_bytes())?.persist_noclobber(key_path) {
             if e.error.kind() == io::ErrorKind::AlreadyExists {
-                return Self::read_signing_key_file(key_path);
+                return Self::read_signing_key_file(key_path).map(|key| (key, false));
             }
             return Err(e.error);
         }
         #[cfg(unix)]
         fs::File::open(data_dir)?.sync_all()?;
-        audit_log.security_warning(
-            "signing_key_generated",
-            "New capability signing key generated. All previously issued tokens are invalid.",
-        );
-        Ok(signing_key)
+        Ok((signing_key, true))
     }
 
     /// Create a capability manager with an existing signing key
@@ -249,11 +288,19 @@ impl CapabilityManager {
         let verifying_key = signing_key.verifying_key();
 
         Self {
-            signing_key,
+            signing_key: Key::Here(Box::new(signing_key)),
             verifying_key,
             store,
             audit_log,
             metrics,
+        }
+    }
+
+    #[cfg(test)]
+    fn key_for_test(&self) -> &SigningKey {
+        match &self.signing_key {
+            Key::Here(key) => key,
+            Key::Kept(_) => panic!("another process has the key"),
         }
     }
 
@@ -267,7 +314,8 @@ impl CapabilityManager {
         self.verifying_key.to_bytes()
     }
 
-    /// Grant a new capability token
+    /// [`Self::issue`] where a test has the key itself.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn grant(
         &self,
         capsule_id: &str,
@@ -276,10 +324,12 @@ impl CapabilityManager {
         constraints: TokenConstraints,
         expiry: Option<SecureTimestamp>,
     ) -> CapabilityToken {
-        self.grant_for_principal_did(capsule_id, None, resource, action, constraints, expiry)
+        self.issue(capsule_id, resource, action, constraints, expiry)
+            .expect("the key of a test signs")
     }
 
-    /// Grant a token bound to `principal_did`. `None` is unbound.
+    /// [`Self::issue_for_principal_did`] where a test has the key itself.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn grant_for_principal_did(
         &self,
         capsule_id: &str,
@@ -289,6 +339,49 @@ impl CapabilityManager {
         constraints: TokenConstraints,
         expiry: Option<SecureTimestamp>,
     ) -> CapabilityToken {
+        self.issue_for_principal_did(
+            capsule_id,
+            principal_did,
+            resource,
+            action,
+            constraints,
+            expiry,
+        )
+        .expect("the key of a test signs")
+    }
+
+    /// Whether a permission can be signed now. To be asked before something that works
+    /// once, like a yes with the passkey, is used up for one.
+    pub fn can_issue(&self) -> io::Result<()> {
+        match &self.signing_key {
+            Key::Here(_) => Ok(()),
+            Key::Kept(signer) if signer.public_key()? == self.public_key_bytes() => Ok(()),
+            Key::Kept(_) => Err(key_changed()),
+        }
+    }
+
+    /// Grant a new capability token. An error: nobody could sign it, so there is none.
+    pub fn issue(
+        &self,
+        capsule_id: &str,
+        resource: ResourceId,
+        action: Action,
+        constraints: TokenConstraints,
+        expiry: Option<SecureTimestamp>,
+    ) -> io::Result<CapabilityToken> {
+        self.issue_for_principal_did(capsule_id, None, resource, action, constraints, expiry)
+    }
+
+    /// Grant a token bound to `principal_did`. `None` is unbound.
+    pub fn issue_for_principal_did(
+        &self,
+        capsule_id: &str,
+        principal_did: Option<String>,
+        resource: ResourceId,
+        action: Action,
+        constraints: TokenConstraints,
+        expiry: Option<SecureTimestamp>,
+    ) -> io::Result<CapabilityToken> {
         let issued_at = SecureTimestamp::now();
 
         // Ensure token epoch is at least current epoch
@@ -309,7 +402,17 @@ impl CapabilityManager {
         });
 
         // Sign the token
-        token.sign(&self.signing_key);
+        match &self.signing_key {
+            Key::Here(key) => token.sign(key),
+            Key::Kept(signer) => {
+                token.signature = signer.sign_token(&token).inspect_err(|error| {
+                    tracing::warn!(%error, "nobody could sign a permission");
+                })?;
+                if !token.verify_signature(&self.verifying_key) {
+                    return Err(key_changed());
+                }
+            }
+        }
 
         // Record metrics
         self.metrics.record_capability_request(capsule_id);
@@ -318,7 +421,7 @@ impl CapabilityManager {
         self.audit_log
             .capability_grant(&token.id, capsule_id, &resource, action, expiry);
 
-        token
+        Ok(token)
     }
 
     /// Validate a token for use
@@ -612,13 +715,15 @@ impl CapabilityManager {
             max_uses: parent.constraints.max_uses,
         };
 
-        let token = self.grant(
-            to_capsule,
-            resource.clone(),
-            parent.action,
-            constraints,
-            effective_expiry,
-        );
+        let token = self
+            .issue(
+                to_capsule,
+                resource.clone(),
+                parent.action,
+                constraints,
+                effective_expiry,
+            )
+            .map_err(|error| ValidationError::NotSigned(error.to_string()))?;
 
         self.audit_log.security_warning(
             "capability_delegated",
@@ -645,6 +750,19 @@ impl CapabilityManager {
             && !spent
             && !expired
             && !self.store.is_token_revoked(&token.id).await
+            && self.store.is_epoch_valid(token.constraints.epoch)
+    }
+
+    /// Whether a token this Runtime issued is still neither revoked nor
+    /// expired, without waiting. Its uses do not count. While the list of
+    /// revoked tokens is being written, no token stands.
+    pub fn stands_now(&self, token: &CapabilityToken) -> bool {
+        let listed = self.store.revoked_tokens.try_read();
+        let kept = listed.is_ok_and(|revoked| !revoked.contains(&token.id));
+        let expired = token.expiry.is_some_and(|expiry| expiry.is_expired());
+        // The epoch comes last: a revoke-all begins both lists anew.
+        kept && token.version == CapabilityToken::CURRENT_VERSION
+            && !expired
             && self.store.is_epoch_valid(token.constraints.epoch)
     }
 
@@ -749,7 +867,7 @@ impl CapabilityManager {
         Self::install(key, &key_path, &root, || {
             Self::install(epoch, &path.join("epoch"), &dir, || Ok(()))
         })?;
-        self.signing_key = new_key;
+        self.signing_key = Key::Here(Box::new(new_key));
         self.verifying_key = new_pub;
         self.store.set_epoch(new_epoch);
         drop(dir);
@@ -814,6 +932,11 @@ impl CapabilityManager {
     }
 }
 
+fn key_changed() -> io::Error {
+    let why = "the permission key of this Home has changed; restart Home";
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
 fn key_refusal(path: &Path, what: &str, error: io::Error) -> io::Error {
     let text = format!(
         "This Home's permission key {what}: {error} ({}). Home does not run without a saved key. Check that the folder is writable and has free space. If the file is damaged, move it away while Home is stopped: Home then makes a new key, and every earlier permission ends.",
@@ -825,6 +948,59 @@ fn key_refusal(path: &Path, what: &str, error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When nobody signs, or somebody with another key, there is no permission, and no
+    /// record says that there is one.
+    #[tokio::test]
+    async fn a_permission_that_nobody_signed_does_not_exist() {
+        struct Signer(Option<SigningKey>);
+        impl TokenSigner for Signer {
+            fn sign_token(&self, token: &CapabilityToken) -> io::Result<[u8; 64]> {
+                let key = self.0.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+                let mut token = token.clone();
+                token.sign(key);
+                Ok(token.signature)
+            }
+            fn public_key(&self) -> io::Result<[u8; 32]> {
+                let key = self.0.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+                Ok(key.verifying_key().to_bytes())
+            }
+        }
+        let key = SigningKey::generate(&mut rand10::rng());
+        let other = SigningKey::generate(&mut rand10::rng());
+        for (signs, works) in [
+            (None, false),
+            (Some(other), false),
+            (Some(key.clone()), true),
+        ] {
+            let audit = Arc::new(AuditLog::new());
+            let manager = CapabilityManager::with_signer(
+                key.verifying_key(),
+                Arc::new(Signer(signs)),
+                Arc::new(CapabilityStore::new()),
+                Arc::clone(&audit),
+                Arc::new(MetricsManager::new()),
+            );
+            let issued = manager.issue(
+                "an-app",
+                ResourceId::new("localhost://file"),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            );
+            assert_eq!(issued.is_ok(), works);
+            assert_eq!(manager.can_issue().is_ok(), works);
+            let recorded = audit.recent_events(10).iter().any(|event| {
+                matches!(
+                    event,
+                    crate::primitives::audit::AuditEvent::CapabilityGrant { .. }
+                )
+            });
+            assert_eq!(recorded, works);
+            let Ok(token) = issued else { continue };
+            assert!(token.verify_signature(&key.verifying_key()));
+        }
+    }
 
     fn create_test_manager() -> CapabilityManager {
         let store = Arc::new(CapabilityStore::new());
@@ -1140,6 +1316,16 @@ mod tests {
             !manager.can_still_validate(&expired).await,
             "an expired token"
         );
+
+        assert!(manager.stands_now(&live));
+        assert!(manager.stands_now(&once));
+        for dead in [&revoked, &old_epoch, &expired] {
+            assert!(!manager.stands_now(dead));
+        }
+        let writing = manager.store.revoked_tokens.write().await;
+        assert!(!manager.stands_now(&live), "while the list is written");
+        drop(writing);
+        assert!(manager.stands_now(&live), "once the list is free again");
     }
 
     #[tokio::test]
@@ -1167,15 +1353,15 @@ mod tests {
         // afterwards, so only the step its message names can refuse it.
         let mut future_version = mint();
         future_version.version = CapabilityToken::CURRENT_VERSION + 1;
-        future_version.sign(&manager.signing_key);
+        future_version.sign(manager.key_for_test());
 
         let mut wrong_issuer = mint();
         wrong_issuer.issuer = [9u8; 32];
-        wrong_issuer.sign(&manager.signing_key);
+        wrong_issuer.sign(manager.key_for_test());
 
         let mut future_dated = mint();
         future_dated.issued_at = SecureTimestamp::after_secs(3600);
-        future_dated.sign(&manager.signing_key);
+        future_dated.sign(manager.key_for_test());
 
         // Signed first, then changed: the signature no longer covers it.
         let mut stale_signature = mint();
@@ -2127,7 +2313,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = try_open(dir.path()).unwrap().public_key_bytes();
         let key = dir.path().join("signing_key");
-        let kept = CapabilityManager::generate_and_persist_key(&key, &AuditLog::new()).unwrap();
+        let (kept, made) = CapabilityManager::generate_and_persist_key(&key).unwrap();
+        assert!(!made);
         assert_eq!(kept.verifying_key().to_bytes(), first);
     }
 
@@ -2406,7 +2593,7 @@ mod tests {
         let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
         let mut token = manager.grant(caller, resource.clone(), Action::Read, one_use(), None);
         token.version = 1;
-        token.sign(&manager.signing_key);
+        token.sign(manager.key_for_test());
         // The original bincode layout has no principal field.
         let encoded = BASE64.encode(
             bincode::serialize(&(
@@ -2482,7 +2669,7 @@ mod tests {
         assert!(!token.verify_signature(&manager.verifying_key));
         token.principal_did = None;
         token.version = 0;
-        token.sign(&manager.signing_key);
+        token.sign(manager.key_for_test());
         assert_eq!(
             manager
                 .validate(&token, caller, Action::Read, &resource, None)

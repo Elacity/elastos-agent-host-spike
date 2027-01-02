@@ -17,4 +17,5 @@ serde_json = "1.0"
 [dev-dependencies]
 # Already in the elastos-runtime tree. Tests need them to call the async registry.
 async-trait = "0.1"
+elastos-common = { path = "../../elastos/crates/elastos-common", features = ["test-fixtures"] }
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }

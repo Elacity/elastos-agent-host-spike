@@ -1,0 +1,59 @@
+//! Your WebSpace. `about.json` says what it is and which places it has. This
+//! program keeps its rules.
+//!
+//! Home does the rest: it checks each member's key, keeps what they put in, and
+//! shows it. Your program is told names, sizes and counts. It is never given a
+//! file or a message, and it starts fresh for every question.
+
+use elastos_webspace::{export_webspace, Answer, Count, Thing, WebSpace, Who};
+
+#[derive(Default)]
+struct Space;
+
+impl WebSpace for Space {
+    fn about(&self) -> &'static str {
+        include_str!("../about.json")
+    }
+
+    /// May this member put this in? `count` says how much is there already.
+    fn add(
+        &self,
+        place: &str,
+        _item: &str,
+        _thing: Thing,
+        _size: u64,
+        _who: &Who,
+        count: Count,
+    ) -> Answer {
+        if place == "files" && count.mine >= 10 {
+            return Answer::No {
+                why: "You have ten things here. Take one out first.".into(),
+            };
+        }
+        Answer::Yes
+    }
+}
+
+export_webspace!(Space);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_eleventh_thing_is_refused() {
+        let who = Who {
+            member: "m".into(),
+            name: "Ana".into(),
+        };
+        let add = |mine| {
+            let count = Count {
+                mine,
+                ..Count::default()
+            };
+            Space.add("files", "a.txt", Thing::File, 1, &who, count)
+        };
+        assert_eq!(add(9), Answer::Yes);
+        assert!(matches!(add(10), Answer::No { .. }));
+    }
+}

@@ -53,7 +53,7 @@ def stop_subprocess(proc):
             os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS says the second when only ended programs are left in the group
         pass
     try:
         return proc.communicate(timeout=5)

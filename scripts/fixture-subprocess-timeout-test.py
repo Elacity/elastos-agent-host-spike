@@ -153,6 +153,12 @@ class SubprocessTimeoutTests(unittest.TestCase):
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             stream.close.assert_called_once_with()
 
+    def test_a_group_of_ended_programs_still_gives_its_output(self):
+        proc = mock.Mock(pid=12345)
+        proc.communicate.return_value = (b"tail", None)
+        with mock.patch.object(os, "killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            self.assertEqual(timeouts.stop_subprocess(proc), (b"tail", None))
+
     def test_wait_reports_command_and_elapsed(self):
         proc = mock.Mock(args=["quick-child", "argument"])
         proc.wait.side_effect = subprocess.TimeoutExpired(proc.args, 5)

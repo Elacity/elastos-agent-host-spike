@@ -7,9 +7,14 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
         crate::SharesCommand::List => {
             let catalog = elastos_server::shares::load_share_catalog()?;
             if catalog.channels.is_empty() {
-                println!("No shares yet. Use `elastos share <path>` to publish.");
+                tell!("cli.no_shares_yet_use_elastos_share_to_publish");
             } else {
-                println!("{:<20} {:>4} {:<10} CID", "CHANNEL", "VER", "STATUS");
+                tell!(
+                    "cli.value_value_2_value_3_cid",
+                    value = format_args!("{:<20}", told!("cli.column_channel")),
+                    value_2 = format_args!("{:>4}", told!("cli.column_version")),
+                    value_3 = format_args!("{:<10}", told!("cli.column_status"))
+                );
                 for (name, channel) in &catalog.channels {
                     let did_suffix = channel
                         .author_did
@@ -47,8 +52,12 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
             let catalog = elastos_server::shares::load_share_catalog()?;
             match catalog.channels.get(&channel) {
                 Some(share_channel) => {
-                    println!("Channel: {}", channel);
-                    println!("{:>4}  {:>12}  CID", "VER", "CREATED");
+                    tell!("cli.channel_channel_5", channel = channel);
+                    tell!(
+                        "cli.value_value_2_cid",
+                        value = format_args!("{:>4}", told!("cli.column_version")),
+                        value_2 = format_args!("{:>12}", told!("cli.column_created"))
+                    );
                     for entry in &share_channel.history {
                         let prov = entry
                             .provenance_cid
@@ -68,7 +77,7 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
                         );
                     }
                 }
-                None => println!("Channel '{}' not found.", channel),
+                None => tell!("cli.channel_channel_not_found", channel = channel),
             }
         }
         crate::SharesCommand::DeleteLocal { channel } => {
@@ -76,10 +85,13 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
             let mut catalog = elastos_server::shares::load_share_catalog()?;
             if catalog.channels.remove(&channel).is_some() {
                 elastos_server::shares::save_share_catalog(&catalog)?;
-                println!("Removed channel '{}' from local catalog.", channel);
-                println!("Note: published content may remain available while retained by availability providers.");
+                tell!(
+                    "cli.removed_channel_channel_from_local_catalog",
+                    channel = channel
+                );
+                tell!("cli.note_published_content_may_remain_available");
             } else {
-                println!("Channel '{}' not found.", channel);
+                tell!("cli.channel_channel_not_found", channel = channel);
             }
         }
         crate::SharesCommand::Archive { channel } => {
@@ -88,8 +100,8 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
                 &channel,
                 elastos_server::shares::ChannelStatus::Archived,
                 None,
-                "Channel '{}' archived.",
-                "Channel '{}' is already archived.",
+                say!("cli.channel_channel_archived"),
+                say!("cli.channel_channel_is_already_archived"),
             )
             .await?;
         }
@@ -99,8 +111,8 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
                 &channel,
                 elastos_server::shares::ChannelStatus::Active,
                 None,
-                "Channel '{}' restored to active.",
-                "Channel '{}' is not archived.",
+                say!("cli.channel_channel_restored_to_active"),
+                say!("cli.channel_channel_is_not_archived"),
             )
             .await?;
         }
@@ -110,21 +122,21 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
                 &channel,
                 elastos_server::shares::ChannelStatus::Revoked,
                 Some(reason),
-                "Channel '{}' is marked as revoked. Only this Home marks it: other Homes are not told.",
+                say!("cli.channel_channel_is_marked_as_revoked_only"),
                 "",
             )
             .await?;
-            println!("Note: published content may remain available while retained by availability providers.");
+            tell!("cli.note_published_content_may_remain_available");
         }
         crate::SharesCommand::SetDid { did } => {
             if !did.starts_with("did:key:") {
-                anyhow::bail!("DID must start with 'did:key:'. Got: {}", did);
+                anyhow::bail!(say!("cli.did_must_start_with_did_key_got_did"), did = did);
             }
             let _changing = elastos_server::shares::lock_share_catalog().await?;
             let mut catalog = elastos_server::shares::load_share_catalog()?;
             catalog.author_did = Some(did.clone());
             elastos_server::shares::save_share_catalog(&catalog)?;
-            println!("Default author DID set: {}", did);
+            tell!("cli.default_author_did_set_did", did = did);
         }
         crate::SharesCommand::Head { channel } => {
             let content_registry = crate::get_content_registry().await?;
@@ -132,7 +144,7 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
             match catalog.channels.get(&channel) {
                 Some(share_channel) => match &share_channel.head_cid {
                     Some(head_cid) => {
-                        println!("Fetching head {}...", head_cid);
+                        tell!("cli.fetching_head_head_cid", head_cid = head_cid);
                         let head_bytes = elastos_server::content::fetch_bytes_via_provider(
                             &content_registry,
                             head_cid,
@@ -150,38 +162,62 @@ pub async fn run_shares(cmd: crate::SharesCommand) -> anyhow::Result<()> {
                                     None => true,
                                 };
                                 if trusted {
-                                    println!("Head VALID (trusted)");
+                                    tell!("cli.head_valid_trusted");
                                 } else {
-                                    println!(
-                                        "Head VALID (untrusted signer: expected {})",
-                                        expected_did.unwrap_or("(none)")
+                                    tell!(
+                                        "cli.head_valid_untrusted_signer_expected_expected",
+                                        expected_did = expected_did.unwrap_or(told!("cli.none_2"))
                                     );
                                 }
-                                println!("  Channel:        {}", head.payload.channel);
-                                println!("  Latest CID:     {}", head.payload.latest_cid);
-                                println!("  Latest version: {}", head.payload.latest_version);
-                                println!("  Status:         {}", head.payload.status);
-                                println!("  Signer DID:     {}", head.payload.signer_did);
-                                println!("  Updated at:     {}", head.payload.updated_at);
+                                tell!("cli.channel_channel_6", channel = head.payload.channel);
+                                tell!(
+                                    "cli.latest_cid_latest_cid",
+                                    latest_cid = head.payload.latest_cid
+                                );
+                                tell!(
+                                    "cli.latest_version_latest_version",
+                                    latest_version = head.payload.latest_version
+                                );
+                                tell!("cli.status_status", status = head.payload.status);
+                                tell!(
+                                    "cli.signer_did_signer_did_2",
+                                    signer_did = head.payload.signer_did
+                                );
+                                tell!(
+                                    "cli.updated_at_updated_at",
+                                    updated_at = head.payload.updated_at
+                                );
                                 if let Some(ref provenance_cid) = head.payload.provenance_cid {
-                                    println!("  Provenance CID: {}", provenance_cid);
+                                    tell!(
+                                        "cli.provenance_cid_provenance_cid",
+                                        provenance_cid = provenance_cid
+                                    );
                                 }
                                 if let Some(ref prev_head_cid) = head.payload.prev_head_cid {
-                                    println!("  Prev head CID:  {}", prev_head_cid);
+                                    tell!(
+                                        "cli.prev_head_cid_prev_head_cid",
+                                        prev_head_cid = prev_head_cid
+                                    );
                                 }
                                 if let Some(ref revoke_reason) = head.payload.revoke_reason {
-                                    println!("  Revoke reason:  {}", revoke_reason);
+                                    tell!(
+                                        "cli.revoke_reason_revoke_reason",
+                                        revoke_reason = revoke_reason
+                                    );
                                 }
                             }
                             Err(e) => {
-                                println!("Head INVALID: {}", e);
+                                tell!("cli.head_invalid_value", value = e);
                                 std::process::exit(1);
                             }
                         }
                     }
-                    None => println!("Channel '{}' has no published head.", channel),
+                    None => tell!(
+                        "cli.channel_channel_has_no_published_head",
+                        channel = channel
+                    ),
                 },
-                None => println!("Channel '{}' not found.", channel),
+                None => tell!("cli.channel_channel_not_found", channel = channel),
             }
         }
     }
@@ -206,7 +242,8 @@ pub(crate) async fn mutate_channel_status(
             anyhow::ensure!(
                 new_status != elastos_server::shares::ChannelStatus::Archived
                     || share_channel.status != elastos_server::shares::ChannelStatus::Revoked,
-                "You revoked the channel '{channel}', so it stays revoked and was not archived. To share on it again, use `elastos share <path> --channel '{channel}' --reactivate`."
+                say!("cli.you_revoked_the_channel_channel_so_it_stays"),
+                channel = channel
             );
             let already_no_op = match new_status {
                 elastos_server::shares::ChannelStatus::Archived => {
@@ -218,7 +255,10 @@ pub(crate) async fn mutate_channel_status(
                 elastos_server::shares::ChannelStatus::Revoked => false,
             };
             if already_no_op {
-                println!("{}", no_op_message.replace("{}", channel));
+                println!(
+                    "{}",
+                    elastos_server::words::again(no_op_message).replace("{channel}", channel)
+                );
                 return Ok(());
             }
 
@@ -236,6 +276,7 @@ pub(crate) async fn mutate_channel_status(
             let author_did = share_channel.author_did.clone();
 
             let content_registry = connect.await?;
+            crate::security_cmd::ask_for_signing_keys_here();
             let signing_key = elastos_server::shares::load_or_create_share_key()?;
             let head_cid = elastos_server::shares::publish_channel_head_via_provider(
                 &content_registry,
@@ -261,11 +302,18 @@ pub(crate) async fn mutate_channel_status(
             elastos_server::shares::save_share_catalog(&catalog)?;
             anyhow::ensure!(
                 published || new_status != elastos_server::shares::ChannelStatus::Revoked,
-                "This Home marks the channel '{channel}' as revoked, but the signed notice was not sent. Run this command again to send it."
+                say!("cli.this_home_marks_the_channel_channel_as"),
+                channel = channel
             );
-            println!("{}", success_message.replace("{}", channel));
+            println!(
+                "{}",
+                elastos_server::words::again(success_message).replace("{channel}", channel)
+            );
         }
-        None => anyhow::bail!("Channel '{channel}' not found. See `elastos shares list`."),
+        None => anyhow::bail!(
+            say!("cli.channel_channel_not_found_see_elastos_shares"),
+            channel = channel
+        ),
     }
 
     Ok(())

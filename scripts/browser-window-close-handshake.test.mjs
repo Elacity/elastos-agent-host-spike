@@ -5,30 +5,32 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { createBrowserFrameFence } from "../capsules/browser/browser/browser-resize.js";
-import { browserViewerSettings, normalizeUrl, requireBrowserViewer } from "../capsules/browser/browser/browser-runtime-api.js";
+import { browserViewerSettings, createRuntimeApi, normalizeUrl, requireBrowserViewer } from "../capsules/browser/browser/browser-runtime-api.js";
 import { friendlyOpenError, isAuthoritySessionError } from "../capsules/browser/browser/browser-status.js";
 import { sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
+import { refusalOf } from "../capsules/home/browser/gui/desk/contents.js";
+import { spoken } from "./words.mjs";
 
-const browserSource = fs.readFileSync(
+const browserSource = spoken(fs.readFileSync(
   new URL("../capsules/browser/browser/browser.js", import.meta.url),
   "utf8",
-);
-const browserCleanupSource = fs.readFileSync(
+));
+const browserCleanupSource = spoken(fs.readFileSync(
   new URL("../capsules/browser/browser/browser-page-cleanup.js", import.meta.url),
   "utf8",
-);
-const homeShellWindowsSource = fs.readFileSync(
-  new URL("../capsules/home-gui/browser/shell-windows.js", import.meta.url),
+));
+const deskContentsSource = spoken(fs.readFileSync(
+  new URL("../capsules/home/browser/gui/desk/contents.js", import.meta.url),
   "utf8",
-);
-const homeGuiShellSource = fs.readFileSync(
-  new URL("../capsules/home-gui/browser/home-gui-shell.js", import.meta.url),
+));
+const deskMountSource = spoken(fs.readFileSync(
+  new URL("../capsules/home/browser/gui/desk/mount.js", import.meta.url),
   "utf8",
-);
-const homeShellHostSource = fs.readFileSync(
+));
+const homeShellHostSource = spoken(fs.readFileSync(
   new URL("../capsules/home/browser/home-shell-host.js", import.meta.url),
   "utf8",
-);
+));
 const homeRuntimeSource = fs.readFileSync(
   new URL(
     "../elastos/crates/elastos-server/src/api/gateway_home_runtime.rs",
@@ -64,6 +66,31 @@ function extractFunction(source, name) {
   }
   throw new Error(`${name} function body is not balanced`);
 }
+
+test("Copy writes the translated status the person sees", async () => {
+  const source = fs.readFileSync(new URL("../capsules/browser/browser/browser.js", import.meta.url), "utf8");
+  const words = fs.readFileSync(new URL("../capsules/browser/browser/words.js", import.meta.url), "utf8");
+  const language = {};
+  vm.runInNewContext(words, language);
+  language.elastosWords.set("de");
+  const nodes = [], copied = [];
+  const context = {
+    statusTimer: 0, STATUS_TTL_MS: 1,
+    window: { clearTimeout() {}, setTimeout() {} },
+    document: { createElement: () => ({ setAttribute() {}, addEventListener(type, act) { this[type] = act; } }) },
+    statusNode: { dataset: {}, replaceChildren() {}, append(node) { nodes.push(node); } },
+    say: language.say,
+    homeClipboard: { canRequest: () => true, writeText: async text => copied.push(text) },
+  };
+  vm.runInNewContext(extractFunction(source, "showStatus"), context);
+  const key = "browser.browser_did_not_finish_starting";
+  context.showStatus(language.say.english(key), { sticky: true });
+  const [message, button] = nodes;
+  assert.equal(message.textContent, language.say(key));
+  assert.notEqual(message.textContent, language.say.english(key));
+  await button.click({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(copied, [message.textContent]);
+});
 
 function numericConstant(source, name) {
   const match = source.match(
@@ -933,10 +960,7 @@ test("authority renewal remains live at the capped retry interval", async () => 
 });
 
 test("GUI launch timeout precedes host and Browser renewal timeouts", () => {
-  const guiTimeout = numericConstant(
-    homeGuiShellSource,
-    "HOME_GUI_REQUEST_TIMEOUT_MS",
-  );
+  const guiTimeout = numericConstant(deskMountSource, "REQUEST_MS");
   const hostTimeout = numericConstant(
     homeShellHostSource,
     "BROWSER_AUTHORITY_RENEWAL_TIMEOUT_MS",
@@ -950,9 +974,8 @@ test("GUI launch timeout precedes host and Browser renewal timeouts", () => {
 });
 
 function pageLaunchWaitMs(source) {
-  const match = source.match(/opening \? ([0-9_]+)/);
-  assert.ok(match, "page launch wait not found");
-  return Number(match[1].replaceAll("_", ""));
+  assert.match(source, /timeoutMs \|\| \(renewHomeToken \? REQUEST_MS : LAUNCH_MS\)/);
+  return numericConstant(source, "LAUNCH_MS");
 }
 
 function homeLaunchLimitMs(source) {
@@ -965,122 +988,36 @@ function homeLaunchLimitMs(source) {
 
 test("page launch wait stays above Home launch limit", () => {
   assert.ok(
-    pageLaunchWaitMs(homeGuiShellSource) > homeLaunchLimitMs(homeRuntimeSource),
+    pageLaunchWaitMs(deskMountSource) > homeLaunchLimitMs(homeRuntimeSource),
   );
 });
 
 test("page and Home launch limit search words fire", () => {
-  assert.equal(pageLaunchWaitMs("opening ? 315_000"), 315_000);
+  const waits = "timeoutMs || (renewHomeToken ? REQUEST_MS : LAUNCH_MS)";
+  assert.equal(pageLaunchWaitMs(`const LAUNCH_MS = 315_000;\n${waits}`), 315_000);
   assert.equal(
     homeLaunchLimitMs(
       "HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300)",
     ),
     300_000,
   );
-  assert.throws(() => pageLaunchWaitMs("opening without a wait"));
+  assert.throws(() => pageLaunchWaitMs("const LAUNCH_MS = 315_000;"));
   assert.throws(() => homeLaunchLimitMs("HOME_LAUNCH_LIMIT missing"));
 });
 
-function homeLaunchHarness() {
-  const timers = new Map(), posts = [], notices = new Set(), windows = [];
-  const shown = [];
-  const context = vm.createContext({
-    createHomeAuthorityCheck: () => () => true, showV2App: id => shown.push(id),
-    homeLockSignal: () => new AbortController().signal, homeHostLocked: false,
-    HOME_GUI_SHELL_ID: "home-gui", HOME_CLI_SHELL_ID: "home-cli", SYSTEM_APP_ID: "system",
-    UNLISTED_WINDOW_TARGETS: new Set(), v2Openings: 0, v2Newest: 0, v2Closings: 0,
-    v2LaunchTurn: Promise.resolve(), AbortController, AbortSignal,
-    V2_LAUNCH_DEADLINE_MS: numericConstant(homeShellHostSource, "V2_LAUNCH_DEADLINE_MS"),
-    HOME_GUI_REQUEST_TIMEOUT_MS: numericConstant(homeGuiShellSource, "HOME_GUI_REQUEST_TIMEOUT_MS"),
-    pendingRequests: new Map(), pendingWindowLaunches: new Map(), windowHooks: {},
-    CATALOG_GATED_TARGETS: ["custody"], catalogListsTarget: () => false,
-    HOME_AGENT_TARGET_ID: "assistant", shellState: { currentSummary: {} }, currentSummary: {},
-    targetTitle: () => "Documents", canonicalTargetTitle: () => "Documents",
-    isSingleWindowTarget: () => false, targetById: () => null,
-    ensureDesktopForNewLaunch() {}, ignoreRepeatedAction: () => false,
-    requestId: () => String(posts.length), postToHome: message => posts.push(message),
-    renderSystemErrorWindow: spec => windows.push(spec), console: { error() {} },
-    document: {
-      createElement: () => ({ setAttribute() {}, remove() { notices.delete(this); } }),
-      body: { appendChild: node => notices.add(node) },
-      getElementById: id => id === "home-launch-progress" ? { appendChild: node => notices.add(node) } : null,
-    },
-    window: {
-      location: { origin: "http://localhost" },
-      setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
-      clearTimeout(fn) { timers.delete(fn); },
-    },
-  });
-  vm.runInContext([
-    extractFunction(homeShellHostSource, "launchHomeTarget"),
-    homeShellWindowsSource.slice(homeShellWindowsSource.indexOf("function refusalText("),
-      homeShellWindowsSource.indexOf("function launchDidFail(")),
-    ...["requestHome", "settleRequest"].map(name => extractFunction(homeGuiShellSource, name)),
-    ...["openTarget", "launchActionKey", "normalizedLaunchQuery", "launchBrowserTargetWindow",
-      "createBrowserTargetWindow", "showWindowOpening", "launchDidFail", "launchFailureError",
-      "renderTargetLaunchError"].map(name => extractFunction(homeShellWindowsSource, name)),
-    'function requireWindowHooks() { return { launchTarget: (target, query, options) => requestHome("home:launch-target", { target, query }, options) }; }',
-  ].join("\n"), context);
-  const open = () => context.openTarget("documents", { query: { uri: "note.md" } });
-  const advance = async ms => {
-    for (const [fn, delay] of [...timers]) if (delay <= ms && timers.delete(fn)) fn();
-    await tick();
-  };
-  const reply = async (launch_status, launch_detail) => {
-    const { target, query, requestId } = posts[0];
-    context.fetchJson = async () => ({ target, attach_kind: "component", launch_status, launch_detail,
-      capsule_id: launch_status === "launched" ? target : undefined });
-    const result = await context.launchHomeTarget(target, query);
-    assert.equal(context.settleRequest({ requestId, result }), true);
-    await tick();
-  };
-  return { open, advance, reply, timers, posts, notices, windows, shown, context };
-}
-
-test("slow Documents open keeps one request past 30 seconds and accepts its reply", async () => {
-  const h = homeLaunchHarness();
-  h.open();
-  assert.equal(h.posts.length, 1);
-  await h.advance(5_000);
-  const progress = [...h.notices].map(node => node.textContent);
-  await h.advance(30_001);
-  assert.deepEqual(h.windows, []);
-  assert.deepEqual(progress, ["Documents is still opening."]);
-  assert.equal(h.notices.size, 1);
-  h.open();
-  assert.equal(h.posts.length, 1);
-  await h.reply("launched");
-  assert.deepEqual(h.shown, ["documents"]);
-  assert.deepEqual(h.windows, []);
-  assert.equal(h.notices.size + h.timers.size + h.context.pendingWindowLaunches.size, 0);
-});
-
-test("a lost launch reply, Home deadline or missing shell reply leaves the outcome open", async () => {
-  for (const missing of ["runtime", "home", "shell"]) {
-    const h = homeLaunchHarness();
-    h.open();
-    await h.advance(300_001);
-    assert.equal(h.notices.size, 1);
-    assert.deepEqual([...h.timers.values()], [315_000]);
-    if (missing === "runtime") await h.reply("unconfirmed", "launch_unconfirmed");
-    if (missing === "home") h.context.settleRequest({ requestId: "0", error: "timeout", status: 504 });
-    await h.advance(315_001);
-    assert.equal(h.posts.length, 1);
-    assert.deepEqual(h.shown, []);
-    assert.equal(h.windows.length, 1);
-    assert.equal(h.windows[0].headline, "Documents may be open");
-    assert.equal(h.windows[0].copy, "It may still be opening. If it does not appear, try again.");
-    assert.equal(h.notices.size + h.timers.size + h.context.pendingRequests.size, 0);
-  }
-});
-
-test("a dropped or truncated Home POST reply reaches Documents as unconfirmed without replay", async () => {
-  const core = fs.readFileSync(new URL("../capsules/home/browser/shell-core.js", import.meta.url), "utf8");
+test("a dropped or truncated Home POST reply reaches the desktop as unconfirmed without replay", async () => {
+  const core = spoken(fs.readFileSync(new URL("../capsules/home/browser/shell-core.js", import.meta.url), "utf8"));
+  const counts = homeShellHostSource.match(/^let v2Openings = [\s\S]*?^const V2_LAUNCH_DEADLINE_MS = .*$/m);
+  assert.ok(counts, "the page's count of openings");
   for (const fault of ["drop", "truncated", "refused", "before fetch"]) {
-    const h = homeLaunchHarness();
     const requests = [];
-    Object.assign(h.context, {
-      homeAuthorityToken: "fixture", OPAQUE_FRAME_TARGET: "*",
+    const context = vm.createContext({
+      createHomeAuthorityCheck: () => () => true, showV2App() {}, bringHomeV2FrameBack: () => null, asWindow: (answer) => answer,
+      homeLockSignal: () => new AbortController().signal, homeHostLocked: false,
+      HOME_GUI_SHELL_ID: "home-gui", HOME_CLI_SHELL_ID: "home-cli", HOME_DESK_SHELL_ID: "home-desk", SYSTEM_APP_ID: "system",
+      UNLISTED_WINDOW_TARGETS: new Set(), AbortController, AbortSignal, shellState: { currentSummary: {} }, targetById: () => null,
+      homeAuthorityToken: "fixture", OPAQUE_FRAME_TARGET: "*", console: { error() {} },
+      window: { location: { origin: "http://localhost" }, setTimeout: () => 1, clearTimeout() {} },
       fetch: async (url, init) => {
         requests.push([url, init.method, JSON.parse(init.body).target]);
         if (fault === "drop") throw new TypeError("connection closed");
@@ -1088,209 +1025,111 @@ test("a dropped or truncated Home POST reply reaches Documents as unconfirmed wi
         return Response.json({ error: "Runtime refused this request." }, { status: 400 });
       },
     });
-    vm.runInContext([extractFunction(core, "fetchJson"),
-      extractFunction(homeShellHostSource, "replyToShellRequest")].join("\n"), h.context);
-    if (fault === "before fetch") {
-      h.context.targetTitle = () => "Library";
-      h.context.openTarget("library", { query: { mode: "attach" } });
-    } else h.open();
-    const { requestId, target, query } = h.posts[0];
+    vm.runInContext([counts[0], extractFunction(homeShellHostSource, "launchHomeTarget"), extractFunction(core, "fetchJson"),
+      extractFunction(homeShellHostSource, "replyToShellRequest")].join("\n"), context);
     const lost = fault === "drop" || fault === "truncated";
-    const event = { source: { postMessage(message) {
-      assert.equal(message.type, "home:shell-response");
-      assert.equal(message.status, fault === "refused" ? 400 : 0);
-      assert.equal(message.launchUnconfirmed === true, lost, fault);
-      assert.equal(h.context.settleRequest(message), true);
-    } } };
-    await assert.rejects(h.context.launchHomeTarget(target, query), error => {
+    const asked = fault === "before fetch" ? ["library", { mode: "attach" }] : ["documents", { uri: "note.md" }];
+    const told = [];
+    await assert.rejects(context.launchHomeTarget(...asked), (error) => {
       if (fault === "before fetch") assert.equal(error.message, "Open a new Library picker from the receiving app.");
-      h.context.replyToShellRequest(event, requestId, null, error);
+      context.replyToShellRequest({ source: { postMessage: (message) => told.push(message) } }, "one", null, error);
       return true;
     });
-    await tick();
     assert.deepEqual(requests, fault === "before fetch" ? [] : [["/api/apps/home/launch", "POST", "documents"]]);
-    assert.equal(h.posts.length, 1);
-    assert.equal(h.windows[0].headline, lost ? "Documents may be open" : `Could not open ${h.context.targetTitle()}`);
-    assert.equal(h.windows[0].copy, lost ? "It may still be opening. If it does not appear, try again."
-      : fault === "refused" ? "Runtime refused this request." : "The app did not start. Close this window and try again.");
-    assert.equal(h.timers.size + h.context.pendingRequests.size + h.context.pendingWindowLaunches.size, 0);
+    assert.deepEqual([told.length, told[0].type, told[0].status, told[0].launchUnconfirmed === true],
+      [1, "home:shell-response", fault === "refused" ? 400 : 0, lost]);
+    // What the person reads in the window that waited for it.
+    const { words } = refusalOf({ message: told[0].error, launchUnconfirmed: lost }, "Documents");
+    assert.equal(words, lost ? "Documents may still be opening. If it does not appear, try again."
+      : fault === "refused" ? "Runtime refused this request." : "The app did not start. Try again.");
   }
 });
 
-test("the unconfirmed flag applies only to a pending app open", async () => {
-  for (const [payload, flag] of [[{ target: "browser", renewHomeToken: "fixture" }, true],
-    [{ target: "documents" }, "true"]]) {
-    const h = homeLaunchHarness();
-    const result = h.context.requestHome("home:launch-target", payload);
-    h.context.settleRequest({ requestId: "0", error: "Home refused", launchUnconfirmed: flag });
-    await assert.rejects(result, { message: "Home refused", launchUnconfirmed: false });
-    assert.equal(h.timers.size + h.context.pendingRequests.size, 0);
+test("the desktop shows the refused part and its reason, and why a web page does not open", () => {
+  for (const why of ["was changed after the app was signed", "is missing"]) {
+    const words = `The app's part "greeting" ${why}.`;
+    assert.equal(refusalOf({ launchStatus: "part_refused", launchDetail: words }).words, words);
   }
+  const told = JSON.parse(fs.readFileSync(new URL("../words/en/server.json", import.meta.url), "utf8"))["server.home_opens_no_app_that_is_a_web_page"];
+  const refused = Object.assign(new Error(`request failed: 409 Conflict ${JSON.stringify({ code: "app_is_a_web_page", error: told })}`), { status: 409 });
+  assert.equal(refusalOf(refused).words, told);
 });
 
-test("Wallet preload stays silent while a visible Wallet launch shows progress", async () => {
-  const rail = fs.readFileSync(new URL("../capsules/home-gui/browser/shell-wallet-rail.js", import.meta.url), "utf8");
-  for (const preload of [true, false]) {
-    const h = homeLaunchHarness();
-    Object.assign(h.context, {
-      targetTitle: () => "Wallet", launching: false, frameReady: false, queuedChromeCommand: "",
-      errorBlock: null, frame: { classList: { remove() {} } }, playUiSound() {},
-    });
-    vm.runInContext([extractFunction(homeShellWindowsSource, "launchHomeTarget"),
-      extractFunction(rail, "mountWalletFrame")].join("\n"), h.context);
-    const mount = h.context.mountWalletFrame({ preload });
-    await h.advance(5_000);
-    assert.equal(h.posts.length, 1);
-    assert.equal(h.posts[0].target, "wallet");
-    assert.deepEqual([...h.notices].map(node => node.textContent), preload ? [] : ["Wallet is still opening."]);
-    assert.deepEqual([...h.timers.values()], [315_000]);
-    h.context.settleRequest({ requestId: "0", error: "fixture stopped", status: 400 });
-    await mount;
-    assert.equal(h.notices.size + h.timers.size + h.context.pendingRequests.size, 0);
-  }
-});
-
-test("Home deadline before dispatch tells the person the app did not start", async () => {
-  const h = homeLaunchHarness();
-  h.open();
-  await h.advance(300_000);
-  const copy = "The app did not start. Home ran out of time before it could send the request. Try again.";
-  const detail = JSON.stringify({ code: "runtime_launch_deadline", error: copy });
-  h.context.settleRequest({ requestId: "0", status: 503, error: `request failed: 503 Service Unavailable ${detail}` });
-  await tick();
-  assert.equal(h.windows[0].headline, "Could not open Documents");
-  assert.equal(h.windows[0].copy, copy);
-  assert.equal(h.posts.length, 1);
-  assert.deepEqual(h.shown, []);
-  assert.equal(h.notices.size + h.timers.size + h.context.pendingWindowLaunches.size, 0);
-});
-
-test("an immediate launch refusal explains the cause and cancels the opening notice", async () => {
+test("a launch refusal explains the cause", () => {
   for (const [detail, copy] of [
     ["runtime_launch_deadline", "The app did not start. Home ran out of time before it could send the request. Try again."],
     ["runtime_unavailable", "Home could not reach Runtime. Open Home again."],
     ["runtime_attach_failed", "Home could not connect to the running Runtime. Open Home again."],
     ["managed local runtime could not start", "Home could not start Runtime. Open Home again."],
     ["access_not_held", "You need the pass for this app."],
+    ["access_no_copy", "You have no copy of this app that you can open now. Look under Your copies in Marketplace."],
     ["access_no_wallet", "You need the pass for this app. Add the wallet that holds it to Home."],
     ["access_sign_in", "Sign in to open this app."],
     ["access_unchecked", "Home could not check your pass right now. Try again."],
     ["access_web", "Home may not ask for your pass yet. An owner can allow it in System > Models > Web access."],
-    ["access_not_supported", "This Home cannot check the pass for this app. Your pass is not affected. If paid apps are turned off in this Home, its owner can turn them on: run `elastos config set protected_content true`, then start Home again. If that changes nothing, this Home cannot open the app."],
+    ["access_wallet_yes", "Your wallet has to say yes once for this app. Answer the request in Wallet, then open the app again."],
+    ["access_contract_wallet", "The pass for this app is in a contract wallet, and this app cannot take its yes. Your pass is not affected. The app opens when an ordinary wallet holds the pass."],
+    ["access_not_supported", "This Home cannot check the pass for this app. Your pass is not affected. If paid apps are turned off in this Home, its owner can turn them on in Marketplace, under Paid apps. If that changes nothing, this Home cannot open the app."],
     ["runtime launch failed (400 Bad Request): the app did not start: Compute error: app_too_large: this app is too large to open; its program is over 24 MiB",
       "This app is too large to open."],
     ["runtime launch failed (400 Bad Request): Compute error: component is larger than the 8388608 byte limit",
       "This app is too large to open."],
     ["runtime launch failed (400 Bad Request): the app did not start: Compute error: app_not_prepared: the program that compiles this app stopped: early eof",
       "This app could not be prepared. Open it again."],
+    ["runtime launch failed (400 Bad Request): the app did not start: Compute error: v2 resident cap 16",
+      "Too many apps are open. Close one that you do not need. One that nobody looks at makes room: yours after 2 minutes, somebody else's after an hour."],
+    ["runtime launch failed (503 Service Unavailable): the app did not start: v2 places are busy",
+      "Home could not make room for this app in time. Close the window of one, or wait a moment. Then try again."],
+    ["runtime launch failed (503 Service Unavailable): the app did not start: v2 person share is used up",
+      "You have as many apps open as this Home keeps for one person. Close the window of one that you do not need. After 2 minutes it makes room for another one."],
     ["runtime launch failed (400 Bad Request): Invalid manifest", "Runtime refused to open this app."],
     ["runtime launch failed (403 Forbidden): access_not_held", "Runtime refused to open this app."],
   ]) {
-    const h = homeLaunchHarness();
-    h.open();
-    await h.reply("failed", detail);
-    assert.equal(h.windows[0].headline, "Could not open Documents");
-    assert.equal(h.windows[0].copy, copy);
-    assert.equal(h.notices.size + h.timers.size, 0);
+    assert.equal(refusalOf({ launchStatus: "failed", launchDetail: detail }).words, copy);
   }
 });
 
-test("late Home launch response cannot resume a timed-out GUI renewal", async () => {
-  const timers = new Map();
-  const posts = [];
-  const pendingRequests = new Map();
-  let nextTimer = 1;
-  const context = vm.createContext({
-    HOME_GUI_REQUEST_TIMEOUT_MS: 30_000,
-    pendingRequests,
-    requestId: () => "late-renewal",
-    postToHome: (message) => posts.push(message),
-    Error,
-    window: {
-      setTimeout(callback, delay) {
-        const id = nextTimer++;
-        timers.set(id, { callback, delay });
-        return id;
-      },
-      clearTimeout(id) {
-        timers.delete(id);
-      },
-    },
-  });
-  vm.runInContext(
-    `${extractFunction(homeGuiShellSource, "requestHome")}\n${extractFunction(homeGuiShellSource, "settleRequest")}\nthis.guiRequest = { requestHome, settleRequest };`,
-    context,
-  );
-  let applied = 0;
-  const renewal = context.guiRequest
-    .requestHome("home:launch-target", {
-      target: "browser",
-      query: { browser_instance: "browser:late-renewal" },
-    }, { timeoutMs: 5_000 })
-    .then(
-      () => {
-        applied += 1;
-      },
-      () => {},
-    );
-  const timeout = [...timers.values()].find(
-    (timer) => timer.delay === 5_000,
-  );
-  assert.ok(timeout);
-  timeout.callback();
-  await renewal;
-  assert.equal(pendingRequests.size, 0);
-  assert.equal(
-    context.guiRequest.settleRequest({
-      type: "home:shell-response",
-      requestId: "late-renewal",
-      result: { route: "/apps/browser/#home_token=too-late" },
-    }),
-    false,
-  );
-  assert.equal(applied, 0);
-  assert.equal(posts.length, 1);
+test("Browser keeps the remote tool and repair location through cleanup", () => {
+  const message = "Browser could not use python3. On the computer running the Engine, close Home, run elastos setup, then start Home again.";
+  for (const state of ["terminal_post_effect_cleanup", "cleanup_pending"]) {
+    const outcome = { schema: "elastos.browser.open-outcome/v1", state,
+      effects: { page_acquired: false, vm_acquired: false, stream_acquired: true } };
+    const payload = { code: "browser_host_setup_required", stage: "engine_readiness", message, outcome };
+    const text = friendlyOpenError({ status: 409, payload });
+    assert.ok(text.startsWith(message), text);
+    assert.equal(text.length > message.length, state === "cleanup_pending");
+  }
 });
 
-test("expired GUI renewal command cannot start a Browser launch", async () => {
+test("the desktop shows the module repair message from Home", () => {
+  const message = "A part of Home was changed or is damaged: charts. Close Home, then start it again. Home puts this part back by itself.";
+  const detail = JSON.stringify({ code: "capsule_admission_refused", error: "private detail", message });
+  const error = Object.assign(new Error("request failed: 403 Forbidden " + detail), { status: 403 });
+  assert.equal(refusalOf(error).words, message);
+});
+
+test("the desktop names the missing app and shows how to get it back", () => {
+  const detail = "This app needs charts. Get charts again from the publisher, then try again.";
+  assert.equal(refusalOf({ launchStatus: "bundle_missing", launchDetail: detail }).words, detail);
+});
+
+test("a renewal that comes too late cannot start a Browser launch", async () => {
   const results = [];
-  let renewalCalls = 0;
+  let renewals = 0;
   const context = vm.createContext({
-    BROWSER_AUTHORITY_RENEWAL_RESULT_TYPE:
-      "elastos.home.browser-authority-renew.result/v1",
-    HOME_GUI_REQUEST_TIMEOUT_MS: 30_000,
-    postToHome: (message) => results.push(message),
-    renewHomeGuiBrowserWindowAuthority() {
-      renewalCalls += 1;
-      return Promise.resolve({
-        browserInstance: "browser:expired-command",
-        freshHomeToken: "unexpected-fresh-token",
-      });
-    },
+    REQUEST_MS: numericConstant(deskMountSource, "REQUEST_MS"), RENEWED: "elastos.home.browser-authority-renew.result/v1", console: { warn() {} },
+    toHome: (message) => results.push({ ...message }),
+    contents: { renewBrowser: async () => { renewals += 1; return { freshHomeToken: "unexpected-fresh-token" }; } },
   });
-  vm.runInContext(
-    `${extractFunction(homeGuiShellSource, "hasExactKeys")}\n${extractFunction(homeGuiShellSource, "handleBrowserAuthorityRenewalCommand")}\nthis.guiRenewal = { handleBrowserAuthorityRenewalCommand };`,
-    context,
-  );
-  const handled = await context.guiRenewal.handleBrowserAuthorityRenewalCommand({
-    type: "home:gui-command",
-    command: "renew-browser-authority",
-    requestId: "expired-command",
-    oldHomeToken: "expired-old-token",
-    browserInstance: "browser:expired-command",
-    expiresAt: 0,
-  });
-  assert.equal(handled, false);
-  assert.equal(renewalCalls, 0);
-  assert.deepEqual({ ...results[0] }, {
-    type: "elastos.home.browser-authority-renew.result/v1",
-    requestId: "expired-command",
-    oldHomeToken: "expired-old-token",
-    browserInstance: "browser:expired-command",
-    ok: false,
-    freshHomeToken: "",
-    reason: "renewal_failed",
-  });
+  vm.runInContext(`${extractFunction(deskContentsSource, "hasKeys")}\n${extractFunction(deskMountSource, "renewBrowser")}\nthis.renew = renewBrowser;`, context);
+  const command = { type: "home:gui-command", command: "renew-browser-authority", requestId: "late", oldHomeToken: "old",
+    browserInstance: "browser:late", expiresAt: 0 };
+  assert.equal(await context.renew(command), false);
+  assert.equal(renewals, 0);
+  assert.deepEqual(results, [{ type: "elastos.home.browser-authority-renew.result/v1", requestId: "late", oldHomeToken: "old",
+    browserInstance: "browser:late", ok: false, freshHomeToken: "", reason: "renewal_failed" }]);
+  assert.equal(await context.renew({ ...command, expiresAt: Date.now() + 60_000 }), true);
+  assert.deepEqual([renewals, results.at(-1).ok, results.at(-1).freshHomeToken], [1, true, "unexpected-fresh-token"]);
 });
 
 test("pending cleanup returns a retryable nonterminal receipt", async () => {
@@ -1450,10 +1289,7 @@ test("a retry replaces the sole pending Home delivery for the same owner", async
 });
 
 test("Home close deadline covers the complete bounded Runtime retry schedule", () => {
-  const homeTimeout = numericConstant(
-    homeShellWindowsSource,
-    "BROWSER_WINDOW_CLOSE_TIMEOUT_MS",
-  );
+  const homeTimeout = numericConstant(deskContentsSource, "CLOSE_MS");
   const attemptTimeout = numericConstant(
     browserCleanupSource,
     "RUNTIME_PAGE_CLOSE_TIMEOUT_MS",
@@ -1623,6 +1459,7 @@ function openHarness(overrides = {}) {
   const events = [];
   const statuses = [];
   const context = vm.createContext({ performance,
+    ...closeTimingConstants, setTimeout, clearTimeout,
     runtimeOpenInFlight: 0,
     homeWindowCloseInFlight: false,
     pendingHomeWindowCloseDelivery: null,
@@ -1676,6 +1513,48 @@ function openHarness(overrides = {}) {
   );
   return { context, events, statuses };
 }
+
+for (const stalled of ["POST", "GET"]) test(`startup interrupts a stalled ${stalled} body at five minutes`, async t => {
+  let now = 0, timer, reading, loading;
+  const api = createRuntimeApi({});
+  t.mock.method(globalThis, "fetch", async (_path, { signal, method }) => ({
+    ok: true,
+    text() {
+      if (method !== stalled) {
+        now += 500;
+        return JSON.stringify({ schema: "elastos.browser.open-accepted/v1", status_url: "/status" });
+      }
+      reading = signal;
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+  }));
+  const { context, statuses } = openHarness({
+    performance: { now: () => now },
+    setTimeout(fn, ms) { timer = { fn, at: now + ms }; return timer; },
+    clearTimeout(id) { if (timer === id) timer = null; },
+    wait: async ms => { now += ms; },
+    BROWSER_OPEN_POLL_INTERVAL_MS: numericConstant(browserSource, "BROWSER_OPEN_POLL_INTERVAL_MS"),
+    BROWSER_OPEN_ELAPSED_VISIBLE_SECONDS: numericConstant(browserSource, "BROWSER_OPEN_ELAPSED_VISIBLE_SECONDS"),
+    fetchJson: api.fetchJson, friendlyOpenError,
+    setLoading(value) { loading = value; },
+  });
+  vm.runInContext(extractFunction(browserSource, "waitForRuntimeOpen"), context);
+  const opening = context.requestRuntimeOpen("https://example.test/");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(reading && loading);
+  assert.equal(timer?.at, 300_000);
+  now = timer.at;
+  timer.fn();
+  await assert.rejects(opening, /Refresh Browser/);
+  assert.equal(reading.aborted, true);
+  assert.equal(loading, false);
+  assert.match(statuses.at(-1), /Refresh Browser/);
+  assert.equal(timer, null);
+  assert.equal(context.runtimeOpenInFlight, 0);
+  assert.equal(context.unsettledRuntimeOpen.body.url, "https://example.test/");
+});
 
 test("an open that completes after Close was requested never connects its display", async () => {
   const opened = {
@@ -1838,33 +1717,20 @@ function homeCloseHarness() {
   const timers = new Map();
   let timerId = 0;
   const frameWindow = { postMessage() {} };
-  const entry = { id: "window-1", node: {} };
-  const removed = [];
-  const states = [];
+  const heard = new Set();
+  const entry = { frame: { contentWindow: frameWindow }, route: "/apps/browser/#home_token=home-token", query: { browser_instance: "browser-instance" },
+    closing: null, ends: [] };
   const context = vm.createContext({
-    BROWSER_WINDOW_CLOSE_TIMEOUT_MS: numericConstant(homeShellWindowsSource, "BROWSER_WINDOW_CLOSE_TIMEOUT_MS"),
-    BROWSER_WINDOW_CLOSE_CAP_MS: numericConstant(homeShellWindowsSource, "BROWSER_WINDOW_CLOSE_CAP_MS"),
-    BROWSER_WINDOW_CLOSE_REQUEST_TYPE: "elastos.browser.window-close.request/v1",
-    BROWSER_WINDOW_CLOSE_RESULT_TYPE: "elastos.browser.window-close.result/v1",
-    OPAQUE_CAPSULE_ORIGIN: "null",
-    pendingBrowserWindowCloses: new Map(),
-    shellState: { windows: new Map([[entry.id, entry]]) },
-    removeWindowEntries: (entries) => removed.push(...entries),
-    markBrowserWindowCloseState: (_entry, state) => states.push(state),
-    browserWindowCloseContext: () => ({ frameWindow, homeToken: "home-token", browserInstance: "browser-instance" }),
-    browserWindowCloseRequestId: () => "request-1",
-    performance: { now: () => clock.now },
-    window: {
+    CLOSE_MS: numericConstant(deskContentsSource, "CLOSE_MS"), CLOSE_MOST_MS: numericConstant(deskContentsSource, "CLOSE_MOST_MS"),
+    OPAQUE: "null", tokenOf: () => "home-token", uuid: () => "request-1",
+    view: {
+      performance: { now: () => clock.now },
+      addEventListener: (_type, act) => heard.add(act), removeEventListener: (_type, act) => heard.delete(act),
       setTimeout: (fn, ms) => { timers.set(++timerId, { fn, at: clock.now + ms }); return timerId; },
       clearTimeout: (id) => timers.delete(id),
     },
   });
-  vm.runInContext(
-    ["hasExactKeys", "settleBrowserWindowClose", "handleBrowserWindowCloseResult", "armBrowserWindowCloseTimeout", "requestBrowserWindowClose"]
-      .map((name) => extractFunction(homeShellWindowsSource, name)).join("\n") +
-      "\nthis.home = { handleBrowserWindowCloseResult, requestBrowserWindowClose };",
-    context,
-  );
+  vm.runInContext(`${extractFunction(deskContentsSource, "hasKeys")}\n${extractFunction(deskContentsSource, "closeBrowser")}\nthis.close = closeBrowser;`, context);
   const advanceTo = (at) => {
     for (;;) {
       const due = [...timers].filter(([, timer]) => timer.at <= at).sort((a, b) => a[1].at - b[1].at)[0];
@@ -1875,7 +1741,7 @@ function homeCloseHarness() {
     }
     clock.now = at;
   };
-  const result = (fields) => context.home.handleBrowserWindowCloseResult({
+  const result = (fields) => [...heard].forEach((act) => act({
     origin: "null",
     source: frameWindow,
     data: {
@@ -1883,10 +1749,10 @@ function homeCloseHarness() {
       browserInstance: "browser-instance", state: "pending", pageId: "", generation: 0, cleanupId: "",
       terminalKind: "", reason: "runtime_open_status_pending", ...fields,
     },
-  });
+  }));
   let settled = null;
-  context.home.requestBrowserWindowClose(entry).then((value) => { settled = value; });
-  return { advanceTo, result, removed, states, settled: () => settled, context };
+  context.close(entry).then((value) => { settled = value; });
+  return { advanceTo, result, settled: () => settled };
 }
 
 const settleTurn = () => new Promise((resolve) => setImmediate(resolve));
@@ -1902,8 +1768,6 @@ test("Home keeps a close alive on each pending and removes the window when Brows
   home.result({ state: "terminal", pageId: "page-exact", cleanupId: "cleanup-exact", terminalKind: "closed", reason: "" });
   await settleTurn();
   assert.equal(home.settled(), true);
-  assert.equal(home.removed.length, 1);
-  assert.deepEqual(home.states, ["pending"], "Home shows Closing… throughout");
 });
 
 test("Home gives up a close after 50 s without a pending from a hung frame", async () => {
@@ -1914,12 +1778,11 @@ test("Home gives up a close after 50 s without a pending from a hung frame", asy
   home.advanceTo(50_000);
   await settleTurn();
   assert.equal(home.settled(), false);
-  assert.deepEqual(home.states, ["pending", "retry"]);
 });
 
 test("Home stops extending at the cap and offers Retry", async () => {
   const home = homeCloseHarness();
-  const cap = numericConstant(homeShellWindowsSource, "BROWSER_WINDOW_CLOSE_CAP_MS");
+  const cap = numericConstant(deskContentsSource, "CLOSE_MOST_MS");
   for (let at = 10_000; at < cap; at += 10_000) {
     home.advanceTo(at);
     home.result({});
@@ -1929,12 +1792,11 @@ test("Home stops extending at the cap and offers Retry", async () => {
   home.advanceTo(cap);
   await settleTurn();
   assert.equal(home.settled(), false);
-  assert.deepEqual(home.states, ["pending", "retry"]);
 });
 
 test("Home's extension window and cap fit Browser's keep-alive and open deadline", () => {
-  const idle = numericConstant(homeShellWindowsSource, "BROWSER_WINDOW_CLOSE_TIMEOUT_MS");
-  const cap = numericConstant(homeShellWindowsSource, "BROWSER_WINDOW_CLOSE_CAP_MS");
+  const idle = numericConstant(deskContentsSource, "CLOSE_MS");
+  const cap = numericConstant(deskContentsSource, "CLOSE_MOST_MS");
   const { HOME_CLOSE_PENDING_NOTICE_MS, WINDOW_CLOSE_PROBE_TIMEOUT_MS, WINDOW_CLOSE_OPEN_POLL_MS, BROWSER_OPEN_POLL_TIMEOUT_MS } = closeTimingConstants;
   assert.ok(HOME_CLOSE_PENDING_NOTICE_MS + WINDOW_CLOSE_PROBE_TIMEOUT_MS + WINDOW_CLOSE_OPEN_POLL_MS < idle);
   assert.ok(cap > BROWSER_OPEN_POLL_TIMEOUT_MS + idle, "the cap covers the open deadline plus one close");
@@ -2017,202 +1879,10 @@ test("iframe unload and refresh remain teardown-only", () => {
   );
 });
 
-function browserReuseHarness({ windows = [], route = "/apps/browser/?browser_instance=b1#home_token=tok-1" } = {}) {
-  const evidence = { creates: [], focused: [], posted: [] };
-  const launches = [];
-  const shellState = { windows: new Map(), currentSummary: { targets: [] } };
-  const addEntry = (id, z, entryRoute = route) => {
-    const frame = {
-      dataset: { route: entryRoute },
-      contentWindow: { postMessage: (message, origin) => evidence.posted.push({ id, message, origin }) },
-    };
-    const entry = { id, kind: "browser", targetId: "browser", node: { style: { zIndex: String(z) }, querySelector: () => frame } };
-    shellState.windows.set(id, entry);
-    return entry;
-  };
-  for (const [id, z] of windows) addEntry(id, z);
-  const context = {
-    shellState,
-    evidence,
-    window: { location: { href: "http://127.0.0.1:61180/apps/home-gui/" } },
-    URL,
-    URLSearchParams,
-    pendingWindowLaunches: new Map(),
-    isSingleWindowTarget: () => false,
-    targetById: () => ({ window_policy: "hybrid" }),
-    activateWindowEntry: ({ id }) => evidence.focused.push(id),
-    // Deferred like the real Runtime launch: the window exists only once the
-    // test settles the launch.
-    createBrowserTargetWindow: (targetId, options) => {
-      evidence.creates.push({ targetId, query: options.query });
-      let settle;
-      const promise = new Promise((resolve, reject) => { settle = { resolve, reject }; });
-      launches.push({
-        succeed: (id = `new-${launches.length}`) => settle.resolve(addEntry(id, 50)),
-        fail: () => settle.reject(new Error("launch failed")),
-      });
-      return promise;
-    },
-  };
-  vm.runInNewContext(
-    [
-      "const BROWSER_ONE_WINDOW_MESSAGE = \"Only one Browser window can be open at a time. Close the other one first.\";",
-      "let pendingBrowserWindowCreate = null;",
-      ...[
-        "browserWindowEntries",
-        "sortWindowEntriesByZOrder",
-        "browserWindowEntriesForTarget",
-        "browserLaunchAuthority",
-        "postBrowserNavigate",
-        "openBrowserWindowOnce",
-        "topDefaultHybridWindow",
-        "launchBrowserTargetWindow",
-      ].map((name) => extractFunction(homeShellWindowsSource, name)),
-      "globalThis.launch = launchBrowserTargetWindow;",
-    ].join("\n"),
-    context,
-  );
-  context.launches = launches;
-  return context;
-}
-
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-test("a new Browser open focuses the live Browser window and navigates it instead of launching a second page", async () => {
-  const harness = browserReuseHarness({ windows: [["browser--1", 1], ["browser--2", 5]] });
-  const entry = await harness.launch("browser", { newWindow: true, query: { url: "https://example.org/" } });
-  assert.equal(entry.id, "browser--2");
-  assert.equal(harness.evidence.creates.length, 0);
-  assert.deepEqual(harness.evidence.focused, ["browser--2"]);
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(harness.evidence.posted)),
-    [{ id: "browser--2", origin: "*", message: { type: "elastos.browser.navigate/v1", homeToken: "tok-1", url: "https://example.org/" } }],
-  );
-  const plain = await harness.launch("browser", { newWindow: true, query: {} });
-  assert.equal(plain.id, "browser--2");
-  assert.equal(harness.evidence.posted.length, 1, "a plain open only focuses");
-  assert.equal(harness.evidence.creates.length, 0);
-});
-
-test("opens during a pending Browser launch join it and navigate once it exists", async () => {
-  const harness = browserReuseHarness();
-  const first = harness.launch("browser", { query: {} });
-  const second = harness.launch("browser", { newWindow: true, query: { url: "https://example.org/" } });
-  await tick();
-  assert.equal(harness.evidence.creates.length, 1, "the second open must wait for the first launch");
-  harness.launches[0].succeed("browser--new");
-  const [a, b] = await Promise.all([first, second]);
-  assert.equal(a.id, "browser--new");
-  assert.equal(b.id, "browser--new");
-  assert.equal(harness.evidence.creates.length, 1);
-  assert.equal(harness.evidence.posted.length, 1);
-  assert.equal(harness.evidence.posted[0].message.url, "https://example.org/");
-});
-
-test("a failed pending launch lets the waiting open start its own launch", async () => {
-  const harness = browserReuseHarness();
-  const first = harness.launch("browser", { query: {} });
-  const second = harness.launch("browser", { query: { url: "https://example.net/" } });
-  await tick();
-  harness.launches[0].fail();
-  await assert.rejects(first, /launch failed/);
-  await tick();
-  assert.equal(harness.evidence.creates.length, 2);
-  assert.equal(harness.evidence.creates[1].query.url, "https://example.net/");
-  harness.launches[1].succeed("browser--retry");
-  assert.equal((await second).id, "browser--retry");
-});
-
-test("a window closed during the pending launch is not reused", async () => {
-  const harness = browserReuseHarness();
-  const first = harness.launch("browser", { query: {} });
-  const second = harness.launch("browser", { query: {} });
-  await tick();
-  harness.launches[0].succeed("browser--closed");
-  harness.shellState.windows.delete("browser--closed");
-  await first;
-  await tick();
-  assert.equal(harness.evidence.creates.length, 2, "the waiting open launches a fresh window");
-  harness.launches[1].succeed("browser--fresh");
-  assert.equal((await second).id, "browser--fresh");
-});
-
-test("sequential reopen after close still creates a Browser window", async () => {
-  const harness = browserReuseHarness();
-  const first = harness.launch("browser", { query: {} });
-  harness.launches[0].succeed("browser--a");
-  await first;
-  harness.shellState.windows.clear();
-  const second = harness.launch("browser", { query: { url: "https://example.net/" } });
-  harness.launches[1].succeed("browser--b");
-  assert.equal((await second).id, "browser--b");
-  assert.equal(harness.evidence.creates.length, 2);
-});
-
-test("an address opened while Browser closes waits for the end of the close and opens then", async () => {
-  const harness = browserReuseHarness({ windows: [["browser--old", 1]] });
-  let closed;
-  harness.shellState.windows.get("browser--old").browserCloseRequest = { promise: new Promise((resolve) => { closed = resolve; }) };
-  const first = harness.launch("browser", { query: { url: "https://example.org/" } });
-  const second = harness.launch("browser", { query: { url: "https://example.net/" } });
-  await tick();
-  assert.deepEqual(harness.evidence.posted, [], "the window that closes gets no address");
-  harness.shellState.windows.delete("browser--old");
-  closed(true);
-  await tick();
-  assert.deepEqual(harness.evidence.creates.map(({ query }) => query.url), ["https://example.org/"]);
-  harness.launches[0].succeed("browser--new");
-  assert.deepEqual([(await first).id, (await second).id], ["browser--new", "browser--new"]);
-  assert.deepEqual(harness.evidence.posted.map(({ id, message }) => [id, message.url]), [["browser--new", "https://example.net/"]]);
-
-  // A close that failed leaves the window, and that one takes the address.
-  const stays = browserReuseHarness({ windows: [["browser--old", 1]] });
-  stays.shellState.windows.get("browser--old").browserCloseRequest = { promise: Promise.resolve(false) };
-  assert.equal((await stays.launch("browser", { query: { url: "https://example.org/" } })).id, "browser--old");
-  assert.equal(stays.evidence.posted[0].message.url, "https://example.org/");
-});
-
-test("an unreachable live Browser window explains the one-window limit", async () => {
-  const harness = browserReuseHarness({ windows: [["browser--1", 1]], route: "/apps/browser/" });
-  await assert.rejects(
-    harness.launch("browser", { query: { url: "https://example.org/" } }),
-    (error) => error.userMessage === "Only one Browser window can be open at a time. Close the other one first.",
-  );
-  assert.equal(harness.evidence.creates.length, 0);
-  assert.match(extractFunction(homeShellWindowsSource, "renderTargetLaunchError"), /error\?\.userMessage/);
-});
-
-test("Browser menus offer Show or Open Browser, never New Window", () => {
-  // The real module's policy is exercised by the Home connector launch smoke.
-  // This unit isolates the context-menu consumer from that policy.
-  const supports = target => target !== "browser";
-  const surfaceSource = fs.readFileSync(new URL("../capsules/home-gui/browser/shell-surface.js", import.meta.url), "utf8");
-  const items = (openCount, source) => vm.runInNewContext(
-    `${extractFunction(surfaceSource, "targetContextMenuItems")}; targetContextMenuItems`,
-    {
-      shellState: { currentSummary: {} },
-      supportsMenuNewWindow: supports,
-      sortWindowEntriesByZOrder: (entries) => entries,
-      browserWindowEntriesForTarget: () => Array.from({ length: openCount }, (_, i) => ({ id: `w${i}` })),
-      browserWindowDisplayTitle: (entry) => entry.id,
-      targetTitle: () => "Browser",
-      desktopPinMenuItem: () => ({ action: "pin" }),
-      taskbarPinMenuItem: () => ({ action: "pin-taskbar" }),
-      appendTargetGroupManagementItems: () => {},
-      isPhone: () => false,
-      opensOnlyWithFile: () => false,
-    },
-  )({ targetId: "browser", source });
-  for (const source of ["taskbar", "desktop", "launcher"]) {
-    const shown = items(1, source).map((item) => item.label);
-    assert.ok(shown.includes("Show Browser"), `${source}: ${shown}`);
-    assert.ok(!shown.includes("New Window"), source);
-    assert.ok(items(0, source).some((item) => item.label === "Open Browser" && item.action === "open-target"), source);
-  }
-});
-
 function browserNavigateReceiver() {
-  const parent = { name: "home-gui" };
+  const parent = { name: "home-desk" };
   const top = { name: "home-shell" };
   const context = {
     window: { parent, top },

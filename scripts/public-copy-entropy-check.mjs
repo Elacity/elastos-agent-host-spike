@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 
+import { capsuleManifestPath } from "./check-product-data.mjs";
 import { readFileSync } from "node:fs";
 import { BANNED_PUBLIC_COPY as bannedPublicCopy } from "./lib/banned-public-copy.mjs";
 import { assertCommunityRecoveryCopy } from "./lib/community-recovery-copy.mjs";
+import { spoken } from "./words.mjs";
 
 const root = new URL("../", import.meta.url);
 const surfaces = [
   "home",
-  "home-gui",
+  "home-desk",
   "home-cli",
   "system",
   "marketplace",
@@ -20,7 +22,7 @@ const surfaces = [
   "browser",
 ];
 function read(path) {
-  return readFileSync(new URL(path, root), "utf8");
+  return spoken(readFileSync(new URL(path, root), "utf8"));
 }
 
 function fail(message, details = "") {
@@ -58,7 +60,7 @@ for (const path of ["docs/COLLABORATION_NETWORK_PROFILE.md", "docs/TROUBLESHOOTI
 }
 
 for (const surface of surfaces) {
-  const manifest = JSON.parse(read(`capsules/${surface}/capsule.json`));
+  const manifest = JSON.parse(read(capsuleManifestPath("capsules", surface)));
   for (const [path, value] of collectPublicDescriptions(manifest, surface)) {
     assertPlain(path, value);
   }
@@ -69,6 +71,7 @@ const homeCliMain = [
   "main.rs",
   "runtime_io.rs",
   "line_views.rs",
+  "line_help.rs",
   "tui_state.rs",
   "tui_render.rs",
   "view_models.rs",
@@ -83,8 +86,8 @@ for (const control of commandContract.controls || []) {
 }
 assert(
   !homeCliMain.includes('println!("  capsules  {}"')
-    && homeCliMain.includes('"  Status    {}"')
-    && homeCliMain.includes('"  Requests  {}"'),
+    && homeCliMain.includes('"  Status    {wallet_available}"')
+    && homeCliMain.includes('"  Requests  {wallet_entries}"'),
   "Home CLI Wallet restored capsule inventory in ordinary output",
 );
 
@@ -105,11 +108,10 @@ function visibleHtml(path, { stripTechnicalDetails = false } = {}) {
 
 for (const [path, options] of [
   ["capsules/home/browser/index.html", {}],
-  ["capsules/home-gui/browser/index.html", {}],
-  ["capsules/system/browser/index.html", { stripTechnicalDetails: true }],
-  ["capsules/marketplace/browser/index.html", {}],
-  ["capsules/inbox/browser/index.html", {}],
-  ["capsules/library/browser/index.html", {}],
+  ["capsules/home/browser/settings/index.html", { stripTechnicalDetails: true }],
+  ["scripts/fixtures/former-pages/marketplace/browser/index.html", {}],
+  ["scripts/fixtures/former-pages/inbox/browser/index.html", {}],
+  ["scripts/fixtures/former-pages/library/browser/index.html", {}],
   ["elastos/crates/elastos-server/src/documents-static.html", {}],
   ["capsules/wallet/browser/index.html", {}],
   ["capsules/browser/browser/index.html", {}],
@@ -117,13 +119,17 @@ for (const [path, options] of [
   assertPlain(path, visibleHtml(path, options));
 }
 
-assertPlain(
-  "Home GUI notification template",
-  visibleHtml("capsules/home-gui/browser/home-gui-template.html"),
-);
+// The desktop stands in Home's page: what its parts say is in this markup and in the sentences of its view.
+assertPlain("The desktop's markup", visibleHtml("capsules/home/browser/gui/desk/markup.js"));
+const desktopWords = ["home-desk", "home-gui"].flatMap((area) => Object.entries(JSON.parse(readFileSync(new URL(`words/en/${area}.json`, root), "utf8"))));
+assert(desktopWords.length > 300, "The desktop's sentences were not found", desktopWords.length);
+// What a person may type to find a page of System. Search shows none of it.
+const typed = new Set([...readFileSync(new URL("capsules/home/browser/gui/shell-search.js", root), "utf8")
+  .matchAll(/\bwords: say\("([^"]+)"\)/g)].map(([, key]) => key));
+for (const [key, words] of desktopWords) if (!typed.has(key)) assertPlain(key, words);
 
-const marketplaceHtml = read("capsules/marketplace/browser/index.html");
-const marketplaceJs = read("capsules/marketplace/browser/marketplace.js");
+const marketplaceHtml = read("scripts/fixtures/former-pages/marketplace/browser/index.html");
+const marketplaceJs = read("scripts/fixtures/former-pages/marketplace/browser/marketplace.js");
 assert(
   !/Staff Picks|Featured Apps|Popular Apps/.test(marketplaceHtml + marketplaceJs),
   "Marketplace restored fabricated or duplicate recommendation sections",
@@ -152,7 +158,8 @@ assert(
   "Marketplace restored internal empty or error copy",
 );
 
-const homeRuntime = read("elastos/crates/elastos-server/src/api/gateway_home_runtime.rs");
+const homeRuntime = read("elastos/crates/elastos-server/src/api/gateway_home_runtime.rs")
+  + read("elastos/crates/elastos-server/src/api/gateway_home_summaries.rs");
 const catalogReadModel = read("elastos/crates/elastos-server/src/api/gateway_capsule_catalog/read_model.rs");
 assert(
   homeRuntime.includes('CHAT_ROOM_CAPSULE_ID => "Send messages and join conversations."')
@@ -168,13 +175,13 @@ assert(
   catalogReadModel.includes('"object-provider" => Some("Storage")')
     && catalogReadModel.includes('"browser-engine-adapter" => Some("Browser Engine")')
     && catalogReadModel.includes('"did-provider" => Some("Identity")')
-    && catalogReadModel.includes('"net-provider" => Some("Network")')
+    && catalogReadModel.includes('"net-provider" => Some("Connection")')
     && catalogReadModel.includes('"wallet-provider" => Some("Wallet Security")'),
   "Runtime public catalog must expose service names separately from technical capsule ids",
 );
 
-const systemHtml = read("capsules/system/browser/index.html");
-const systemJs = read("capsules/system/browser/system.js");
+const systemHtml = read("capsules/home/browser/settings/index.html");
+const systemJs = read("capsules/home/browser/settings/system.js");
 assert(
   systemHtml.includes('<div id="technical-details"')
     && !/<(?:details|summary)\b/i.test(systemHtml),
@@ -186,12 +193,14 @@ assert(
     && !systemHtml.includes("Configured chain providers"),
   "System restored internal narration outside Technical Details",
 );
+// Storage counts in words of a person: no list of parts, no addresses.
+const storageSection = (systemHtml.match(/<section\b[^>]*data-settings="storage"[^]*?(?=<section class="settings-content"|$)/) || [""])[0];
 assert(
-  !systemHtml.includes('data-settings="storage"')
+  !/webspace|provider|capsule|localhost|adapter|\bCIDs?\b|<(?:pre|code|table)\b/i.test(storageSection)
     && !systemJs.includes("renderWebspaceDetails")
     && !systemJs.includes('empty.textContent = "No capsules or providers discovered."')
     && systemJs.includes("function publicSystemError(")
-    && systemJs.includes('publicSystemError(error, "System could not be loaded.")')
+    && systemJs.includes('publicSystemError(error, "This Home could not be loaded.")')
     && !systemJs.includes("actions.push(description.replace"),
   "System must keep technical inspection explicit",
 );
@@ -206,10 +215,10 @@ assert(
   "System restored its Apps & Services inventory",
 );
 
-const libraryDialog = read("capsules/library/browser/src/dialog.js");
-const libraryActions = read("capsules/library/browser/src/actions.js");
-const libraryApp = read("capsules/library/browser/src/app.js");
-const libraryRender = read("capsules/library/browser/src/render.js");
+const libraryDialog = read("scripts/fixtures/former-pages/library/browser/src/dialog.js");
+const libraryActions = read("scripts/fixtures/former-pages/library/browser/src/actions.js");
+const libraryApp = read("scripts/fixtures/former-pages/library/browser/src/app.js");
+const libraryRender = read("scripts/fixtures/former-pages/library/browser/src/render.js");
 assert(!libraryDialog.includes("Visibility Contract"), "Library Properties must not name the visibility contract");
 assert(
   !libraryActions.includes("provider-owned location")
@@ -223,7 +232,7 @@ assert(
     && libraryRender.includes('title: "No matching items"')
     && libraryRender.includes('title: "This space is empty"')
     && libraryRender.includes('body: "Everybody on this Home sees what is in a Space. It is not encrypted."')
-    && libraryRender.includes('${visible} item${visible === 1 ? "" : "s"}')
+    && libraryRender.includes('(visible === 1 ? `${prefix}${visible} item` : `${prefix}${visible} items`)')
     && libraryRender.includes('const currentCrumb = elements.breadcrumbs.querySelector(".crumb-current");')
     && libraryRender.includes('elements.footerRight.textContent = currentCrumb?.textContent || "Library";')
     && !libraryRender.includes("shortUri(state.currentUri)")
@@ -251,20 +260,24 @@ assert(
 );
 
 const homeHost = read("capsules/home/browser/home-shell-host.js");
-const homeWindows = read("capsules/home-gui/browser/shell-windows.js");
+const homeWindows = ["contents.js", "mount.js"].map((file) => read(`capsules/home/browser/gui/desk/${file}`)).join("\n");
 // People draws its screens from these texts, and Home words its refusals.
-const peopleWords = ["view.rs", "lib.rs", "summary.rs"]
-  .map((file) => read(`capsules/people/src/${file}`))
+// The app with the larger screen, and the one it follows.
+const peopleWords = [
+  ...["view.rs", "lib.rs", "summary.rs"].map((file) => `capsules/people/src/${file}`),
+  ...["view.rs", "lib.rs", "answers.rs"].map((file) => `capsules/_next/people/src/${file}`),
+]
+  .map((file) => read(file).split("#[cfg(test)]")[0])
   .join("\n")
   .replace(/^\s*\/\/.*$/gm, "")
-  .match(/"(?:[^"\\]|\\.)*"/g)
+  .match(/"(?:[^"\\]|\\[^])*"/g)
   .filter((text) => / /.test(text));
 assert(peopleWords.length > 30, "People's texts were not found");
 for (const words of peopleWords) {
   assertPlain("People", words);
   assert(!/\b(internet|network|carrier)\b/i.test(words) && !/\bDID\b/.test(words), "People names a technical word", words);
 }
-const peopleAnswers = read("elastos/crates/elastos-server/src/api/gateway_people_app.rs");
+const peopleAnswers = read("elastos/crates/elastos-server/src/api/gateway_people_service.rs");
 assert(
   !homeHost.includes("Home event channel returned an invalid schema")
     && !homeHost.includes("Switching shells requires an explicit shell launch token")
@@ -275,8 +288,8 @@ assert(
   !homeWindows.includes("Home asked the runtime to open this item")
     && !homeWindows.includes('subjectLabel: "Item ID"')
     && !homeWindows.includes("/api/apps/people/")
-    && peopleAnswers.includes("match for_the_person && !technical(&words)"),
-  "Home GUI restored raw launch or People errors",
+    && peopleAnswers.includes("match words.is_empty() || technical(&words)"),
+  "The desktop restored raw launch or People errors",
 );
 
 // Sharing has no page: Home paints what the app says. The app's own test
@@ -291,8 +304,8 @@ assert(
   "Sharing restored provider implementation copy",
 );
 
-const inbox = read("capsules/inbox/browser/index.html") +
-  read("capsules/inbox/browser/inbox.js");
+const inbox = read("scripts/fixtures/former-pages/inbox/browser/index.html") +
+  read("scripts/fixtures/former-pages/inbox/browser/inbox.js");
 const documents = read("elastos/crates/elastos-server/src/documents-static.html");
 const documentsRenderer = read("elastos/crates/elastos-server/src/documents.rs");
 const walletCreate = read("capsules/wallet/browser/wallet-create-account-flow.js");
@@ -311,8 +324,8 @@ assert(!/<script\b|\bon[a-z]+\s*=|\b(?:src|href)\s*=/i.test(documents)
 assert(!walletCreate.includes("Chains are provider routes") && !walletCreate.includes('placeholder=\'{"schema"'), "Wallet must not expose route or schema instructions");
 assert(!walletSend.includes("chain-provider") && !walletSend.includes("from this Runtime"), "Wallet send must use device-level copy");
 assert(walletRender.includes("export function publicWalletText(") && walletFlows.includes("publicWalletText(message)"), "Wallet must sanitize status and modal errors");
-assert(read("capsules/library/browser/src/model.js").includes("TECHNICAL_TEXT.test(judged) ? \"Library action could not be completed.\"")
-  && read("capsules/library/browser/src/app.js").includes("setStatus(homeErrorText(error))"), "Library must sanitize ordinary action errors");
+assert(read("scripts/fixtures/former-pages/library/browser/src/model.js").includes("TECHNICAL_TEXT.test(judged) ? \"Library action could not be completed.\"")
+  && read("scripts/fixtures/former-pages/library/browser/src/app.js").includes("setStatus(homeErrorText(error))"), "Library must sanitize ordinary action errors");
 
 const browserStatus = read("capsules/browser/browser/browser-status.js");
 const browserJs = read("capsules/browser/browser/browser.js");
@@ -341,7 +354,8 @@ assert(
   consentWording,
 );
 
-const notificationsSource = read("elastos/crates/elastos-server/src/notifications.rs");
+const notificationsSource = read("elastos/crates/elastos-server/src/notifications.rs")
+  + read("elastos/crates/elastos-server/src/notifications/public_metadata.rs");
 assert(
   !notificationsSource.includes("Publish your assets' metadata on IPFS\\n"),
   "notifications.rs restored bloated consent copy",

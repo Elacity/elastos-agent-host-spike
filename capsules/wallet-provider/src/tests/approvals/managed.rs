@@ -699,6 +699,20 @@ fn active_approval_limit_is_principal_scoped() {
         Response::Ok { .. }
     ));
     let template = provider.store.approval_requests[0].clone();
+    // The clock was put back since the first one: the next stands behind it, and
+    // lasts no longer than the clock says.
+    provider.store.approval_requests[0].created_at += 5;
+    let first = provider.store.approval_requests[0].created_at;
+    let next = personal_sign_operation(&alice_account_id, &alice_address, "The next");
+    let next = invoke_wallet(&mut provider, alice, "browser", next);
+    assert!(matches!(next, Response::Ok { .. }));
+    let mut both = provider.store.approval_requests.iter();
+    let next = both
+        .find(|one| one.request_id != template.request_id)
+        .unwrap();
+    assert_eq!(next.created_at, first + 1);
+    assert!(next.expires_at <= now_ts() + APPROVAL_REQUEST_TTL_SECS);
+    provider.store.approval_requests = vec![template.clone()];
     for index in 1..MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL {
         let mut request = template.clone();
         request.request_id = format!("synthetic-active-request-{index}");
@@ -733,6 +747,53 @@ fn active_approval_limit_is_principal_scoped() {
         ),
         Response::Ok { .. }
     ));
+}
+
+/// Two requests wait at the same time, and the clock is put back before their
+/// answers. The answer that came last stands last, a yes and a no alike.
+#[test]
+fn an_answer_stands_behind_all_that_happened_before() {
+    let person = "person:local:answers";
+    for no_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = init_provider(dir.path());
+        let (account_id, address) = managed_evm_account(&mut provider, person);
+        for text in ["one", "two"] {
+            let asked = personal_sign_operation(&account_id, &address, text);
+            let asked = invoke_wallet(&mut provider, person, "browser", asked);
+            assert!(matches!(asked, Response::Ok { .. }), "{asked:?}");
+        }
+        for request in &mut provider.store.approval_requests {
+            request.created_at += 10;
+        }
+        let asked = provider.store.approval_requests.clone();
+        let (one, two) = (&asked[0].request_id, &asked[1].request_id);
+        for no in [no_first, !no_first] {
+            let answer = if no {
+                WalletProviderOperationV2::RejectApproval {
+                    request_id: two.clone(),
+                    reason: "Rejected in Wallet".into(),
+                }
+            } else {
+                WalletProviderOperationV2::ApproveAndSignManaged {
+                    request_id: one.clone(),
+                    reason: "approved".into(),
+                }
+            };
+            let said = invoke_wallet(&mut provider, person, "browser", answer);
+            assert!(matches!(said, Response::Ok { .. }), "{said:?}");
+        }
+        let ended = |id: &String| {
+            let mut all = provider.store.approval_requests.iter();
+            all.find(|one| &one.request_id == id).unwrap().clone()
+        };
+        let (yes, no) = (ended(one), ended(two));
+        assert_eq!(yes.completed_at, yes.resolved_at);
+        assert!(yes.resolved_at.min(no.resolved_at) > Some(asked[1].created_at));
+        assert_eq!(yes.resolved_at > no.resolved_at, no_first);
+        // The receipt says when it was signed, by the clock.
+        assert!(yes.signature_receipt.unwrap().completed_at <= now_ts());
+    }
 }
 
 /// Signed payments whose result never came stay on record for a late result.

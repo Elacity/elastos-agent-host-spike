@@ -1,6 +1,7 @@
 # Home on phones and tablets
 
-This is the design charter for the Home GUI shell (`capsules/home-gui`) on
+This is the design charter for the Desktop (`capsules/home-desk`, drawn by
+`capsules/home/browser/gui`) on
 coarse-pointer devices. It says what a phone or tablet host must feel like,
 how the shell decides which layout it is in, how the result is measured, and
 what a first-party capsule has to do to fit inside the phone stage.
@@ -39,8 +40,9 @@ the same fact. Every touch or narrow change keys on the phone class
 (`isPhone()`, `body[data-form-factor="phone"]`, or the phone media list that
 mirrors `classifyFormFactor()`), never on the pointer, hover or width alone:
 tablet and desktop keep the desktop shell byte-for-byte, whatever the pointer.
-The one exception is the three window buttons: with a coarse pointer each has a
-touch area of 44 px, in a title bar of the same height.
+The one exception is what a finger has to meet: with a coarse pointer the three
+window buttons, the bar with its menus, and the panels take 44 px, in a title
+bar and a bar of the same height ([Home for everybody](HOME_FOR_EVERYBODY.md)).
 
 The form factor is decided at load and the shell never morphs between phone
 and desktop while state exists. A resize or rotation that crosses the phone
@@ -80,10 +82,20 @@ never answers is asked again and keeps the stage unarmed.
   host page measures the covered height (`home/browser/home-keyboard-inset.js`)
   and relays it to the shell as `home:keyboard-inset`. `shell-form-factor.js`
   takes it only from the trusted parent and writes `--keyboard-inset` on
-  `:root` on the phone only; `--stage-bottom` adds it and the Assistant
-  room ends above it, so an open window and the Assistant composer stay above
-  the keyboard. Desktop pinch-zoom never produces an inset. The phone smoke
-  plays the host in both engines.
+  `:root` on the phone only. One rule at the top of `gui/style.css` says what it
+  takes: the keyboard lies over the Dock and over the line at the lower edge, so
+  the larger one counts and never both. An open window, the Assistant room and
+  Search end at `--stage-bottom`, above the Dock (`--dock-room`) or the keyboard;
+  the sheets from the lower edge end at `--low-edge`; Wallet and Inbox beside the
+  windows end at the keyboard. No window keeps a least height there. The start
+  screen has no field and keeps its rows. On a tablet the windows keep their size,
+  and Search, the list of all apps and the cards of the bar end above the keyboard:
+  they read `--home-keyboard-inset`, which the host page writes on every screen. No rule of the desktop's sheets gives the value
+  itself: their `:root` is the desktop's own element
+  (`gui/desk/here.js`), and it would hide the one on the page's root. Zoom alone
+  never produces an inset, and a keyboard that is open stays counted while a
+  person zooms. `scripts/home-desk-sizes-smoke.mjs` plays
+  the host.
 - On the phone: `overscroll-behavior: none` on the shell; `touch-action:
   manipulation` and no tap highlight on shell controls;
   `-webkit-touch-callout: none` on shell chrome only, never on capsule frames.
@@ -92,12 +104,8 @@ never answers is asked again and keeps the stage unarmed.
 - On the phone the bar pads its ends with `env(safe-area-inset-left/right)`; the phone
   window inset does the same, so landscape notches never cover content.
 
-Deferred from M1 on purpose: converting the shell's 66 `px` font sizes to
-`rem`. iOS Safari does not scale `rem` with Dynamic Type (only
-`-apple-system-body` fonts scale), Android Chrome does. The phone layer (M4)
-declares its own sizes and will use `rem` there; changing every desktop size
-in one sweep would touch dozens of pinned visual contracts for a benefit
-limited to Android.
+The shell stylesheet uses both `px` and `rem` for text. The phone smoke
+checks the computed text size on each surface.
 
 ## Rubric
 
@@ -133,38 +141,16 @@ dragged icon held near the edge, not a swipe from it.
 
 ## How it is measured
 
-`scripts/home-phone-layout-smoke.mjs` runs in `just product-ui-browser` (the
-`verify-release` lane). It loads the real Home host and Home GUI source
-against a fixture host — no Runtime, no passkey — in Playwright Chromium and
-WebKit at three profiles:
-
-| Profile | Viewport | DPR |
-| --- | --- | --- |
-| phone-portrait | 390 × 844 | 3 |
-| phone-landscape | 844 × 390 | 3 |
-| tablet | 820 × 1180 | 2 |
-
-For the desktop (the Home grid on the phone profiles), the launcher (tablet
-only), the app menu, Spotlight, Control Centre, Notification Centre,
-Mission Control, the Assistant face and one window per first-party app it
-records targets under 44 px, text under 12 px and horizontal overflow, plus
-the source truths that need no browser (the base viewport tag in both
-`index.html` files, bare `100vh` count, `backdrop-filter` count). It writes
-`report.json` and a screenshot per surface to `HOME_PHONE_SMOKE_OUT` (default
-a temp directory).
-
-The gate is a ratchet. `BASELINE` in the script pins today's numbers per
-profile and surface; a run may not exceed them. A PR that improves a surface
-lowers its row in the same commit. Nothing raises a row.
-`CAPSULE_TARGET_BASELINE` is the same ratchet inside each app's own frame
-(and the Assistant's, measured when its face opens) for targets under 44 px
-on the phone profiles. M6 took every row to 0, so a capsule change that adds
-a small target fails the smoke.
+`scripts/home-desk-sizes-smoke.mjs` runs in `just product-ui-browser` (the
+`verify-release` lane). It loads the real Home page and the real Desktop against
+invented answers, no Runtime and no passkey, in Chromium or WebKit, on a phone
+(390 × 844), on a phone held sideways (844 × 390) and on a computer
+(1440 × 900). On a phone each thing to press is at least 44 px and each word at
+least 12 px; the words of notices stand out from what is below them; nothing is
+wider than the screen. There is no list of exceptions.
 
 ```bash
-HOME_PHONE_SMOKE_OUT=/tmp/phone-smoke node scripts/home-phone-layout-smoke.mjs
-# one engine while iterating
-HOME_PHONE_SMOKE_ENGINES=chromium node scripts/home-phone-layout-smoke.mjs
+node scripts/home-desk-sizes-smoke.mjs
 ```
 
 WebKit is required for the release lane because iPhone Safari is the phone
@@ -229,8 +215,7 @@ Dock:
 
 The smoke probes the tuck → peek → tuck cycle on both phone profiles and
 fails if the window does not reach the handle or the handle is under 24 px.
-`scripts/home-phone-dock.test.mjs` covers the decision logic under
-`node:test`.
+The view's own tests (`capsules/home-desk/src/tests.rs`) cover the decisions.
 
 The 74 KB `wallpaper.webp` is already smaller than a phone-specific crop
 would be; no `image-set()` variant.
@@ -297,15 +282,10 @@ would be; no `image-set()` variant.
   and tells the shell it holds entries; a stage reset to the phone steps it
   back over them (`history.go`) and it reports them dropped before the
   shell arms its own entry.
-- **WebKit fallback (recorded per plan).** Safari and every iOS browser
-  record nested frame loads as joint steps and, seen from the shell frame,
-  one `history.back()` after a `pushState` took the shell frame itself to
-  `about:blank` in the phone smoke (2026-09-23). `stageHistorySupported()`
-  therefore keeps stage history off on WebKit (`body[data-stage-history]` is
-  `buttons` there, `history` on Chromium/Gecko). Every function stays
-  reachable by button and swipe; iOS has no system back button, Android
-  (Chromium) gets it. Revisit if the frame loads move to
-  `location.replace()`.
+- **WebKit navigation.** `stageHistorySupported()` in
+  `shell-phone-stage.js` selects buttons on WebKit and history on Chromium
+  and Gecko. On WebKit, use the buttons or swipe the title bar.
+
 - The phone smoke probes all of it on the first window: swipe → switcher
   with caption icon and Close, `history.back()` → home with no entry left
   (Chromium) or nothing pushed (WebKit), the Home frame alive either way, and
@@ -324,7 +304,7 @@ would be; no `image-set()` variant.
   never focuses a field, so a touch tablet's keyboard does not jump up;
   typed search is Spotlight's.
 - Spotlight hangs 8 px under the bar and grows only to the Dock or the soft
-  keyboard (`--stage-bottom` carries `--keyboard-inset`). Result rows are
+  keyboard, whichever reaches higher. Result rows are
   48 px with 16 px names and 12 px section headings. A finger landing on a
   row opens it on click, not on press, so scrolling the results never
   launches an app; a mouse still opens on press.
@@ -363,57 +343,13 @@ Home on its computer. The first answer clears both; a reloaded shell hears the s
 again. The smoke plays the host on portrait, checks a capsule frame cannot
 move it, and screenshots `notifications-reconnecting`.
 
-### After M4 (sheets), 2026-09-24
+### Phone layout checks
 
-Identical in Chromium and WebKit on the phone profiles; every shell surface
-is gated at these numbers.
-
-| Surface | Portrait targets < 44 / text < 12 | Landscape |
-| --- | --- | --- |
-| desktop, launcher, Spotlight (empty and with results), Control Centre, Notification Centre, Mission Control, Assistant face | 0 / 0 | 0 / 0 |
-| app menu (M5, long-press on a Dock app) | 0 / 0 | 0 / 0 |
-| any window | 1 / 0 (the 24 px Dock handle) | 1 / 0 |
-
-### After M2–M3 (bar, Dock, title bar), 2026-09-23
-
-Identical in Chromium and WebKit. The only remaining window target is the
-24 px Dock handle, which is that size by design (it lives in the
-home-indicator strip and must not cover the app); the launcher view toggle,
-Control Centre and calendar rows are M4. Window controls became 44 px in M3.
-
-| Surface | Portrait targets < 44 / text < 12 | Landscape | Tablet |
-| --- | --- | --- | --- |
-| desktop (bar + dock) | 0 / 0 | 0 / 0 | 7 / 1 |
-| launcher | 1 / 0 | 1 / 0 | 8 / 1 |
-| spotlight | 0 / 0 | 0 / 0 | 7 / 1 |
-| control centre | 25 / 7 | 18 / 5 | 29 / 7 |
-| notifications (calendar) | 1 / 40 | 1 / 3 | 8 / 41 |
-| mission control | 0 / 0 | 0 / 0 | 0 / 0 |
-| assistant face (shell chrome only) | 0 / 0 | 0 / 0 | 0 / 0 |
-| any window | 1 / 0 (the 24 px Dock handle) | 1 / 0 | 11–12 / 1 |
-
-### Baseline on 2026-09-23 (before any phone work)
-
-Identical in Chromium and WebKit.
-
-| Surface | Portrait targets < 44 / text < 12 | Landscape | Tablet |
-| --- | --- | --- | --- |
-| desktop (bar + dock) | 7 / 1 | 7 / 1 | 7 / 1 |
-| launcher | 8 / 1 | 8 / 1 | 8 / 1 |
-| spotlight | 7 / 1 | 7 / 1 | 7 / 1 |
-| control centre | 32 / 8 | 24 / 6 | 29 / 7 |
-| notifications (calendar) | 8 / 41 | 8 / 4 | 8 / 41 |
-| mission control | 0 / 0 | 0 / 0 | 0 / 0 |
-| assistant face (shell chrome only) | 0 / 0 | 0 / 0 | 0 / 0 |
-| any window (bar + 12 px controls) | 10–12 / 1 | 11–12 / 1 | 11–12 / 1 |
-
-Source: `viewport-fit=cover` absent in both index files; one bare `100vh`
-(two more already had `100dvh` twins); 34 `backdrop-filter` surfaces.
-
-Known engine noise: WebKit reports the caught cross-frame probe in
-`installFrameAutoFit` (`shell-windows.js`) as a "Sandbox access violation"
-page error. Chromium returns `null` silently. The shell keeps working; the
-smoke records it and does not fail on it.
+`scripts/home-desk-sizes-smoke.mjs` checks the phone and the desk.
+For the shell surfaces in `BASELINE` it flags text smaller than 12 px and
+targets smaller than 44 px. A window has room for one smaller target,
+the 24 px Dock handle. `CAPSULE_TARGET_BASELINE` sets a separate limit of
+zero small targets for each listed app on both phone profiles.
 
 ## Home screen (phone)
 
@@ -451,8 +387,8 @@ push it against the right edge until the page turns and drop it there
 (two pages, two dots); a tap opens nothing; a Dock app goes onto the grid
 and back; Done ends the mode and keeps the arrangement; the first dot turns
 back to page 1; swiping right past page 1 opens the Assistant and closing
-it lands on page 1. `scripts/home-phone-home.test.mjs` covers the Dock and
-grid split, the stored arrangement and every drop under `node:test`; the
+it lands on page 1. The view's own tests (`capsules/home-desk/src/tests.rs`)
+cover the Dock and grid split, the stored arrangement and every drop; the
 server's `test_home_browser_state_drops_unknown_targets` covers the
 cleaning.
 
@@ -587,9 +523,7 @@ A phone opens Home over HTTPS: the hosted Home or a self-hosted origin. It
 cannot reach a `localhost` gateway on another machine. An installed PWA has
 its own passkey world (see ARCHITECTURE.md, passkeys and origins), so the
 sign-in copy explains once that installing first and then enrolling is the
-smooth path. Native shells (Android WebView/GeckoView, iOS WKWebView) come
-later and wrap the same Home behind the Browser/Net/Exit ABI with an explicit
-host-auth adapter; there is no header bypass and no second GUI.
+smooth path. This guide covers Home in a mobile browser and as an installed PWA.
 
 ## Capsules on the phone stage (M6)
 
@@ -621,7 +555,7 @@ Escape, or picking an item closes it. It is bound by markup alone
 | System | menu button on the leading edge, on the page title's line, leads the push drawer at every phone width |
 | Inbox | the filters (the phone bar has no app menu) return as a two-segment row above the list; the request list is as tall as its requests (capped at 40 dvh); the detail follows directly |
 | People | Home renders the app's typed blocks in its panel, one task a screen with a way back; 44 px buttons and 16 px fields |
-| Archive | Home renders the list of items, a look into one item and the Extract controls as typed blocks; the web page is retired |
+| Archive | the larger screen, drawn by Home's own page: one pane at a time, the list or a file, with the Extract button above; the web page is retired |
 | Assistant | a vendor-ui target, so the room lands the size class; composer controls, the field, header buttons and session rows are 44 px, with the composer chips keeping their 32 px paint |
 | Browser | the navigation row spans the stage (no traffic-light inset) with 44 px controls; a sticky status's Copy is a 44 px snackbar action |
 
@@ -650,11 +584,11 @@ A first-party capsule fits the phone stage when:
 | M1 | viewport and input truth: `viewport-fit`, overscroll, `dvh`, form-factor module, keyboard inset |
 | M2 | 44 px bar with wallet/Overview in Control Centre, thumb-scrolled Dock that tucks under an open window behind a 24 px handle |
 | M3 | 44 px phone title bar for every chrome mode, boot hairline, Mission Control as the app switcher (title swipe, icon captions, touch Close), stage history for system back on Chromium/Gecko (buttons-only on WebKit, recorded above) |
-| M4 | launcher, Spotlight, Control Centre and Notification Centre as full sheets (the phone launcher later gave way to the Home grid) |
+| M4 | launcher, Spotlight, Control Centre and Notification Centre as full sheets (the Home grid replaces the phone launcher) |
 | M5 | touch grammar: long-press menus as bottom sheets; the phone Home as an app grid with pages and an edit mode (hold, drag, Done) |
-| M6 | shell-to-capsule size class, shared tokens and push drawer; phone layouts for Marketplace, Documents, Library, System, Inbox, Browser, People, Archive and the Assistant; every measured capsule at 0 small targets on both phone profiles |
+| M6 | shell-to-capsule size class, shared tokens and push drawer; phone layouts for Marketplace, Documents, Library, System, Inbox, Browser, People, Archive and the Assistant; the smoke requires zero undersized targets in the listed capsules on both phone profiles |
 | M7 | tablet and landscape |
-| M8 | PWA polish; native hosts are separate tasks |
+| M8 | PWA layout |
 
-Deferred on purpose: native shells, a service worker (the local gateway is
-the offline story), haptics, and any gesture that starts on capsule content.
+Native shells, service workers, haptics and gestures that start on capsule
+content are outside the scope of the shell checks.

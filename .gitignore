@@ -3,6 +3,8 @@
 /target-capsules/
 # Shared intermediate build dir (root .cargo/config.toml build-dir)
 /target-build/
+# What examples/two-shelves/make.py makes, in whichever folder it was started
+two-shelves-made/
 **/*.rs.bk
 # Main Cargo.lock committed for reproducible builds; negate the ignore
 !elastos/Cargo.lock
@@ -31,11 +33,13 @@ elastos/storage/
 *.gba
 
 # Vendored GBA runtime + tracked open-source ROM
-!capsules/gba-emulator/browser/mgba.js
-!capsules/gba-emulator/browser/mgba.wasm
+!examples/gba-viewer/page/browser/mgba.js
+!examples/gba-viewer/page/browser/mgba.wasm
+!capsules/gba-emulator/engine/mgba.wasm
+# The shared space that tests publish
+!examples/club-webspace/fixtures/readers_club.wasm
 
-# Allow tracked ROM templates (uCity Advance is open-source)
-!capsules/gba-ucity/ucity.gba
+# The game in the tree
 !capsules/gba-nonogram/nonogram.gba
 
 # Logs
@@ -92,6 +96,7 @@ plans/
 
 # Historical phase archives
 archive/
+!examples/archive-viewer/bus2/guests/archive/
 
 # Control graph tooling (internal codebase health)
 control_graph/
@@ -163,3 +168,6 @@ scripts/dev/dkms-docker/shared
 
 # Operator WalletConnect config is staged into release archives, outside source.
 /capsules/wallet-walletconnect/vendor/connector.json
+
+# Finished downloads of ElastOS Home, put here only to publish them
+/website/elastos/downloads/

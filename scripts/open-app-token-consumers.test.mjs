@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
-const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = path => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 function fn(source, name) {
   const plain = source.indexOf(`function ${name}(`);
   assert.ok(plain >= 0, name);
@@ -40,16 +41,25 @@ function fixture() {
   return { context, requests, clips, renew() { assert.ok(options?.onHomeToken); options.onHomeToken("fresh"); } };
 }
 
-test("Assistant requests and token listeners receive the replacement", async () => {
-  const f = fixture(), source = read("capsules/assistant/browser/harness-host.js");
+test("Assistant requests, Studio and token listeners receive the replacement", async () => {
+  const f = fixture(), source = read("scripts/fixtures/former-pages/assistant/browser/harness-host.js");
   vm.runInContext(source.slice(source.indexOf("let homeToken"), source.indexOf("/* ---- shell-core")).replaceAll("export ", ""), f.context);
   vm.runInContext(fn(source, "fetchJson"), f.context);
   f.context.homeOrigin = () => "https://home.fixture";
   vm.runInContext(fn(source, "getHomeGuiLaunchToken"), f.context);
-  const app = read("capsules/assistant/browser/home-agent.js");
+  const app = read("scripts/fixtures/former-pages/assistant/browser/home-agent.js");
   vm.runInContext(app.slice(app.indexOf("const clipboardOptions"), app.indexOf("/* A copy Home")), f.context);
+  const modes = read("scripts/fixtures/former-pages/assistant/browser/assistant-modes.js");
+  Object.assign(f.context, {
+    controllers: new Map(), structuredClone, URL, location: { href: "https://home.fixture/apps/assistant/" },
+    createAssistantApp: options => ({ ...options, initialize() {} }),
+  });
+  vm.runInContext(inner(modes, "controllerFor"), f.context);
+  const studio = f.context.controllerFor({ id: "studio-session" });
+  assert.equal(studio.getHomeToken(), "old");
   let observed; f.context.onHomeTokenChanged(token => { observed = token; });
   await f.context.fetchJson("/assistant"); f.renew(); await f.context.fetchJson("/assistant");
+  assert.equal(studio.getHomeToken(), "fresh");
   assert.deepEqual(f.requests.map(r => r.token), ["old", "fresh"]);
   assert.equal(observed, "fresh");
   assert.equal(f.clips[0].token, "fresh");
@@ -57,11 +67,11 @@ test("Assistant requests and token listeners receive the replacement", async () 
 });
 
 test("Library requests read the renewed state and replace Clipboard authority", async () => {
-  const f = fixture(), source = read("capsules/library/browser/src/app.js");
+  const f = fixture(), source = read("scripts/fixtures/former-pages/library/browser/src/app.js");
   vm.runInContext('const state = { homeToken: "old", mode: "browse" }; const queryParams = new URLSearchParams(window.location.search);', f.context);
   f.context.creatorHandoffQueryWithinHomeBounds = query => query;
   vm.runInContext(
-    read("capsules/library/browser/src/api.js")
+    read("scripts/fixtures/former-pages/library/browser/src/api.js")
       .replace(/^import\s+[\s\S]*?;\n+/gm, "")
       .replaceAll("export ", ""),
     f.context,
@@ -74,19 +84,18 @@ test("Library requests read the renewed state and replace Clipboard authority", 
   assert.equal(f.clips.length, 1); assert.equal(f.clips[0].retired, false); assert.equal(f.clips[0].token, "fresh");
 });
 
-test("Creator requests read the renewed token", async () => {
+test("Creator requests name the opening of its tab", async () => {
   const f = fixture(), source = read("capsules/creator/browser/creator.js");
-  f.context.connectHomeNavigation = f.context.createHomeNavigationClient;
-  f.context.query = new URLSearchParams("?home_origin=https://home.fixture");
-  const start = source.indexOf("  let homeToken =");
+  f.context.tab = { opening: "tab-one" };
+  const start = source.indexOf("  const homeToken = tab ? tab.opening");
   vm.runInContext(source.slice(start, source.indexOf("\n  const els = {", start)), f.context);
   vm.runInContext(inner(source, "providerApiEnvelope"), f.context);
-  await f.context.providerApiEnvelope("status", {}); f.renew(); await f.context.providerApiEnvelope("status", {});
-  assert.deepEqual(f.requests.map(r => r.token), ["old", "fresh"]);
+  await f.context.providerApiEnvelope("status", {});
+  assert.deepEqual(f.requests.map(r => r.token), ["tab-one"]);
 });
 
 test("Marketplace requests and content reads use the replacement token", async () => {
-  const f = fixture(), source = read("capsules/marketplace/browser/marketplace.js");
+  const f = fixture(), source = read("scripts/fixtures/former-pages/marketplace/browser/marketplace.js");
   const readers = [];
   f.context.createContentReader = ({ token }) => {
     const reader = { token, setToken(value) { this.token = value; } };
@@ -122,11 +131,11 @@ class FakeNode {
 
 test("An open Marketplace model detail keeps its operation and sends the replacement token", async (t) => {
   const source = read("capsules/_shared/model-management.js");
-  for (const copy of ["marketplace", "system"]) assert.equal(read(`capsules/${copy}/browser/model-management.js`), source);
+  for (const copy of ["../scripts/fixtures/former-pages/marketplace/browser", "home/browser/settings"]) assert.equal(read(`capsules/${copy}/model-management.js`), source);
   const cid = `bafybei${"a".repeat(52)}`;
   const preparation = { operation_id: "op-1", cid, state: "preparing", total_bytes: 1000, completed_bytes: 100,
     cancel_requested: false, admitted: false, activation_pending: false, failure_class: null };
-  const manifest = JSON.parse(read("capsules/marketplace/capsule.json"));
+  const manifest = JSON.parse(read("capsules/marketplace/sealed/capsule.json"));
   const interfaces = manifest.interfaces.map(iface => ({ capsule: manifest.name, interface: iface,
     bindings: iface.methods.map(method => ({ method: method.id, executable: true })) }));
   const requests = [], timers = [];

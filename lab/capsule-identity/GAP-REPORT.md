@@ -1,50 +1,8 @@
 # Gap report: the capsule manifest and publish path against PRINCIPLES 13 and 15
 
-- **Commit read:** `c641bcff21d9ceaad769b1ed89529d541ffd8766` (`spike/agent-host`, from `git rev-parse HEAD`).
-- **Develop it contains:** Elacity develop `3beb816438fd567145a8d725e22465bd83277cf0`. It is the second
-  parent of the merge `d465df3bc` (`git show --no-patch --format=%P d465df3bc`), and
-  `git log --format=%H c641bcff21d9ceaad769b1ed89529d541ffd8766` lists that merge.
-- **Date:** 2026-10-26.
-- **Scope:** A document for Flint to pass to Anders. Read from code at one commit; nothing was run; it asks questions, it is not a contract.
-- **Revision (task 008, 2026-10-26):** adds "Open Runtime issues", a "Runtime issue:" line for each open entry,
-  an issue note for each question, and two corrections from 006's passing review (c3 and 15.2). The commit read
-  is kept: it already holds the lab harness (`git cat-file -e c641bcff21d9ceaad769b1ed89529d541ffd8766:lab/capsule-identity/src/lib.rs`
-  succeeds), so no citation moved and the table below is unchanged. Claim scope: a document read at one commit,
-  plus the four issue texts read with `gh`; nothing was run. Each check is listed under "Open Runtime issues".
-- **Revision (task 021, 2026-10-26):** records Anders's answers to Q2, Q3, Q4, Q6, Q7 and Q10, as Flint relayed
-  them, with the lab work that answers each (new section "Anders's answers and the lab prototypes"), and rewrites
-  "What the lab harness shows and does not show". It names a second commit read, for the lab files only:
-  `01f6add1fb9c8ee5579efc577ddbd53c29f1b7c9` (`spike/agent-host` after PR #246, the base this task's branch
-  starts from: `git rev-parse HEAD` before the task's first commit). The Runtime part keeps
-  `c641bcff21d9ceaad769b1ed89529d541ffd8766` and every Runtime citation as it is. Each of the 17 cited files under
-  `elastos/` or `scripts/` (the table below) was checked with
-  `git diff --quiet c641bcff21d9ceaad769b1ed89529d541ffd8766 01f6add1fb9c8ee5579efc577ddbd53c29f1b7c9 -- <file>`:
-  all 17 are unchanged, `elastos/crates/elastos-server/src/runtime.rs` among them, so no file is listed as changed
-  and no Runtime citation needed re-reading. The same check finds `PRINCIPLES.md`, `components.json` and the four
-  cited files under `docs/` unchanged too. A lab citation added by this revision is at `01f6add1f` unless it names
-  `c641bcff2`. Claim scope: read at two commits, plus five issue texts read with `gh`; only `git` and read-only
-  `gh` were run (with `grep` to filter their output). The citation count is under "Open Runtime issues".
-- **Revision (task 026, 2026-10-27):** records Anders's B1 split and B2 boundary, as Flint relayed them on
-  2026-10-26 (new section "B1 and B2 (Anders, 26 Oct)" in "Anders's answers and the lab prototypes"), and adds
-  one sentence to "What the lab harness shows and does not show" that points to it. Lab commit read:
-  `563017a7ac048949ef76b8d9c072fd0fca39c8f7` (`spike/agent-host` after PR #297, from `git rev-parse HEAD` before
-  the task's first commit). Every citation in the new section is at that commit; 021's lab citations stay at
-  `01f6add1f`, and the Runtime citations stay at `c641bcff2`. Claim scope: read at one more commit; only `git`
-  was run, and no issue was read again. The citation count is under "Open Runtime issues".
-- **Revision (task 033, 2026-10-27):** adds one dated paragraph, "B1 through a lab stand-in (27 Oct, tasks 032
-  and 033)", after "B1 and B2 (Anders, 26 Oct)". Its lab base is `693c3681db472d565a2ce07abc9ec2c9a7e0b7e0`
-  (`git rev-parse HEAD` before the task's first commit); it names tests and README sections, not lines. No
-  Runtime file was read again, every Runtime citation stays at `c641bcff2`, and no issue was read.
-- **Revision (task 040, 2026-10-27):** adds one dated paragraph after task 033's in "B1 through a lab stand-in (27
-  Oct, tasks 032 and 033)": #309 has no launch-by-CID ask, and the lane routes it to Flint. Its lab base is
-  `c6e2d58d5e298e3fa7d07908841ce4ca0a64f6f2` (task 038's head): 040 read its files there, where its build started.
-  The runner then moved the build onto `9bd83949183e18ee4f343ef830af0e7467e78b3c` (task 039's head) before the
-  commit, so `9bd839491` is the commit's parent. The two differ only in `lab/capsule-identity/SECOND-REVIEW.md`
-  (`git diff --name-only`), so no citation changes. It reads #309 at
-  `513988ebd` and one more Runtime file, `elastos/crates/elastos-server/src/api/routes.rs`, at that base, which
-  `git diff --quiet` finds the same as at `c641bcff2`. Every other Runtime citation stays at `c641bcff2`, and no
-  issue was read. Corrected by task 043, on 2026-10-27: the bullet said `c6e2d58d5` was `git rev-parse HEAD` before
-  the first commit; the parent is `9bd839491` (Cursor's FOLLOWUP on 040).
+This report compares the manifest and publish paths at `c641bcff21d9ceaad769b1ed89529d541ffd8766`
+with the package rules. The lab sections cite separate revisions. Their tests
+describe prototypes and do not establish Runtime behavior.
 
 Each cited file under `elastos/` or `scripts/`, checked with
 `git diff --stat 3beb816438fd567145a8d725e22465bd83277cf0 c641bcff21d9ceaad769b1ed89529d541ffd8766 -- <file>`:
@@ -74,12 +32,7 @@ also the same as develop. The lab files are not in develop
 (`git ls-tree -r --name-only 3beb816438fd567145a8d725e22465bd83277cf0 -- lab/capsule-identity` prints nothing).
 
 **How to read it.** A citation is `path:line` and then the text on that line at the commit read (a part of
-the line when the line is long). Paths under `elastos/crates/` are given in full. A verdict is "matches", "gap"
-or "not covered by the code read". "Unverified" marks what reading did not confirm. The task's questions are
-answered in 13.4 (a, b), 15.1 (c, d) and 15.3 (e). Questions for Anders are numbered Q1 to Q10 and listed again
-at the end. This is a gap list, not a security review: a weakness in shipping code is not described in any
-entry; it is one line at the end of Questions, for Sasha, with its file paths only. Each open entry has a
-"Runtime issue:" line that names the issue whose text covers it, as set out in the next section.
+the line when the line is long). Paths under `elastos/crates/` are given in full.
 
 ## Open Runtime issues
 
@@ -110,13 +63,7 @@ How the "Runtime issue:" lines were made:
 - A line names an issue only where that issue's own text names the point, and quotes those words. 470's
   acceptance asks in general that "`PRINCIPLES.md`, capsule docs, roadmap docs and implementation contracts
   agree"; that general aim alone is not counted as covering a point.
-- "None of 463, 464, 465 or 470 covers this" is about these four texts only. The other children of 470
-  (461, 462, 466 to 469 and 471) were not read.
-- No entry of this report is on the manifest's ABI values or `runtime_abi`, so no line names 463.
-- The "security finding, details for Sasha" line gets no "Runtime issue:" line and stays as it was.
-- Not run: no Runtime code, test or build was run for this report. The `git diff --stat` re-check of cited files
-  was not needed: the commit read was kept (see the header). Each `path:line` citation, old and new, was checked
-  against `git show c641bcff21d9ceaad769b1ed89529d541ffd8766:<path>`: 172 found, 172 match.
+- The review covers only the issues listed here. The manifest ABI is outside its scope.
 
 Read again for task 021 on 2026-10-26 with
 `gh issue view <n> --repo Elacity/elastos-runtime --json number,title,state,body` for `<n>` = 465, 274, 285, 213
@@ -132,25 +79,6 @@ the quotes below come from. 465 and 464 are as above, still OPEN. The three new 
 - https://github.com/Elacity/elastos-runtime/issues/213 — "Publisher key rotation without reinstalling: a root
   key delegates release signing keys", OPEN, read 2026-10-26. Its acceptance asks for a delegated signing key,
   signing-key rotation and root rotation, each with tests.
-
-Citations of task 021: each new or changed `path:line` citation (in the header, in "Anders's answers and the lab
-prototypes" and in the rewritten lab section) was checked against
-`git show 01f6add1fb9c8ee5579efc577ddbd53c29f1b7c9:<path>`, or against `c641bcff2` where it says so, by its
-line number and its quoted text: 69 found, 69 match (a citation used twice is counted twice). Two of the 69 are
-at `c641bcff2`: `lab/capsule-identity/src/lib.rs:73`, and the b3 line
-`elastos/crates/elastos-server/src/runtime.rs:366`, quoted again, not re-read, in the lab section's last "Not
-shown". The header adds no `path:line` citation. Of 008's 172, the rewritten lab section drops five
-(`lab/capsule-identity/README.md:9`, `:11`, `:158` and `:165`, and `lab/capsule-identity/src/lib.rs:423`, all at
-`c641bcff2`) and keeps one, `lab/capsule-identity/src/lib.rs:73` at `c641bcff2`, which is counted again in the
-69. The other 166 are not changed and keep 008's check. Round 1 of this task read the lab at an older commit,
-`f1f627250`, before tasks 019 and 020 merged; round 2 moved every lab citation to `01f6add1f` and checked each
-again there.
-
-Citations of task 026: each `path:line` citation in "B1 and B2 (Anders, 26 Oct)" was checked against
-`git show 563017a7ac048949ef76b8d9c072fd0fca39c8f7:<path>`, by its line number and its quoted text (with
-`git grep -n -F <text> 563017a7ac048949ef76b8d9c072fd0fca39c8f7 -- <path>`): 16 found, 16 match. The header, the
-amended sentence in "Anders's answers and the lab prototypes" and the pointer in the lab section add no `path:line`
-citation. 021's 69 and 008's other 166 are not changed and keep their checks.
 
 ## PRINCIPLES 13
 
@@ -183,7 +111,7 @@ citation. 021's 69 and 008's other 166 are not changed and keep their checks.
      (https://github.com/Elacity/elastos-runtime/issues/274, not read) "owns the switch that requires them, one
      release after 0.8.0". Its "What changes" adds that a capsule that leaves the release "carries its own
      signature and record".
-   - **Q1 for Anders:** Is the next release still the one that sets `REQUIRED` to true?
+   - **Q1:** Is the next release still the one that sets `REQUIRED` to true?
 3. **The signed manifest is the checking Runtime's own serialization, not the bundle's bytes.** Verdict: gap.
    - The Runtime parses `capsule.json` into its type:
      `elastos/crates/elastos-server/src/runtime.rs:258` `let manifest: CapsuleManifest = serde_json::from_str(&manifest_data).map_err(|e| {`
@@ -205,7 +133,7 @@ citation. 021's 69 and 008's other 166 are not changed and keep their checks.
      Whether such a manifest with two or more `providers` entries serializes in the same order when it is signed
      and when it is checked was not tested.
    - Runtime issue: none of 463, 464, 465 or 470 covers this.
-   - **Q2 for Anders:** Should the signed manifest be the manifest's own bytes in the bundle, so a signature does
+   - **Q2:** Should the signed manifest be the manifest's own bytes in the bundle, so a signature does
      not depend on the checking Runtime's types?
 4. **Admission is a separate decision under each Home's own policy.** Verdict: matches.
    - `elastos/crates/elastos-server/src/runtime.rs:188` `pub async fn configure_capsule_admission(`
@@ -289,7 +217,7 @@ citation. 021's 69 and 008's other 166 are not changed and keep their checks.
     identity. P13 and the docs name one complete bundle CID.
   - Runtime issue: none of 463, 464, 465 or 470 covers this. 465 asks that "Release tooling records capsule
     CIDs" but does not say which CID form.
-  - **Q3 for Anders:** Which single CID form is the package identity for every capsule kind, so that records,
+  - **Q3:** Which single CID form is the package identity for every capsule kind, so that records,
     catalogs and Homes all name a capsule the same way?
 - **a3. Provider capsules: the manifest and the binary are two rows.** Verdict: gap.
   - The manifest and its icons are one archive:
@@ -303,7 +231,7 @@ citation. 021's 69 and 008's other 166 are not changed and keep their checks.
   - Gap: no one name covers a provider's manifest and its executable payload. Each half is signed, but in a
     record of its own.
   - Runtime issue: 465, "Sign the whole closure: the signature or record covers every file the capsule loads".
-  - **Q4 for Anders:** Should a provider capsule's manifest and binary be named and signed as one closure, like
+  - **Q4:** Should a provider capsule's manifest and binary be named and signed as one closure, like
     other capsules?
 - **a4. Model content capsules: a DAG-PB closure CID in a signed catalog entry.** Verdict: matches.
   - `elastos/crates/elastos-server/src/api/capsule_inventory.rs:181` `anyhow::bail!("model package requires a canonical DAG-PB SHA-256 closure CIDv1");`
@@ -368,7 +296,7 @@ citation. 021's 69 and 008's other 166 are not changed and keep their checks.
     form that no code read resolves (P12).
   - Runtime issue: none of 463, 464, 465 or 470 covers this. 465's "nested hash checks at admission" are for
     "every file the capsule loads", not for the other capsules a manifest names.
-  - **Q5 for Anders:** Should a reference to another capsule (`requires`, `viewer`) be pinned to that capsule's
+  - **Q5:** Should a reference to another capsule (`requires`, `viewer`) be pinned to that capsule's
     CID, at least in the signed release? If not, should the `viewer` comment drop "or CID"?
 
 ### 13.5 Service offers are not package identity
@@ -443,7 +371,7 @@ citation. 021's 69 and 008's other 166 are not changed and keep their checks.
   - Runtime issue: 465, in part. It asks that "Release tooling records capsule CIDs, signatures, publisher DID
     and content hashes", and that for a capsule that leaves the release, its docs "say who signs and what the
     signature covers". It does not say that the manifest `signature` itself names a DID.
-  - **Q6 for Anders:** Should the manifest signature name its signer as a `did:key` that is checked against the
+  - **Q6:** Should the manifest signature name its signer as a `did:key` that is checked against the
     accepted publisher DIDs, as the per-capsule record does (c2), so a pass names its publisher?
 - **c2. The per-capsule record names a verified DID.** Verdict: matches.
   - `elastos/crates/elastos-server/src/capsule_record.rs:33` `pub(crate) signer_did: String,`
@@ -513,7 +441,7 @@ The lab CID of task 005 is a lab value, not a Runtime scheme, so it is not count
   - Gap: one operation, signing a capsule, has two schemes with different trust rules (P10).
   - Runtime issue: none of 463, 464, 465 or 470 covers this. 465 says "the signature or record" and does not
     pick one scheme.
-  - **Q7 for Anders:** Is scheme 1 still needed? If not, can capsules be signed only through scheme 2, so there
+  - **Q7:** Is scheme 1 still needed? If not, can capsules be signed only through scheme 2, so there
     is one path?
 - **d2. Two row shapes in `components.json`.** Verdict: gap.
   - The docs already ask for one shape:
@@ -530,7 +458,7 @@ The lab CID of task 005 is a lab value, not a Runtime scheme, so it is not count
   - Read from the lines above, not run: on a Home whose installed release lists records, this check would find
     no `capsules` entry and refuse the capsule. Unverified: whether any capsule reaches this check on such a
     Home.
-  - **Q8 for Anders:** Once releases list records, which row shape should that launch check read, and can the
+  - **Q8:** Once releases list records, which row shape should that launch check read, and can the
     `capsules` shape then be retired?
 
 ### 15.2 External repositories and gateways stay behind content-provider contracts; imports end in the same CID path
@@ -549,7 +477,7 @@ The lab CID of task 005 is a lab value, not a Runtime scheme, so it is not count
   supports the verdict for CID verification only; this report claims nothing more from it.
 - A P10 point, not a P15 gap: the raw route is a second import route, beside the provider's own operations:
   `elastos/crates/elastos-server/src/publish.rs:374` `// that provider's own local Kubo endpoint as well.`
-- **Q9 for Anders:** Should the IPFS provider take raw blocks itself, so the publisher has one import route?
+- **Q9:** Should the IPFS provider take raw blocks itself, so the publisher has one import route?
 - Not covered by the code read: imports from external repositories. The docs place them in a gateway provider:
   `docs/CONTENT_CAPSULE_DISTRIBUTION.md:544` `If Hugging Face support is added, it belongs in a dedicated gateway provider`
   - Runtime issue: none of 463, 464, 465 or 470 covers this.
@@ -580,7 +508,7 @@ The lab CID of task 005 is a lab value, not a Runtime scheme, so it is not count
   closure's object manifest is, by the changelog's claim. Unverified: whether release capsules meet the
   bullet's condition, content graphs that "need traversal or synchronization".
 - Runtime issue: none of 463, 464, 465 or 470 covers this.
-- **Q10 for Anders:** Should every published capsule use the model closure's form (a DAG-PB closure with an
+- **Q10:** Should every published capsule use the model closure's form (a DAG-PB closure with an
   object manifest), so one manifest form serves traversal for every capsule kind? That would also answer Q3.
 
 ### 15.4 Encrypted content uses the normal content path
@@ -605,15 +533,13 @@ The lab CID of task 005 is a lab value, not a Runtime scheme, so it is not count
 
 ## Questions
 
-Q1 to Q10 are for Anders, each from the entry named. Each says which of the four issues read (see "Open Runtime
-issues") already asks or answers it. The last line is for Sasha. Anders's relayed answers to Q2, Q3, Q4, Q6, Q7
-and Q10 are in the next section; the questions below stay as they were asked.
+Each question refers to the matching section. The prototype results follow the questions.
 
 - Q1 (13.2): Is the next release still the one that sets `REQUIRED` to true?
   465 answers it: issue 274 "owns the switch that requires them, one release after 0.8.0". The report adds the
   code comment (13.2, point 2):
   `elastos/crates/elastos-server/src/capsule_record.rs:16` `/// release lists them. The next release sets this, and a release without`
-  so Anders can confirm the two still agree.
+  to compare the source rule with the issue.
 - Q2 (13.2): Should the signed manifest be the manifest's own bytes, not the checking Runtime's serialization?
   No issue read asks it.
 - Q3 (13.4 a2): Which single CID form is the package identity for every capsule kind?
@@ -637,20 +563,18 @@ and Q10 are in the next section; the questions below stay as they were asked.
   No issue read asks it.
 - Q10 (15.3): Should every published capsule use the model closure's object form?
   No issue read asks it.
-- security finding, details for Sasha: `elastos/crates/elastos-runtime/src/signature/verifier.rs`, `elastos/crates/elastos-server/src/runtime.rs` and `elastos/crates/elastos-server/src/trust_cmd.rs`.
 
-## Anders's answers and the lab prototypes
+## Package rules and lab prototypes
 
-Added by task 021. Flint relayed Anders's answers to this lane on 2026-10-26 at 10:40. They are quoted here as
-relayed; the lane's inbox is not in this repo. His summary: "The package CID identifies complete contents; a
-separate signed record names the publisher and its claims; Runtime decides admission." Rong's note of 10:45 adds
-that "shared capsule identity" is still undefined, so the lab does not define it, and that grants and tokens bind
+The package CID identifies the complete contents. A separate signed record
+names the publisher and its claims. Runtime decides admission. The lab
+leaves shared capsule identity undefined. Grants and tokens bind
 to a CID, never a name. The lab's record has no name field:
 `lab/capsule-identity/README.md:804` `record binds a CID and never a capsule name, and a grant or a token built on`
 
 Each entry is lab evidence for one answer: a prototype, not the Runtime's format, and no admission decision.
 README sections are cited by their heading line and tests by their `fn` line, at `01f6add1f`, except in "B1 and
-B2 (Anders, 26 Oct)", added by task 026, whose citations are at that revision's `git rev-parse HEAD`,
+B2", added by task 026, whose citations are at that revision's `git rev-parse HEAD`,
 `563017a7a`. This report did not run the tests.
 
 ### Q2: the CID covers the exact bytes, and a signed record binds it
@@ -778,22 +702,22 @@ B2 (Anders, 26 Oct)", added by task 026, whose citations are at that revision's 
 
 ### Admission stays the Runtime's
 
-Anders's summary keeps admission with the Runtime. Task 007 shows that a valid test-key signature grants nothing
+The contract keeps admission with the Runtime. Task 007 shows that a valid test-key signature grants nothing
 and that the library exports identity checks only:
 `lab/capsule-identity/tests/not_admission.rs:56` `fn valid_signature_grants_nothing_by_itself() {`
 and `lab/capsule-identity/tests/not_admission.rs:315` `fn the_harness_exports_only_identity_checks() {`
 Not shown: what the Runtime would decide. Grants are issue 464
 (https://github.com/Elacity/elastos-runtime/issues/464).
 
-### B1 and B2 (Anders, 26 Oct)
+### B1 and B2
 
-Added by task 026. Anders replied to the gap map on 2026-10-26, and Flint relayed the reply to this lane at
-23:18. It is quoted here as relayed; the lane's inbox is not in this repo: "the CID component command exists and
+The prototype has the following scope.
+The CID component command exists and
 applies the current signature policy but does not establish complete signed-package verification; B1's narrow
-first step is the record-to-launch repair plus a regression test (#274, Runtime side, cx-agent-conformance writes
+first step is the record-to-launch repair plus a regression test (#274, Runtime side, agent-conformance writes
 the black-box row); full B1 needs complete-package verification (#465). Label any lab rejection of an altered
 content provider that happens before capsule CID validation as 'pre-CID, not B1 evidence'. B2: semantics before
-encoding; the ask-to-operation mapping now lives in lab/bus-v2-proposal/ (new lane cu-bus-v2-proposal), so this
+encoding; the ask-to-operation mapping now lives in lab/bus-v2-proposal/ (new lane bus-v2-proposal), so this
 lane writes no B2 encoding."
 
 Each citation in this section is at `563017a7a`, the lab commit task 026 read (see the header). This report did
@@ -803,7 +727,7 @@ not run the tests.
   signed-package verification. B1's narrow first step is the record-to-launch repair and its regression test, on
   the Runtime side: issue 274 (https://github.com/Elacity/elastos-runtime/issues/274). Full B1 needs
   complete-package verification: issue 465 (https://github.com/Elacity/elastos-runtime/issues/465). The black-box
-  row is cx-agent-conformance's, and this lane writes none. This revision records the reply as relayed: it did not
+  row is agent-conformance's, and this lane writes none. This revision records the reply as relayed: it did not
   read the command's code, and it did not read 274 or 465 again.
 - (b) What the lab's B1 test shows. A valid test-key signature grants nothing, and the library exports identity
   checks only:
@@ -842,7 +766,7 @@ not run the tests.
   The lab never parses `sidecar`:
   `lab/capsule-identity/README.md:301` ``capsule's name. The lab never parses `sidecar`: to the lab CID it is one more``
   Not shown: what an ask means, or how one is encoded. The ask-to-operation mapping is in `lab/bus-v2-proposal/`
-  (its `CORE-CALLS-PROPOSAL.md`, lane cu-bus-v2-proposal), named here and not cited by line. This lane writes no
+  (its `CORE-CALLS-PROPOSAL.md`, lane bus-v2-proposal), named here and not cited by line. This lane writes no
   B2 encoding, no ask schema and no mapping.
   27 Oct, task 035: the lab stand-in (next section) hands a launched instance only the `sidecar` bytes of the
   checked, signed bundle it launched, read through a lab test seam, not a route, so a change on disk after launch
@@ -853,7 +777,7 @@ not run the tests.
   Runtime hands no asks to anything and did nothing here.
   28 Oct, task 044: until task 044, only the call-time re-read (F-CI35a, a stub in which `asks_of` reads the
   folder) was caught; a stub that reads `sidecar` from the folder at launch, after the walk, passed both tests
-  above, as the 041 second review's FOLLOWUP found (`SECOND-REVIEW.md`, the #730 section). That stub now fails too
+  above, as a later check found. That stub now fails too
   (`standin_takes_the_asks_from_the_walk_not_the_folder`, F-CI44a), through a lab test seam, not a route, that
   changes the stored bytes between the walk and the launch.
 
@@ -878,8 +802,8 @@ Runtime still launches by path (the README section named above cites its launch 
 launch by CID (see the next paragraph), so the stand-in's `cid` request field is a lab field. No shell approval is
 modelled.
 
-Added by task 040, on 2026-10-27 (Rong's note, routed to Flint). The interface the stand-in copies is draft PR
-#309, read at `513988ebd` (`513988ebdb29c31f74e5d6f1729af13449482f87`, local ref `spike/cursor/runtime-asks-ad52`,
+The stand-in uses the interface from draft PR
+#309, read at `513988ebd` (`513988ebdb29c31f74e5d6f1729af13449482f87`,
 committed 2026-10-26 19:23 UTC). #309 names launch by content id as out of scope, under its `## Out of scope`
 (`lab/runtime-asks/README.md:179`):
 (`lab/runtime-asks/README.md:181-183` at `513988ebd`
@@ -894,12 +818,11 @@ the file is as at the report's Runtime commit). The nearest ask, RA-6's RI-2, sa
 answers and that the answer holds a `session_id`, and it asks for no request field
 (`lab/runtime-asks/06-resident-instances-core.md:24` at `513988ebd`
 ``| RI-2 | `POST /api/capsules` answers once the instance is admitted, before `start` returns, with its `session_id` | M (2) |``).
-So a launch by bundle CID, and a publisher-record check before launch, have no #309 ask. The lane routes that ask
-to Flint, for #309: `POST /api/capsules` takes a bundle CID, and the Runtime refuses before launch a bundle whose
+The proposed extension to `POST /api/capsules` takes a bundle CID. Runtime refuses before launch a bundle whose
 bytes do not give that CID or whose publisher record does not verify. Runtime issues: issue 274
-(https://github.com/Elacity/elastos-runtime/issues/274, the record-to-launch repair, Anders's narrow first step)
+(https://github.com/Elacity/elastos-runtime/issues/274, the record-to-launch repair)
 and issue 465 (https://github.com/Elacity/elastos-runtime/issues/465, complete-package verification), both named
-in "B1 and B2 (Anders, 26 Oct)" above. A later push to #309 may add the ask, so its head is to be read again before
+in "B1 and B2" above. A later push to #309 may add the ask, so its head is to be read again before
 the ask is routed. Not shown: the Runtime did nothing here; it ran nothing, no Runtime file changed, and it still
 launches by `path`. The stand-in's `cid` request field stays a lab field, with no field of the Runtime's launch
 request for it to land on. This paragraph only reads two commits with `git`; no issue was read again.
@@ -913,7 +836,7 @@ request for it to land on. This paragraph only reads two commits with `git`; no 
 Rewritten by task 021 for the lab commit read, `01f6add1f`. Each citation here is at that commit, except the one
 sentence on `c641bcff2` and the Runtime line in the last "Not shown", which is the b3 citation as it stands.
 What the lab's B1 and B2 tests show and do not show, and the `pre-CID, not B1 evidence` label, are in "B1 and B2
-(Anders, 26 Oct)" above.
+" above.
 Changed by task 038, on 2026-10-27: a third exception is the sentence below on the lab's launch path, which cites
 README at `dd84ef2fe` (`dd84ef2feed8ec62d6bd8c4f921efc390e8c5e9d`, this task's base), and keeps its `01f6add1f`
 quote only as the record of what README said then.

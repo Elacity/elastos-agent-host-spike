@@ -4,7 +4,7 @@
 ;; Wait for one host event before reading, so tests can keep two instances live.
 ;; A dash represents None; an unbound launch keeps the original four fields.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -24,12 +24,12 @@
   (type $events (stream $event))
   (type $reply (result (error $error)))
   (type $run (func async (param "events" $events) (result $reply)))
-  (import "elastos:bus/runtime@2.0.0" (instance $runtime
+  (import "elastos:core/runtime@0.1.0" (instance $runtime
     (type $info (record (field "abi" string) (field "runtime-version" string)
       (field "capsule-cid" (option string))))
     (export "runtime-info" (type $public-info (eq $info)))
     (export "info" (func (result $public-info)))))
-  (import "elastos:bus/identity@2.0.0" (instance $identity
+  (import "elastos:core/identity@0.1.0" (instance $identity
     (type $context (record (field "principal" (option string))
       (field "principal-did" (option string)) (field "capsule" string)
       (field "session" string) (field "device" (option string))))
@@ -71,12 +71,12 @@
     (export "context" (func $shim-context))
     (export "done" (func $shim-done)))
   (core module $guest
-    (import "elastos:bus/types@2.0.0" "read" (func $read (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "new" (func $new (result i32)))
-    (import "elastos:bus/types@2.0.0" "join" (func $join (param i32 i32)))
-    (import "elastos:bus/types@2.0.0" "info" (func $info (param i32)))
-    (import "elastos:bus/types@2.0.0" "context" (func $context (param i32)))
-    (import "elastos:bus/types@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:core/types@0.1.0" "read" (func $read (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "new" (func $new (result i32)))
+    (import "elastos:core/types@0.1.0" "join" (func $join (param i32 i32)))
+    (import "elastos:core/types@0.1.0" "info" (func $info (param i32)))
+    (import "elastos:core/types@0.1.0" "context" (func $context (param i32)))
+    (import "elastos:core/types@0.1.0" "done" (func $done (param i32 i32 i32 i32)))
     (global $events (mut i32) (i32.const 0))
     (global $set (mut i32) (i32.const 0))
     (memory (export "memory") 1)
@@ -135,7 +135,7 @@
       local.get $event i32.const 2 i32.ne if unreachable end
       local.get $result i32.const 15 i32.and if unreachable end
       call $report))
-  (core instance $guest-i (instantiate $guest (with "elastos:bus/types@2.0.0" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:core/types@0.1.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $info-lowered (canon lower (func $info) (memory $memory) (realloc $realloc)))
@@ -163,4 +163,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

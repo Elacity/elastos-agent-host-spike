@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { spoken } from "./words.mjs";
 
 const { chromium } = await importProductSmokePlaywright();
 const browser = await chromium.launch(productSmokeLaunchOptions());
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  const source = readFileSync(new URL("../capsules/home/browser/home-frame.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("../capsules/home/browser/home-frame.js", import.meta.url), "utf8"));
   await page.setContent('<section id="frame" data-app="notes"></section>');
   await page.addScriptTag({ type: "module", content: source + `
     window.sent = [];

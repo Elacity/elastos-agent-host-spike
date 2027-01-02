@@ -25,7 +25,8 @@ describe("Hello, in one question", () => {
       assert.deepEqual((await card.innerText()).split("\n").map((line) => line.trim()).filter(Boolean),
         ["Welcome to your Home", QUESTION, "Continue", "Then your fingerprint, face or PIN. That is your key from now on.", "I already have a Home"]);
       assert.doesNotMatch(await words(page), NEVER);
-      assert.ok(await brightness(page) > 40, "the landscape stands behind the question");
+      // Above and below the card, which is dark itself and fills the middle of a phone.
+      assert.ok(await brightness(page, [0.05, 0.15, 0.85]) > 40, "the landscape stands behind the question");
       for (const part of [card, name, card.getByRole("button", { name: "Continue" }), card.getByRole("button", { name: "I already have a Home" })]) {
         assert.ok((await fits(page, part)).height >= 43.5);
       }

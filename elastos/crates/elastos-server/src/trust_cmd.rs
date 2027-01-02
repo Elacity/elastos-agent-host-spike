@@ -8,15 +8,15 @@ use elastos_runtime::signature::{
 
 #[derive(Subcommand)]
 pub enum KeysCommand {
-    /// Generate a new signing keypair
+    #[command(about = say!("cli.generate_a_new_signing_keypair"))]
     Generate {
-        /// Output directory for keys (creates private.key and public.key)
+        #[arg(help = say!("cli.output_directory_for_keys_creates_private_key"))]
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
     },
-    /// Print the stable P2P node ID (derived from device key)
+    #[command(about = say!("cli.print_the_stable_p2p_node_id_derived_from"))]
     NodeId,
-    /// Open the publisher key in this Home's ElastOS data folder
+    #[command(about = say!("cli.open_the_publisher_key_in_this_homes_elastos"))]
     Publisher,
 }
 
@@ -34,8 +34,8 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
                 anyhow::ensure!(
                     path.symlink_metadata()
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-                    "{} is there already, so no new key was made. Choose another folder with --output.",
-                    path.display()
+                    say!("cli.path_is_there_already_so_no_new_key_was_made"),
+                    path = path.display()
                 );
             }
             let private_hex = hex::encode(signing_key.to_bytes());
@@ -44,17 +44,27 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
             let public_hex = hex::encode(verifying_key.as_bytes());
             std::fs::File::create_new(&public_path)?.write_all(public_hex.as_bytes())?;
 
-            println!("Generated new keypair:");
-            println!("  Private key: {}", private_path.display());
-            println!("  Public key:  {}", public_path.display());
-            println!("\nPublic key (for sharing): {}", public_hex);
+            tell!("cli.generated_new_keypair");
+            tell!(
+                "cli.private_key_private_path",
+                private_path = private_path.display()
+            );
+            tell!(
+                "cli.public_key_public_path",
+                public_path = public_path.display()
+            );
+            tell!(
+                "cli.public_key_for_sharing_public_hex",
+                public_hex = public_hex
+            );
         }
         KeysCommand::NodeId => {
             let data_dir = elastos_server::sources::default_data_dir();
-            let (_signing_key, did) = elastos_identity::load_or_create_did(&data_dir)?;
+            let did = elastos_identity::runtime_did(&data_dir)?;
             println!("{}", did);
         }
         KeysCommand::Publisher => {
+            crate::security_cmd::ask_for_signing_keys_here();
             elastos_server::publisher_key::print_publisher_key(
                 &elastos_server::publisher_key::publisher_key_data_dir()?,
             )?;
@@ -66,25 +76,32 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
 
 pub fn run_sign_bundle(folder: PathBuf, out: Option<PathBuf>) -> anyhow::Result<()> {
     let data_dir = elastos_server::publisher_key::publisher_key_data_dir()?;
+    crate::security_cmd::ask_for_signing_keys_here();
     let signed = elastos_server::publisher_key::sign_bundle(&data_dir, &folder, out.as_deref())?;
     println!(
         "{}",
         elastos_server::publisher_key::sign_bundle_json(&signed)?
     );
-    eprintln!("{}", elastos_server::publisher_key::SIGN_BUNDLE_LINE);
+    eprintln!(
+        "{}",
+        elastos_server::words::again(elastos_server::publisher_key::SIGN_BUNDLE_LINE)
+    );
     if signed.record_inside {
-        eprintln!("{}", elastos_server::publisher_key::RECORD_INSIDE_LINE);
+        eprintln!(
+            "{}",
+            elastos_server::words::again(elastos_server::publisher_key::RECORD_INSIDE_LINE)
+        );
     }
     Ok(())
 }
 
 pub fn run_sign(path: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     let key_hex = std::fs::read_to_string(&key)?;
-    let key_bytes =
-        hex::decode(key_hex.trim()).map_err(|e| anyhow::anyhow!("Invalid key format: {}", e))?;
+    let key_bytes = hex::decode(key_hex.trim())
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_key_format_value"), value = e))?;
     let key_array: [u8; 32] = key_bytes
         .try_into()
-        .map_err(|_| anyhow::anyhow!("Key must be 32 bytes"))?;
+        .map_err(|_| anyhow::anyhow!(say!("cli.key_must_be_32_bytes")))?;
     let signing_key = SigningKey::from_bytes(&key_array);
 
     let manifest_path = path.join("capsule.json");
@@ -92,9 +109,9 @@ pub fn run_sign(path: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     let mut manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_data)?;
     manifest
         .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_manifest_value"), value = e))?;
     if manifest.has_pinned_requirements() {
-        anyhow::bail!("pinned requirements need signed bundle admission; use sign-bundle");
+        anyhow::bail!(say!("cli.pinned_requirements_need_signed_bundle"));
     }
 
     let entrypoint_path = path.join(&manifest.entrypoint);
@@ -106,8 +123,12 @@ pub fn run_sign(path: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     let updated_manifest = serde_json::to_string_pretty(&manifest)?;
     std::fs::write(&manifest_path, &updated_manifest)?;
 
-    println!("Signed capsule '{}' at {}", manifest.name, path.display());
-    println!("Signature added to capsule.json");
+    tell!(
+        "cli.signed_capsule_name_at_path",
+        name = manifest.name,
+        path = path.display()
+    );
+    tell!("cli.signature_added_to_capsule_json");
 
     Ok(())
 }
@@ -135,7 +156,7 @@ pub async fn run_attest(
     content_digest: Option<String>,
 ) -> anyhow::Result<()> {
     if !elastos_server::shares::is_valid_cid(&cid) {
-        anyhow::bail!("Invalid CID: {}", cid);
+        anyhow::bail!(say!("cli.invalid_cid_cid"), cid = cid);
     }
 
     let content_registry = crate::get_content_registry().await?;
@@ -143,7 +164,7 @@ pub async fn run_attest(
     let digest = match content_digest {
         Some(d) => d,
         None => {
-            println!("Fetching _share.json from {}...", cid);
+            tell!("cli.fetching_share_json_from_cid", cid = cid);
             let share_bytes = elastos_server::content::fetch_bytes_via_provider(
                 &content_registry,
                 &cid,
@@ -153,7 +174,7 @@ pub async fn run_attest(
             let share_meta: serde_json::Value = serde_json::from_slice(&share_bytes)?;
             share_meta["content_digest"]
                 .as_str()
-                .ok_or_else(|| anyhow::anyhow!("No content_digest in _share.json"))?
+                .ok_or_else(|| anyhow::anyhow!(say!("cli.no_content_digest_in_share_json")))?
                 .to_string()
         }
     };
@@ -168,10 +189,10 @@ pub async fn run_attest(
         Some(&did),
     )
     .await?;
-    println!("Provenance attestation published!");
-    println!("  Subject CID:    {}", cid);
-    println!("  Provenance CID: {}", prov_cid);
-    println!("  Builder DID:    {}", did);
+    tell!("cli.provenance_attestation_published");
+    tell!("cli.subject_cid_cid", cid = cid);
+    tell!("cli.provenance_cid_prov_cid", prov_cid = prov_cid);
+    tell!("cli.builder_did_did", did = did);
 
     let _changing = elastos_server::shares::lock_share_catalog().await?;
     let mut catalog = elastos_server::shares::load_share_catalog()?;
@@ -186,7 +207,7 @@ pub async fn run_attest(
     }
     if updated {
         elastos_server::shares::save_share_catalog(&catalog)?;
-        println!("  Local catalog updated.");
+        tell!("cli.local_catalog_updated");
     }
 
     Ok(())
@@ -220,13 +241,13 @@ fn run_verify_capsule(path: PathBuf, public_key: PathBuf) -> anyhow::Result<()> 
     let manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_data)?;
     manifest
         .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_manifest_value"), value = e))?;
     if manifest.has_pinned_requirements() {
-        anyhow::bail!("pinned requirements need signed bundle admission; use sign-bundle");
+        anyhow::bail!(say!("cli.pinned_requirements_need_signed_bundle"));
     }
 
     if manifest.signature.is_none() {
-        println!("Capsule is NOT signed");
+        tell!("cli.capsule_is_not_signed");
         std::process::exit(1);
     }
 
@@ -236,15 +257,15 @@ fn run_verify_capsule(path: PathBuf, public_key: PathBuf) -> anyhow::Result<()> 
 
     match verifier.verify_capsule(&manifest, &content_hash) {
         Ok(Some(_)) => {
-            println!("Signature VALID for capsule '{}'", manifest.name);
+            tell!("cli.signature_valid_for_capsule_name", name = manifest.name);
             Ok(())
         }
         Ok(None) => {
-            println!("Signature INVALID - key mismatch or tampered content");
+            tell!("cli.signature_invalid_key_mismatch_or_tampered");
             std::process::exit(1);
         }
         Err(e) => {
-            println!("Verification error: {}", e);
+            tell!("cli.verification_error_value", value = e);
             std::process::exit(1);
         }
     }
@@ -252,36 +273,48 @@ fn run_verify_capsule(path: PathBuf, public_key: PathBuf) -> anyhow::Result<()> 
 
 async fn run_verify_provenance(cid_str: String, provenance: Option<String>) -> anyhow::Result<()> {
     if !elastos_server::shares::is_valid_cid(&cid_str) {
-        anyhow::bail!("Invalid CID: {}", cid_str);
+        anyhow::bail!(say!("cli.invalid_cid_cid_str"), cid_str = cid_str);
     }
 
     let prov_cid = match provenance {
         Some(p) => {
             if !elastos_server::shares::is_valid_cid(&p) {
-                anyhow::bail!("Invalid provenance CID: {}", p);
+                anyhow::bail!(say!("cli.invalid_provenance_cid_value"), value = p);
             }
             p
         }
         None => find_provenance_cid_for_subject(&cid_str)?,
     };
 
-    println!("Fetching provenance {}...", prov_cid);
+    tell!("cli.fetching_provenance_prov_cid", prov_cid = prov_cid);
     let content_registry = crate::get_content_registry().await?;
     let prov_bytes =
         elastos_server::content::fetch_bytes_via_provider(&content_registry, &prov_cid, None)
             .await?;
     match elastos_server::shares::verify_provenance(&prov_bytes, &cid_str) {
         Ok(prov) => {
-            println!("Provenance VALID");
-            println!("  Subject CID:    {}", prov.payload.subject_cid);
-            println!("  Builder DID:    {}", prov.payload.builder_did);
-            println!("  Content digest: {}", prov.payload.content_digest);
-            println!("  Built at:       {}", prov.payload.built_at);
-            println!("  Tool:           {}", prov.payload.tool_version);
+            tell!("cli.provenance_valid");
+            tell!(
+                "cli.subject_cid_subject_cid",
+                subject_cid = prov.payload.subject_cid
+            );
+            tell!(
+                "cli.builder_did_builder_did",
+                builder_did = prov.payload.builder_did
+            );
+            tell!(
+                "cli.content_digest_content_digest",
+                content_digest = prov.payload.content_digest
+            );
+            tell!("cli.built_at_built_at", built_at = prov.payload.built_at);
+            tell!(
+                "cli.tool_tool_version",
+                tool_version = prov.payload.tool_version
+            );
             Ok(())
         }
         Err(e) => {
-            println!("Provenance INVALID: {}", e);
+            tell!("cli.provenance_invalid_value", value = e);
             std::process::exit(1);
         }
     }
@@ -300,25 +333,49 @@ fn find_provenance_cid_for_subject(cid_str: &str) -> anyhow::Result<String> {
     }
 
     anyhow::bail!(
-        "No provenance found for {}. Use --provenance <cid> to provide one.",
-        cid_str
+        say!("cli.no_provenance_found_for_cid_str_use"),
+        cid_str = cid_str
     );
+}
+
+/// Whether this names the key that signs this person's apps, and it is there.
+pub(crate) fn own_publisher_key(file: &std::path::Path) -> bool {
+    use elastos_server::publisher_key::{publisher_key_data_dir, publisher_key_path};
+    publisher_key_data_dir().is_ok_and(|dir| publisher_key_path(&dir) == file) && file.is_file()
 }
 
 pub(crate) fn load_signing_key_or_default(key: Option<PathBuf>) -> anyhow::Result<SigningKey> {
     match key {
+        // Home's own keys can be under its lock. Their files are no hex then.
+        Some(path) if path == elastos_server::shares::share_signing_key_path() => {
+            load_signing_key_or_default(None)
+        }
+        Some(path) if own_publisher_key(&path) => {
+            use elastos_server::publisher_key::{open_publisher_key, publisher_key_data_dir};
+            crate::security_cmd::ask_for_signing_keys_here();
+            let key = open_publisher_key(&publisher_key_data_dir()?)?;
+            Ok(key.signing_key().clone())
+        }
         Some(key_path) => {
             let hex_str = std::fs::read_to_string(&key_path).map_err(|e| {
-                anyhow::anyhow!("Cannot read key file {}: {}", key_path.display(), e)
+                anyhow::anyhow!(
+                    say!("cli.cannot_read_key_file_key_path_value"),
+                    key_path = key_path.display(),
+                    value = e
+                )
             })?;
-            let bytes = hex::decode(hex_str.trim())
-                .map_err(|e| anyhow::anyhow!("Invalid hex in key file: {}", e))?;
+            let bytes = hex::decode(hex_str.trim()).map_err(|e| {
+                anyhow::anyhow!(say!("cli.invalid_hex_in_key_file_value"), value = e)
+            })?;
             let arr: [u8; 32] = bytes
                 .try_into()
-                .map_err(|_| anyhow::anyhow!("Invalid Ed25519 key (expected 32 bytes)"))?;
+                .map_err(|_| anyhow::anyhow!(say!("cli.invalid_ed25519_key_expected_32_bytes")))?;
             Ok(SigningKey::from_bytes(&arr))
         }
-        None => Ok(elastos_server::shares::load_or_create_share_key()?),
+        None => {
+            crate::security_cmd::ask_for_signing_keys_here();
+            elastos_server::shares::load_or_create_share_key()
+        }
     }
 }
 

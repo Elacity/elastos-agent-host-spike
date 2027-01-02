@@ -11,8 +11,9 @@ Do not combine templates unless the resulting package still has one role and
 one authority boundary.
 
 - [`component-app`](component-app/) is an executable no-WASI Component that
-  uses the first ElastOS Bus, `elastos:bus@v1`. Runtime removes that one on
-  2027-03-31.
+  names `elastos:core@0.1` and `elastos:ui@0.2`, as `elastos capsule init` does.
+  After you rename the copy, run `cargo generate-lockfile` in its folder.
+  From the repository root, run `scripts/build-component-capsule.sh capsules/<name>`.
 - [`web-app`](web-app/) is a web projection over capsule-scoped Runtime facts
   and intents. Only the apps that come with a release of ElastOS have this form:
   `elastos capsule install` and `elastos publish --bundle` refuse it.

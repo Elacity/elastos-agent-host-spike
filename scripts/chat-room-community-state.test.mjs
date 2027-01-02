@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL("../capsules/chat-room/browser/chat-chrome.js", import.meta.url), "utf8");
+const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/chat-room/browser/chat-chrome.js", import.meta.url), "utf8"));
 
 function loadChat() {
   const input = { value: "Keep my Community draft", disabled: false, listeners: new Map(),

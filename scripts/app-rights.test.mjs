@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bindAppRights } from "../capsules/system/browser/app-rights-section.js";
+import { bindAppRights } from "../capsules/home/browser/settings/app-rights-section.js";
 
 function element(tag, page) {
   const children = [];
@@ -165,4 +165,37 @@ test("news from Home leaves the last words and the keyboard, until the list is a
   assert.equal(view.status.textContent, "");
   assert.equal(view.buttons().length, 2);
   assert.equal(view.document.activeElement, view.buttons()[1]);
+});
+
+test("what is said of an older press does not cover what a newer one says", async () => {
+  const waiting = [];
+  const view = panel({ shift: () => new Promise(done => waiting.push(done)) });
+  const list = [{ ...right, id: "r-3" }, file];
+  const opened = view.load(true);
+  waiting.shift()(open([right, ...list]));
+  await opened;
+  const first = view.buttons()[0].onclick();
+  waiting.shift()({ status: 502 });
+  await new Promise(setImmediate);
+  // Home is asked for the list anew. Meanwhile the person takes another right back.
+  const [look] = waiting.splice(0);
+  const second = view.buttons()[2].onclick();
+  waiting.shift()(open([right, list[0]], { still: file.does }));
+  await second;
+  look(open([right, ...list]));
+  await first;
+  assert.match(view.status.textContent, /^You took this back, but "Chat" can still read "note\.txt".*Take that back too/);
+  assert.equal(view.buttons().length, 2);
+});
+
+test("a list that could not be read again says so beside what became of the press", async () => {
+  const view = panel([open([right]), { status: 404 }, { status: 503 }, open([right])]);
+  await view.load(true);
+  await view.buttons()[0].onclick();
+  assert.match(view.status.textContent, /^"Chat" had already lost this right.*could not say/);
+  assert.equal(view.buttons().length, 1, "what was known stays");
+  // Now it is known again, so only the end of the press is left.
+  await view.load();
+  assert.match(view.status.textContent, /^"Chat" had already lost this right/);
+  assert.doesNotMatch(view.status.textContent, /could not say/);
 });

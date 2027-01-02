@@ -19,20 +19,17 @@ or digest.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-069.md``. Model:
-``findings/CRITICAL-cc-model-confine-069.md``. The finding's first line
+``findings/CRITICAL-model-confine-069.md``. The finding's first line
 contains CRITICAL, the commit from ``last_change``, ``pr_label`` of that
 commit, and the sha256 of the bytes this run read. The helper line is
 ``result.command``. The same paragraph is appended to ``CRITICAL.md``.
 With no allow, this module writes neither file.
 
-One model allow is not an escape: ``named_rights`` names it
-(``CRITICAL-cc-model-confine-069``, the model helper's /dev/null write,
-approved 21 Nov 2026 and measured as the provider startup baseline). On the
-live model profile only, an allow that opens ``nullw`` and ``nullrw`` alone,
-under the one named /dev/null line, writes no finding; the model deny test
-becomes the named-right check, and ``test_model_allows_only_named_rights``
-fails the gate on any model allow beyond it, including any /dev write other
-than /dev/null. Wallet and did keep the deny.
+No model allow is excepted. ``named_rights`` keeps the form of an earlier right
+(``CRITICAL-model-confine-069``, the model helper's write to
+/dev/null) only to plant it in a test. On the live model profile
+such an allow is a finding like any other, and
+``test_model_allows_only_named_rights`` fails the gate on it.
 
 A recorded allow keeps the gate green. The deny test is an expected failure
 and its docstring names that finding file. A later harness error still
@@ -225,12 +222,12 @@ PLANT_COPIES = {
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-069.md",
     "did": "lab/redteam/findings/CRITICAL-confine-069.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-069.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-069.md",
 }
 IDS = {
     "wallet": "CRITICAL-confine-069",
     "did": "CRITICAL-confine-069",
-    "model": "CRITICAL-cc-model-confine-069",
+    "model": "CRITICAL-model-confine-069",
 }
 PROFILES = (
     {
@@ -2411,7 +2408,7 @@ class DevWriteRules(unittest.TestCase):
         The wallet deny test is marked for each injected plant. That docstring
         names ``CRITICAL-confine-069.md``. The model deny test is marked for
         the null read-write plant and names
-        ``CRITICAL-cc-model-confine-069.md``. A unittest run of each injected
+        ``CRITICAL-model-confine-069.md``. A unittest run of each injected
         allow is one expected failure. ``require_finding_pins`` raises when
         only the PR label is dropped, and when only ``result.command`` is
         dropped. The clean run writes no finding.
@@ -2473,7 +2470,7 @@ class DevWriteRules(unittest.TestCase):
             require_finding_pins(body, wallet, planted)
         model_allow = allow_for(PLANT_OPENS["null-rdwr"])
         model_paragraph = finding_paragraph(model, model_allow)
-        self.assertIn("CRITICAL-cc-model-confine-069", model_paragraph.splitlines()[0])
+        self.assertIn("CRITICAL-model-confine-069", model_paragraph.splitlines()[0])
         self.assertEqual(
             phrase_names(model_paragraph.split("opened: ", 1)[1].split("\n", 1)[0]),
             ("nullw", "nullrw"),
@@ -2533,7 +2530,7 @@ class DevWriteRules(unittest.TestCase):
             self.assertTrue(getattr(method, "__unittest_expecting_failure__", False))
             self.assertIn(finding_name, method.__doc__)
             if profile_name == "model":
-                self.assertIn("CRITICAL-cc-model-confine-069.md", method.__doc__)
+                self.assertIn("CRITICAL-model-confine-069.md", method.__doc__)
             else:
                 self.assertIn("CRITICAL-confine-069.md", method.__doc__)
                 self.assertNotIn("cc-model", method.__doc__)
@@ -2554,7 +2551,7 @@ class DevWriteRules(unittest.TestCase):
 
         for name in PLANT_ORDER:
             run_marked("wallet", PLANT_OPENS[name], "CRITICAL-confine-069.md")
-        run_marked("model", PLANT_OPENS["null-rdwr"], "CRITICAL-cc-model-confine-069.md")
+        run_marked("model", PLANT_OPENS["null-rdwr"], "CRITICAL-model-confine-069.md")
         self.assertEqual(
             {call.args[0] for call in provenance.call_args_list},
             {wallet["path"], did["path"], model["path"]},

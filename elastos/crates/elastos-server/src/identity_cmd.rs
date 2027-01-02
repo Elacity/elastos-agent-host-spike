@@ -19,7 +19,7 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
             expires_in,
         } => {
             if elastos_server::api::auth_gateway::owner_setup_completed(&default_data_dir())? {
-                anyhow::bail!("This Home already has an owner. Sign in with your passkey.");
+                anyhow::bail!(say!("cli.this_home_already_has_an_owner_sign_in_with"));
             }
             if !io::stdout().is_terminal() {
                 anyhow::bail!("owner enrollment requires a local operator terminal");
@@ -30,7 +30,10 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
                 &rp_id,
                 expires_in,
             )?;
-            println!("Enter this one-use token in Home's owner setup field. It expires in {expires_in} seconds:");
+            tell!(
+                "cli.enter_this_one_use_token_in_homes_owner_setup",
+                expires_in = expires_in
+            );
             println!("{}", secret.as_str());
         }
         crate::IdentityCommand::ArmOwnerRecovery {
@@ -47,7 +50,10 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
                 &rp_id,
                 expires_in,
             )?;
-            println!("On the Home sign-in screen, choose \"Recover\" and enter this code. It works once and expires in {expires_in} seconds:");
+            tell!(
+                "cli.on_the_home_sign_in_screen_choose_recover_and",
+                expires_in = expires_in
+            );
             println!("{}", code.as_str());
         }
         crate::IdentityCommand::Show => {
@@ -63,7 +69,7 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
             }
             crate::IdentityNicknameCommand::Set { value } => {
                 let nick = set_local_nickname(&default_data_dir(), value).await?;
-                println!("Nickname set to '{}'.", nick);
+                tell!("cli.nickname_set_to_nick", nick = nick);
             }
         },
     }
@@ -81,9 +87,8 @@ pub(crate) fn unreadable_nickname_reason(data_dir: &Path) -> String {
 }
 
 pub(crate) async fn load_identity_profile(data_dir: &Path) -> anyhow::Result<IdentityProfile> {
-    let did = elastos_identity::load_or_create_did(data_dir)
+    let did = elastos_identity::runtime_did(data_dir)
         .ok()
-        .map(|(_, did)| did)
         .filter(|did| !did.trim().is_empty());
     // A storage error is not absence: report it instead of showing "not set".
     let nickname = elastos_identity::load_nickname(data_dir)
@@ -104,26 +109,34 @@ pub(crate) async fn set_local_nickname(
     Ok(value)
 }
 
+fn profile_id_line(did: &str, terminal: bool) -> String {
+    if terminal {
+        said!("cli.did_did_2", did = did)
+    } else {
+        // Deployment tools parse this field from piped output.
+        const FIELD: &str = "DID";
+        format!("{FIELD}:       {did}")
+    }
+}
+
 fn print_identity_profile(profile: &IdentityProfile) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "Profile:   {}",
-        if profile.did.is_some() {
+        say!("cli.profile_did"),
+        did = if profile.did.is_some() {
             "initialized"
         } else {
             "not initialized yet"
         }
     )?;
+    let did = profile.did.as_deref().unwrap_or("(not initialized yet)");
+    let line = profile_id_line(did, out.is_terminal());
+    writeln!(out, "{line}")?;
     writeln!(
         out,
-        "DID:       {}",
-        profile.did.as_deref().unwrap_or("(not initialized yet)")
-    )?;
-    writeln!(
-        out,
-        "Nickname:  {}",
-        profile.nickname.as_deref().unwrap_or("(not set)")
+        say!("cli.nickname_nickname"),
+        nickname = profile.nickname.as_deref().unwrap_or("(not set)")
     )?;
     Ok(())
 }
@@ -137,12 +150,12 @@ fn resolve_nickname_input(value: Option<String>, current: Option<&str>) -> anyho
 
 fn prompt_for_nickname(current: Option<&str>) -> anyhow::Result<String> {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-        anyhow::bail!("nickname value missing; pass a value or run in an interactive terminal");
+        anyhow::bail!(say!("cli.nickname_value_missing_pass_a_value_or_run_in"));
     }
 
     let prompt = current
         .filter(|nick| !nick.is_empty())
-        .map(|nick| format!("Nickname [{}]: ", nick))
+        .map(|nick| format!(say!("cli.nickname_nick"), nick = nick))
         .unwrap_or_else(|| "Nickname: ".to_string());
     print!("{}", prompt);
     io::stdout().flush()?;
@@ -166,10 +179,16 @@ fn prompt_for_nickname(current: Option<&str>) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::prompt_for_nickname;
     #[cfg(unix)]
     use super::{load_identity_profile, set_local_nickname};
+    use super::{profile_id_line, prompt_for_nickname};
     use std::io::IsTerminal;
+
+    #[test]
+    fn profile_id_keeps_the_same_value_on_screen_and_in_pipes() {
+        assert_eq!(profile_id_line("example", true), "ID:        example");
+        assert_eq!(profile_id_line("example", false), "DID:       example");
+    }
 
     #[cfg(unix)]
     #[test]

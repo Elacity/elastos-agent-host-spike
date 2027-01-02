@@ -16,20 +16,16 @@ PUBLISHER_GATEWAY="${ELASTOS_PUBLISHER_GATEWAY:-https://elastos.elacitylabs.com}
 MAINTAINER_DID="${ELASTOS_MAINTAINER_DID:-did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe}"
 SOURCE_HOME_CLI_DIR="$ROOT/capsules/home-cli"
 SOURCE_HOME_DIR="$ROOT/capsules/home"
-SOURCE_HOME_GUI_DIR="$ROOT/capsules/home-gui"
 SOURCE_SYSTEM_DIR="$ROOT/capsules/system"
-SOURCE_SERVICES_DIR="$ROOT/capsules/services"
-SOURCE_PEOPLE_DIR="$ROOT/capsules/people"
-SOURCE_BROWSER_DIR="$ROOT/capsules/browser"
+SOURCE_PEOPLE_DIR="$ROOT/capsules/_next/people"
+SOURCE_BROWSER_DIR="$ROOT/capsules/browser/sealed"
 SOURCE_DOCUMENTS_DIR="$ROOT/capsules/documents"
-SOURCE_LIBRARY_DIR="$ROOT/capsules/library"
-SOURCE_MARKETPLACE_DIR="$ROOT/capsules/marketplace"
+SOURCE_LIBRARY_DIR="$ROOT/capsules/library/sealed"
+SOURCE_MARKETPLACE_DIR="$ROOT/capsules/marketplace/sealed"
 SOURCE_ARCHIVE_MANAGER_DIR="$ROOT/capsules/archive-manager"
-SOURCE_INBOX_DIR="$ROOT/capsules/inbox"
-SOURCE_WALLET_DIR="$ROOT/capsules/wallet"
-SOURCE_WALLET_METAMASK_DIR="$ROOT/capsules/wallet-metamask"
-SOURCE_WALLET_UNISAT_DIR="$ROOT/capsules/wallet-unisat"
-SOURCE_WALLET_WALLETCONNECT_DIR="$ROOT/capsules/wallet-walletconnect"
+SOURCE_INBOX_DIR="$ROOT/capsules/inbox/sealed"
+SOURCE_WALLET_DIR="$ROOT/capsules/_next/wallet"
+SOURCE_WALLET_WALLETCONNECT_DIR="$ROOT/capsules/wallet-walletconnect/sealed"
 SOURCE_COMPONENTS_MANIFEST="$ROOT/components.json"
 BOOTSTRAP_HOME_DIR="${HOME_DIR}/bootstrap-install"
 SOURCE_RUNTIME_HOME="${HOME_DIR}/source-runtime"
@@ -128,9 +124,9 @@ echo "[home-frontdoor] build elastos binary"
 cargo build --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server >/dev/null
 
 echo "[home-frontdoor] build first-party setup artifacts"
-cargo build --locked --manifest-path "$ROOT/elastos/Cargo.toml" --release -p elastos-component-worker >/dev/null
+cargo build --locked --manifest-path "$ROOT/elastos/Cargo.toml" --release -p elastos-component-worker -p elastos-home-icon >/dev/null
 export COMPONENT_WORKER_BIN="${CARGO_TARGET_DIR:-$ROOT/elastos/target}/release/elastos-component-worker"
-cargo build --manifest-path "$ROOT/elastos/capsules/shell/Cargo.toml" --release >/dev/null
+export HOME_ICON_BIN="${CARGO_TARGET_DIR:-$ROOT/elastos/target}/release/elastos-home-icon"
 cargo build --manifest-path "$ROOT/elastos/capsules/localhost-provider/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/capsules/did-provider/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/capsules/chain-provider/Cargo.toml" --release >/dev/null
@@ -165,7 +161,7 @@ MEDIA_TOOLS_ARCHIVE=$(
 export MEDIA_TOOLS_ARCHIVE
 
 rustup target add wasm32-unknown-unknown
-for sealed in documents helper services people archive-manager home-cli; do
+for sealed in documents helper _next/people archive-manager media-viewer gba-emulator home-cli home-desk agent-host system chat-room/app inbox/sealed library/sealed marketplace/sealed assistant/sealed browser/sealed _next/wallet wallet-walletconnect/sealed; do
     "${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/${sealed}"
     test ! -e "${ROOT}/capsules/${sealed}/browser"
 done
@@ -173,18 +169,7 @@ done
 echo "[home-frontdoor] verify first-party runtime projection entrypoints"
 for capsule in \
     home \
-    home-gui \
-    assistant \
-    chat-room \
-    browser \
-    system \
-    inbox \
-    library \
-    marketplace \
-    wallet \
-    wallet-metamask \
-    wallet-unisat \
-    wallet-walletconnect
+    file-viewer
 do
     test -f "$ROOT/capsules/${capsule}/browser/index.html"
 done
@@ -197,9 +182,8 @@ export KUBO_CACHE_DIR="${KUBO_CACHE_DIR:-${HOME_DIR}/kubo-cache}"
 "$ROOT/scripts/seed-kubo-cache.sh" "$KUBO_CACHE_DIR" "$SOURCE_RUNTIME_DATA_DIR" "$SETUP_PLATFORM"
 install -m 600 "$ROOT/model-catalog.json" "$SOURCE_RUNTIME_DATA_DIR/model-catalog.json"
 install -m 755     "$ROOT/elastos/target/release/localhost-provider"     "$SOURCE_RUNTIME_DATA_DIR/bin/localhost-provider"
-install -m 755 "$ROOT/elastos/target/release/shell" "$SOURCE_RUNTIME_DATA_DIR/bin/shell"
 
-COMPONENTS_SRC="$SOURCE_COMPONENTS_MANIFEST" COMPONENTS_DEST="$SOURCE_RUNTIME_DATA_DIR/components.json" DATA_DIR="$SOURCE_RUNTIME_DATA_DIR" PUBLISHER_ROOT="$SOURCE_RUNTIME_DATA_DIR/ElastOS/SystemServices/Publisher" SETUP_PLATFORM="$SETUP_PLATFORM" SHELL_BIN="$ROOT/elastos/target/release/shell" LOCALHOST_PROVIDER_BIN="$ROOT/elastos/target/release/localhost-provider" DID_PROVIDER_BIN="$ROOT/capsules/did-provider/target/release/did-provider" CHAIN_PROVIDER_BIN="$ROOT/capsules/chain-provider/target/release/chain-provider" NET_PROVIDER_BIN="$ROOT/capsules/net-provider/target/release/net-provider" EXIT_PROVIDER_BIN="$ROOT/capsules/exit-provider/target/release/exit-provider" IPFS_PROVIDER_BIN="$ROOT/capsules/ipfs-provider/target/release/ipfs-provider" MODEL_PROVIDER_BIN="$ROOT/capsules/model-provider/target/release/model-provider" BROWSER_ENGINE_ADAPTER_BIN="$ROOT/capsules/browser-engine-adapter/target/release/browser-engine-adapter" BROWSER_LOCAL_EXIT_BIN="$ROOT/elastos/tools/browser-local-exit/target/release/browser-local-exit" WEBSPACE_PROVIDER_BIN="$ROOT/capsules/webspace-provider/target/release/webspace-provider" WALLET_PROVIDER_BIN="$ROOT/capsules/wallet-provider/target/release/wallet-provider" OBJECT_PROVIDER_BIN="$ROOT/capsules/object-provider/target/release/object-provider" CONTENT_BLOCK_GRAPH_PROVIDER_BIN="$ROOT/capsules/content-block-graph-provider/target/release/content-block-graph-provider" HOME_CLI_DIR="$SOURCE_HOME_CLI_DIR" HOME_CAPSULE_DIR="$SOURCE_HOME_DIR" HOME_GUI_CAPSULE_DIR="$SOURCE_HOME_GUI_DIR" SYSTEM_CAPSULE_DIR="$SOURCE_SYSTEM_DIR" SERVICES_CAPSULE_DIR="$SOURCE_SERVICES_DIR" PEOPLE_CAPSULE_DIR="$SOURCE_PEOPLE_DIR" BROWSER_CAPSULE_DIR="$SOURCE_BROWSER_DIR" DOCUMENTS_CAPSULE_DIR="$SOURCE_DOCUMENTS_DIR" LIBRARY_CAPSULE_DIR="$SOURCE_LIBRARY_DIR" MARKETPLACE_CAPSULE_DIR="$SOURCE_MARKETPLACE_DIR" ARCHIVE_MANAGER_CAPSULE_DIR="$SOURCE_ARCHIVE_MANAGER_DIR" INBOX_CAPSULE_DIR="$SOURCE_INBOX_DIR" WALLET_CAPSULE_DIR="$SOURCE_WALLET_DIR" WALLET_METAMASK_CAPSULE_DIR="$SOURCE_WALLET_METAMASK_DIR" WALLET_UNISAT_CAPSULE_DIR="$SOURCE_WALLET_UNISAT_DIR" WALLET_WALLETCONNECT_CAPSULE_DIR="$SOURCE_WALLET_WALLETCONNECT_DIR" python3 - <<'PY2'
+COMPONENTS_SRC="$SOURCE_COMPONENTS_MANIFEST" COMPONENTS_DEST="$SOURCE_RUNTIME_DATA_DIR/components.json" DATA_DIR="$SOURCE_RUNTIME_DATA_DIR" PUBLISHER_ROOT="$SOURCE_RUNTIME_DATA_DIR/ElastOS/SystemServices/Publisher" SETUP_PLATFORM="$SETUP_PLATFORM" LOCALHOST_PROVIDER_BIN="$ROOT/elastos/target/release/localhost-provider" DID_PROVIDER_BIN="$ROOT/capsules/did-provider/target/release/did-provider" CHAIN_PROVIDER_BIN="$ROOT/capsules/chain-provider/target/release/chain-provider" NET_PROVIDER_BIN="$ROOT/capsules/net-provider/target/release/net-provider" EXIT_PROVIDER_BIN="$ROOT/capsules/exit-provider/target/release/exit-provider" IPFS_PROVIDER_BIN="$ROOT/capsules/ipfs-provider/target/release/ipfs-provider" MODEL_PROVIDER_BIN="$ROOT/capsules/model-provider/target/release/model-provider" BROWSER_ENGINE_ADAPTER_BIN="$ROOT/capsules/browser-engine-adapter/target/release/browser-engine-adapter" BROWSER_LOCAL_EXIT_BIN="$ROOT/elastos/tools/browser-local-exit/target/release/browser-local-exit" WEBSPACE_PROVIDER_BIN="$ROOT/capsules/webspace-provider/target/release/webspace-provider" WALLET_PROVIDER_BIN="$ROOT/capsules/wallet-provider/target/release/wallet-provider" OBJECT_PROVIDER_BIN="$ROOT/capsules/object-provider/target/release/object-provider" CONTENT_BLOCK_GRAPH_PROVIDER_BIN="$ROOT/capsules/content-block-graph-provider/target/release/content-block-graph-provider" HOME_CLI_DIR="$SOURCE_HOME_CLI_DIR" HOME_CAPSULE_DIR="$SOURCE_HOME_DIR" SYSTEM_CAPSULE_DIR="$SOURCE_SYSTEM_DIR" PEOPLE_CAPSULE_DIR="$SOURCE_PEOPLE_DIR" BROWSER_CAPSULE_DIR="$SOURCE_BROWSER_DIR" DOCUMENTS_CAPSULE_DIR="$SOURCE_DOCUMENTS_DIR" LIBRARY_CAPSULE_DIR="$SOURCE_LIBRARY_DIR" MARKETPLACE_CAPSULE_DIR="$SOURCE_MARKETPLACE_DIR" ARCHIVE_MANAGER_CAPSULE_DIR="$SOURCE_ARCHIVE_MANAGER_DIR" INBOX_CAPSULE_DIR="$SOURCE_INBOX_DIR" WALLET_CAPSULE_DIR="$SOURCE_WALLET_DIR" WALLET_WALLETCONNECT_CAPSULE_DIR="$SOURCE_WALLET_WALLETCONNECT_DIR" python3 - <<'PY2'
 import hashlib
 import json
 import os
@@ -226,7 +210,7 @@ def platform_info(name):
 
 mapping = {
     "elastos-component-worker": pathlib.Path(os.environ["COMPONENT_WORKER_BIN"]),
-    "shell": pathlib.Path(os.environ["SHELL_BIN"]),
+    "elastos-home-icon": pathlib.Path(os.environ["HOME_ICON_BIN"]),
     "localhost-provider": pathlib.Path(os.environ["LOCALHOST_PROVIDER_BIN"]),
     "did-provider": pathlib.Path(os.environ["DID_PROVIDER_BIN"]),
     "chain-provider": pathlib.Path(os.environ["CHAIN_PROVIDER_BIN"]),
@@ -291,12 +275,19 @@ def write_capsule_archive(name, capsule_dir):
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(capsule_dir / "capsule.json", arcname=f"{name}/capsule.json")
         tar.add(entrypoint_path, arcname=f"{name}/{entrypoint}")
+        if capsule_manifest.get("icon") == "icons":
+            tar.add(capsule_dir / "icons", arcname=f"{name}/icons")
+        if name == "gba-nonogram":
+            for notice in ("LICENSE", "ATTRIBUTION.md"):
+                tar.add(capsule_dir / notice, arcname=f"{name}/{notice}")
+        if name == "gba-emulator":
+            for notice in ("UPSTREAM.md", "MPL-2.0.txt"):
+                tar.add(capsule_dir / "engine" / notice, arcname=f"{name}/{notice}")
+        if name == "chat-room":
+            tar.add(capsule_dir / "guest", arcname=f"{name}/guest")
         browser_dir = capsule_dir / "browser"
         if browser_dir.is_dir():
             tar.add(browser_dir, arcname=f"{name}/browser")
-        if name == "wallet-walletconnect":
-            # Match the release capsule: its pinned SDK lives beside browser/.
-            tar.add(capsule_dir / "vendor", arcname=f"{name}/vendor")
         if name == "home-cli":
             renderer = pathlib.Path(os.environ["HOME_CLI_RENDERER"])
             if not renderer.is_file() or renderer.is_symlink() or not os.access(renderer, os.X_OK):
@@ -310,9 +301,7 @@ write_capsule_archive("home-cli", pathlib.Path(os.environ["HOME_CLI_DIR"]))
 
 browser_capsules = {
     "home": pathlib.Path(os.environ["HOME_CAPSULE_DIR"]),
-    "home-gui": pathlib.Path(os.environ["HOME_GUI_CAPSULE_DIR"]),
     "system": pathlib.Path(os.environ["SYSTEM_CAPSULE_DIR"]),
-    "services": pathlib.Path(os.environ["SERVICES_CAPSULE_DIR"]),
     "people": pathlib.Path(os.environ["PEOPLE_CAPSULE_DIR"]),
     "browser": pathlib.Path(os.environ["BROWSER_CAPSULE_DIR"]),
     "documents": pathlib.Path(os.environ["DOCUMENTS_CAPSULE_DIR"]),
@@ -323,12 +312,16 @@ browser_capsules = {
     "elacity-reader": components_src.parent / "capsules/elacity-reader",
     "marketplace": pathlib.Path(os.environ["MARKETPLACE_CAPSULE_DIR"]),
     "archive-manager": pathlib.Path(os.environ["ARCHIVE_MANAGER_CAPSULE_DIR"]),
-    "assistant": components_src.parent / "capsules/assistant",
+    "assistant": components_src.parent / "capsules/assistant/sealed",
     "helper": components_src.parent / "capsules/helper",
-    "chat-room": components_src.parent / "capsules/chat-room",
+    "media-viewer": components_src.parent / "capsules/media-viewer",
+    "gba-emulator": components_src.parent / "capsules/gba-emulator",
+    "gba-nonogram": components_src.parent / "capsules/gba-nonogram",
+    "home-desk": components_src.parent / "capsules/home-desk",
+    "agent-host": components_src.parent / "capsules/agent-host",
+    "file-viewer": components_src.parent / "capsules/file-viewer",
+    "chat-room": components_src.parent / "capsules/chat-room/app",
     "wallet": pathlib.Path(os.environ["WALLET_CAPSULE_DIR"]),
-    "wallet-metamask": pathlib.Path(os.environ["WALLET_METAMASK_CAPSULE_DIR"]),
-    "wallet-unisat": pathlib.Path(os.environ["WALLET_UNISAT_CAPSULE_DIR"]),
     "wallet-walletconnect": pathlib.Path(os.environ["WALLET_WALLETCONNECT_CAPSULE_DIR"]),
 }
 for name, capsule_dir in browser_capsules.items():
@@ -377,12 +370,8 @@ if ! curl -fsS --max-time 2 "http://127.0.0.1:${SOURCE_API_PORT}/api/health" >/d
     echo "[home-frontdoor] source runtime never became healthy. See $SOURCE_RUNTIME_LOG" >&2
     exit 1
 fi
-for _ in $(seq 1 60); do
-    grep -Fq 'Spawned shell capsule' "$SOURCE_RUNTIME_LOG" && break
-    sleep 0.5
-done
-if ! grep -Fq 'Spawned shell capsule' "$SOURCE_RUNTIME_LOG"; then
-    echo "[home-frontdoor] source shell capsule did not start. See $SOURCE_RUNTIME_LOG" >&2
+if [[ -e "$SOURCE_RUNTIME_DATA_DIR/bin/shell" ]] || grep -Fq 'Spawned shell capsule' "$SOURCE_RUNTIME_LOG"; then
+    echo "[home-frontdoor] source Home still uses the retired helper" >&2
     exit 1
 fi
 
@@ -461,31 +450,38 @@ test -x "$INSTALLED_HOME_CLI_DIR/bin/home-cli"
 cmp "$HOME_CLI_RENDERER" "$INSTALLED_HOME_CLI_DIR/bin/home-cli"
 test -x "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
 cmp "$COMPONENT_WORKER_BIN" "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
+test ! -e "$HOME_DIR/xdg-data/elastos/capsules/services"
+test ! -e "$HOME_DIR/xdg-data/elastos/capsules/gba-ucity"
+for app in library marketplace assistant browser wallet wallet-walletconnect; do
+    installed="$HOME_DIR/xdg-data/elastos/capsules/$app"
+    sealed="$ROOT/capsules/$app/sealed"
+    [[ "$app" != wallet ]] || sealed="$ROOT/capsules/_next/wallet"
+    test ! -e "$installed/browser"
+    cmp "$sealed/$app.component.wasm" "$installed/$app.component.wasm"
+    cmp "$sealed/capsule.json" "$installed/capsule.json"
+    for size in 32 64 128 256; do
+        cmp "$sealed/icons/icon-$size.png" "$installed/icons/icon-$size.png"
+    done
+done
 for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/home/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/home-cli/home-cli.component.wasm" \
-    "$HOME_DIR/xdg-data/elastos/capsules/home-gui/browser/home-gui.js" \
-    "$HOME_DIR/xdg-data/elastos/capsules/home-gui/browser/home-gui-template.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/home-gui/browser/style.css" \
-    "$HOME_DIR/xdg-data/elastos/capsules/system/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/home/browser/gui/desk/here.js" \
+    "$HOME_DIR/xdg-data/elastos/capsules/home/browser/gui/desk/markup.js" \
+    "$HOME_DIR/xdg-data/elastos/capsules/home/browser/gui/style.css" \
+    "$HOME_DIR/xdg-data/elastos/capsules/home/browser/settings/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/people/people.component.wasm" \
-    "$HOME_DIR/xdg-data/elastos/capsules/browser/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/documents/documents.component.wasm" \
-    "$HOME_DIR/xdg-data/elastos/capsules/services/services.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/system/system.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/helper/helper.component.wasm" \
-    "$HOME_DIR/xdg-data/elastos/capsules/inbox/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/library/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/library/browser/library.css" \
-    "$HOME_DIR/xdg-data/elastos/capsules/library/browser/src/app.js" \
-    "$HOME_DIR/xdg-data/elastos/capsules/library/browser/icons/folder.svg" \
-    "$HOME_DIR/xdg-data/elastos/capsules/marketplace/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/marketplace/browser/marketplace.css" \
-    "$HOME_DIR/xdg-data/elastos/capsules/marketplace/browser/marketplace.js" \
+    "$HOME_DIR/xdg-data/elastos/capsules/agent-host/agent-host.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/inbox/inbox.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/archive-manager/archive-manager.component.wasm" \
-    "$HOME_DIR/xdg-data/elastos/capsules/wallet/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/wallet-metamask/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/wallet-walletconnect/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/wallet-unisat/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/media-viewer/media-viewer.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/gba-emulator/gba-emulator.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/gba-emulator/MPL-2.0.txt" \
+    "$HOME_DIR/xdg-data/elastos/capsules/gba-nonogram/nonogram.gba" \
+    "$HOME_DIR/xdg-data/elastos/capsules/gba-nonogram/LICENSE" \
     "$HOME_DIR/xdg-data/elastos/bin/net-provider" \
     "$HOME_DIR/xdg-data/elastos/bin/chain-provider" \
     "$HOME_DIR/xdg-data/elastos/bin/exit-provider" \
@@ -496,8 +492,8 @@ for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/kubo/capsule.json" \
     "$HOME_DIR/xdg-data/elastos/bin/ipfs-provider" \
     "$HOME_DIR/xdg-data/elastos/bin/model-provider" \
-    "$HOME_DIR/xdg-data/elastos/capsules/assistant/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/chat-room/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/chat-room/chat-room.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/chat-room/guest/index.html" \
     "$HOME_DIR/xdg-data/elastos/bin/wallet-provider"
 do
     if [[ ! -f "$installed" ]]; then

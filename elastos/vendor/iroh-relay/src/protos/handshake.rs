@@ -33,6 +33,8 @@ use data_encoding::BASE32HEX_NOPAD as HEX;
 use http::HeaderValue;
 #[cfg(feature = "server")]
 use iroh_base::Signature;
+/// What the holder of a kept key implements.
+pub use iroh_base::{KeptKey, ToSign};
 use iroh_base::{PublicKey, SecretKey};
 use n0_error::{AnyError, anyerr, e, ensure, stack_error};
 use n0_future::{SinkExt, TryStreamExt};
@@ -216,8 +218,14 @@ impl ServerChallenge {
         // signature, if it maliciously choses the challenge instead of generating it
         // randomly.
         // Deriving a key to sign instead mitigates this attack.
-        blake3::derive_key(DOMAIN_SEP_CHALLENGE, &self.challenge)
+        challenge_message(&self.challenge)
     }
+}
+
+/// The bytes that a client signs for this challenge of a relay. The holder of a kept
+/// key derives them itself.
+pub fn challenge_message(challenge: &[u8; 16]) -> [u8; 32] {
+    blake3::derive_key(DOMAIN_SEP_CHALLENGE, challenge)
 }
 
 impl ClientAuth {
@@ -225,7 +233,12 @@ impl ClientAuth {
     pub(crate) fn new(secret_key: &SecretKey, challenge: &ServerChallenge) -> Self {
         Self {
             public_key: secret_key.public(),
-            signature: secret_key.sign(&challenge.message_to_sign()).to_bytes(),
+            signature: secret_key
+                .sign_as(
+                    ToSign::RelayChallenge(&challenge.challenge),
+                    &challenge.message_to_sign(),
+                )
+                .to_bytes(),
         }
     }
 

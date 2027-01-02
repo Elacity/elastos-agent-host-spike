@@ -2,16 +2,17 @@
 // and does what a person presses in it. The view has no right of its own: it
 // only names its buttons, and Home sends it the words to show
 // (docs/HOME_SHELL_HOST_CONTRACT.md).
-import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-sixth-1";
+import "./words.js";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-31-2";
 
 const OPEN = /^home\.open\.([a-z0-9._-]{1,54})$/;
-// Three empty answers in a row, two seconds apart: the view has ended.
+// Three empty or unavailable answers, two seconds apart: the view has ended.
 const MISSES = 3;
 
 // What a button of the view asks Home's page to do. Null: it is the view's own.
 export function homeViewWish(action) {
   if (action === "home.sign-out") return { kind: "sign-out" };
-  if (action === "home.view.home-gui") return { kind: "desktop" };
+  if (action === "home.view.home-desk" || action === "home.view.home-gui") return { kind: "desktop" };
   const target = OPEN.exec(action)?.[1];
   return target ? { kind: "open", target } : null;
 }
@@ -28,7 +29,7 @@ export function homeViewFacts(summary) {
     summary?.identity?.profile_setup_display_name,
     summary?.notifications?.unread_count,
     list(summary?.targets).map((app) => [app.target, app.title, app.description]),
-    list(summary?.notifications?.entries).map((entry) => [entry.id, entry.read, entry.title, entry.body, entry.created_at]),
+    list(summary?.notifications?.entries).map((entry) => [entry.id, entry.read, entry.created_at, entry.title, entry.body]),
     list(summary?.people?.contacts).map((contact) => [contact.contact_id, contact.display_name]),
   ]);
 }
@@ -36,13 +37,13 @@ export function homeViewFacts(summary) {
 export function createHomeView(root, status, { read, press, submit, change, checkAuthority, act, again, failed, timers }) {
   if (!root) {
     const show = () => {
-      throw new Error("This page has no place for a view");
+      throw new Error(say.english("home.this_page_has_no_place_for_a_view"));
     };
     return { shows: () => false, facts: "", show, hide() {} };
   }
   let shown = null;
   let refresh = () => {};
-  const say = (words) => {
+  const announce = (words) => {
     if (status) status.textContent = words;
   };
   const view = {
@@ -60,7 +61,7 @@ export function createHomeView(root, status, { read, press, submit, change, chec
       root.dataset.app = app;
       root.dataset.title = title || target;
       root.dataset.frameEpoch = String(Number(root.dataset.frameEpoch || 0) + 1);
-      say("");
+      announce("");
       refresh();
     },
     hide() {
@@ -69,8 +70,20 @@ export function createHomeView(root, status, { read, press, submit, change, chec
       delete root.dataset.app;
       root.dataset.frameEpoch = String(Number(root.dataset.frameEpoch || 0) + 1);
       paintFrame(root, { revision: 0, nodes: [] });
-      say("");
+      announce("");
     },
+  };
+  const missed = (now) => {
+    now.misses += 1;
+    if (now.misses < MISSES) return;
+    now.misses = 0;
+    if (now.asked) {
+      failed(now.target);
+    } else {
+      now.asked = true;
+      now.facts = "";
+      again();
+    }
   };
   const watched = async (signal, after) => {
     const now = shown;
@@ -81,13 +94,14 @@ export function createHomeView(root, status, { read, press, submit, change, chec
     } catch (error) {
       if (shown === now) {
         now.lost = true;
-        say("Home does not answer. Trying again.");
+        announce(say("home.home_does_not_answer_trying_again"));
+        if (error?.status === 503) missed(now);
       }
       throw error;
     }
     if (shown !== now) return frame;
     if (Array.isArray(frame?.nodes) && frame.nodes.length > 0) {
-      if (now.misses || now.lost || !now.focused) say("");
+      if (now.misses || now.lost || !now.focused) announce("");
       Object.assign(now, { misses: 0, asked: false, lost: false });
       if (!now.focused) {
         now.focused = true;
@@ -98,16 +112,7 @@ export function createHomeView(root, status, { read, press, submit, change, chec
       }
       return frame;
     }
-    now.misses += 1;
-    if (now.misses < MISSES) return frame;
-    now.misses = 0;
-    if (now.asked) {
-      failed(now.target);
-    } else {
-      now.asked = true;
-      now.facts = "";
-      again();
-    }
+    missed(now);
     return frame;
   };
   startHomeFrame(root, watched, 2000, {
@@ -119,7 +124,7 @@ export function createHomeView(root, status, { read, press, submit, change, chec
       if (wish && shown?.app === sent.app) {
         act(wish).catch((error) => {
           console.error("home could not do what the view asked", error);
-          say("Home could not do that. Try again.");
+          announce(say("home.home_could_not_do_that_try_again"));
         });
       }
       return answer;

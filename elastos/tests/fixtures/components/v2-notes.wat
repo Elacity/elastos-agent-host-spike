@@ -2,7 +2,7 @@
 ;; With $save set to 0 it asks to read and shows the saved note instead.
 ;; It shows the words of any refusal, then waits until its events close.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $request (record (field "resource" string) (field "operation" string)
       (field "grant" (option string)) (field "params" (list u8))))
     (export "invoke-request" (type (eq $request)))
@@ -35,7 +35,7 @@
   (type $trailer (future $unit-result))
   (type $invoke-result (result (tuple $status $body $trailer) (error $error)))
   (type $invoke (func async (param "request" $request) (param "body" (option $body)) (result $invoke-result)))
-  (import "elastos:bus/providers@2.0.0" (instance $providers
+  (import "elastos:core/providers@0.1.0" (instance $providers
     (export "invoke-request" (type (eq $request)))
     (export "invoke-status" (type (eq $status)))
     (export "bus-error" (type (eq $error)))
@@ -44,13 +44,13 @@
   (type $request-result (result $grant (error $error)))
   (type $cap-request (func async (param "resource" string) (param "actions" (list string))
     (param "reason" string) (result $request-result)))
-  (import "elastos:bus/capabilities@2.0.0" (instance $caps
+  (import "elastos:core/capabilities@0.1.0" (instance $caps
     (export "grant" (type (eq $grant)))
     (export "bus-error" (type (eq $error)))
     (export "request" (func (type $cap-request)))))
   (alias export $caps "request" (func $request-f))
   ;; Name exported types explicitly; inline option types also consume indices.
-  (import "elastos:bus/ui@2.0.0" (instance $ui
+  (import "elastos:ui/ui@0.2.0" (instance $ui
     (type $span-record (variant
       (case "plain" string) (case "strong" string)
       (case "emphasis" string) (case "code" string)))
@@ -154,16 +154,16 @@
     (export "join" (func $shim-join)) (export "request" (func $shim-request))
     (export "present" (func $shim-present)) (export "eread" (func $shim-eread)))
   (core module $guest
-    (import "elastos:bus/types@2.0.0" "invoke" (func $invoke (param i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "read" (func $read (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "future" (func $future (param i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "drop" (func $drop (param i32)))
-    (import "elastos:bus/types@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
-    (import "elastos:bus/types@2.0.0" "new-set" (func $new-set (result i32)))
-    (import "elastos:bus/types@2.0.0" "join" (func $join (param i32 i32)))
-    (import "elastos:bus/types@2.0.0" "request" (func $request (param i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "present" (func $present (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "eread" (func $eread (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "invoke" (func $invoke (param i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "read" (func $read (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "future" (func $future (param i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "drop" (func $drop (param i32)))
+    (import "elastos:core/types@0.1.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:core/types@0.1.0" "new-set" (func $new-set (result i32)))
+    (import "elastos:core/types@0.1.0" "join" (func $join (param i32 i32)))
+    (import "elastos:core/types@0.1.0" "request" (func $request (param i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "present" (func $present (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "eread" (func $eread (param i32 i32 i32) (result i32)))
     (memory (export "memory") 1)
     ;; 128 resource, 192 "read", 200 "write", 208 reason, 224 and 900 params,
     ;; 400 one action, 600 the note read back, 1536 request result, 8192 grant.
@@ -416,7 +416,7 @@
       end
       global.get $kind i32.const 5 i32.eq if local.get $result call $on-event return end
       i32.const 9 call $fail))
-  (core instance $guest-i (instantiate $guest (with "elastos:bus/types@2.0.0" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:core/types@0.1.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $invoke (canon lower (func $invoke-f) (memory $memory) (realloc $realloc) string-encoding=utf8 async))
@@ -456,4 +456,4 @@
   (func $run (type $run)
     (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

@@ -3,13 +3,12 @@
 
 create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse, and a
 second round after a change. path-11 runs the same steps beside an installed Home and on a clean machine, and also opens
-the preview in a real browser. On its own, with one program in the same folder as the app worker
-and the bundle-cid that belong to it:
+the preview in a real browser. To try the release binary alone:
 
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
-It installs them as a signed release in an empty folder with its own HOME, and exits 1 unless all of it was tried and works.
-The machine needs Rust with the wasm32-unknown-unknown target. Standard library only.
+It copies just elastos into an empty account. The machine needs Rust with the wasm32-unknown-unknown target and on
+Linux a C compiler (cc). Standard library only.
 """
 import base64
 import contextlib
@@ -29,7 +28,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from v3home import Home, browser_node
+from v3home import Home, browser_node, let_macos_check
 
 if not __debug__:
     raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
@@ -141,13 +140,13 @@ class Preview:
 
 
 def check_page(preview, meta):
-    """The page and its two scripts: a strict policy, nothing inline, and scripts that match their stated digest."""
+    """The page, its two scripts and their words: a strict policy, nothing inline, and scripts that match their stated digest."""
     status, page, headers = preview.ask("/")
     text, policy = page.decode(), headers["content-security-policy"]
     assert status == 200 and "default-src 'none'" in policy and "unsafe-inline" not in policy, f"weak page policy: {policy}"
     assert all("src=" in tag for tag in re.findall(r"<script[^>]*>", text)), "the page has a script inside it"
     scripts = dict(re.findall(r'(?:src|href)="(/loader/[^"]+\.js)"[^>]*integrity="sha256-([^"]+)"', text))
-    assert set(scripts) == {"/loader/home-frame.js", "/loader/dev-shell.js"}, f"scripts without a digest: {scripts}"
+    assert set(scripts) == {"/loader/home-frame.js", "/loader/dev-shell.js", "/loader/words.js"}, f"scripts without a digest: {scripts}"
     for path, stated in scripts.items():
         body = preview.ask(path)[1]
         assert base64.b64encode(hashlib.sha256(body).digest()).decode() == stated, f"{path} differs from its digest"
@@ -316,14 +315,20 @@ def offline():
     return os.environ.get("CARGO_NET_OFFLINE") == "true"
 
 
-def whole(program, folder, data, look=lambda project, signed: None):
-    """Every step of a developer, from no project to a second version. `look(project, signed)` is one more look at the preview."""
+def first_round(program, folder, data):
+    """From no project to the first preview: (the project, what `capsule sign` said)."""
     project = folder / "demo-app"
     program.run(folder, "capsule", "init", "demo-app")
     built = json.loads(program.run(project, "capsule", "build", "--json"))
     check_build(program, project, built)
     signed = json.loads(program.run(project, "capsule", "sign", "--json"))
     preview(program, project, data, built, signed)
+    return project, signed
+
+
+def whole(program, folder, data, look=lambda project, signed: None):
+    """Every step of a developer, from no project to a second version. `look(project, signed)` is one more look at the preview."""
+    project, signed = first_round(program, folder, data)
     look(project, signed)
     refusals(program, project, folder / "someone-else")
     crash(program, project)
@@ -331,15 +336,58 @@ def whole(program, folder, data, look=lambda project, signed: None):
     assert record_refusal(program, project, data), "this program puts no record inside an app"
 
 
-def with_new_developer(journey, place=None, clean=None, used=lambda digest, what: None):
-    """Run journey(program, folder, data) with the release of V3_BIN as its installer leaves it, an empty HOME beside that,
+def binary_alone(home):
+    """Start with one release program. Keep its original folder outside the clean machine."""
+    source = Path(os.environ["V3_BIN"]) / "elastos"
+    home.elastos.parent.mkdir(parents=True)
+    shutil.copy(source, home.elastos)
+    let_macos_check(home.elastos)
+    assert [p for p in home.folder.rglob("*") if p.is_file()] == [home.elastos]
+    assert home.installed() == sha(source.read_bytes()), "the copy differs from the release program"
+    return home
+
+
+def before_setup(home, release):
+    """The first round after `install.sh --install-only`, when `elastos setup` never ran: elastos and its signed release
+    are there, the parts of a Home are not. The installer's own writer puts the files in place, from the Home `release`."""
+    home.elastos = home.folder / ".local/bin/elastos"  # where install.sh puts it
+    for folder in (home.elastos.parent, home.data):
+        folder.mkdir(parents=True)
+    sources = json.loads((release.data / "sources.json").read_text())
+    for source in sources["sources"]:
+        source["install_path"] = str(home.elastos)
+    wanted, pair = home.folder / "sources.json", release.data / "ElastOS/SystemServices/Publisher"
+    wanted.write_text(json.dumps(sources))
+    Program(release.elastos, home.env).run(
+        home.folder, "install-release", "--data-dir", home.data, "--binary", home.elastos,
+        "--candidate", release.elastos, wanted, pair / "release-head.json", pair / "release.json")
+    assert home.installed() == release.installed(), "the installer put another program there"
+    assert (home.data / "sources.json").is_file(), "the installer kept no trusted source"
+
+    def no_setup():
+        worker = "elastos-component-worker"
+        found = [path for path in (home.data / "components.json", home.data / "bin" / worker, home.elastos.with_name(worker))
+                 if os.path.lexists(path)]
+        assert not found, f"this is no longer a computer without setup: {found}"
+    no_setup()
+    first_round(Program(home.elastos, home.env, lambda what: home.record(home.installed(), what)), home.folder, home.data)
+    no_setup()
+
+
+def with_new_developer(journey, place=None, clean=None, used=lambda digest, what: None, *, binary_only=False):
+    """Run journey(program, folder, data) with the installed release or just its binary in an empty HOME,
     and no checkout. The seconds it took, the installing included; no Home is started. `clean(folder)` gives (a clean
     machine, its environment); without it nothing hides this computer."""
     began = time.monotonic()
     folder = Path(tempfile.mkdtemp(prefix="elastos-app-journey-", dir=place)).resolve()
     crates, installed = folder / "cargo", Home(folder / "home")
     try:
-        installed.install()
+        if binary_only:
+            binary_alone(installed)
+        else:
+            installed.install()
+            worker = installed.data / "bin/elastos-component-worker"
+            assert worker.is_file(), f"a preview runs its app in {worker.name}, and that is not in the release"
         if clean:
             machine, env = clean(folder)
             assert not crates.exists() and "CARGO_NET_OFFLINE" not in env, "the clean machine has crates, or may not fetch any"
@@ -350,8 +398,6 @@ def with_new_developer(journey, place=None, clean=None, used=lambda digest, what
             env.update(HOME=str(installed.folder), RUSTUP_AUTO_INSTALL="0",
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", f"{real}/.rustup"),
                        CARGO_HOME=os.environ.get("CARGO_HOME", f"{real}/.cargo") if offline() else str(crates))
-        worker = installed.data / "bin/elastos-component-worker"
-        assert worker.is_file(), f"a preview runs its app in {worker.name}, and that is not in the release"
         journey(Program(installed.elastos, env, lambda what: used(installed.installed(), what), machine), folder, installed.data)
         took = time.monotonic() - began
         assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
@@ -363,22 +409,24 @@ def with_new_developer(journey, place=None, clean=None, used=lambda digest, what
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def on_its_own(journey):
+def on_its_own(journey, *, binary_only=False):
     """For a script that is started by hand or by CI with the path of a program."""
     if len(sys.argv) != 2:
         raise SystemExit(sys.modules["__main__"].__doc__)
     source, safe = Path(sys.argv[1]).resolve(strict=True), Path.home() / ".cache/elastos-v3-acceptance"
-    for name in ("elastos-component-worker", "bundle-cid"):
+    if source.name != "elastos":
+        raise SystemExit("give the path of the elastos program")
+    for name in (() if binary_only else ("elastos-component-worker", "bundle-cid")):
         if not source.with_name(name).is_file():
             raise SystemExit(f"{name} is not beside {source}; the test release needs both")
     os.umask(0o077)  # as the shared runner; Home refuses a release that others can write
     safe.mkdir(mode=0o700, parents=True, exist_ok=True)  # the signer refuses a folder that others can write above
     os.environ.update(V3_BIN=str(source.parent), V3_SAFE=str(safe))
-    return with_new_developer(journey)
+    return with_new_developer(journey, binary_only=binary_only)
 
 
 def main():
-    took = on_its_own(whole)
+    took = on_its_own(whole, binary_only=True)
     where = f"on {os.uname().sysname} {os.uname().machine}, " + (
         "with the crates of this machine" if offline() else "from an empty crate cache")
     print(f"app journey PASS in {took:.0f} s {where}: create, build, sign, preview, use, change, stop, and every refusal")

@@ -18,12 +18,28 @@ struct ShownPayment {
     chain_namespace: String,
     to: String,
     amount: String,
+    /// What Wallet showed of it, and the address that pays.
+    address: String,
+    review: serde_json::Value,
     intent: serde_json::Value,
     expires_at: u64,
     /// Counted up with each payment that is shown, because a clock can go back.
     shown_as: u64,
     /// Another payment took its number meanwhile.
     overtaken: bool,
+}
+
+impl ShownPayment {
+    /// Whether these words of a person still mean this one.
+    fn is(&self, words: (&str, &str, &str, &str)) -> bool {
+        self.expires_at > now_ts()
+            && (
+                self.account_id.as_str(),
+                self.chain_namespace.as_str(),
+                self.to.as_str(),
+                self.amount.as_str(),
+            ) == words
+    }
 }
 
 const SHOWN_PAYMENT_TTL_SECS: u64 = 5 * 60;
@@ -67,9 +83,9 @@ pub(in crate::api::gateway) fn forget_shown_payments(data_dir: &FsPath) {
     shown_payments().retain(|(home, ..), _| home != data_dir);
 }
 
-const NOT_THE_SHOWN_PAYMENT: &str = "This payment is not the one Wallet showed. Review it again.";
+const NOT_THE_SHOWN_PAYMENT: &str = say!("server.this_payment_is_not_the_one_wallet_showed");
 const ANOTHER_PAYMENT_WENT_FIRST: &str =
-    "Another payment from this address went first. Review this one again.";
+    say!("server.another_payment_from_this_address_went_first");
 
 /// Why this request names no payment that was shown and can still be signed.
 fn shown_payment_refusal(
@@ -78,11 +94,12 @@ fn shown_payment_refusal(
     input: &WalletSendTransactionRequest,
 ) -> Option<&'static str> {
     let shown = payments.get(key).filter(|shown| {
-        shown.expires_at > now_ts()
-            && shown.account_id == input.account_id
-            && shown.chain_namespace == input.chain_namespace
-            && shown.to == input.to
-            && shown.amount == input.amount
+        shown.is((
+            input.account_id.as_str(),
+            input.chain_namespace.as_str(),
+            input.to.as_str(),
+            input.amount.as_str(),
+        ))
     });
     match shown {
         None => Some(NOT_THE_SHOWN_PAYMENT),
@@ -110,6 +127,26 @@ fn take_shown_payment(
             && shown.intent["nonce"] == intent["nonce"];
     }
     Ok(intent)
+}
+
+/// The address that pays and the review of the prepared payment, while it is
+/// still the one that these words and this hash name and no other took its
+/// number.
+pub(in crate::api::gateway) fn shown_payment(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    named: &WalletSendReviewRequest,
+    review_hash: &str,
+) -> Option<(String, serde_json::Value)> {
+    let payments = shown_payments();
+    let shown = payments.get(&shown_payment_key(state, authority, review_hash))?;
+    let words = (
+        named.account_id.as_str(),
+        named.chain_namespace.as_str(),
+        named.to.as_str(),
+        named.amount.as_str(),
+    );
+    (shown.is(words) && !shown.overtaken).then(|| (shown.address.clone(), shown.review.clone()))
 }
 
 /// Prepares the payment and gives back all that would be signed.
@@ -152,7 +189,7 @@ async fn wallet_send_review(
     let unreadable = |_| {
         (
             StatusCode::BAD_GATEWAY,
-            "Wallet cannot show this payment, so it cannot be sent.".to_string(),
+            say!("server.wallet_cannot_show_this_payment_so_it_cannot").to_string(),
         )
     };
     // The chain would refuse it after the signature. It gets no review hash and
@@ -200,6 +237,8 @@ async fn wallet_send_review(
             chain_namespace: input.chain_namespace,
             to: input.to,
             amount: input.amount,
+            address: request.address.clone(),
+            review: review.clone(),
             intent,
             expires_at: now + SHOWN_PAYMENT_TTL_SECS,
         },
@@ -282,7 +321,7 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
     if input.review_hash.is_none() {
         return (
             StatusCode::BAD_REQUEST,
-            "Reload Wallet and review the payment again.",
+            say!("server.reload_wallet_and_review_the_payment_again"),
         )
             .into_response();
     }
@@ -346,7 +385,7 @@ fn validate_wallet_send_request_inputs(
     let Some(network) = wallet_chain_namespace_network(chain_namespace) else {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Wallet send currently supports EVM accounts on ESC and Base".to_string(),
+            say!("server.wallet_send_currently_supports_evm_accounts").to_string(),
         ));
     };
     validate_wallet_evm_address(to, "to")?;
@@ -357,7 +396,10 @@ fn validate_wallet_send_request_inputs(
 
 /// What the person reads. A whole sentence of Home's own stays as it is; the
 /// words of a helper or a chain source are said in Wallet's.
-fn public_wallet_send_error_message(status: StatusCode, raw: &str) -> String {
+pub(in crate::api::gateway) fn public_wallet_send_error_message(
+    status: StatusCode,
+    raw: &str,
+) -> String {
     let own_sentence = raw.starts_with(|first: char| first.is_ascii_uppercase())
         && raw.ends_with(['.', '!', '?'])
         && !raw.contains(['{', '<']);
@@ -370,52 +412,52 @@ fn public_wallet_send_error_message(status: StatusCode, raw: &str) -> String {
 fn known_wallet_send_error(status: StatusCode, raw: &str) -> &'static str {
     let lower = raw.to_ascii_lowercase();
     if status == StatusCode::NOT_FOUND && lower.contains("no durable runtime effect") {
-        return "Step-up recovery found no durable Runtime effect.";
+        return say!("server.step_up_recovery_found_no_durable_runtime");
     }
     if lower.contains("outoffunds") || lower.contains("insufficient") {
-        return "Not enough funds to cover this amount and its fee.";
+        return say!("server.not_enough_funds_to_cover_this_amount_and_its");
     }
     if lower.contains("nonce too low")
         || lower.contains("already known")
         || lower.contains("replacement transaction underpriced")
         || lower.contains("replacement underpriced")
     {
-        return "A pending transaction is already in progress. Wait a moment and try again.";
+        return say!("server.a_pending_transaction_is_already_in_progress");
     }
     if lower.contains("gas required exceeds allowance")
         || lower.contains("underpriced")
         || lower.contains("max fee per gas")
     {
-        return "Home could not work out the fee. Try a smaller amount or try again.";
+        return say!("server.home_could_not_work_out_the_fee_try_a_smaller");
     }
     if lower.contains("supports evm accounts") {
-        return "Wallet send currently supports EVM accounts on ESC and Base.";
+        return say!("server.wallet_send_currently_supports_evm_accounts_2");
     }
     if lower.contains("address must start with 0x") || lower.contains("20-byte evm address") {
-        return "Enter a valid destination address.";
+        return say!("server.enter_a_valid_destination_address");
     }
     if lower.contains("amount is too large") {
-        return "Amount is too large.";
+        return say!("server.amount_is_too_large");
     }
     if lower.contains("amount supports") {
-        return "Amount supports at most 18 decimal places.";
+        return say!("server.amount_supports_at_most_18_decimal_places");
     }
     if lower.contains("amount must be")
         || lower.contains("too precise")
         || lower.contains("precision is unsupported")
     {
-        return "Enter a valid amount greater than zero.";
+        return say!("server.enter_a_valid_amount_greater_than_zero");
     }
     if lower.contains("not linked") {
-        return "Selected wallet address is not linked on this Home.";
+        return say!("server.selected_wallet_address_is_not_linked_on_this");
     }
     if lower.contains("passkey-managed") {
-        return "This address requires passkey signing on this device.";
+        return say!("server.this_address_requires_passkey_signing_on_this");
     }
     if status == StatusCode::SERVICE_UNAVAILABLE || lower.contains("unavailable") {
-        return "Home cannot reach the chain right now. Try again in a moment.";
+        return say!("server.home_cannot_reach_the_chain_right_now_try");
     }
-    "Wallet action could not be completed."
+    say!("server.wallet_action_could_not_be_completed")
 }
 
 fn classify_wallet_send_error_code(status: StatusCode, message: &str) -> &'static str {
@@ -572,7 +614,7 @@ async fn wallet_send_request(
     }) else {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Wallet send account is not linked to this Runtime principal".to_string(),
+            say!("server.wallet_send_account_is_not_linked_to_this").to_string(),
         ));
     };
     if account.signing_status.as_deref() == Some("wallet_locked") {
@@ -581,7 +623,7 @@ async fn wallet_send_request(
     if !account.signing_available || !is_managed_wallet_proof_type(&account.proof_type) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Wallet send currently requires a passkey-managed EVM account".to_string(),
+            say!("server.wallet_send_currently_requires_a_passkey").to_string(),
         ));
     }
     validate_wallet_evm_address(&account.address, "from")?;
@@ -596,7 +638,11 @@ async fn wallet_send_request(
         to: to.to_string(),
         value,
         data: "0x".to_string(),
-        approval_reason: format!("Wallet sends {amount} native units on {network}"),
+        approval_reason: format!(
+            say!("server.wallet_sends_amount_native_units_on_network"),
+            amount = amount,
+            network = network
+        ),
         metadata: serde_json::json!({}),
     })
 }
@@ -639,7 +685,7 @@ fn validate_address_case(address: &str) -> Result<(), (StatusCode, String)> {
     if mixed && elastos_runtime::auth::checksum_evm_address(address).as_deref() != Ok(address) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "A letter or digit in this address may be wrong. Copy the address again.".to_string(),
+            say!("server.a_letter_or_digit_in_this_address_may_be").to_string(),
         ));
     }
     Ok(())

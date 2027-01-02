@@ -26,7 +26,7 @@ if actual != checksum:
     raise SystemExit(f"{architecture} engine SHA-256 mismatch: {actual}")
 print(f"PASS: {architecture} engine archive matches pinned CI SHA-256 {actual}")
 PY
-  python3 "$(dirname "$0")/../verify-linux-engine.py" --platform "$platform" \
+  python3 "$(dirname "$0")/../verify-linux-engine.py" --platform "$platform" --processors \
     --archive "$2/llama-b10516-bin-ubuntu22.04-$architecture-cpu.tar.gz"
   exit 0
 fi
@@ -85,16 +85,20 @@ cmake_args=(
   '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
   -DLLAMA_BUILD_NUMBER=10516 "-DLLAMA_BUILD_COMMIT=$commit"
   -DGGML_NATIVE=OFF
-  -DGGML_BACKEND_DL=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF
+  -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF
   -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF
   "-DCMAKE_C_FLAGS=-ffile-prefix-map=$work=."
   "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$work=."
 )
 if [[ $architecture == arm64 ]]; then
-  cmake_args+=(-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16)
+  # The list of ARM variants needs a newer compiler than Ubuntu 22.04 has (SME).
+  cmake_args+=(-DGGML_BACKEND_DL=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16)
 else
-  cmake_args+=(-DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF)
+  # Upstream's own releases are built this way: one library for each generation of
+  # x86-64 processors, from the first on. The engine asks the processor at its start
+  # and takes the best one that fits. scripts/verify-linux-engine.py names them all.
+  cmake_args+=(-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON)
 fi
 cmake -S "$src" -B "$work/build" "${cmake_args[@]}"
 cmake --build "$work/build" --target llama-server --parallel 4
@@ -144,7 +148,7 @@ tar -xzf "$out/$archive" -C "$work/unpacked"
 bundle=$work/unpacked/llama-$tag
 
 python3 "$(dirname "$0")/../verify-linux-engine.py" --platform "$platform" \
-  --bundle "$bundle" > "$out/elf-verification.txt"
+  --bundle "$bundle" --processors > "$out/elf-verification.txt"
 env -i PATH=/usr/bin:/bin "$bundle/llama-server" --version > "$out/engine-version.txt" 2>&1
 (cd "$bundle" && sha256sum llama-server) > "$out/engine.sha256"
 
@@ -158,7 +162,7 @@ printf 'repository=unsloth/SmolLM2-135M-Instruct-GGUF\nrevision=%s\nsha256=%s\n'
   "$fixture_revision" "$fixture_sha" > "$out/fixture.txt"
 timeout 180s env -i PATH=/usr/bin:/bin "$bundle/llama-server" \
   -m "$work/smollm2.gguf" --host 127.0.0.1 --port 18080 \
-  -c 4096 -t 4 -ngl 0 --parallel 1 > "$out/engine-smoke.log" 2>&1 &
+  -c 4096 -t 4 -ngl 0 --parallel 1 --fit off > "$out/engine-smoke.log" 2>&1 &
 engine_pid=$!
 for ((attempt=0; attempt<60; attempt++)); do
   if curl --fail --silent --max-time 2 http://127.0.0.1:18080/health >/dev/null; then break; fi

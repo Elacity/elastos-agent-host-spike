@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, recoveryKitKind } from "../capsules/home/browser/recovery-kit-file.js";
 
-const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const system = read("capsules/system/browser/system.js");
-const setup = read("capsules/home-gui/browser/shell-setup-sheet.js");
+const read = (path) => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
+const system = read("capsules/home/browser/settings/system.js");
 function functionSource(source, name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert(start >= 0, name);
   const end = source.indexOf("\n}", start);
   return source.slice(start, end + 2);
 }
+// What reminds the person of the kit is the desktop view's (capsules/home-desk/src/first.rs, its tests).
 const input = { value: "", focus() { this.focused = true; } };
 const panel = { hidden: true };
 const calls = [];
@@ -168,28 +169,6 @@ input.focused = false;
 context.focusRequestedSettingsAction();
 assert.equal(input.focused, false, "late readiness does not steal another tab's focus");
 
-const home = vm.createContext({ PROFILE_READINESS_SCHEMA: "elastos.profile.readiness/v1", RECOVERY_READINESS_SCHEMA: "elastos.recovery.readiness/v1" });
-vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished", "homeSetupNeedsAct"].map((name) => functionSource(setup, name)).join("\n"), home);
-const summary = { authority: { signed_in: true }, identity: {
-  profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" },
-  recovery_readiness: { schema: "elastos.recovery.readiness/v1", status: "setup_required" },
-} };
-assert.equal(home.homeSetupNeedsAct(summary), true, "existing Profile still needs an exported kit covering it");
-let shown = 0;
-Object.assign(home, { SETUP_HOLD_TARGETS: new Set(["chat-room"]), shellState: { currentSummary: summary }, endSetupSheet() {}, openRecoveryAct: () => { shown += 1; } });
-vm.runInContext(functionSource(setup, "holdHomeSetupAct"), home);
-assert.equal(home.holdHomeSetupAct("chat-room"), false, "kit coverage reminder does not block an existing Profile's Chat");
-for (const status of ["setup_required", "unavailable"]) {
-  summary.identity.profile_readiness.status = status;
-  assert.equal(home.holdHomeSetupAct("chat-room"), true);
-}
-assert.equal(shown, 2);
-summary.identity.profile_readiness.status = "ready";
-summary.identity.recovery_readiness.status = "ready";
-assert.equal(home.homeSetupNeedsAct(summary), false);
-summary.authority.signed_in = false;
-assert.equal(home.homeSetupNeedsAct(summary), false);
-assert.equal(home.holdHomeSetupAct("chat-room"), false);
 assert(system.includes("renderRecoveryProfileSetup(identity);"));
 assert(system.includes("notifyHomeSummaryChanged();"));
 
@@ -282,36 +261,4 @@ assert(!outcomes.some((outcome) => outcome.kind === "error"), "summary failure a
 assert.equal(input.readOnly, false);
 assert.equal(context.recoveryDownloadButton.disabled, false);
 
-// Independent Later persistence case adapted from the same donor smoke.
-// Exercise the current hide/sync functions without its older import-only flow.
-const laterSummary = { authority: { signed_in: true }, identity: {
-  profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" },
-  recovery_readiness: { schema: "elastos.recovery.readiness/v1", status: "setup_required" },
-} };
-const reminders = [];
-let savedLayout;
-let reopenedSheets = 0;
-const later = vm.createContext({
-  PROFILE_READINESS_SCHEMA: "elastos.profile.readiness/v1",
-  RECOVERY_READINESS_SCHEMA: "elastos.recovery.readiness/v1",
-  SETUP_REMINDER_ID: "setup",
-  shellState: { currentSummary: laterSummary, shellLayoutState: {} },
-  sheet: { hidden: false, inert: false, setAttribute() {} }, showHomeReminderToast() {},
-  showSetupSheet: () => { reopenedSheets += 1; },
-  rememberChromeNotification: (item) => reminders.push(item),
-  saveShellLayoutState: () => { savedLayout = { ...later.shellState.shellLayoutState }; },
-});
-vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished", "homeSetupNeedsAct", "setupSheetOpen", "rememberSetupReminder", "endSetupSheet", "hideSetupSheet", "syncSetupSheet"].map((name) => functionSource(setup, name)).join("\n"), later);
-later.endSetupSheet({ restoreFocus: false });
-assert.equal(savedLayout.setupReminderDismissed, true, "Just look around persists its dismissal");
-assert.equal(savedLayout.firstWishDue, false);
-assert.equal(later.sheet.hidden, true);
-assert.equal(later.sheet.inert, true);
-later.shellState.shellLayoutState = { ...savedLayout };
-reminders.length = 0;
-later.syncSetupSheet(null, laterSummary);
-assert.equal(reopenedSheets, 0, "the kit stays a reminder after reload");
-assert.equal(reminders.length, 1);
-assert.equal(laterSummary.identity.recovery_readiness.status, "setup_required", "dismissal preserves the pending Recovery Kit requirement");
-assert(read("capsules/home-gui/browser/shell-core.js").includes("setupReminderDismissed: stored?.setupReminderDismissed === true"));
 console.log("PASS combined Profile and Recovery Kit setup smoke");

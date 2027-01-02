@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::carrier::peer_receive::{
-    read_request_line, SENDER_MAX_REQUESTS, UNKNOWN_SENDER_REQUEST_MAX_BYTES,
+    read_request_line, FULL_AT_REQUESTS, SENDER_MAX_REQUESTS, UNKNOWN_SENDER_REQUEST_MAX_BYTES,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -213,7 +213,7 @@ async fn ask(connection: &iroh::endpoint::Connection, request: &[u8]) -> serde_j
 async fn a_seed_holds_one_whole_content_for_each_sender() {
     const SECOND: Duration = Duration::from_secs(1);
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(publisher_artifacts_path(home.path())).unwrap();
+    serve_as_seed(home.path());
     let registry = Arc::new(ProviderRegistry::new());
     let bytes = vec![7; 4 * 1024];
     let store = WholeFileIpfsBackend {
@@ -296,6 +296,25 @@ async fn one_sender_cannot_take_more_than_its_places() {
     busy.close().await;
     other.close().await;
     served.end().await;
+}
+
+/// Many senders together get a limit too, and it shuts nobody out.
+#[test]
+fn a_full_home_works_on_one_request_of_each_sender() {
+    let places = SenderPlaces::default();
+    let sender = |at: usize| [at as u8; 32];
+    let mut held: Vec<_> = (0..FULL_AT_REQUESTS)
+        .map(|at| places.take(sender(at / 64), SENDER_MAX_REQUESTS).unwrap())
+        .collect();
+    assert!(places.take(sender(0), SENDER_MAX_REQUESTS).is_none());
+    let late = places.take(sender(200), SENDER_MAX_REQUESTS).unwrap();
+    assert!(places.take(sender(200), SENDER_MAX_REQUESTS).is_none());
+    held.truncate(FULL_AT_REQUESTS - 2);
+    assert!(places.take(sender(200), SENDER_MAX_REQUESTS).is_some());
+    drop((held, late));
+    let again = places.take(sender(0), 1).unwrap();
+    assert!(places.take(sender(0), 1).is_none());
+    drop(again);
 }
 
 /// A page starts its connections together. Each has a place until it is
@@ -413,4 +432,47 @@ async fn a_long_request_needs_a_permission_on_this_home() {
     assert_eq!(served(), 3);
     shutdown_test_carrier_node(fixture.remote_node).await;
     shutdown_test_carrier_node(fixture.local_node).await;
+}
+
+#[tokio::test]
+async fn a_busy_sealing_home_does_not_answer_readable_busy() {
+    let served = served(209).await;
+    std::fs::write(
+        served._home.path().join("config.toml"),
+        "seal_before_connection = true\n",
+    )
+    .unwrap();
+    assert!(crate::sealed::is_on(served._home.path()));
+    let busy = sender().await;
+    let held: Vec<_> = (0..SENDER_MAX_REQUESTS)
+        .map(|_| {
+            served
+                .places
+                .take(*busy.id().as_bytes(), SENDER_MAX_REQUESTS)
+                .unwrap()
+        })
+        .collect();
+    let connection = busy
+        .connect(served.address.clone(), CARRIER_ALPN)
+        .await
+        .unwrap();
+    let (mut send, recv) = connection.open_bi().await.unwrap();
+    send.write_all(crate::sealed::stream::HELLO).await.unwrap();
+    send.write_all(&[b'a'; 64]).await.unwrap();
+    send.write_all(b"\"}\n").await.unwrap();
+    send.finish().unwrap();
+    let mut line = String::new();
+    let read = tokio::time::timeout(
+        Duration::from_secs(20),
+        BufReader::new(recv).read_line(&mut line),
+    )
+    .await
+    .expect("the busy stream ended");
+    assert!(
+        read.is_err() || !line.starts_with('{'),
+        "a sealing Home wrote readable busy, which a sealed caller takes as not sealing: {line:?} {read:?}"
+    );
+    drop(held);
+    busy.close().await;
+    served.end().await;
 }

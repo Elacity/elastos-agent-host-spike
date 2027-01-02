@@ -1,0 +1,53 @@
+# The places on the disk that Home may use on Linux, and how: names (see what a folder holds, open nothing), read, run
+# (read and start programs), write (read and change), own (all of it). "without" is a place that Home asks for and does
+# without. {data} is Home's own folder, {program} the file of the program that was started, {tmp} the folder for
+# temporary files.
+own {data}
+# Home starts its own program once more for each part that is a process of its own: the one with the keys, the one that
+# talks to the browser, the one that reads photos. The installer puts that file outside of {data}, in ~/.local/bin
+run {program}
+write {tmp}
+# the name of the AI engine's own socket has to be short, so it always stands here
+write /tmp
+
+# Home walks from here to its own folder and looks at each step, so that no link leads it elsewhere
+names /
+
+# where the names of other computers are found
+read /etc/hosts
+read /etc/nsswitch.conf
+read /etc/resolv.conf
+
+# what this computer is: its processors, its memory, its connections, and how much of them Home may take
+read /proc
+read /sys/devices/system/cpu
+read /sys/fs/cgroup
+write /dev/null
+
+# a helper takes a small user number of its own here (/proc/self/uid_map). Linux itself guards the rest of /proc
+write /proc
+
+# the AI engine is the only program of Home that needs the computer's own C library
+run /lib/ld-linux-aarch64.so.1
+run /lib64/ld-linux-x86-64.so.2
+read /lib/aarch64-linux-gnu
+read /lib/x86_64-linux-gnu
+read /etc/ld.so.cache
+
+# the terminal inside Home
+write /dev/ptmx
+write /dev/pts
+
+# the terminal shows Home's own screen. A shell of the system is another program, and a bound Home starts none
+without /etc/shells
+without /etc/passwd
+without /dev/tty
+without /etc/localtime
+without /sys/class/net
+without /sys/devices
+without /etc/NetworkManager
+without /run/NetworkManager
+without /run/systemd/netif
+without /sys/kernel/mm
+without /dev/kvm
+without /usr/bin/hostname

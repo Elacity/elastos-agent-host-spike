@@ -2,8 +2,8 @@
 // sheet cannot name them, and an app's page is not asked to: Home shows exactly
 // the list that the passkey signs. The person pressed the question in the app, so
 // the box asks nothing a second time: the passkey is the yes, Cancel is the no.
-export const WEB_ACCESS_OPERATION = "web-access.allow";
-const APPS = { wallet: "Wallet", marketplace: "Marketplace" };
+import "./words.js";
+const APPS = { wallet: say("home.wallet"), marketplace: say("home.marketplace") };
 
 /// The addresses to show, or null when this is not a request Home understands.
 export function requestedHosts(target, request) {
@@ -18,9 +18,7 @@ export function requestedHosts(target, request) {
 export async function askWebAccess(dialog, target, hosts, ask) {
   if (dialog.open) throw notAllowed();
   const part = (name) => dialog.querySelector(`#home-web-access-${name}`);
-  part("copy").textContent = hosts.length === 1
-    ? `${APPS[target]} asks to use this address:`
-    : `${APPS[target]} asks to use these ${hosts.length} addresses:`;
+  part("copy").textContent = say("home.apps_asks_to_use_these_count_addresses", { count: hosts.length, apps: APPS[target] });
   part("hosts").replaceChildren(...hosts.map((host) => {
     const row = document.createElement("li");
     row.textContent = host;
@@ -40,4 +38,4 @@ export async function askWebAccess(dialog, target, hosts, ask) {
   }
 }
 
-const notAllowed = () => new Error("Web access was not allowed.");
+const notAllowed = () => new Error(say.english("home.web_access_was_not_allowed"));

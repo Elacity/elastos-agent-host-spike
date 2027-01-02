@@ -159,17 +159,25 @@ function createDom() {
     },
   };
   const overlayText = { textContent: "" };
+  const library = new EventTarget();
+  library.hidden = true;
+  const play = new EventTarget();
+  play.focus = () => {};
   const nodes = new Map([
     ["player-video", video],
     ["player-status", status],
     ["player-overlay", overlay],
     ["player-overlay-text", overlayText],
+    ["player-open-library", library],
+    ["player-play", play],
   ]);
   return {
     video,
     status,
     overlay,
     overlayText,
+    library,
+    play,
     documentObject: {
       getElementById(id) {
         return nodes.get(id);
@@ -221,7 +229,7 @@ function createFetchHarness(responses) {
     fetchImpl: async (url, options = {}) => {
       const op = String(url).split("/").pop();
       const body = JSON.parse(options.body);
-      requests.push({ url, op, body, keepalive: options.keepalive === true });
+      requests.push({ url, op, body, keepalive: options.keepalive === true, names: options.headers["x-elastos-home-token"] });
       const next = responses.shift();
       if (!next) {
         throw new Error(`unexpected request for ${op}`);
@@ -457,6 +465,123 @@ test("player opens, reads ordered media parts, and closes once on ended", async 
       },
     ],
   );
+});
+
+test("a tab accepts exactly one purchase from its start", () => {
+  const mint = "a".repeat(64);
+  for (const tabStart of [{}, { mint_id: mint.toUpperCase() }, { mint_id: [mint] },
+    { mint_id: mint + " " }, { mint_id: mint, other: mint }]) {
+    assert.throws(() => createPlayerController({
+      documentObject: createDom().documentObject, windowObject: createWindowObject(),
+      locationObject: { search: "?mint_id=" + mint }, tabStart,
+    }), /unavailable/i);
+  }
+});
+
+test("a tab retries and seeks on its own purchase while the other tab keeps playing", async () => {
+  function purchase(mint_id, retry) {
+    const dom = createDom();
+    const mediaSourceClass = createMediaSourceClass([]);
+    mediaSourceClass.supported.add('audio/mp4; codecs="mp4a.40.2"');
+    const handles = ["1".repeat(64), "2".repeat(64)];
+    const session = viewer_session_handle => ({ mint_id, viewer_session_handle });
+    const ok = data => jsonResponse({ status: "ok", data });
+    const open = handle => ok({
+      ...session(handle), schema: "elastos.library.runtime-custody-viewer/v2",
+      content_kind: "media", expires_at: 123,
+      renditions: [{ rendition: "audio", mime_type: "audio/mp4", codecs: "mp4a.40.2", segment_count: 1 }],
+    });
+    const part = handle => ok({
+      ...session(handle), schema: "elastos.library.runtime-custody-viewer-part/v1",
+      encoding: "base64", data: base64([8]),
+    });
+    const [first, next] = handles;
+    const { requests, fetchImpl } = createFetchHarness([
+      ...(retry ? [jsonResponse({ status: "error" }, { ok: false })] : []),
+      open(first), part(first), part(first), ok({ closed: true }),
+      open(next), part(next), ok({ closed: true }),
+    ]);
+    const controller = createPlayerController({
+      documentObject: dom.documentObject, windowObject: createWindowObject(), locationObject: { hash: `#opening=tab-${mint_id[0]}` },
+      tabStart: { mint_id }, fetchImpl, mediaSourceClass, urlObject: createUrlObject(() => "blob:film"),
+    });
+    return { ...dom, requests, controller };
+  }
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  const first = purchase(a, false);
+  const second = purchase(b, true);
+  await Promise.all([first.controller.startPlayback(), second.controller.startPlayback()]);
+  first.video.currentTime = 4;
+  assert.equal(second.library.hidden, false);
+  const [retry] = second.overlay.children;
+  assert.equal(retry.textContent, "Try again");
+  second.video.play = async function () {
+    if (++this.playCalls === 1) throw new Error("tap required");
+  };
+  retry.dispatchEvent(new Event("click"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second.library.hidden, true);
+  assert.equal(second.play.hidden, false);
+  second.play.dispatchEvent(new Event("click"));
+  await flushMicrotasks();
+  assert.equal(second.overlay.hidden, true);
+  // The fake buffer holds no ranges. This seek needs a fresh session.
+  second.video.currentTime = 10;
+  second.video.dispatchEvent(new Event("seeking"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second.video.playCalls, 3);
+  second.controller.dispose();
+  await second.controller.closeViewer();
+  assert.equal(second.video.src, "");
+  assert.deepEqual(second.requests.map(({ op }) => op), [
+    "open_viewer", "open_viewer", "read_viewer", "read_viewer", "close_viewer",
+    "open_viewer", "read_viewer", "close_viewer",
+  ]);
+  assert.deepEqual(second.requests.filter(r => r.op === "close_viewer").map(r => r.body.viewer_session_handle),
+    ["1".repeat(64), "2".repeat(64)]);
+  assert.ok(second.requests.every(r => r.body.mint_id === b && r.names === "tab-b"), "each request names its own tab");
+  assert.deepEqual(first.requests.map(({ op }) => op), ["open_viewer", "read_viewer", "read_viewer"]);
+  assert.ok(first.requests.every(r => r.body.mint_id === a && r.names === "tab-a"));
+  assert.deepEqual([first.video.playCalls, first.video.pauseCalls, first.video.currentTime], [1, 0, 4]);
+  // A native close can race the handoff from an evicted range.
+  first.video.dispatchEvent(new Event("seeking"));
+  first.controller.dispose();
+  await first.controller.closeViewer();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(first.requests.slice(3).map(r => r.op), ["close_viewer"]);
+});
+
+test("Back during a pending tab open hands back the late stream for that purchase", async () => {
+  const mint = "a".repeat(64);
+  const handle = "b".repeat(64);
+  const tabStart = { mint_id: mint };
+  const pending = createDeferred();
+  const { requests, fetchImpl } = createFetchHarness([
+    () => pending.promise,
+    jsonResponse({ status: "ok", data: { closed: true } }),
+  ]);
+  const dom = createDom();
+  const controller = createPlayerController({
+    documentObject: dom.documentObject, windowObject: createWindowObject(),
+    locationObject: { hash: "#opening=first" }, tabStart, fetchImpl,
+    mediaSourceClass: createMediaSourceClass([]),
+  });
+  tabStart.mint_id = "c".repeat(64);
+  const playback = controller.startPlayback();
+  assert.deepEqual(requests.map(({ body }) => body), [{ mint_id: mint }]);
+  controller.dispose();
+  pending.resolve(jsonResponse({ status: "ok", data: {
+    schema: "elastos.library.runtime-custody-viewer/v1", mint_id: mint,
+    viewer_session_handle: handle, expires_at: 123, mime_type: "video/mp4",
+    codecs: "avc1.640028", content_kind: "media", has_init_segment: true, segment_count: 1,
+  } }));
+  await playback;
+  assert.deepEqual(requests.map(({ op, body, keepalive }) => [op, body, keepalive]), [
+    ["open_viewer", { mint_id: mint }, false],
+    ["close_viewer", { mint_id: mint, viewer_session_handle: handle }, true],
+  ]);
+  assert.equal(dom.video.playCalls, 0);
 });
 
 test("player sends one keepalive close on pagehide", async () => {

@@ -3,18 +3,21 @@
 // When these Homes were written. One of their pools is good for an hour only.
 const WRITTEN_AT: u64 = 1_798_245_600;
 
+// When the Homes of the 2.1.0-rc.5 candidate were written.
+pub(crate) const RC5_WRITTEN_AT: u64 = 1_798_556_502;
+
 thread_local! {
-    static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The time at which a pool is read, while a test has such a Home open.
 pub(crate) fn time_of_the_open_home() -> Option<u64> {
-    OPEN.get().then_some(WRITTEN_AT)
+    OPEN.get()
 }
 
 impl Drop for HomeOf21 {
     fn drop(&mut self) {
-        OPEN.set(false);
+        OPEN.set(None);
     }
 }
 
@@ -31,13 +34,23 @@ pub(crate) struct HomeOf21 {
 impl HomeOf21 {
     pub(crate) fn open(name: &str) -> Self {
         let packed = &include_bytes!("../tests/fixtures/homes-of-2.1.0-rc.4.tar.gz")[..];
+        Self::unpack(packed, name, WRITTEN_AT)
+    }
+
+    /// A Home of the 2.1.0-rc.5 candidate; `tests/fixtures/homes-of-2.1.0-rc.5.md`.
+    pub(crate) fn open_rc5(name: &str) -> Self {
+        let packed = &include_bytes!("../tests/fixtures/homes-of-2.1.0-rc.5.tar.gz")[..];
+        Self::unpack(packed, name, RC5_WRITTEN_AT)
+    }
+
+    fn unpack(packed: &[u8], name: &str, written_at: u64) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let mut files = tar::Archive::new(flate2::read::GzDecoder::new(packed));
         files.unpack(&root).unwrap();
         let dir = root.join(name);
         assert!(dir.is_dir(), "no Home {name}");
-        OPEN.set(true);
+        OPEN.set(Some(written_at));
         Self { _temp: temp, dir }
     }
 

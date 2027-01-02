@@ -22,6 +22,14 @@ use sha2::{Digest, Sha256};
 use super::gateway_home_token::HomeLaunchTokenContext;
 use super::gateway_provider_proxy::normalize_model_provider_request;
 
+#[path = "gateway_model_run_keeper.rs"]
+mod run_keeper;
+pub(in crate::api::gateway) use run_keeper::end_open_runs;
+use run_keeper::{answer_admitted_run, withhold_ended_run};
+pub(crate) use run_keeper::{cancel_grant_runs, look_after_model_runs};
+#[cfg(all(test, unix))]
+pub(crate) use run_keeper::{has_run_keeper, KeeperEnd};
+
 pub(crate) const MODEL_SERVICE_KIND: &str = "remote_model";
 pub(crate) const MODEL_SERVICE_URI: &str = "elastos://peer/model";
 pub(crate) const MODEL_LOCAL_OFFER: &str = "local:provider:model";
@@ -41,9 +49,13 @@ const MODEL_RUN_INDEX_SCHEMA: &str = "elastos.services.model-runs/v1";
 const MODEL_RUN_INDEX_MAX: usize = 512;
 const MODEL_REQUEST_MAX_BYTES: usize = 256 * 1024;
 const AUTHORITY_DEADLINE: Duration = Duration::from_secs(1);
+/// Why a run ended: whoever asked may not use the model any more.
+pub(super) const MODEL_SHARE_ENDED_CODE: &str = "model_share_ended";
+pub(super) const MODEL_SHARE_ENDED_MESSAGE: &str =
+    say!("server.this_model_is_no_longer_shared_with_you_so_the");
 pub(crate) const MODEL_AUTHORITY_TIMEOUT_CODE: &str = "authority_timeout";
 pub(crate) const MODEL_AUTHORITY_TIMEOUT_MESSAGE: &str =
-    "The Home could not check model access in time. Try again.";
+    say!("server.the_home_could_not_check_model_access_in_time");
 
 #[derive(Debug)]
 struct ModelAuthorityDeadline;
@@ -60,6 +72,19 @@ fn authority_timed_out(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.downcast_ref::<ModelAuthorityDeadline>().is_some())
 }
+
+/// This Home decided that the contact has no access to the model. Any other
+/// error of the same question means that Home could not tell.
+#[derive(Debug)]
+pub(crate) struct ModelAccessRefused(pub(crate) String);
+
+impl std::fmt::Display for ModelAccessRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ModelAccessRefused {}
 
 enum AuthorityCheck {
     Active(ModelServiceGrant),
@@ -163,17 +188,45 @@ pub(crate) struct RemoteModelRunRecord {
     /// The settled status this Runtime observed, durable beyond the journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_status: Option<String>,
+    /// What the offer was in Home's list when this run was admitted. Records
+    /// written before this field existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_is_hosted: Option<bool>,
+    /// The right to this run ended while it was open. From then on this record
+    /// answers for it, whatever the model's program says, and a new grant or a
+    /// new share does not bring it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_ended: bool,
 }
 
 impl RemoteModelRunRecord {
+    fn is_open(&self) -> bool {
+        self.terminal_at.is_none() && !self.share_ended
+    }
+
+    /// The whole answer was there while the contact had the right to it.
+    fn is_whole(&self) -> bool {
+        self.terminal_status.as_deref() == Some("completed") && !self.share_ended
+    }
+
+    fn settled_status(&self) -> &str {
+        match &self.terminal_status {
+            _ if self.share_ended => "cancelled",
+            Some(status) => status,
+            None => "settlement_unknown",
+        }
+    }
+
     /// The durable settlement reply for a run the provider no longer knows:
     /// the observed terminal status, or `settlement_unknown` when this
     /// Runtime never saw the run settle. Output is not retained here.
     fn settlement_view(&self, run_id: &str) -> Value {
-        let status = self
-            .terminal_status
-            .clone()
-            .unwrap_or_else(|| "settlement_unknown".to_string());
+        let status = self.settled_status();
+        let mut terminal = json!({ "status": status });
+        if self.share_ended {
+            terminal["error"] = json!({ "class": "cancelled",
+                "code": MODEL_SHARE_ENDED_CODE, "message": MODEL_SHARE_ENDED_MESSAGE });
+        }
         json!({ "status": "ok", "data": {
             "schema": "elastos.model.run-view/v1",
             "run_id": run_id,
@@ -181,18 +234,14 @@ impl RemoteModelRunRecord {
             "operation": self.operation,
             "status": status,
             "sequence_cursor": 0,
-            "terminal": { "status": status },
+            "terminal": terminal,
             "settlement_source": "runtime_index",
             "output_retained": false,
         } })
     }
 
     fn settlement_events_page(&self, run_id: &str, after_sequence: u64) -> Value {
-        let status = self
-            .terminal_status
-            .clone()
-            .unwrap_or_else(|| "settlement_unknown".to_string());
-        let kind = match status.as_str() {
+        let kind = match self.settled_status() {
             "completed" => "completed",
             "failed" => "failed",
             "cancelled" => "cancelled",
@@ -206,6 +255,8 @@ impl RemoteModelRunRecord {
         let sequence = after_sequence.saturating_add(1);
         let event_data = if kind == "completed" {
             json!({ "output_retained": false })
+        } else if self.share_ended {
+            json!({ "code": MODEL_SHARE_ENDED_CODE, "message": MODEL_SHARE_ENDED_MESSAGE })
         } else {
             json!({})
         };
@@ -290,16 +341,14 @@ fn read_run_index(data_dir: &Path) -> anyhow::Result<RemoteModelRunIndex> {
         "model run index custody is unsupported on Windows",
     ))?;
     let path = run_index_path(data_dir);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RemoteModelRunIndex {
-                schema: MODEL_RUN_INDEX_SCHEMA.to_string(),
-                runs: BTreeMap::new(),
-                pending: BTreeMap::new(),
-            });
-        }
-        Err(err) => return Err(err).context("model run index read"),
+    let Some(bytes) =
+        super::gateway_model_remote::read_saved_index(&path).context("model run index read")?
+    else {
+        return Ok(RemoteModelRunIndex {
+            schema: MODEL_RUN_INDEX_SCHEMA.to_string(),
+            runs: BTreeMap::new(),
+            pending: BTreeMap::new(),
+        });
     };
     let index: RemoteModelRunIndex =
         serde_json::from_slice(&bytes).context("model run index parse")?;
@@ -317,16 +366,9 @@ fn write_run_index(data_dir: &Path, index: &RemoteModelRunIndex) -> anyhow::Resu
         "model run index custody is unsupported on Windows",
     ))?;
     let path = run_index_path(data_dir);
-    let temp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(index)?;
-    std::fs::write(&temp, bytes).context("model run index write")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&temp, &path).context("model run index commit")?;
-    Ok(())
+    elastos_common::durable_file::replace(&path, &bytes, Some(0o600))
+        .context("model run index write")
 }
 
 fn update_run_index<T>(
@@ -467,13 +509,20 @@ pub(crate) fn remote_model_runs_for_grant(
     data_dir: &Path,
     grant_id: &str,
 ) -> anyhow::Result<Vec<(String, RemoteModelRunRecord)>> {
+    remote_model_runs(data_dir, |record| record.grant_id == grant_id)
+}
+
+fn remote_model_runs(
+    data_dir: &Path,
+    wanted: impl Fn(&RemoteModelRunRecord) -> bool,
+) -> anyhow::Result<Vec<(String, RemoteModelRunRecord)>> {
     let _guard = run_index_lock()
         .lock()
         .map_err(|_| anyhow::anyhow!("model run index unavailable"))?;
     Ok(read_run_index(data_dir)?
         .runs
         .into_iter()
-        .filter(|(_, record)| record.grant_id == grant_id)
+        .filter(|(_, record)| wanted(record))
         .collect())
 }
 
@@ -608,10 +657,29 @@ fn provider_error_code(result: &Value) -> &str {
     result.get("code").and_then(Value::as_str).unwrap_or("")
 }
 
+/// Settles a run without a look at the contact's right. So a whole answer is
+/// not theirs by this: the run stays open until [`settle_run`].
 fn mark_run_settled(data_dir: &Path, now: u64, run_id: &str, status: &str) {
+    settle_if(data_dir, now, run_id, status, |entry| {
+        entry.share_ended || status != "completed"
+    });
+}
+
+/// Home looked, and the contact may have what the model's program answered.
+fn settle_run(data_dir: &Path, now: u64, run_id: &str, status: &str) {
+    settle_if(data_dir, now, run_id, status, |_| true);
+}
+
+fn settle_if(
+    data_dir: &Path,
+    now: u64,
+    run_id: &str,
+    status: &str,
+    may: impl Fn(&RemoteModelRunRecord) -> bool,
+) {
     let _ = update_run_index(data_dir, now, |index| {
         if let Some(entry) = index.runs.get_mut(run_id) {
-            if entry.terminal_at.is_none() {
+            if entry.terminal_at.is_none() && may(entry) {
                 entry.terminal_at = Some(now);
                 entry.terminal_status = Some(status.to_string());
             }
@@ -626,7 +694,7 @@ fn record_for_index_settlement(
     run_id: &str,
     record: &RemoteModelRunRecord,
 ) -> RemoteModelRunRecord {
-    if record.terminal_status.is_some() {
+    if record.terminal_status.is_some() || record.share_ended {
         return record.clone();
     }
     mark_run_settled(data_dir, now, run_id, "settlement_unknown");
@@ -725,21 +793,31 @@ fn refuse_unbound_or_conflicting_create(
 }
 
 async fn answer_retained_create(
-    registry: &ProviderRegistry,
+    registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
-    now: u64,
+    network: &crate::collaboration_network::VerifiedCollaborationNetworkProfile,
     context: &HomeLaunchTokenContext,
     capsule_id: &str,
     normalized: &Value,
     retained: (String, RemoteModelRunRecord),
 ) -> Value {
     let (run_id, record) = retained;
+    let now = crate::auth::now_ts();
     let request_id = normalized
         .pointer("/runtime_binding/request_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
     if let Some(refusal) = refuse_unbound_or_conflicting_create(&record, normalized) {
         return refusal;
+    }
+    let query = || RetainedRunQuery {
+        operation: "runs_get",
+        run_id: &run_id,
+        record: &record,
+        after_sequence: 0,
+    };
+    if record.share_ended {
+        return index_settlement_reply(data_dir, now, "runs_get", &run_id, &record, 0);
     }
     let get_request = json!({
         "run_id": run_id,
@@ -756,7 +834,11 @@ async fn answer_retained_create(
                 );
             }
         };
-    let result = match registry.send_raw("model", &get_normalized).await {
+    let answered = registry.send_raw("model", &get_normalized).await;
+    if let Some(reply) = withhold_ended_run(registry, data_dir, network, query()).await {
+        return reply;
+    }
+    let result = match answered {
         Ok(result) => result,
         Err(err) => {
             let class = redact_provider_error(&err.to_string());
@@ -765,18 +847,7 @@ async fn answer_retained_create(
         }
     };
     if let Some(message) = provider_status_error(&result) {
-        return recover_missing_run_or_deny(
-            data_dir,
-            now,
-            RetainedRunQuery {
-                operation: "runs_get",
-                run_id: &run_id,
-                record: &record,
-                after_sequence: 0,
-            },
-            &result,
-            &message,
-        );
+        return recover_missing_run_or_deny(data_dir, now, query(), &result, &message);
     }
     if let Some(status) =
         run_result_terminal_status(&result).filter(|_| record.terminal_at.is_none())
@@ -942,21 +1013,6 @@ pub(in crate::api::gateway) fn shareable_offer_for_home(
         .find(|offer| offer["id"].as_str() == Some(id) && offer["operation"] == "text.generate")
 }
 
-/// `hosted` is what the offer was in Home's list when its run was admitted.
-fn remote_run_offer_is_shared(
-    data_dir: &Path,
-    provider_principal_id: &str,
-    offer_id: &str,
-    hosted: bool,
-) -> bool {
-    if hosted {
-        crate::api::model_provider_config::shared_hosted_offers(data_dir)
-            .is_ok_and(|offers| offers.iter().any(|(id, _)| id == offer_id))
-    } else {
-        super::gateway_home_system::local_model_offer_is_shared(data_dir, provider_principal_id)
-    }
-}
-
 fn shareable_offers_for_grant(
     result: &Value,
     data_dir: &Path,
@@ -1005,12 +1061,35 @@ async fn look_in_time<T: Send + 'static>(
     tokio::time::timeout(AUTHORITY_DEADLINE, read).await.ok()
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use looks::LooksRepeated;
 #[cfg(test)]
 pub(crate) use looks::LooksWithoutLimit;
 #[cfg(test)]
 mod looks {
     thread_local! {
         pub(super) static WITHOUT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static REPEATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// For a test about Home's own looks: until this is dropped, Home repeats
+    /// them on this thread as it does for a person.
+    #[cfg(unix)]
+    pub(crate) struct LooksRepeated(());
+
+    #[cfg(unix)]
+    impl LooksRepeated {
+        pub(crate) fn begin() -> Self {
+            REPEATED.set(true);
+            Self(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LooksRepeated {
+        fn drop(&mut self) {
+            REPEATED.set(false);
+        }
     }
 
     /// For a test that is not about `AUTHORITY_DEADLINE`: until this is dropped,
@@ -1070,7 +1149,7 @@ pub(crate) fn invocation_refusal_message(reason: &str) -> &'static str {
     } else if reason == MODEL_AUTHORITY_TIMEOUT_CODE {
         MODEL_AUTHORITY_TIMEOUT_MESSAGE
     } else {
-        "This invocation was refused before provider dispatch."
+        say!("server.this_invocation_was_refused_before_provider")
     }
 }
 
@@ -1478,6 +1557,12 @@ pub(crate) async fn invoke(
                 {
                     return denied("denied", "model run is not owned by this grant");
                 }
+                if record.share_ended {
+                    let after = request["after_sequence"].as_u64().unwrap_or(0);
+                    return index_settlement_reply(
+                        data_dir, now, operation, &run_id, &record, after,
+                    );
+                }
                 let Ok(context) = remote_context(&record.remote_principal_id, grant_id)
                     .inspect_err(|err| {
                         tracing::warn!("no model context for {}: {err}", record.remote_principal_id)
@@ -1645,7 +1730,7 @@ pub(crate) async fn invoke(
                 return answer_retained_create(
                     &registry,
                     data_dir,
-                    now,
+                    &network,
                     &context,
                     capsule_id,
                     &normalized,
@@ -1699,7 +1784,21 @@ pub(crate) async fn invoke(
         }
     }
 
-    let result = match registry.send_raw("model", &normalized).await {
+    let answered = registry.send_raw("model", &normalized).await;
+    // The owner may have decided while the model's program was answering. So
+    // Home looks after the answer, and before anything of it leaves.
+    if let Some((run_id, record)) = &indexed_run {
+        let query = RetainedRunQuery {
+            operation,
+            run_id,
+            record,
+            after_sequence: normalized["after_sequence"].as_u64().unwrap_or(0),
+        };
+        if let Some(reply) = withhold_ended_run(&registry, data_dir, &network, query).await {
+            return reply;
+        }
+    }
+    let result = match answered {
         Ok(result) => result,
         Err(err) => {
             if held_slot {
@@ -1780,6 +1879,8 @@ pub(crate) async fn invoke(
         created_at: now,
         terminal_status: None,
         terminal_at: None,
+        offer_is_hosted: Some(run_offer_is_hosted),
+        share_ended: false,
     };
     let reply = normalize_remote_model_reply(&result);
     if operation == "runs_create" {
@@ -1810,6 +1911,7 @@ pub(crate) async fn invoke(
         }
     };
 
+    let mut admitted_run = None;
     let result = match operation {
         "offers_list" => {
             let listed = result.clone();
@@ -1835,9 +1937,10 @@ pub(crate) async fn invoke(
         }
         "runs_create" => {
             if let Some(run_id) = reply.run_id.clone() {
-                let mut record = create_record();
-                record.terminal_status = reply.terminal_status.clone();
-                record.terminal_at = reply.terminal_status.is_some().then_some(now);
+                // Open until Home has looked below, also when it is answered.
+                let record = create_record();
+                let settled = reply.terminal_status.clone();
+                admitted_run = Some((run_id.clone(), record.clone(), settled));
                 if let Err(err) = commit_run_slot(data_dir, now, &reservation_key, &run_id, record)
                 {
                     // The run exists on this Runtime but has no owner record;
@@ -1864,13 +1967,7 @@ pub(crate) async fn invoke(
                     .clone()
                     .filter(|_| record.terminal_at.is_none())
                 {
-                    let _ = update_run_index(data_dir, now, |index| {
-                        if let Some(entry) = index.runs.get_mut(&run_id) {
-                            entry.terminal_at = Some(now);
-                            entry.terminal_status = Some(status);
-                        }
-                        Ok(())
-                    });
+                    settle_run(data_dir, now, &run_id, &status);
                 }
             }
             result
@@ -1880,40 +1977,9 @@ pub(crate) async fn invoke(
     if held_slot {
         #[cfg(test)]
         await_create_race_barrier(data_dir, CreateRacePoint::AfterShareDrop).await;
-        // The run already started. A late timeout cannot prove the grant is
-        // still active, so cancel it. The offer this run used must still be
-        // shared, even when another offer on the same grant remains shared.
-        let offer_id = normalized["offer_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let offer_data_dir = data_dir.to_path_buf();
-        let offer_principal = provider_principal_id.clone();
-        let offer_still_shared = read_share_state(move || {
-            remote_run_offer_is_shared(
-                &offer_data_dir,
-                &offer_principal,
-                &offer_id,
-                run_offer_is_hosted,
-            )
-        })
-        .await
-        .unwrap_or(false);
-        match check_authority(
-            data_dir,
-            &network,
-            source,
-            grant_id,
-            requester_principal_id,
-            crate::auth::now_ts(),
-        )
-        .await
-        {
-            AuthorityCheck::Active(_) if offer_still_shared => {}
-            AuthorityCheck::Active(_) | AuthorityCheck::Inactive | AuthorityCheck::TimedOut => {
-                let _ = cancel_grant_runs(registry, data_dir, grant_id).await;
-            }
-        }
+    }
+    if let Some(run) = admitted_run {
+        return answer_admitted_run(&registry, data_dir, &network, run, result).await;
     }
     json!({ "ok": true, "result": result })
 }
@@ -1949,6 +2015,7 @@ pub(in crate::api) async fn deny_grant_and_settle(
         .map_err(|err| anyhow::anyhow!(err))??
     };
     let grant_id = model_grant_id(request_id);
+    // The saved denial is the decision, so nobody looks again whether it holds.
     if let Some(registry) = registry {
         match cancel_grant_runs(registry, data_dir, &grant_id).await {
             Ok(cancelled) if !cancelled.is_empty() => tracing::info!(
@@ -1964,66 +2031,44 @@ pub(in crate::api) async fn deny_grant_and_settle(
     recorded.into_message()
 }
 
-/// Cancel every open run created under a grant, after revoke or denial.
-/// Returns the run ids that received a cancel request.
-pub(crate) async fn cancel_grant_runs(
-    registry: Arc<ProviderRegistry>,
-    data_dir: &Path,
-    grant_id: &str,
-) -> anyhow::Result<Vec<String>> {
-    let mut cancelled = Vec::new();
-    for (run_id, record) in remote_model_runs_for_grant(data_dir, grant_id)? {
-        if record.terminal_at.is_some() {
-            continue;
-        }
-        let context = match remote_context(&record.remote_principal_id, grant_id) {
-            Ok(context) => context,
-            Err(err) => {
-                tracing::warn!(
-                    "revoke cancel for {run_id} skipped: no model context for {}: {err}",
-                    record.remote_principal_id
-                );
-                continue;
-            }
-        };
-        let request = json!({
-            "run_id": run_id,
-            "request_id": format!("revoke:{}", record.request_id),
-        });
-        let Ok(normalized) =
-            normalize_model_provider_request("runs_cancel", &request, &context, &record.capsule_id)
-        else {
-            continue;
-        };
-        match registry.send_raw("model", &normalized).await {
-            Ok(result) if provider_status_error(&result).is_none() => {
-                // A settled cancel closes the record; a later sweep skips it.
-                if let Some(status) = run_result_terminal_status(&result) {
-                    let now = crate::auth::now_ts();
-                    let settled = run_id.clone();
-                    let _ = update_run_index(data_dir, now, |index| {
-                        if let Some(entry) = index.runs.get_mut(&settled) {
-                            entry.terminal_at = Some(now);
-                            entry.terminal_status = Some(status);
-                        }
-                        Ok(())
-                    });
-                }
-                cancelled.push(run_id)
-            }
-            Ok(result) => tracing::info!(
-                "revoke cancel for {run_id} returned {}",
-                provider_status_error(&result).unwrap_or_default()
-            ),
-            Err(err) => tracing::info!("revoke cancel for {run_id} failed: {err}"),
-        }
-    }
-    Ok(cancelled)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a power cut the list is the old one or the new one. One that an older
+    /// Home left empty holds nothing up, and a damaged one is no empty one.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_runs_outlasts_a_power_cut() {
+        use elastos_common::durable_file::stop_after;
+        let home = tempfile::tempdir().unwrap();
+        let path = run_index_path(home.path());
+        let noted = |id: &str| {
+            update_run_index(home.path(), 1, |index| {
+                index.pending.insert(id.to_string(), 1);
+                Ok(())
+            })
+        };
+        noted("first").unwrap();
+        for steps in 0.. {
+            let done = stop_after(steps, || noted("second"));
+            let there = read_run_index(home.path()).unwrap().pending;
+            assert!(there.contains_key("first"), "step {steps}");
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 0, "the list was not brought to the disk");
+                assert!(there.contains_key("second"));
+                break;
+            }
+        }
+        for empty in [&b""[..], &[0; 64]] {
+            std::fs::write(&path, empty).unwrap();
+            noted("third").unwrap();
+            assert_eq!(read_run_index(home.path()).unwrap().pending.len(), 1);
+        }
+        std::fs::write(&path, b"{\"schema\"").unwrap();
+        assert!(noted("fourth").is_err());
+    }
 
     #[test]
     fn remote_principal_id_is_deterministic_and_per_principal() {
@@ -2262,6 +2307,8 @@ mod tests {
             created_at: 100,
             terminal_at: Some(150),
             terminal_status: Some("completed".into()),
+            offer_is_hosted: None,
+            share_ended: false,
         };
         let page = record.settlement_events_page("run:1", 0);
         assert_eq!(page["data"]["events"][0]["kind"], "completed");
@@ -2320,6 +2367,8 @@ mod tests {
             created_at: 100,
             terminal_at: None,
             terminal_status: None,
+            offer_is_hosted: None,
+            share_ended: false,
         };
         // A record written before `operation` and `terminal_status` existed
         // still parses, and a pruned run then reports `settlement_unknown`.

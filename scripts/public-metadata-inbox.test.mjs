@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 import { readFileSync } from "node:fs";
-import http from "node:http";
+import * as http from "./lib/stand-in.mjs";
 import test from "node:test";
 import {inertSystemApiResponse} from "./system-uiux-fixture.mjs";
 const { chromium } = requireProductSmokePlaywright();
@@ -13,7 +13,7 @@ const root = new URL("../", import.meta.url);
 
 const ENABLE = "public-metadata-enable";
 const STOP = "public-metadata-stop";
-const WORDING = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\nPublished before mint approval; shows your Home's network address. Copies can't be recalled; stop anytime.";
+const WORDING = "Shares only each listing's title, description, cover, price, terms, and your wallet address on public IPFS. Encrypted files stay on your Home.\nPublished before mint approval; shows the address your Home connects from. Copies can't be recalled; stop anytime.";
 const REQUEST = {wording_version:2,wording_sha256:"a".repeat(64)};
 
 const hostScript = `window.messages=[];window.approvals=[];window.passkeyAllowed=true;
@@ -85,7 +85,7 @@ async function fixture() {
     if (!match || match[2].includes("..")) {res.writeHead(404).end();return;}
     const name = match[2] || "index.html";
     try {
-      const bytes = readFileSync(new URL(`capsules/${match[1]}/browser/${name}`,root));
+      const bytes = readFileSync(new URL(`${match[1] === "inbox" ? "scripts/fixtures/former-pages" : "capsules"}/${match[1]}/browser/${name}`,root));
       res.setHeader("content-type",(name.endsWith(".js") || name.endsWith(".mjs"))?"text/javascript":name.endsWith(".css")?"text/css":"text/html");
       res.end(bytes);
     } catch {res.writeHead(404).end();}
@@ -164,10 +164,10 @@ test("a stopping card offers Try again, which posts the same Stop", async () => 
 });
 
 test("the Inbox source keeps the public metadata branch in one place", () => {
-  const source = readFileSync(new URL("capsules/inbox/browser/inbox.js",root),"utf8");
+  const source = readFileSync(new URL("scripts/fixtures/former-pages/inbox/browser/inbox.js",root),"utf8");
   assert.match(source,/requestPasskeyStepUp\("creator\.public_ipfs\.enable", request\)/);
   assert.match(source,/PUBLIC_METADATA_KINDS/);
-  const html = readFileSync(new URL("capsules/inbox/browser/index.html",root),"utf8");
+  const html = readFileSync(new URL("scripts/fixtures/former-pages/inbox/browser/index.html",root),"utf8");
   assert.match(html,/id="public-metadata-confirm"/);
 });
 

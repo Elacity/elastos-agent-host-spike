@@ -297,7 +297,7 @@ async fn configured_room_poll_renders_signed_profile_names_only() {
         .unwrap();
     assert_eq!(launch.status(), StatusCode::OK);
     let payload = response_json(launch).await;
-    let chat_token = test_launch_token_from_route(payload["route"].as_str().unwrap());
+    let chat_token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let send = app
         .clone()
@@ -847,7 +847,7 @@ async fn only_the_persons_inbox_or_system_answer_mints_a_presence_grant() {
     let name = format!("{}", requests[0]["id"]);
     assert_eq!(name, "\"community-presence:permission\"", "{home}");
     assert!(
-        include_str!("../../../../../../capsules/home-gui/browser/shell-window-question.js")
+        include_str!("../../../../../../capsules/home/browser/gui/desk/questions.js")
             .contains(&name)
     );
     assert_eq!(

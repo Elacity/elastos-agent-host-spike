@@ -1548,7 +1548,7 @@ def process_birth(pid, printed):
 
 
 def process_rows():
-    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+    output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, errors="replace", timeout=5)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)
@@ -1684,7 +1684,7 @@ def free_port(kind=socket.SOCK_STREAM):
 # own sentences (ci-installed-two-home-test.py finds each in its source) or the
 # system's.
 START_REFUSALS = (
-    ("its Carrier port is taken", ("Configured Carrier listener could not start", "Address already in use")),
+    ("its Carrier port is taken", ("Could not start the configured listener for peer connections", "Address already in use")),
     ("its web port is taken", (" is in use, perhaps by another Home on this computer",)),
     ("another process holds the lock of its data folder", ("another ElastOS host already owns",)),
     ("a lock is held", ("Resource temporarily unavailable",)),
@@ -1702,7 +1702,7 @@ START_REFUSALS = (
     ("its private network could not be entered", ("mount of /sys failed",)),
     ("the program could not be run", ("exec of ",)),
     ("a file may not be opened", ("Permission denied",)),
-    ("its Carrier connection could not start", ("Configured Carrier listener could not start",)),
+    ("its Carrier connection could not start", ("Could not start the configured listener for peer connections",)),
 )
 START_STEPS = (  # the last one that Home reached, latest first
     ("after its web port was open", "ElastOS Gateway v"),
@@ -1736,6 +1736,29 @@ def start_reason(log, since=0):
     why = next((name for name, marks in START_REFUSALS if all(mark in ended for mark in marks)),
                "Home gave a reason that this check does not know" if ended else "Home gave no reason")
     return f"{why}, {step or 'before its first line'}"
+
+
+# Why a healthy Home opened no app. The page shows a person one general sentence, and the log of this Home is not kept.
+# As above, only these fixed words leave it, and the names of the programs that are missing.
+APP_REFUSALS = (
+    ("a program that Home needs for its apps is not installed", r"prerequisites not installed: ([a-z][a-z-]*(?:, [a-z][a-z-]*)*)"),
+    ("Home's Runtime for apps did not start", r"Home Runtime startup failed"),
+    ("an app got no process of its own", r"app_worker_unavailable"),
+    ("Home's Runtime for apps refused the app", r"Runtime could not start the installed app"),
+)
+
+
+def app_refusal(log):
+    """The reason class of the first app that this Home did not open, or None."""
+    try:
+        with Path(log).open("rb") as source:
+            said = source.read(START_LOG_LIMIT).decode("utf-8", "replace")
+    except OSError:
+        return "why is not known, its private log cannot be read"
+    for name, mark in APP_REFUSALS:
+        if found := re.search(mark, said):
+            return ": ".join((name, *found.groups()))
+    return None
 
 
 def wait_healthy(child, address, label, stop=None, evidence=None, probe=None, log=None, since=0):
@@ -1780,11 +1803,12 @@ def post_json(url, body, token=None):
 
 
 def serve_as_seed(data):
-    """Make this data dir a seed: a node that serves publisher content (Runtime's Publisher artifacts root)."""
+    """Make this data dir a seed: a node that serves a release. The Runtime knows one by the installer that it hands out."""
     path = data
     for part in ("ElastOS", "SystemServices", "Publisher", "artifacts"):
         path = path / part
         path.mkdir(mode=0o700, exist_ok=True)
+    (path.parent / "install.sh").write_text("#!/bin/sh\n")
 
 
 def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=False):
@@ -2187,6 +2211,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
         for owner in (holder_data, data):
             with (owner / "config.toml").open("a") as config:
                 config.write(f'carrier_bind_addr = "127.0.0.1:{free_port(socket.SOCK_DGRAM)}"\n')
+                config.write("same_computer_pipe = false\n")  # they stand for two computers
     subprocess.run(["node", "scripts/ci-model-package.mjs", str(package_data), str(data), str(inputs), str(evidence), *(["--model-repair"] if repair else [])],
                    env=environment, check=True)
     # The lock step opens a file in Documents, and Home starts only an installed one.
@@ -2456,7 +2481,7 @@ def installed_message_identity(data, repo=None):
     capsules = data / "receipts/source-home-capsules.json"
     assert receipt["source_home_capsule_metadata_receipt_sha256"] == "sha256:" + digest(capsules)
     manifest = json.loads((data / "components.json").read_text())
-    for name in ("home", "home-gui", "inbox", "chat-room"):
+    for name in ("home", "inbox", "chat-room"):
         entry = manifest["capsules"][name]
         installed = data / "capsules" / name
         assert "sha256:" + digest(installed / entry["entrypoint"]) == entry["entrypoint_sha256"]
@@ -2740,6 +2765,10 @@ def transition_evidence_valid(row):
     return len(set(fresh)) == len(fresh)
 
 
+# The page names its one tick. Component Chat and older Homes say "Sending".
+ON_ITS_WAY = ("On your Home, not there yet", "Sending")
+
+
 def two_home_receipt_valid(row, identity, network_arrangement="same-host", node_identity=None):
     """``identity`` is the Home build; the node build is the same one unless named."""
     node_identity = node_identity or identity
@@ -2750,6 +2779,7 @@ def two_home_receipt_valid(row, identity, network_arrangement="same-host", node_
     launches = MESSAGE_NETWORKS[network_arrangement]["launches"]
     homes = row.get("homes", [])
     cleanup = row.get("process_cleanup", [])
+    one_tick, sending = ON_ITS_WAY
     return (row.get("status") == "passed" and "failure" not in row and "browser_failure" not in row
             and row.get("fixture_removed") is True and len(homes) == len(launches)
             and {home.get("home") for home in homes} == set(launches)
@@ -2765,7 +2795,7 @@ def two_home_receipt_valid(row, identity, network_arrangement="same-host", node_
             and all(row.get("negative_controls", {}).get(name, {}).get("assertion_rejected") is True
                     for name in ("sender_delivered",))
             and row["negative_controls"]["sender_delivered"].get("api_state") == "pending"
-            and row["negative_controls"]["sender_delivered"].get("ui_detail") == "Sending"
+            and row["negative_controls"]["sender_delivered"].get("ui_detail") in ON_ITS_WAY
             and (network_arrangement != "relay-to-direct" or set(row.get("promotion_candidates", {})) == {"a", "b"})
             and (network_arrangement != "relay-to-direct" or all(
                 observation.get("endpoint_id") == row.get("promotion_candidates", {}).get(observation.get("home"))
@@ -2782,7 +2812,8 @@ def two_home_receipt_valid(row, identity, network_arrangement="same-host", node_
                 row.get("results", {}).get("visible_failure") == "passed" and
                 row.get("delivery_warning_count") in (1, 2) and
                 row.get("visible_failure", {}).get("reason") == "peer_unreachable" and
-                row.get("visible_failure", {}).get("ui_detail") == "Unconfirmed" and
+                row["visible_failure"].get("ui_detail") == row["negative_controls"]["sender_delivered"]["ui_detail"] and
+                row["visible_failure"]["ui_detail"] == (sending if row["visible_failure"].get("component") is True else one_tick) and
                 row.get("visible_failure", {}).get("retry_same_message") is True and
                 row.get("visible_failure", {}).get("b_alive") is True and
                 row.get("visible_failure", {}).get("b_health") == 200 and
@@ -2926,6 +2957,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
         carrier = f"{bind_host}:{carrier_port}"
         with (copied / "config.toml").open("a") as config:
             config.write(f'carrier_bind_addr = "{carrier}"\n')
+            config.write("same_computer_pipe = false\n")  # they stand for several computers
             if topology and name == NODE:
                 config.write('gateway_public_publisher_bootstrap = true\n')
                 config.write(f'carrier_relay_bind_addr = "203.0.113.1:{urllib.parse.urlsplit(relay_url).port}"\n')
@@ -3040,6 +3072,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
             record.update(observed)
             if browser.returncode:
                 record_browser_failure(record, control, [str(root)])
+                record["apps_refused"] = {name: app_refusal(owner.home / "runtime.private.log") for name, owner in fixtures.items()}
             assert browser.returncode == 0, "installed two-Home browser journey failed"
             require_running()
             assert all(record["results"].get(name) == "passed" for name in (
@@ -3114,10 +3147,13 @@ def certificate_spki_sha256(certificate):
     return hashlib.sha256(der).hexdigest()
 
 
-# People is left out: it runs in an app worker, which this small Home does not have. Path 17 of the acceptance tests uses it.
-MESSAGE_CAPSULES = ("home", "home-gui", "inbox", "chat-room", "system")
-# A new Home saves its Recovery Kit when it is set up, and Wallet's keys are in the kit.
-MESSAGE_PROGRAMS = ("localhost-provider", "wallet-provider")
+# People and System are left out: this journey does not open them. Paths 17 and 30 of the acceptance tests use them.
+MESSAGE_CAPSULES = ("home", "home-desk", "inbox", "chat-room")
+# Each of these two is built by itself and starts only beside its contract. A new Home saves its Recovery Kit when it is
+# set up, and Wallet's keys are in the kit. Home starts no app, so no desktop either, without did-provider.
+MESSAGE_PROVIDERS = ("did-provider", "wallet-provider")
+# The desktop, Chat and Inbox run in app workers.
+MESSAGE_PROGRAMS = ("localhost-provider", *MESSAGE_PROVIDERS, APP_WORKER)
 
 
 def agent_apps(root):
@@ -3125,6 +3161,16 @@ def agent_apps(root):
     package, so a Home with this list has them, as every Home of a release does."""
     external = json.loads((root / "components.json").read_text())["external"]
     return tuple(name for name, component in external.items() if "agent_app" in component)
+
+
+def message_app_sources(root):
+    """The folder of each app of this journey. Chat and Inbox have no page: their sealed apps lie one folder deeper. Home
+    draws their windows on its desktop, whose view is an app too. A released Home before that has a desktop of its own."""
+    def folder(name):
+        places = [root / "capsules" / name / part for part in ("", "sealed", "app")]
+        return next((place for place in places if (place / "capsule.json").is_file()), places[0])
+    names = (name for name in MESSAGE_CAPSULES if name != "home-desk" or (root / "capsules" / name).is_dir())
+    return {name: folder(name) for name in (*names, *agent_apps(root))}
 
 
 def stage_runtime_input(source, destination):
@@ -3139,7 +3185,8 @@ def stage_runtime_input(source, destination):
 
 def prepare_assets(root, data, programs):
     journey = runpy.run_path(str(root / "scripts/ci-installed-journeys.py"))
-    names = (*MESSAGE_CAPSULES, *agent_apps(root))
+    sources = message_app_sources(root)
+    names = tuple(sources)
     manifest = json.loads((root / "components.json").read_text())
     for name in MESSAGE_PROGRAMS:
         shutil.copy2(programs / name, data / "bin" / name)
@@ -3149,11 +3196,11 @@ def prepare_assets(root, data, programs):
     manifest["capsules"] = {name: entry for name, entry in manifest["capsules"].items() if name in names}
     manifest["profiles"]["source-home"] = {"components": [*MESSAGE_PROGRAMS, *names]}
     (data / "components.json").write_text(json.dumps(manifest))
-    for name in names:
-        shutil.copytree(root / "capsules" / name, data / "capsules" / name,
+    for name, folder in sources.items():
+        shutil.copytree(folder, data / "capsules" / name,
                         ignore=shutil.ignore_patterns("target", "node_modules", ".git", ".DS_Store"))
-    # Wallet's program starts only beside its contract, which source setup installs in the same step.
-    capsule_args = [arg for name in (*names, "wallet-provider") for arg in ("--capsule", name)]
+    # Source setup installs the contracts of these programs in the same step.
+    capsule_args = [arg for name in (*names, *MESSAGE_PROVIDERS) for arg in ("--capsule", name)]
     subprocess.run(["python3", "scripts/stamp-source-home-capsule-metadata.py", "--components", str(data / "components.json"),
                     "--data-dir", str(data), "--root", str(root), "--platform", "linux-amd64",
                     "--managed-state", str(data / "receipts/source-home-capsules.json"), *capsule_args], check=True, timeout=60)
@@ -3202,17 +3249,19 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         original_pins = pin_path.read_bytes()
         try:
             pin_path.write_text(pin + "\n")
-            subprocess.run(["cargo", "build", "--locked", "--release", "-p", "elastos-server", "-p", "localhost-provider"],
+            subprocess.run(["cargo", "build", "--locked", "--release", "-p", "elastos-server", "-p", "localhost-provider", "-p", APP_WORKER],
                            cwd=root / "elastos", env=build_environment, check=True, timeout=1800)
         finally:
             pin_path.write_bytes(original_pins)
         target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "elastos/target")))
         if not target.is_absolute():
             target = root / "elastos" / target
-        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", "capsules/wallet-provider/Cargo.toml"],
-                       cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True, timeout=600)
-        for name in agent_apps(root):
-            subprocess.run(["bash", "scripts/build-component-capsule.sh", str(root / "capsules" / name)],
+        for name in MESSAGE_PROVIDERS:
+            subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", f"capsules/{name}/Cargo.toml"],
+                           cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True, timeout=600)
+        sources = message_app_sources(root)
+        for folder in (sources[name] for name in sources if name != "home"):
+            subprocess.run(["bash", "scripts/build-component-capsule.sh", str(folder)],
                            cwd=root, check=True, timeout=600)
         prepare_assets(root, data, target / "release")
         runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
@@ -3244,7 +3293,7 @@ def two_home_message_matrix(arguments, platform=sys.platform):
                         "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                         "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
                         "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "stage", "browser_failure",
-                        "failed_step", "pages_at_failure", "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                        "failed_step", "pages_at_failure", "apps_refused", "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
                     if result.returncode == 0:
                         assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
                         if arrangement != "same-host":

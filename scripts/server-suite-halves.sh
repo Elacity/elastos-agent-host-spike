@@ -6,16 +6,15 @@
 # with nothing new to say. Now each test runs once:
 #
 #   names   the half of test-elastos-agents, as test filters
-#   skips   the same names for test-elastos, which runs the whole workspace without them
-#   check   compares the three lists of names: together the halves are the whole, and a
-#           name that also stands in another program of the workspace is refused
+#   skips   the same names for test-elastos, which runs this program without them
+#   check   compares the three lists of names: together the halves are the whole
 #
 # Both forms come from the one list below, and libtest matches both in the same way (the
 # name contains the text), so a new test always belongs to exactly one half. The names are
-# chosen by time: this half takes about seven tenths of the suite, because test-elastos
-# also tests every other program. Tests that need the built programs stay over there.
-# A documentation test is named after its module too and runs only in test-elastos, so no
-# name may fit one: "carrier::" would also skip those of collaboration_carrier.
+# chosen by time: this half takes more than half of the suite, because test-elastos also
+# builds the programs that the live two-Home test starts. That test stays over there.
+# Every other program of the workspace, and the documentation tests, run in
+# test-elastos-programs.
 set -euo pipefail
 
 HALF=(
@@ -43,13 +42,13 @@ case "${1:-}" in
     lists="$(mktemp -d)"
     trap 'rm -rf "$lists"' EXIT
     self="${BASH_SOURCE[0]}"
-    cargo test --workspace -- --list > "$lists/all"
+    cargo test --locked -p elastos-server --lib -- --list > "$lists/all"
     # shellcheck disable=SC2046  # one word per name, and no name has a space
-    cargo test --workspace -- --list $(bash "$self" skips) > "$lists/rest"
+    cargo test --locked -p elastos-server --lib -- --list $(bash "$self" skips) > "$lists/rest"
     # shellcheck disable=SC2046
     cargo test --locked -p elastos-server --lib --features prototype-agents -- --list $(bash "$self" names) > "$lists/half"
     all="$(count "$lists/all")" rest="$(count "$lists/rest")" half="$(count "$lists/half")"
-    echo "Workspace listed tests: ${all} (${rest} here, ${half} in test-elastos-agents)"
+    echo "Tests of elastos-server: ${all} (${rest} here, ${half} in test-elastos-agents)"
     if (( all == 0 || rest == 0 || half == 0 )); then
       echo "::error::a list of tests is empty" >&2
       exit 1

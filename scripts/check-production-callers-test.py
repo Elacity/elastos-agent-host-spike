@@ -163,6 +163,25 @@ class CallersTest(unittest.TestCase):
         self.write(SERVER + "src/island.rs", "pub fn feature() { inner() }\nfn inner() {}\n")
         self.caught("dead-module: island: none of its 2 functions")
 
+    def test_a_name_that_each_system_gives_to_its_own_module_reaches_both(self):
+        self.write(SERVER + "src/first.rs", "pub fn run() { crate::first_part::go() }\n")
+        self.write(SERVER + "src/second.rs", "pub fn run() {}\n")
+        self.write(SERVER + "src/first_part.rs", "pub fn go() {}\n")
+        modules = "mod first; mod second; mod first_part;\n"
+        main = FILES[SERVER + "src/main.rs"].replace("fn main() {", "fn main() { here::run();")
+        named = '#[cfg(target_os = "linux")]\nuse {};\n#[cfg(target_os = "macos")]\nuse {};\n'
+        self.write(SERVER + "src/main.rs", modules + named.format("first as here", "second as here") + main)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        self.write(SERVER + "src/main.rs", modules + named.format("first::run", "second::run")
+                   + main.replace("here::run()", "run()"))
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        # A name that no system gives to a module leaves that module dead.
+        self.write(SERVER + "src/main.rs", modules + "use second as here;\n" + main)
+        self.caught("dead-module: first:", "dead-module: first_part:")
+        # A module that only tests name stays dead too.
+        self.write(SERVER + "src/main.rs", modules + "use second as here;\n#[cfg(test)]\nuse first as here;\n" + main)
+        self.caught("dead-module: first:")
+
     def test_the_programs_allocator_is_reached_and_a_plain_static_is_not(self):
         self.write(SERVER + "src/blocks.rs", "pub struct Blocks;\nunsafe impl GlobalAlloc for Blocks { "
                    "unsafe fn alloc(&self) { mapped() } }\nfn mapped() {}\n")
@@ -182,6 +201,39 @@ class CallersTest(unittest.TestCase):
     def test_a_crate_nobody_links_is_caught(self):
         self.write("elastos/crates/lib-b/Cargo.toml", '[package]\nname = "lib-b"\n')
         self.write("elastos/crates/lib-b/src/lib.rs", "pub fn feature() {}\n")
+        self.caught("dead-crate: lib-b")
+
+    def test_a_crate_for_modules_counts_only_while_a_module_uses_it_and_home_answers(self):
+        self.write("elastos/crates/lib-b/Cargo.toml", '[package]\nname = "lib-b"\n')
+        self.write("elastos/crates/lib-b/src/lib.rs", "pub fn feature() {}\n")
+        self.write("examples/module.rs", "use lib_b::feature;\n")
+        config = json.loads(FILES[callers.CONFIG])
+        entry = {"crate": "elastos/crates/lib-b", "used_by": "examples/module.rs",
+                 "answered_by": {"file": SERVER + "src/live.rs", "fn": "start"}}
+        config["for_modules"] = [entry]
+        self.write(callers.CONFIG, json.dumps(config))
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        self.write("examples/module.rs", "// It once used lib_b::feature.\n")
+        self.caught("dead-crate: lib-b")
+        self.write("examples/module.rs", "use lib_b::feature;\n")
+        entry["answered_by"]["fn"] = "nobody"
+        self.write(callers.CONFIG, json.dumps(config))
+        self.caught("dead-crate: lib-b")
+
+    def test_a_library_that_a_program_brings_counts_only_while_the_program_loads_it(self):
+        self.write("elastos/crates/lib-b/Cargo.toml", '[package]\nname = "lib-b"\n')
+        self.write("elastos/crates/lib-b/src/lib.rs", "mod inner;\npub extern \"C\" fn enter() { inner::work() }\n")
+        self.write("elastos/crates/lib-b/src/inner.rs", "pub fn work() {}\n")
+        config = json.loads(FILES[callers.CONFIG])
+        config["loaded"] = [{"crate": "elastos/crates/lib-b", "exports": ["enter"],
+                             "loaded_by": {"file": SERVER + "src/live.rs", "fn": "start"}}]
+        self.write(callers.CONFIG, json.dumps(config))
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+        self.write("elastos/crates/lib-b/src/lib.rs", "mod inner;\npub extern \"C\" fn enter() {}\n")
+        self.caught("dead-module: inner")
+        self.write("elastos/crates/lib-b/src/lib.rs", "mod inner;\npub extern \"C\" fn enter() { inner::work() }\n")
+        config["loaded"][0]["loaded_by"]["fn"] = "nobody"
+        self.write(callers.CONFIG, json.dumps(config))
         self.caught("dead-crate: lib-b")
 
     def test_tricks_that_quiet_the_compiler_are_caught(self):

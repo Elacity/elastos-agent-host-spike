@@ -1,0 +1,16 @@
+/* A part of the app: it counts the words of a text. Every run starts with
+ * fresh memory. lib/elastos-c/include/elastos_part.h says what a part can do. */
+#include <elastos_part.h>
+#include <ctype.h>
+
+int main(void)
+{
+    size_t size;
+    const char *text = part_input(&size);
+    unsigned words = 0;
+
+    for (size_t i = 0; i < size; i++)
+        words += !isspace(text[i]) && (i == 0 || isspace(text[i - 1]));
+    part_printf("The part read %u word%s:", words, words == 1 ? "" : "s");
+    return 0;
+}

@@ -8,6 +8,8 @@
 //! fresh passkey assertion. The claim signs only after that approved record
 //! matches the request id, the secret hash, the bound owner, session, proof,
 //! grant, and operation. A refused passkey and a cancelled request stop the wait.
+//! A request for one change goes only to a page that says that it shows the
+//! sentence, and begins only for one that sends back the sentence it showed.
 //!
 //! The request table lives only in this process. A same-user process can write
 //! the data directory, so a file there is not an approval and cannot deliver a
@@ -72,6 +74,7 @@ const NOT_APPROVED: &str = "cli mint request is not approved";
 const ALREADY_DELIVERED: &str = "cli mint grant was already delivered";
 const CANCELLED: &str = "cli mint request was cancelled";
 const REFUSED: &str = "cli mint request was refused";
+const NOT_SHOWN: &str = "cli mint request asks for something that this page does not show";
 const SECRET_MISMATCH: &str = "cli mint requester secret does not match";
 const EXPIRED: &str = "cli mint request expired";
 const MISMATCH: &str = "cli mint request mismatch";
@@ -84,11 +87,10 @@ const WAIT_POLL: Duration = Duration::from_secs(1);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAIT_DEADLINE_SLACK_SECS: u64 = 180;
 const WAIT_TIMEOUT: &str = "cli mint request timed out";
-const WAIT_UNAVAILABLE: &str =
-    "Home is not running. Start Home, then request the terminal grant again.";
-const WAIT_UNANSWERED: &str = "Home did not answer. Request the terminal grant again.";
-const WAIT_LOST_REPLY: &str = "Home did not answer the terminal. A grant may already have been delivered. Do not approve again.";
-const WAIT_NOTICE_PREFIX: &str = "Approve terminal request ";
+const WAIT_UNAVAILABLE: &str = say!("server.home_is_not_running_start_home_then_request");
+const WAIT_UNANSWERED: &str = say!("server.home_did_not_answer_request_the_terminal");
+const WAIT_LOST_REPLY: &str = say!("server.home_did_not_answer_the_terminal_a_grant_may");
+const WAIT_NOTICE_PREFIX: &str = say!("server.approve_terminal_request");
 const WAIT_NOTICE_SUFFIX: &str = " in Home";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,8 +120,8 @@ pub(super) struct RequestBody {
     change: Option<AppChange>,
 }
 
-/// One change to Home's apps. Its grant works for exactly this request, and
-/// for nothing else a terminal grant can do.
+/// One change to Home's apps, or one command about its keys. Its grant works for
+/// exactly this request, and for nothing else a terminal grant can do.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppChange {
@@ -135,8 +137,13 @@ pub enum AppChange {
         /// The one installation this is approved for.
         install_number: u64,
     },
+    /// A service of another publisher, with the apps that use it.
+    RemoveService(crate::outside_services::Removal),
     /// A service that the owner approved in Inbox, by its content ID.
-    RemoveService { cid: String },
+    RemoveServiceBundle { cid: String },
+    /// One command of `elastos security`.
+    #[cfg(unix)]
+    Keys(KeyCommand),
 }
 
 impl AppChange {
@@ -150,7 +157,13 @@ impl AppChange {
         Ok(match self {
             Self::Install { cid, .. } => {
                 let app = crate::app_install::staged_app(data_dir, cid)?;
-                format!("Install {} {}.", app.name, app.version)
+                let mut text = format!(
+                    say!("server.install_name_version"),
+                    name = app.name,
+                    version = app.version
+                );
+                text.push_str(&crate::app_install::words_of_part_makers(&app));
+                text
             }
             Self::Remove {
                 publisher_did,
@@ -164,15 +177,21 @@ impl AppChange {
                     let key = crate::publisher_key::fingerprint(&key);
                     name.push_str(&format!(" from the publisher with the key {key}"));
                 }
-                format!("Remove {name} and keep its saved data.")
-            }
-            Self::RemoveService { cid } => {
-                let name = crate::provider_install::service_name(data_dir, cid)?;
                 format!(
-                    "Remove the service {} and keep its saved data.",
-                    name.escape_debug()
+                    say!("server.remove_name_and_keep_its_saved_data"),
+                    name = name
                 )
             }
+            Self::RemoveService(removal) => removal.sentence()?,
+            Self::RemoveServiceBundle { cid } => {
+                let name = crate::provider_install::service_name(data_dir, cid)?;
+                format!(
+                    say!("server.remove_the_service_name_and_keep_its_saved"),
+                    name = name.escape_debug()
+                )
+            }
+            #[cfg(unix)]
+            Self::Keys(command) => command.sentence().to_string(),
         })
     }
 
@@ -205,6 +224,9 @@ struct RequestResult {
 pub(super) struct BeginBody {
     schema: String,
     request_id: String,
+    /// The sentence of the one change, as the page showed it.
+    #[serde(default)]
+    shown: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -265,6 +287,10 @@ struct CancelResult {
 #[serde(deny_unknown_fields)]
 pub(super) struct WaitingBody {
     schema: String,
+    /// The page shows the sentence of a request for one change. An open page of
+    /// an older Home does not say so, and hears nothing of such a request.
+    #[serde(default)]
+    shows_changes: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +332,9 @@ struct MintRecord {
     change: Option<AppChange>,
     #[serde(default)]
     summary: Option<String>,
+    /// What the owner's yes to a command about the keys is for.
+    #[serde(default)]
+    key_command: Option<String>,
 }
 
 pub(super) async fn home_cli_mint_request(
@@ -441,6 +470,7 @@ fn create_request(data_dir: &Path, input: RequestBody) -> anyhow::Result<Request
         pending_cancel: false,
         change,
         summary,
+        key_command: None,
     };
     let expires_at = record.expires_at;
     table.records.insert(request_id.clone(), record);
@@ -480,6 +510,8 @@ async fn begin_request(
             ALREADY_DECIDED
         });
     }
+    // The owner answers what they read. Nothing is used up by this refusal.
+    anyhow::ensure!(record.summary == input.shown, NOT_SHOWN);
     let matches = manager
         .credentials()
         .into_iter()
@@ -557,6 +589,13 @@ async fn approve_request(
         .clone()
         .filter(|value| value.starts_with("cli-mint:"))
         .ok_or_else(|| anyhow::anyhow!(MISMATCH))?;
+    // The yes is for the passphrase that Home has now. Another one that is set
+    // before the terminal comes for its grant stays. A look that fails here uses
+    // up no yes.
+    #[cfg(unix)]
+    if let Some(AppChange::Keys(command)) = &record.change {
+        record.key_command = Some(command.resource(&state.data_dir)?);
+    }
     if input.response.raw_id != passkey.credential_id {
         mark_refused(&mut table, &mut record);
         anyhow::bail!(DIFFERENT_PASSKEY);
@@ -583,6 +622,8 @@ async fn approve_request(
     }
     record.state = STATE_APPROVED.to_string();
     let request_id = record.request_id.clone();
+    #[cfg(unix)]
+    crate::home_key_custody::note_passkey(&state.data_dir, &request_id);
     table.records.insert(request_id.clone(), record);
     Ok(ApproveResult {
         schema: APPROVE_RESULT_SCHEMA.to_string(),
@@ -629,6 +670,11 @@ fn claim_request(
     // and bound owner, session, proof, grant, and operation checks.
     let projection = gateway_home_token::HomeLaunchContext::projection;
     let launch = match &record.change {
+        #[cfg(unix)]
+        Some(AppChange::Keys(_)) => projection(
+            required_bound(record.key_command.as_deref())?,
+            gateway_home_token::KEY_COMMAND_ACTOR,
+        ),
         Some(change) => projection(&change.resource()?, gateway_home_token::APP_CHANGE_ACTOR),
         None => projection("home-launch", HOME_CLI_SHELL_ID),
     };
@@ -639,6 +685,8 @@ fn claim_request(
         issued_at,
         gateway_home_token::LaunchExpiry::Cap(issued_at.saturating_add(EXPORT_TTL_SECS)),
     )?;
+    #[cfg(unix)]
+    crate::home_key_custody::pass_passkey_on(data_dir, &record.request_id, &grant);
     let request_id = mark_delivered(&record.request_id, nonce)?;
     ticket.disarm();
     Ok(ClaimResult {
@@ -722,6 +770,7 @@ fn list_waiting(
         .records
         .values()
         .filter(|record| is_waiting(record, now))
+        .filter(|record| input.shows_changes || record.change.is_none())
         .map(|record| WaitingRequest {
             request_id: record.request_id.clone(),
             operation: record.operation.clone(),
@@ -1267,189 +1316,18 @@ fn mint_error(err: anyhow::Error) -> Response {
     (status, text).into_response()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitKind {
-    Cancelled,
-    Timeout,
-    Mismatch,
-    Unavailable,
-    Unanswered,
-    LostReply,
-    Refused,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CliMintWaitError {
-    kind: WaitKind,
-}
-
-impl CliMintWaitError {
-    fn cancelled() -> Self {
-        Self {
-            kind: WaitKind::Cancelled,
-        }
-    }
-
-    fn timeout() -> Self {
-        Self {
-            kind: WaitKind::Timeout,
-        }
-    }
-
-    fn mismatch() -> Self {
-        Self {
-            kind: WaitKind::Mismatch,
-        }
-    }
-
-    fn unavailable() -> Self {
-        Self {
-            kind: WaitKind::Unavailable,
-        }
-    }
-
-    fn unanswered() -> Self {
-        Self {
-            kind: WaitKind::Unanswered,
-        }
-    }
-
-    fn lost_reply() -> Self {
-        Self {
-            kind: WaitKind::LostReply,
-        }
-    }
-
-    fn refused() -> Self {
-        Self {
-            kind: WaitKind::Refused,
-        }
-    }
-}
-
-impl std::fmt::Display for CliMintWaitError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self.kind {
-            WaitKind::Cancelled => CANCELLED,
-            WaitKind::Timeout => WAIT_TIMEOUT,
-            WaitKind::Mismatch => MISMATCH,
-            WaitKind::Unavailable => WAIT_UNAVAILABLE,
-            WaitKind::Unanswered => WAIT_UNANSWERED,
-            WaitKind::LostReply => WAIT_LOST_REPLY,
-            WaitKind::Refused => REFUSED,
-        })
-    }
-}
-
-impl std::error::Error for CliMintWaitError {}
-
-enum ClaimPoll {
-    Grant(String),
-    Pending,
-    Cancel,
-    Timeout,
-    Mismatch,
-    Refused,
-}
-
-/// The code Home shows for this request. Eight hex characters, upper case,
-/// grouped as `ABCD-EFGH`. It is not the requester secret.
-pub(super) fn terminal_request_code(request_id: &str) -> Option<String> {
-    if valid_request_id(request_id).is_err() {
-        return None;
-    }
-    let head = request_id[..8].to_ascii_uppercase();
-    Some(format!("{}-{}", &head[..4], &head[4..8]))
-}
-
-fn write_wait_notice(request_id: &str, notice: &mut dyn Write) -> Result<(), CliMintWaitError> {
-    let code = terminal_request_code(request_id).ok_or_else(CliMintWaitError::mismatch)?;
-    writeln!(notice, "{WAIT_NOTICE_PREFIX}{code}{WAIT_NOTICE_SUFFIX}")
-        .map_err(|_| CliMintWaitError::mismatch())
-}
-
-fn fresh_requester_secret() -> Result<String, CliMintWaitError> {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|_| CliMintWaitError::unavailable())?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
-}
-
-fn printable_grant(grant: &str) -> bool {
-    !grant.is_empty()
-        && grant.len() <= 16 * 1024
-        && grant
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-fn outcome_from_claim(status: StatusCode, body: &str, request_id: &str) -> ClaimPoll {
-    if status == StatusCode::OK {
-        let Ok(parsed) = serde_json::from_str::<ClaimResult>(body) else {
-            return ClaimPoll::Mismatch;
-        };
-        if parsed.schema == CLAIM_RESULT_SCHEMA
-            && parsed.status == STATE_DELIVERED
-            && parsed.request_id == request_id
-            && printable_grant(&parsed.grant)
-        {
-            return ClaimPoll::Grant(parsed.grant);
-        }
-        return ClaimPoll::Mismatch;
-    }
-    match body.trim() {
-        CANCELLED => ClaimPoll::Cancel,
-        EXPIRED => ClaimPoll::Timeout,
-        NOT_APPROVED => ClaimPoll::Pending,
-        REFUSED => ClaimPoll::Refused,
-        _ => ClaimPoll::Mismatch,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransportClass {
-    /// The attempt never connected, so this attempt delivered nothing.
-    Unreachable,
-    /// The attempt connected or the reply was lost. A grant may already exist.
-    Interrupted,
-}
-
-fn transport_class(err: &reqwest::Error) -> TransportClass {
-    if err.is_connect() {
-        TransportClass::Unreachable
-    } else {
-        TransportClass::Interrupted
-    }
-}
-
-async fn post_mint(
-    client: &reqwest::Client,
-    url: &str,
-    body: serde_json::Value,
-) -> Result<(StatusCode, String), TransportClass> {
-    let response = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|err| transport_class(&err))?;
-    let status = response.status();
-    let text = response.text().await.map_err(|err| transport_class(&err))?;
-    Ok((status, text))
-}
-
-fn deadline_without_grant(
-    possible_delivery: bool,
-    saw_reply: bool,
-    saw_unreachable: bool,
-) -> CliMintWaitError {
-    if possible_delivery {
-        CliMintWaitError::lost_reply()
-    } else if saw_unreachable && !saw_reply {
-        CliMintWaitError::unavailable()
-    } else {
-        CliMintWaitError::timeout()
-    }
-}
+/// What the terminal hears while it waits.
+#[path = "gateway_home_cli_mint_wait.rs"]
+mod wait;
+#[cfg(all(test, unix))]
+pub(super) use wait::terminal_request_code;
+pub(super) use wait::CliMintWaitError;
+#[cfg(unix)]
+use wait::WaitKind;
+use wait::{
+    deadline_without_grant, fresh_requester_secret, outcome_from_claim, post_mint, printable_grant,
+    write_wait_notice, ClaimPoll, TransportClass,
+};
 
 async fn request_and_wait<F, Fut, W>(
     api_url: &str,
@@ -1552,6 +1430,11 @@ where
                         possible_delivery = false;
                         tokio::time::sleep(poll).await;
                     }
+                    // The grant was in an answer that did not arrive here.
+                    ClaimPoll::Delivered if possible_delivery => {
+                        return Err(CliMintWaitError::lost_reply());
+                    }
+                    ClaimPoll::Delivered => return Err(CliMintWaitError::mismatch()),
                     ClaimPoll::Cancel => return Err(CliMintWaitError::cancelled()),
                     ClaimPoll::Timeout => return Err(CliMintWaitError::timeout()),
                     ClaimPoll::Mismatch => return Err(CliMintWaitError::mismatch()),
@@ -1607,7 +1490,7 @@ pub async fn request_app_change_grant(api_url: &str, change: &AppChange) -> anyh
     );
     answer.await.map_err(|error| match error.kind {
         WaitKind::Cancelled | WaitKind::Refused => {
-            anyhow::anyhow!("This was not approved in Home. Nothing changed.")
+            anyhow::anyhow!(say!("server.this_was_not_approved_in_home_nothing_changed"))
         }
         _ => error.into(),
     })

@@ -28,9 +28,12 @@ import { censusBrowserViewerReload, diagnoseBrowserViewerReload, readBrowserView
 import { runBrowserOperatorJourney } from "./lib/browser-journey-operator.mjs";
 import { qualificationOptions, createQualificationHarness, createQualificationCancellation, qualificationInteraction } from "./lib/browser-qualification-observer.mjs";
 import { readSystemUpdateState } from "./lib/system-update-observer.mjs";
+import { readWindows, restored } from "./lib/update-hop-windows.mjs";
 import { keptByUpdates, NOT_OFFERED } from "./lib/update-hop-kept.mjs";
 import { madeBeforeUpdates } from "./lib/update-hop-made.mjs";
-import { AVAILABLE, seenByPerson } from "./lib/update-hop-seen.mjs";
+import { AVAILABLE, readUpdateDocument, reloadUpdatedHome, seenByPerson } from "./lib/update-hop-seen.mjs";
+import { systemPage } from "./lib/journey.mjs";
+import { CONTENT, contentOf, desktopOf, isDrawn, isSettings, launchToken, pressIcon, screensOf, shown as screenShown } from "./lib/home-place.mjs";
 import { launchPersistentContextWithRetry, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 import { cleanupVirtualPasskey, shouldRetainVirtualAuthProfile, retainedFirstOwnerProfileMessage,
@@ -627,7 +630,7 @@ function parseAppMatrixTargets(raw) {
     "documents",
     "inbox",
     "people",
-    "gba-ucity",
+    "gba-nonogram",
   ];
   const values = raw == null || raw.trim() === ""
     ? defaults
@@ -750,6 +753,9 @@ async function homeState(page) {
     unlockNameVisible: !(document.querySelector("#home-unlock-name")?.hidden ?? true),
     unlockStatus: document.querySelector("#home-unlock-status")?.textContent?.trim() || "",
     activeShellRootHidden: document.querySelector("#active-shell-root")?.hidden !== false,
+    // A Home of today has a place for the desktop in its own page, and no frame.
+    desktopPlaceEmpty: document.querySelector("#home-desktop")
+      ? document.querySelector("#home-desktop").hidden && document.querySelector("#home-desktop").childElementCount === 0 : null,
     activeShellFrameHidden: document.querySelector("#active-shell-frame")?.hidden === true,
     activeShellFrameSrc: document.querySelector("#active-shell-frame")?.getAttribute("src") || "",
     activeShellFrameRoute: document.querySelector("#active-shell-frame")?.dataset.route || "",
@@ -763,13 +769,13 @@ async function homeState(page) {
 async function assertSignedOutShell(page, state) {
   assert(
     state.authority === "unsigned" && state.shell === "resolving" && state.gui === "dormant"
-      && state.activeShellRootHidden && state.activeShellFrameHidden
-      && ["", "about:blank"].includes(state.activeShellFrameSrc)
-      && !state.activeShellFrameRoute && !state.activeShellFrameHasSrcdoc
-      && !state.hostGuiDomPresent,
+      && state.activeShellRootHidden && !state.hostGuiDomPresent
+      && (state.desktopPlaceEmpty ?? (state.activeShellFrameHidden && ["", "about:blank"].includes(state.activeShellFrameSrc)
+        && !state.activeShellFrameRoute && !state.activeShellFrameHasSrcdoc)),
     "A Home shell remained mounted behind the passkey prompt",
     state,
   );
+  if (state.desktopPlaceEmpty) return;
   // Inspect through Playwright because Home's opaque iframe sandbox owns a
   // separate origin. A blank src attribute alone does not prove it unloaded.
   const element = await page.locator("#active-shell-frame").elementHandle();
@@ -789,7 +795,7 @@ async function waitForSignedHome(page, timeoutMs = 30_000) {
     () => document.body?.dataset?.homeStatus === "ready"
       && document.body?.dataset?.homeAuthority === "signed"
       && document.querySelector("#active-shell-root")?.hidden === false
-      && Boolean(document.querySelector("#active-shell-frame")?.getAttribute("src")),
+      && (document.querySelector("#home-desktop") !== null || Boolean(document.querySelector("#active-shell-frame")?.getAttribute("src"))),
     null,
     { timeout: timeoutMs },
   );
@@ -4185,7 +4191,7 @@ async function signBackIn(page) {
 
 async function checkHomePublicCopy(page) {
   await waitForSignedHome(page);
-  const homeGuiFrame = await waitForCapsuleFrame(page, "home-gui");
+  const homeGuiFrame = await homeGuiFrameForPage(page);
   await homeGuiFrame.waitForFunction(
     () => document.body?.dataset.homeStatus === "ready",
     null,
@@ -4223,23 +4229,78 @@ async function checkHomePublicCopy(page) {
   };
 }
 
+// Where this Home draws its desktop: in its own page, or in the frame that it had before the update.
 async function homeGuiFrameForPage(page) {
-  return waitForCapsuleFrame(page, "home-gui");
+  if (!await page.locator("#home-desktop").count()) return waitForCapsuleFrame(page, "home-gui");
+  const desktop = await desktopOf(page, { timeout: 30_000 });
+  // It stands a moment before its view has said what is on it.
+  await desktop.locator('#desktop:visible, [data-id^="dock.app."]:visible').first().waitFor({ state: "visible", timeout: 30_000 });
+  await desktop.locator('[data-id^="dock.app."], [data-id^="tile."]').first().waitFor({ state: "attached", timeout: 30_000 });
+  return desktop;
 }
 
-async function openDesktopAppWindow(page, target, onFrame = null) {
+/** Opens an app on a desktop that stands in Home's own page. What it gives is held as the frame of an app is. */
+async function openDrawnWindow(desktop, target, onFrame, onScreen, wait = { timeout: 20_000 }) {
+  // A press on the icon of the app in front puts its window away.
+  const front = desktop.locator(`section.window.window-active[data-target="${target}"]`);
+  if (!await front.first().isVisible()) {
+    // The first question of a new desktop lies over the Dock, and can come while the icon is pressed. It has its own journey.
+    const page = desktop.page(), later = desktop.locator('[data-id="wish.around"]');
+    await page.addLocatorHandler(later, () => later.click(wait), { times: 1 });
+    try { await pressIcon(desktop, target, wait); }
+    finally { await page.removeLocatorHandler(later); }
+  }
+  const holder = target === "system" ? front.locator(`${CONTENT}:visible`) : screensOf(desktop, target).last();
+  await holder.waitFor({ state: "visible", ...wait });
+  const content = await contentOf(holder, wait);
+  if (onFrame) await onFrame(content);
+  if (target === "system") return systemPage(desktop, isDrawn(content) ? await screenShown(content, wait) : content, "about", wait);
+  assert(isDrawn(content), `Home does not draw ${target} itself`);
+  await screenShown(content, wait);
+  if (onScreen) await onScreen(content);
+  return content;
+}
+
+/** Only a visible System page in front counts. Null means absent, undefined means still mounting. */
+async function openSystemPage(page) {
+  const shell = capsuleFrameForTarget(page, "home-gui");
+  if (shell && !await page.locator("#active-shell-frame").isVisible()) return;
+  const desktop = shell ?? page.mainFrame();
+  const front = 'section.window.window-active[data-target="system"]:visible';
+  const holder = desktop.locator(`${front} ${CONTENT}:visible`);
+  if (!await holder.count()) return await desktop.locator(front).count() ? undefined : null;
+  const wait = { timeout: 5_000 };
+  // An empty holder belongs to the current observation. Let the next sample try again on its original clock.
+  let frame;
+  try {
+    if (await holder.evaluate(node => node.dataset.frame === "settings" && !node.firstElementChild?.shadowRoot, undefined, wait)) return;
+    frame = await contentOf(holder, wait);
+  } catch (error) {
+    if (error.name === "TimeoutError" && !await holder.isVisible()) return;
+    throw error;
+  }
+  if (!await holder.isVisible()) return;
+  if (!frame.kind) {
+    const url = new URL(frame.url());
+    assert(url.origin === new URL(HOME_URL).origin || url.hostname.split(".")[0] === "system", "System came from another origin");
+  }
+  return isSettings(frame) ? frame : null;
+}
+
+async function openDesktopAppWindow(page, target, onFrame = null, onScreen = null) {
   const current = new URL(page.url());
   const home = new URL(HOME_URL);
   if (current.origin !== home.origin || current.pathname !== home.pathname) {
     await page.goto(HOME_URL, { waitUntil: "domcontentloaded" });
   }
   await waitForSignedHome(page);
-  const homeGuiFrame = await waitForCapsuleFrame(page, "home-gui");
+  const homeGuiFrame = await homeGuiFrameForPage(page);
   await homeGuiFrame.waitForFunction(
     () => document.body?.dataset.homeStatus === "ready",
     null,
     { timeout: 20_000 },
   );
+  if (homeGuiFrame === page.mainFrame()) return openDrawnWindow(homeGuiFrame, target, onFrame, onScreen);
   // This smoke checks app entry. Recovery Kit and Profile completion have
   // their own journey proof; use the visible reminder's close control here.
   const setupReminder = homeGuiFrame.locator("#setup-sheet");
@@ -4322,7 +4383,8 @@ async function openDesktopAppWindow(page, target, onFrame = null) {
     return appFrame;
   }
   const shelfItem = homeGuiFrame.locator(`#taskbar-targets [data-target="${target}"]`).first();
-  const existingWindow = homeGuiFrame.locator(`section.window[data-target="${target}"]`).last();
+  const update = target === "system" && SYSTEM_UPDATE_DIR;
+  const existingWindow = homeGuiFrame.locator(`section.window${update ? ".window-active" : ""}[data-target="${target}"]`).last();
   const alreadyActive = await existingWindow.isVisible() &&
     await existingWindow.evaluate(node => node.classList.contains("window-active"));
   // A Shelf click minimizes an active window. Its title can also be hidden in
@@ -4340,12 +4402,10 @@ async function openDesktopAppWindow(page, target, onFrame = null) {
     await card.waitFor({ state: "visible", timeout: 10_000 });
     await card.click();
   }
-  // The desktop restores persisted windows at boot and restore can steal
-  // focus from the window the launcher just opened, so bind to the newest
-  // window for the target rather than whichever one holds the active class.
-  const windowFrameEl = homeGuiFrame
-    .locator(`section.window[data-target="${target}"] iframe.window-frame`)
-    .last();
+  // Update reads only the window in front. Other smoke checks track the newest launch through a focus change.
+  const windowFrameEl = update
+    ? homeGuiFrame.locator('section.window.window-active[data-target="system"]:visible iframe.window-frame:visible')
+    : homeGuiFrame.locator(`section.window[data-target="${target}"] iframe.window-frame`).last();
   await windowFrameEl.waitFor({ state: onFrame ? "attached" : "visible", timeout: 20_000 });
   const handle = await windowFrameEl.elementHandle();
   const appFrame = handle ? await handle.contentFrame() : null;
@@ -4354,6 +4414,12 @@ async function openDesktopAppWindow(page, target, onFrame = null) {
     // Preserve this selected frame for exact cleanup if a later launch wait fails.
     await onFrame(appFrame);
     await handle.waitForElementState("visible", { timeout: 20_000 });
+  }
+  if (target === "system" && SYSTEM_UPDATE_DIR) {
+    return systemPage(homeGuiFrame, appFrame, "about", { timeout: 20_000 });
+  }
+  if (onScreen) {
+    throw new Error(`${target} has a page of its own, so no screen of it can be read`);
   }
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline && !appFrame.url().includes(`/apps/${target}/`)) {
@@ -4385,7 +4451,7 @@ async function launchSystem(page, homeToken, passkey) {
     if (!response.ok) {
       throw new Error(`POST /api/apps/home/launch system -> ${response.status} ${text}`);
     }
-    return body.route || "";
+    return body.route || (body.app_token ? `/apps/system/#home_token=${encodeURIComponent(body.app_token)}` : "");
   }, homeToken);
   assertIsolatedLaunchRoute(route, "system");
   // Capsule documents only accept API calls from their sandboxed (opaque
@@ -4403,7 +4469,7 @@ async function launchSystem(page, homeToken, passkey) {
       && !document.querySelector("#wallet-accounts"),
     errorText: document.querySelector(".system-error:not([hidden])")?.textContent?.trim() || "",
   }));
-  assert(system.title === "System · ElastOS", "System title mismatch after signed launch", system);
+  assert(isSettings(systemFrame) && systemFrame.kind || system.title === "System · ElastOS", "System title mismatch after signed launch", system);
   assert(
     system.tabs.includes("About") &&
       system.sections.includes("Appearance") &&
@@ -4425,11 +4491,24 @@ async function launchSystem(page, homeToken, passkey) {
 }
 
 // #region system-update-journey
+// What a sealed app asks for comes from no address.
+async function downloadedBy(token, uri) {
+  const read = await fetch("http://localhost:8090/api/provider/object/download/raw?uri=" + encodeURIComponent(uri), {
+    redirect: "error", signal: AbortSignal.timeout(30_000),
+    headers: { origin: "null", "sec-fetch-site": "cross-site", "x-elastos-home-token": token },
+  });
+  assert(read.ok, "Library could not open the document", { status: read.status });
+  return Array.from(new Uint8Array(await read.arrayBuffer()));
+}
+
 // Library writes the signed-in person's encrypted localhost:// Documents.
-async function checkUpdateDocument(page, root, create) {
-  const frame = await openDesktopAppWindow(page, "library");
+async function checkUpdateDocument(page, root, create, sealed) {
   const content = "My Home upgrade document.\n";
-  const bytes = await frame.evaluate(async ({ uri, content, create }) => {
+  const frame = await openDesktopAppWindow(page, "library", null,
+    sealed ? screen => readUpdateDocument(screen, content) : null);
+  const uri = root + "/Documents/upgrade.txt";
+  const bytes = frame.kind ? await downloadedBy(await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token")), uri)
+    : await frame.evaluate(async ({ uri, content, create }) => {
     const token = new URLSearchParams(location.hash.slice(1)).get("home_token");
     if (!token) throw new Error("Library needs a signed launch");
     const headers = { "x-elastos-home-token": token };
@@ -4441,7 +4520,7 @@ async function checkUpdateDocument(page, root, create) {
     const read = await fetch(path("download/raw"), { headers, cache: "no-store" });
     if (!read.ok) throw new Error("Library could not open the document");
     return Array.from(new Uint8Array(await read.arrayBuffer()));
-  }, { uri: root + "/Documents/upgrade.txt", content, create });
+  }, { uri, content, create });
   const sha = createHash("sha256").update(Buffer.from(bytes)).digest("hex");
   assert(sha === createHash("sha256").update(content).digest("hex"), "The Home document changed");
   return sha;
@@ -4455,7 +4534,15 @@ async function systemWallet(token) {
     headers: { origin: "null", "sec-fetch-site": "cross-site", "content-type": "application/json", "x-elastos-home-token": token },
     body: JSON.stringify({ chain_namespace: "eip155:20" }),
   });
-  return { status: response.status, body: await response.json().catch(() => null) };
+  const text = await response.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* a refusal can be a sentence */ }
+  // Home's sentence says why. Only its small words, its own name and its codes are told: no folder, address or person.
+  const said = body ? body.error : text;
+  const why = response.ok || !said ? undefined : String(said).split(/\s+/).map((word, at) => (
+    /^["'(]?(?:Home|Wallet|[a-z]+(?:[_-][a-z]+)*)[.,:;)"']*$/.test(word) || (at === 0 && /^[A-Z][a-z]*$/.test(word)) ? word : "*"
+  )).join(" ").slice(0, 300);
+  return { status: response.status, body, why };
 }
 
 // A request that an app's own page sends, with that app's token.
@@ -4483,12 +4570,13 @@ async function wrapUpdateRecoveryKey(page, passphrase) {
       method: "POST", headers: { "content-type": "application/json", ...headers },
       redirect: "error", signal: AbortSignal.timeout(30_000), body: JSON.stringify(body),
     });
-    assert(response.ok, "Home refused " + path);
+    assert(response.ok, "Home refused " + path, { status: response.status });
     return response.json();
   };
   const requester_secret = randomUUID() + randomUUID();
   const { request_id, status } = await post("home/cli-mint/request", {
     schema: "elastos.home.cli-mint.request/v1", requester_secret,
+    change: { keys: { wrap_keys: { without_recovery_kit: false, recovery_kit_saved: true } } },
   });
   assert(status === "pending" && /^[0-9a-f]{32}$/.test(request_id), "Home did not register the terminal request");
   // The request lives for 120 s. Allow 60 s for approval and 30 s to claim it.
@@ -4506,26 +4594,58 @@ async function wrapUpdateRecoveryKey(page, passphrase) {
   assert(wrapped.locked === true && wrapped.kek_backend === "passphrase-argon2id", "Home did not wrap its recovery key");
 }
 
+// What the page of the release before shows after the update.
+function readOlderPage() {
+  const shown = (id) => document.getElementById(id)?.checkVisibility({ visibilityProperty: true }) === true;
+  return { line: shown("home-update-bar"), desktop: shown("active-shell-frame") };
+}
+// A person reads the update under About. On a phone the sections are behind a button.
+async function showAbout(system) {
+  const wait = { timeout: 5_000 }, about = system.locator('button[data-settings="about"]');
+  // The page of an earlier release stands there a moment before it hears a press, and then goes to its first section.
+  if (!system.kind) await system.waitForFunction(() => document.readyState === "complete", null, wait);
+  await about.waitFor({ state: "attached", ...wait });
+  const until = Date.now() + wait.timeout, left = () => Math.max(1, until - Date.now());
+  // The sections can still be sliding shut from before while the person reaches for one: it is seen, and then it is gone.
+  if (await about.isVisible()) {
+    try {
+      return await about.click({ timeout: 1_000 });
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+      if (await about.isVisible()) return about.click({ timeout: left() });
+    }
+  }
+  // They open them once. A press on the button that is lost, or sections that do not stay open, are faults.
+  await system.locator('[data-el-drawer-toggle="system-sidebar"]').click({ timeout: left() });
+  await about.click({ timeout: left() });
+}
+
 async function checkSystemUpdate(page, passkey) {
   assert(SYSTEM_UPDATE_CURRENT && SYSTEM_UPDATE_NEW && SYSTEM_UPDATE_NEXT && SYSTEM_UPDATE_INSTALL_COMMAND,
     "System update check needs the published, new and next version and the publisher's install command");
   const signedPage = page.url();
   let shownFrame = null;
+  // The person selects About once in each page of System, and the page itself carries the note of it. The page of an
+  // earlier release loads itself anew in the same frame when Home was started again: that one has no note, and begins at
+  // its first section. A System that leaves About by itself keeps the note, and has lost the person's update.
+  const noteOf = (frame) => frame.evaluate(() => window.__elastosAboutSelected ?? null);
   // Home may remount System after a restart; always read the live System window.
-  const read = async () => {
-    const frame = capsuleFrameForTarget(page, "system");
+  const read = async () => await unlessLoading(async () => {
+    const frame = await openSystemPage(page);
     if (!frame) return { frame: false };
-    try {
-      if (frame !== shownFrame) {
-        // Show the update row for the screenshots; the checks read the DOM either way.
-        await frame.locator('button[data-settings="about"]').evaluate((button) => button.click());
-        shownFrame = frame;
-      }
-      return await frame.evaluate(readSystemUpdateState);
-    } catch (error) {
-      return { frame: false, error: String(error.message || error).slice(0, 200) };
+    if (shownFrame === null || await noteOf(frame) !== shownFrame) {
+      const note = randomUUID();
+      shownFrame = null;
+      await frame.evaluate((id) => { window.__elastosAboutSelected = id; }, note);
+      await showAbout(frame);
+      shownFrame = note;
     }
-  };
+    if (!await frame.locator("#runtime-update").isVisible()) return { frame: false };
+    const state = await frame.evaluate(readSystemUpdateState);
+    const front = await openSystemPage(page);
+    // What was read is of this very page only when its note is still there.
+    return front && await noteOf(front) === shownFrame ? state : { frame: false };
+  }) ?? { frame: false };
   const record = (name, value) => {
     const path = join(SYSTEM_UPDATE_DIR, `${name}.json`);
     writeFileSync(path + ".tmp", `${JSON.stringify(value)}\n`, { mode: 0o600 });
@@ -4544,7 +4664,7 @@ async function checkSystemUpdate(page, passkey) {
     const deadline = performance.now() + seconds * 1_000;
     let state = await sample();
     while (!predicate(state) && performance.now() < deadline) {
-      await delay(1_000);
+      await delay(Math.min(1_000, deadline - performance.now()));
       if (performance.now() < deadline) state = await sample();
     }
     const reached = predicate(state) && performance.now() < deadline;
@@ -4554,6 +4674,7 @@ async function checkSystemUpdate(page, passkey) {
   };
   const reach = async (name, predicate, message, seconds) => {
     const state = await observe(name, predicate, message, seconds);
+    if (name === "updater-from-before" || (name === "up-to-date" && process.env.HOME_VIRTUAL_AUTH_CRASH === "cli")) await saveWindows();
     // The fixture runner takes its next step when it sees this file.
     record(name, state);
     return state;
@@ -4572,10 +4693,12 @@ async function checkSystemUpdate(page, passkey) {
   const updatedTo = (version) => (state) => state.shown && !state.offer
     && state.status === `Updated to ${version}. Reload Home to finish.` && state.installed_version === version;
   const approve = async () => {
-    const frame = capsuleFrameForTarget(page, "system");
+    const frame = await openSystemPage(page);
+    assert(frame, "System is not in front for approval");
     await frame.evaluate(() => { window.__elastosUpdateWindowMarker = true; });
+    await saveWindows();
     // Home asks the virtual authenticator for the owner's step-up proof.
-    await frame.locator("#runtime-update-apply").evaluate((button) => button.click());
+    await frame.locator("#runtime-update-apply").click();
   };
   let same_passkey, same_principal, binding, root, preference, wallet_account_sha256, guests_allowed, messages_sha256;
   const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? HOME_PASSPHRASE : null;
@@ -4592,15 +4715,45 @@ async function checkSystemUpdate(page, passkey) {
   };
   // After each restart a Home with a passphrase gives nothing until its owner
   // loads the page and types the passphrase. Returns whether that was needed.
-  let unlocks = 0, passphraseSet = false, pageLoads = 0;
+  let unlocks = 0, passphraseSet = false, pageLoads = 0, openWindows = null;
   page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) pageLoads += 1; });
   // Home's page loads itself anew when it learns that Home is locked. What was asked in that moment is asked again.
   const unlessLoading = async (ask) => {
     try {
       return await ask();
     } catch (error) {
-      if (/Execution context was destroyed|interrupted by another navigation|ERR_ABORTED/.test(error.message)) return null;
+      if (error.name === "AssertionError") throw error;
+      if (/nothing stands in this window any more|[Ff]rame was detached/.test(error.message)) return null;
+      if (/Execution context was destroyed|interrupted by another navigation|Cannot find context with specified id|ERR_ABORTED/.test(error.message)) return null;
       throw error;
+    }
+  };
+  const needsSystem = () => unlessLoading(async () => await openSystemPage(page) === null);
+  const desktop = () => updatedHome ? page : capsuleFrameForTarget(page, "home-gui");
+  const saveWindows = async () => {
+    // A newly opened System window starts transparent and moves into place.
+    if (updatedHome) await page.waitForFunction(() => [...document.querySelectorAll("section.window")]
+      .every(node => !node.checkVisibility({ visibilityProperty: true })
+        || node.getAnimations().every(motion => motion.effect.getComputedTiming().endTime === Infinity)),
+    undefined, { timeout: 5_000 });
+    openWindows = await readWindows(desktop(), "mark");
+    assert(openWindows?.length, "Home has no usable windows to restore");
+  };
+  const windowProblem = async (cutover = false) => {
+    // The older Home can recover by reloading only the System iframe.
+    const windows = await unlessLoading(() => readWindows(desktop(), updatedHome ? "restore" : "recover"));
+    if (!restored(openWindows, windows, cutover)) return { windows, windows_before: openWindows };
+    openWindows = null;
+    return null;
+  };
+  const waitForWindows = async (name, deadline) => {
+    // At least one look, also when signing in has used up the time: only what was seen is said.
+    for (;;) {
+      const problem = await windowProblem(), late = Date.now() >= deadline;
+      if (!problem && !late) return;
+      assert(!late, problem ? `Home did not restore the windows at ${name} in time`
+        : `Home restored the windows at ${name}, but only after its time was over`, problem);
+      await delay(Math.min(200, deadline - Date.now()));
     }
   };
   // What a locked Home answers when asked for its apps. Null: it is not locked.
@@ -4658,6 +4811,17 @@ async function checkSystemUpdate(page, passkey) {
     assert(unlocks > 0, `Home did not refuse its apps before the owner unlocked it at ${name}`);
     unlocks = 0;
   };
+  // The page of the release before proved that Home came back by itself. The person presses Reload on its line, and
+  // everything after that is on today's page.
+  const loadUpdatedHome = async () => {
+    await seen.leaves();
+    await reloadUpdatedHome(page);
+    await waitForSignedHome(page, 60_000);
+    // That page took its System windows along without a word.
+    await seen.left(await sameAccount("Home lost the account when its updated page was loaded"));
+    updatedHome = true;
+    shownFrame = null;
+  };
   // The controller publishes "updated" after Home starts. System can disappear
   // with the old shell. Check the signed page before opening System once through
   // the desktop. Never reload Home, sign in again or send another approval.
@@ -4683,9 +4847,34 @@ async function checkSystemUpdate(page, passkey) {
       || (state.same_window === false && upToDate(version)(state)));
     const sample = async () => {
       if (!existsSync(ready)) return { controller: "pending" };
+      if (!updatedHome) {
+        // The page of the release before: its desktop and its windows stay, and its own line asks for a reload.
+        // Its System loads its own frame again. The person sees that for a moment, and not for longer than Home takes to open.
+        const older = async () => {
+          for (const until = performance.now() + 60_000; ;) {
+            const shown = await page.evaluate(readOlderPage), windows = await readWindows(desktop(), "same");
+            const open = { before_the_update: true, ...shown, windows: windows === "loading" ? windows : restored(openWindows, windows) };
+            if (windows !== "loading" || !shown.line || performance.now() >= until) return open;
+            await delay(200);
+          }
+        };
+        const kept = (open) => assert(open.line && open.desktop && open.windows === true,
+          "The update took the desktop of the open page away, or one of its windows", open);
+        const open = await older();
+        if (!open.line) return open;
+        kept(open);
+        await verifyHome();
+        kept(await older());
+        await loadUpdatedHome();
+      }
       if (!unlocked) unlocked = await unlockAfterRestart();
       if (passphraseSet && !unlocked) return stillLocked();
-      if (!opened && !capsuleFrameForTarget(page, "system")) {
+      if (openWindows) {
+        // Before the person opens anything: each window of before is there again.
+        const problem = await windowProblem(name === "updated");
+        if (problem) return problem;
+      }
+      if (!opened && await needsSystem()) {
         // openDesktopAppWindow would navigate back to Home from another page.
         await verifyHome();
         opened = true;
@@ -4710,6 +4899,7 @@ async function checkSystemUpdate(page, passkey) {
         .then(() => waitForSignedHome(page, 15_000)).then(() => true, () => false);
     }
     assert(signed, message);
+    await waitForWindows(name, Math.min(deadline, Date.now() + 60_000));
     return sameAccount(message);
   };
   // The accounts made on the published release are the only ones of Home's own, at every stage. Beside them is only the
@@ -4718,14 +4908,14 @@ async function checkSystemUpdate(page, passkey) {
   const ownChains = SYSTEM_UPDATE_CURRENT.startsWith("2.0.") ? ["eip155:20"] : ["eip155:20", "eip155:8453"];
   const checkWallet = async (name, frame) => {
     const token = await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token"));
-    const { status, body } = await systemWallet(token);
+    const { status, body, why } = await systemWallet(token);
     const linked = (row) => row.connector_id === "wallet-metamask" && row.address?.toLowerCase() === made.walletAddress;
     const own = (body?.accounts || []).filter((row) => !linked(row))
       .sort((one, other) => String(one.chain_namespace).localeCompare(String(other.chain_namespace)));
     const chains = own.map((row) => row.chain_namespace), addresses = new Set(own.map((row) => row.address)).size;
     // Only the chains and the counts are told, never an address.
     assert(status === 200 && body.available === true && chains.join() === ownChains.join() && own[0].address && addresses === 1,
-      `Home did not show its own wallet accounts at ${name}, seen ` + JSON.stringify({ status, available: body?.available, chains, addresses }));
+      `Home did not show its own wallet accounts at ${name}, seen ` + JSON.stringify({ status, why, available: body?.available, chains, addresses }));
     const found = createHash("sha256").update(JSON.stringify(
       own.map((row) => [row.account_id, row.chain_namespace, row.address, row.linked_at]))).digest("hex");
     wallet_account_sha256 ??= found;
@@ -4762,14 +4952,15 @@ async function checkSystemUpdate(page, passkey) {
       held: Object.keys(body || {}).filter((name) => body[name] !== null && body[name] !== "").sort() });
   };
   // What the person wrote in Chat's own room on this Home. It needs no other Home. The room has lines of its own too.
+  const originalMessages = ["First message before the update.", "Second message, with \u00fcml\u00e4uts and \u4f60\u597d."];
   const sentMessages = [];
   const checkMessages = async (name, token, write) => {
     const launched = await launchApp(token, "chat-room");
-    const chat = launched.ok && launchTokenFromRoute(launched.body?.route || "");
+    const chat = launched.ok && launchToken({ route: "", ...launched.body });
     assert(chat, `Home did not open Chat at ${name}, ${launchSaid(launched)}`);
     const ask = (path, body) => appRequest("chat-room/" + path, chat, body);
     assert((await ask("session/start", {})).status === 200, `Chat did not open its room at ${name}`);
-    for (const text of write ? ["First message before the update.", "Second message, with \u00fcml\u00e4uts and \u4f60\u597d."] : []) {
+    for (const text of write ? originalMessages : []) {
       const sent = await ask("objects/send", { request_id: "upgrade:" + randomUUID(), body: text });
       assert(sent.status === 200 && sent.body?.seq > 0, "Chat did not keep a message", { status: sent.status });
       sentMessages.push(sent.body.seq);
@@ -4785,12 +4976,18 @@ async function checkSystemUpdate(page, passkey) {
   // it and the update itself look on their screen.
   const kept = keptByUpdates({ page, folder: process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT || "", request: appRequest });
   const made = madeBeforeUpdates({ page });
-  const seen = seenByPerson({ page, folder: SYSTEM_UPDATE_DIR });
+  const seen = seenByPerson({ page, folder: SYSTEM_UPDATE_DIR, made, version: SYSTEM_UPDATE_NEW });
   // A look can put System away; the journey goes on in it.
   const backToSystem = async () => {
     await seen.hold("desk");
     await openDesktopAppWindow(page, "system");
     shownFrame = null;
+  };
+  // System is opened anew once the next release is out, so that this opening finds it.
+  const backToSystemLater = async (publication) => {
+    await seen.away();
+    await publicationOut(publication);
+    await backToSystem();
   };
   // The person reads the offer at a desk and with a phone before the runner takes its next step.
   const reachAndRead = async (name, publication, current, next, message, how) => {
@@ -4801,26 +4998,36 @@ async function checkSystemUpdate(page, passkey) {
     return reach(name, there, message);
   };
   const lookAround = async (name, last) => {
-    await seen.photo(name, ["desk"], false);
+    await seen.originals(name, originalMessages);
+    await seen.photo(name, ["desk"], name === "undo");
     await seen.photo(name, ["phone"], last);
-    await seen.screens(name, ["phone", "desk"], { contact: kept.contact, wallet: made.walletAddress }, last);
+    await seen.screens(name, ["phone", "desk"], { contact: kept.contact, wallet: made.walletAddress, theme: preference.theme }, last);
     await backToSystem();
-    record("looked-" + name, { version: last ? SYSTEM_UPDATE_NEXT : SYSTEM_UPDATE_NEW });
+    if (name === "next") await saveWindows(); // The runner can stop Home for Undo as soon as it sees the record.
+    if (name !== "undo") record("looked-" + name, { version: last ? SYSTEM_UPDATE_NEXT : SYSTEM_UPDATE_NEW });
   };
   const launcher = (name, token) => Object.assign(async (target) => {
     const launched = await launchApp(token, target);
-    const { attach_kind, opening, route } = launched.body || {};
-    // An app that Home draws itself has no page and no token. Home's page asks for its screen by this opening.
-    const app = launched.ok && (attach_kind === "component" && opening ? { opening } : launchTokenFromRoute(route || ""));
+    const { attach_kind, opening } = launched.body || {};
+    // A small app that Home draws has no right of its own: Home's page asks for its screen by this opening. A larger
+    // one has its right beside its run, and a page has it in its address.
+    const app = launched.ok && (attach_kind === "component" && opening ? { opening } : launchToken({ route: "", ...launched.body }));
     assert(app, `Home did not open ${target} at ${name}, ${launchSaid(launched)}`);
     return app;
   }, {
     home: (path) => browserApi(page, token, path),
+    screen: async (target) => {
+      const launched = await launchApp(token, target);
+      const { attach_kind, app: drawn, run, app_token: app } = launched.body || {};
+      assert(launched.ok && attach_kind === "screen" && drawn === target && run && app, `Home did not open ${target} as an app of its own at ${name}, ${launchSaid(launched)}`);
+      return { token: app, run };
+    },
     refused: async (target) => {
       const { status, body } = await launchApp(token, target);
-      return { status, error: body?.error === NOT_OFFERED ? NOT_OFFERED : undefined, opened: Boolean(body?.route || body?.opening) };
+      return { status, error: body?.error === NOT_OFFERED ? NOT_OFFERED : undefined, opened: Boolean(body?.route || body?.opening || body?.app_token) };
     },
   });
+  let updatedHome = false;
   const checkData = async (name, token) => {
     const initial = name === "before";
     if (passphraseSet) wasLocked(name);
@@ -4856,32 +5063,32 @@ async function checkSystemUpdate(page, passkey) {
     // Before the export, so that the first Recovery Kit is newer than the account.
     const systemToken = await checkWallet(name, system);
     await checkGuests(name, systemToken, initial);
+    // An updated Home does not know which addresses the kit of before has. It asks for a new one before it
+    // takes a passphrase, and the owner presses "I have the file", as a person does.
     const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, material) => {
       if (initial) [root, binding] = [currentRoot, material];
       // Only this in-memory binding holds the original recovery material.
       recovery_binding_matches = currentRoot.startsWith("localhost://Users/") && currentRoot === root
         && sameRecoveryMaterial(binding, material);
       assert(recovery_binding_matches, `Recovery Kit authority changed at ${name}`);
-    });
+    }, { hasTheFile: name === "cutover" });
     assert(binding && kit.download_deleted && kit.virtual_step_up_checked, "Recovery Kit check incomplete");
-    const sha = await checkUpdateDocument(page, root, initial);
-    if (initial) await protectedRoot();
+    if (name === "cutover") assert(updatedHome, "The person never loaded the updated page of Home");
     if (passphrase && name === "cutover") {
-      // The original page proved automatic reconnect. Load the updated shell
-      // for terminal approval before the next signed update.
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await waitForSignedHome(page, 60_000);
-      await sameAccount("Home lost the account when its updated page was loaded");
+      await saveWindows();
       await wrapUpdateRecoveryKey(page, passphrase);
       const closed = await systemWallet(systemToken);
       assert(closed.status === 423 && closed.body?.code === "home_locked",
         "a locked Home did not refuse its wallet", { status: closed.status });
+      const deadline = Date.now() + 60_000;
       assert(await unlockAfterRestart(), "Home stayed open after the owner set a passphrase");
+      await waitForWindows(name, deadline);
       wasLocked(name);
       passphraseSet = true;
       token = await sameAccount("Home lost the account while wrapping the recovery key");
     }
-    // Home opens an app only from its own release's page, so after the update the person loads that one first.
+    const sha = await checkUpdateDocument(page, root, initial, updatedHome);
+    if (initial) await protectedRoot();
     await checkMessages(name, token, initial);
     const others = await kept.check(name, launcher(name, token));
     const things = await made.check(name, launcher(name, token), { root, account: passkey.principal_id, homeToken: token });
@@ -4897,6 +5104,7 @@ async function checkSystemUpdate(page, passkey) {
   const [olderSays, says = olderSays] = (process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY || "").split("\n");
   const neverReady = async (name, current, sentence) => {
     if (!sentence) return;
+    if (current === SYSTEM_UPDATE_NEW) await backToSystemLater("never-ready");
     await reach(name + "-offer", offered("never-ready", current, SYSTEM_UPDATE_NEXT),
       "System did not offer the release that never becomes ready", 420);
     await approve();
@@ -4908,7 +5116,11 @@ async function checkSystemUpdate(page, passkey) {
       if (!existsSync(checked)) return { controller: "pending" };
       if (!unlocked) unlocked = await unlockAfterRestart();
       if (passphraseSet && !unlocked) return stillLocked();
-      if (!opened && !capsuleFrameForTarget(page, "system")) {
+      if (openWindows) {
+        const problem = await windowProblem();
+        if (problem) return problem;
+      }
+      if (!opened && await needsSystem()) {
         await waitForSignedHome(page, 60_000);
         opened = true;
         await openDesktopAppWindow(page, "system");
@@ -4958,6 +5170,7 @@ async function checkSystemUpdate(page, passkey) {
   await seen.done("cutover", SYSTEM_UPDATE_NEW, "desk");
   await checkData("cutover", cutover);
   await lookAround("cutover", false);
+  await backToSystemLater("tampered-binary");
   if (passphraseSet) {
     // The published release's updater still runs beside this Home and knows no passphrase.
     // Home keeps the update from it and says what to do. The person does that.
@@ -4986,6 +5199,7 @@ async function checkSystemUpdate(page, passkey) {
   // A signed release with a component kind this Runtime does not know (#89): the same window
   // shows the publisher's install command on the current version, never "not valid", and
   // Update stays usable. update-hop-compare.py checks the controller and the installed files.
+  await backToSystemLater("unknown-kind");
   await reach("installer-offer", offeredNext("unknown-kind"),
     "System did not offer the release with an unknown component kind");
   await approve();
@@ -4993,6 +5207,7 @@ async function checkSystemUpdate(page, passkey) {
     && state.current_version === SYSTEM_UPDATE_NEW && state.installed_version === SYSTEM_UPDATE_NEW && state.can_apply
     && state.status.includes(SYSTEM_UPDATE_INSTALL_COMMAND) && !state.status.includes("not valid"),
   "System did not show the install command on the current version in the same window", 300);
+  await backToSystemLater("next");
   const nextOffer = await reach("next-offer", offeredNext("next"),
     "System did not offer the next signed version");
   // This time the person updates with a phone. They read the offer there first.
@@ -5031,11 +5246,12 @@ async function checkSystemUpdate(page, passkey) {
   // first release with signed records. The account and the new preference remain.
   const after = await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));
   assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
-  await seen.photo("undo", ["desk"], true);
+  await lookAround("undo", true);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
   await neverReady("never-ready", SYSTEM_UPDATE_NEW, says);
   if (process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1") {
+    await backToSystemLater("next");
     await reach("crash-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
       "System did not offer the next release after Undo", 420);
     await approve();
@@ -5149,18 +5365,18 @@ async function systemHasLoaded(systemFrame) {
   }, null, { timeout: 30_000 });
 }
 
-async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
+async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding, { hasTheFile = false } = {}) {
   markStage("recovery-export:system-ui");
   assert(passkey?.principal_id, "Recovery Kit export requires the recorded signed-in principal");
   await systemHasLoaded(systemFrame);
   // Restored windows can finish opening after the menu launch. Interact with
   // the foreground System window, rather than a covered earlier instance.
   const desktop = await homeGuiFrameForPage(page);
-  const activeSystem = desktop.locator('section.window.window-active[data-target="system"] iframe.window-frame');
+  // The app of System has a window too. Home's page comes in front of it a moment after the press that asks for it.
+  const homesPage = systemFrame.kind === "settings" ? '[data-frame="settings"]' : "";
+  const activeSystem = desktop.locator(`section.window.window-active[data-target="system"] ${CONTENT}${homesPage}`);
   await activeSystem.waitFor({ state: "visible", timeout: 10_000 });
-  const activeHandle = await activeSystem.elementHandle();
-  systemFrame = await activeHandle.contentFrame();
-  assert(systemFrame, "Foreground System window has no frame");
+  systemFrame = await contentOf(activeSystem, { timeout: 10_000 });
   await systemHasLoaded(systemFrame);
   await systemFrame.locator('.settings-sidebar-item[data-settings="security"]').click();
   await systemFrame.locator('[data-field="recovery-note"]').waitFor({ state: "visible", timeout: 10_000 });
@@ -5207,6 +5423,14 @@ async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBindin
     }
     assert(expected?.principal_id === passkey.principal_id, "System Recovery status changed the signed-in principal");
     const result = await readRecoveryExportDownload(download, expected, checkBinding);
+    if (hasTheFile) {
+      markStage("recovery-export:has-the-file");
+      const [saved] = await Promise.all([
+        page.waitForResponse(responseAt("/api/auth/recovery/kit-saved", "POST"), { timeout: 30_000 }),
+        systemFrame.locator("#recovery-have-file").click({ timeout: 30_000 }),
+      ]);
+      assert(saved.ok(), "Home did not note that the owner has the Recovery Kit", { status: saved.status() });
+    }
     return { ...result, virtual_step_up_checked: true, download_deleted: true };
   } catch (error) {
     const ui = await systemFrame.evaluate(() => ({
@@ -5282,7 +5506,7 @@ async function checkShellSwitchJourney(page, homeToken) {
     await systemFrame.waitForFunction(() => {
       const names = [...document.querySelectorAll("#active-shell-options [data-shell-name]")]
         .map((button) => button.dataset.shellName);
-      return names.includes("home-gui") && names.includes("home-cli");
+      return names.includes("home-desk") && names.includes("home-cli");
     }, null, { timeout: 15_000 });
     const shellOptions = await systemFrame.evaluate(() => (
       [...document.querySelectorAll("#active-shell-options [data-shell-name]")].map((button) => ({
@@ -5359,7 +5583,7 @@ async function checkShellSwitchJourney(page, homeToken) {
         document.body?.dataset?.homeStatus === "ready" &&
         document.body?.dataset?.homeAuthority === "signed" &&
         document.querySelector("#active-shell-root")?.hidden === false &&
-        document.querySelector("#active-shell-frame")?.getAttribute("src")?.includes("/apps/home-gui/")
+        document.querySelector("#home-desktop")?.hidden === false
       ), null, { timeout: 30_000 });
     } catch (error) {
       error.details = {
@@ -5386,58 +5610,18 @@ async function checkShellSwitchJourney(page, homeToken) {
       };
       throw error;
     }
-    const homeGuiFrame = await waitForCapsuleFrame(page, "home-gui");
-    try {
-      await homeGuiFrame.locator('#desktop-shortcuts .desktop-shortcut[data-target="system"]')
-        .waitFor({ state: "visible", timeout: 30_000 });
-    } catch (error) {
-      error.details = {
-        host: await page.evaluate(() => ({
-          body: { ...(document.body?.dataset || {}) },
-          frame_src: document.querySelector("#active-shell-frame")?.getAttribute("src") || "",
-          frame_route: document.querySelector("#active-shell-frame")?.dataset?.route || "",
-          root_target: document.querySelector("#active-shell-root")?.dataset?.target || "",
-        })).catch((detailError) => ({ error: detailError.message || String(detailError) })),
-        gui: await homeGuiFrame.evaluate(() => ({
-          body: { ...(document.body?.dataset || {}) },
-          document_text: document.body?.innerText?.slice(0, 3000) || "",
-          shortcut_count: document.querySelectorAll("#desktop-shortcuts .desktop-shortcut").length,
-          toolbar_hidden: document.querySelector(".toolbar")?.hidden,
-          taskbar_hidden: document.querySelector(".taskbar")?.hidden,
-        })).catch((detailError) => ({ error: detailError.message || String(detailError) })),
-        frames: page.frames().map((frame) => redactSensitiveString(frame.url())),
-        console: [...shellConsole],
-        page_errors: [...shellPageErrors],
-        request_failures: [...shellRequestFailures],
-        responses: [...shellResponses],
-      };
-      throw error;
-    }
-    const restored = {
-      host: await page.evaluate(() => ({
-        body: { ...document.body.dataset },
-        frame_src: document.querySelector("#active-shell-frame")?.getAttribute("src") || "",
-        host_gui_dom_present: Boolean(document.querySelector(
-          "#desktop, .desktop-backdrop, .toolbar, .desktop-workspace, .taskbar, #launcher, #window-template",
-        )),
-      })),
-      gui: await homeGuiFrame.evaluate(() => ({
-        // Effective origin: "null" inside the opaque sandbox.
-        origin: window.origin,
-        toolbar_visible: document.querySelector(".toolbar")?.hidden === false,
-        taskbar_visible: document.querySelector(".taskbar")?.hidden === false,
-        system_shortcut_present: Boolean(
-          document.querySelector('#desktop-shortcuts .desktop-shortcut[data-target="system"]'),
-        ),
-      })),
-    };
-    assert(!restored.host.host_gui_dom_present, "trusted Home host absorbed Home GUI implementation", restored);
-    assert(restored.gui.origin !== new URL(HOME_URL).origin, "Home GUI reused the trusted Home origin", restored);
-    assert(
-      restored.gui.toolbar_visible && restored.gui.taskbar_visible && restored.gui.system_shortcut_present,
-      "Home GUI did not restore as the root shell",
-      restored,
-    );
+    // The desktop is a part of Home's own page, so the person finds System there as before.
+    const desktop = await homeGuiFrameForPage(page);
+    await desktop.locator("#desktop").waitFor({ state: "visible", timeout: 30_000 });
+    const restored = await page.evaluate(() => ({
+      body: { ...document.body.dataset },
+      frames: document.querySelectorAll("iframe").length,
+      toolbar_visible: document.querySelector("#home-desktop .toolbar")?.hidden === false,
+      taskbar_visible: document.querySelector("#home-desktop .taskbar")?.hidden === false,
+    }));
+    assert(restored.toolbar_visible && restored.taskbar_visible, "The desktop did not come back as the root shell", restored);
+    assert(restored.frames === 0, "Home's page holds a frame", restored);
+    await openDesktopAppWindow(page, "system");
     assert(!await terminal.isVisible(), "Home CLI remained on the screen behind Home GUI", {
       text: await terminalViewText(page),
     });
@@ -5496,7 +5680,7 @@ async function checkShellSwitchJourney(page, homeToken) {
     if (switchedToCli) {
       await browserApi(page, homeToken, "/api/apps/home/active-shell", {
         method: "POST",
-        body: { active: "home-gui" },
+        body: { active: "home-desk" },
       }).catch(() => null);
       await page.goto(HOME_URL, { waitUntil: "domcontentloaded" }).catch(() => null);
     }
@@ -6276,6 +6460,11 @@ async function main() {
     );
     credentialStore = await persistVirtualAuthenticatorCredentials(virtualAuthenticator);
 
+    // A new Home asks its owner for a passphrase first, and nothing else opens before that.
+    if (!SYSTEM_UPDATE_DIR && created.mode === "admin" && await page.locator("#home-keys").count()) {
+      await openInstalledHomeKeys(page, "Set passphrase", 60_000, HOME_PASSPHRASE);
+      ({ homeToken } = await refreshCurrentHomeToken(page));
+    }
     if (CHECK_BROWSER_CONTROLLED_JOURNEY) markStage("home:public-copy");
     const homePublicCopy = await checkHomePublicCopy(page);
     const system = CHECK_SYSTEM ? await launchSystem(page, homeToken, passkey) : null;

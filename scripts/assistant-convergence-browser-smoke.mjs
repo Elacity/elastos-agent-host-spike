@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 // Render the real canonical capsule. Only Runtime storage/provider responses
 // are fixtures; migration, session selection and save recovery use the client.
@@ -94,7 +96,7 @@ const server = createServer(async (req, res) => {
           conflicts++; json({ error: "workspace revision conflict" }, 409); return;
         }
         if (!stored) assert.equal(input.migration_revision, initial.migration_revision);
-        stored = { schema, revision: (stored?.revision ?? 0) + 1, document: clone(input.document) };
+        stored = { schema, revision: (stored?.revision ?? 0) + 1, document: clone(savedDocument(input, stored?.document)) };
         json(stored); return;
       }
       if (url.pathname === "/api/provider/model/offers_list") {
@@ -117,7 +119,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     const match = url.pathname.match(/^\/apps\/(assistant|home)\/(.*)$/);
     assert.ok(match, `Unexpected asset: ${url.pathname}`);
-    const base = resolve(root, "capsules", match[1], "browser");
+    const base = resolve(root, pageFolder(match[1]));
     const path = resolve(base, match[2] || "index.html");
     assert.ok(path.startsWith(`${base}/`));
     const bytes = await readFile(path);

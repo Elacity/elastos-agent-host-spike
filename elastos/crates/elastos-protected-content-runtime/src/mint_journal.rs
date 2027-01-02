@@ -2262,8 +2262,8 @@ impl RuntimeMintAccessMethod {
     }
 }
 
-/// A resale cut is carried in deci-percent, so 900 is 90%. The whole sale is
-/// the ceiling; anything above it is not a share.
+/// The reseller's share in deci-percent: 900 is 90%. A saved record may hold up
+/// to the whole sale; Library asks no more for a new item than the contract takes.
 pub const RUNTIME_MINT_RESELLER_CUT_MAX: u16 = 1000;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

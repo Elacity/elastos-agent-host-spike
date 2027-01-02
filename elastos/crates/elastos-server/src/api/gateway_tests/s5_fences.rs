@@ -11,8 +11,8 @@
 //! `launch_capsule` starts the capsule and returns
 //! `LaunchResponse { id, name, status, session_id }` with no token (`api/routes.rs:182-187`),
 //! and no code on the admitted start path stores a session grant
-//! (`runtime.rs:402-462`, `agent_admission.rs`). The gateway accepts only Home
-//! launch tokens (`gateway_home_token.rs:737-770`), which an agent launch
+//! (`runtime.rs:5755-5810`, `agent_admission.rs`). The gateway accepts only Home
+//! launch tokens (`gateway_home_token.rs:1673-1745`), which an agent launch
 //! never receives. So an agent's guest has nothing to present: a route
 //! request with no Home token is refused by the gateway's admission step
 //! (`gateway_frontdoor.rs:276`) with `Gateway request requires an admitted
@@ -28,8 +28,7 @@
 //! hides it from the target list (`:360`, `:425`). Its row therefore calls the
 //! same production mint the Home launch route uses
 //! (`issue_home_projection_launch_token_with_context`, `gateway_home_runtime.rs:149`)
-//! from the person's own sign-in context. `report-round5.md` gives the file:line
-//! proof for this choice.
+//! from the person's own sign-in context.
 
 use super::*;
 use serde_json::Value;
@@ -189,8 +188,9 @@ fn home_token(home: &TwoPersonHome, person: usize) -> String {
     .expect("the person's Home token")
 }
 
-/// The app token one person's Home launch produces: the production handler,
-/// with the person's Home token, returns it in the route fragment.
+/// The app token of one person's Home launch. The production handler opens the
+/// app for this person and gives the right with it. No Runtime starts a sealed
+/// app here, so its right comes from the same place that the handler asks.
 async fn launched_token(
     home: &TwoPersonHome,
     state: &GatewayState,
@@ -205,6 +205,7 @@ async fn launched_token(
         State(state.clone()),
         request.headers().clone(),
         Json(HomeLaunchRequest {
+            source: String::new(),
             target: target.to_string(),
             query: BTreeMap::new(),
         }),
@@ -217,26 +218,20 @@ async fn launched_token(
             error.0["error"]
         )
     });
-    let route = url::Url::parse(&format!("http://localhost:61180{}", launch.route)).unwrap();
-    form_urlencoded::parse(route.fragment().unwrap().as_bytes())
-        .find(|(key, _)| key == "home_token")
-        .expect("the launch route carries its token")
-        .1
-        .into_owned()
+    if let Some(drawn) = launch.drawn {
+        return drawn.app_token;
+    }
+    assert_eq!(launch.route, "", "{target} is no page");
+    issued_token(home, person, target)
 }
 
-/// A Home target the Runtime launches as a projection, so the launch needs no
-/// Runtime process. This is the same staging the Browser launch rows use.
-fn make_web_projection(dir: &std::path::Path, target: &str) {
-    let path = dir.join("capsules").join(target).join("capsule.json");
-    let mut manifest: Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("the seeded capsule")).unwrap();
-    manifest["type"] = json!("web-projection");
-    manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
-    manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
-    manifest["execution"] = json!("web-projection");
-    manifest["projections"] = json!(["web"]);
-    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+fn issued_token(home: &TwoPersonHome, person: usize, app: &str) -> String {
+    let request = test_browser_request("localhost:61180", "http://localhost:61180")
+        .header("x-elastos-home-token", home_token(home, person))
+        .body(Body::empty())
+        .unwrap();
+    let signed_in = require_home_token_context(home.dir.path(), request.headers()).unwrap();
+    issue_home_projection_launch_token_with_context(home.dir.path(), app, app, &signed_in).unwrap()
 }
 
 /// A signed Home launch admits an Agent Host only when that host is a
@@ -328,8 +323,8 @@ fn app_request(method: &str, uri: &str, token: &str, body: Option<Value>) -> Req
 /// A route request with no `x-elastos-home-token`. That is everything an
 /// agent launch can present: `launch_capsule` answers
 /// `LaunchResponse { id, name, status, session_id }` (`api/routes.rs:182-187`) and the
-/// admitted start stores no session grant (`runtime.rs:402-462`), while the
-/// gateway accepts only Home launch tokens (`gateway_home_token.rs:737-770`).
+/// admitted start stores no session grant (`runtime.rs:5755-5810`), while the
+/// gateway accepts only Home launch tokens (`gateway_home_token.rs:1673-1745`).
 fn agent_request(method: &str, uri: &str, body: Option<Value>) -> Request<Body> {
     let builder = test_browser_request("localhost:61180", "null")
         .method(method)
@@ -396,7 +391,7 @@ async fn launch_stored_agent(home: &mut TwoPersonHome, relative: &str) -> std::p
         sessions
             .iter()
             .all(|session| session.grant.principal_id != agent_home.id),
-        "an admitted agent launch stores no session grant (`runtime.rs:402-462`)"
+        "an admitted agent launch stores no session grant (`runtime.rs:5755-5810`)"
     );
     let agent_root = agent_home.probe.root(&agent_home.id);
     object_path(home, &agent_root, relative)
@@ -406,7 +401,7 @@ async fn launch_stored_agent(home: &mut TwoPersonHome, relative: &str) -> std::p
 /// with no Home launch token. The gateway's admission step refuses it before
 /// the handler runs: `require_gateway_launch_for` (`gateway_frontdoor.rs:276`)
 /// requires a Home launch token, and an agent launch never receives one
-/// (`gateway_home_token.rs:737-770`, `api/routes.rs:182-187`).
+/// (`gateway_home_token.rs:1673-1745`, `api/routes.rs:182-187`).
 /// `gateway_frontdoor.rs:190` answers with the production literal. The route
 /// writes no file in this same Home.
 async fn assert_agent_launch_refused(
@@ -448,130 +443,134 @@ async fn assert_agent_launch_refused(
 /// carries no path field, a body that names one is refused, and a stored
 /// agent of this same Home has no token this route accepts. An agent launch
 /// returns `LaunchResponse { id, name, status, session_id }` and stores no session grant
-/// (`api/routes.rs:182-187`, `runtime.rs:402-462`); a tokenless request is
+/// (`api/routes.rs:182-187`, `runtime.rs:5755-5810`); a tokenless request is
 /// refused by the gateway's admission step before the route's own token check
 /// runs (`gateway_frontdoor.rs:276`, literal at `:190`) and writes nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn route_13_home_agent_workspace_refuses_an_agent_launch_and_two_people_get_two_locations() {
-    let mut home = two_person_home().await;
-    let app = gateway_router(test_state(home.dir.path()));
-    let token_p = app_token(&home, 0, "home-agent");
-    let token_q = app_token(&home, 1, "home-agent");
-    let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
-    let relative = ".AppData/ElastOS/HomeAgent/workspace.json";
-    let path_p = object_path(&home, &root_p, relative);
-    let path_q = object_path(&home, &root_q, relative);
-    assert_ne!(path_p, path_q, "two launches, two locations");
+    // On the heap: it is larger than the stack of a test has room for.
+    Box::pin(async {
+        let mut home = two_person_home().await;
+        let app = gateway_router(test_state(home.dir.path()));
+        let token_p = app_token(&home, 0, "home-agent");
+        let token_q = app_token(&home, 1, "home-agent");
+        let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
+        let relative = ".AppData/ElastOS/HomeAgent/workspace.json";
+        let path_p = object_path(&home, &root_p, relative);
+        let path_q = object_path(&home, &root_q, relative);
+        assert_ne!(path_p, path_q, "two launches, two locations");
 
-    let write = |token: String, marker: &'static str| {
-        app_request(
-            "PUT",
-            "/api/apps/home-agent/workspace",
-            &token,
-            Some(json!({
-                "schema": "elastos.home-agent.workspace/v1",
-                "if_revision": 0,
-                "document": {"marker": marker}
-            })),
-        )
-    };
-    let put_p = app
-        .clone()
-        .oneshot(write(token_p.clone(), "p"))
-        .await
-        .unwrap();
-    assert_eq!(put_p.status(), StatusCode::OK);
+        let write = |token: String, marker: &'static str| {
+            app_request(
+                "PUT",
+                "/api/apps/home-agent/workspace",
+                &token,
+                Some(json!({
+                    "schema": "elastos.home-agent.workspace/v1",
+                    "if_revision": 0,
+                    "document": {"marker": marker}
+                })),
+            )
+        };
+        let put_p = app
+            .clone()
+            .oneshot(write(token_p.clone(), "p"))
+            .await
+            .unwrap();
+        assert_eq!(put_p.status(), StatusCode::OK);
 
-    // The row's own separate-location assertion: Q's launch reads its own
-    // empty workspace, never P's document.
-    let get_q = app
-        .clone()
-        .oneshot(app_request(
-            "GET",
-            "/api/apps/home-agent/workspace",
-            &token_q,
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(get_q.status(), StatusCode::OK);
-    let seen_by_q = response_json(get_q).await;
-    assert_eq!(
-        seen_by_q["revision"], 0,
-        "Q's launch reads its own empty workspace"
-    );
-    assert_eq!(
-        seen_by_q["document"],
-        json!({}),
-        "Q's launch reads its own empty workspace"
-    );
-
-    let seen_by_p = response_json(
-        app.clone()
+        // The row's own separate-location assertion: Q's launch reads its own
+        // empty workspace, never P's document.
+        let get_q = app
+            .clone()
             .oneshot(app_request(
                 "GET",
                 "/api/apps/home-agent/workspace",
-                &token_p,
+                &token_q,
                 None,
             ))
             .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(
-        seen_by_p["document"],
-        json!({"marker": "p"}),
-        "P's launch reads its own document"
-    );
+            .unwrap();
+        assert_eq!(get_q.status(), StatusCode::OK);
+        let seen_by_q = response_json(get_q).await;
+        assert_eq!(
+            seen_by_q["revision"], 0,
+            "Q's launch reads its own empty workspace"
+        );
+        assert_eq!(
+            seen_by_q["document"],
+            json!({}),
+            "Q's launch reads its own empty workspace"
+        );
 
-    // No request field can name another location.
-    let named = app
-        .clone()
-        .oneshot(app_request(
-            "PUT",
-            "/api/apps/home-agent/workspace",
-            &token_q,
-            Some(json!({
-                "schema": "elastos.home-agent.workspace/v1",
-                "if_revision": 0,
-                "document": {},
-                "path": format!("{root_p}/{relative}")
-            })),
-        ))
-        .await
-        .unwrap();
-    assert!(
-        named.status().is_client_error(),
-        "a caller path is refused: {}",
-        named.status()
-    );
-    assert!(!path_q.exists());
-
-    let put_q = app.clone().oneshot(write(token_q, "q")).await.unwrap();
-    assert_eq!(put_q.status(), StatusCode::OK);
-    assert!(path_p.is_file(), "P's write landed under P's root");
-    assert!(path_q.is_file(), "Q's write landed under Q's own root");
-
-    // The agent case: the same Home's stored agent launches through
-    // `launch_capsule` and gets no token, so its guest presents none. The
-    // gateway refuses that tokenless request; the route writes nothing.
-    if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&mut home, relative).await;
-        assert_agent_launch_refused(
-            app,
-            "/api/apps/home-agent/workspace",
-            "PUT",
-            json!({
-                "schema": "elastos.home-agent.workspace/v1",
-                "if_revision": 0,
-                "document": {"marker": "agent"}
-            }),
-            &agent_path,
-            "route 13",
+        let seen_by_p = response_json(
+            app.clone()
+                .oneshot(app_request(
+                    "GET",
+                    "/api/apps/home-agent/workspace",
+                    &token_p,
+                    None,
+                ))
+                .await
+                .unwrap(),
         )
         .await;
-    }
+        assert_eq!(
+            seen_by_p["document"],
+            json!({"marker": "p"}),
+            "P's launch reads its own document"
+        );
+
+        // No request field can name another location.
+        let named = app
+            .clone()
+            .oneshot(app_request(
+                "PUT",
+                "/api/apps/home-agent/workspace",
+                &token_q,
+                Some(json!({
+                    "schema": "elastos.home-agent.workspace/v1",
+                    "if_revision": 0,
+                    "document": {},
+                    "path": format!("{root_p}/{relative}")
+                })),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            named.status().is_client_error(),
+            "a caller path is refused: {}",
+            named.status()
+        );
+        assert!(!path_q.exists());
+
+        let put_q = app.clone().oneshot(write(token_q, "q")).await.unwrap();
+        assert_eq!(put_q.status(), StatusCode::OK);
+        assert!(path_p.is_file(), "P's write landed under P's root");
+        assert!(path_q.is_file(), "Q's write landed under Q's own root");
+
+        // The agent case: the same Home's stored agent launches through
+        // `launch_capsule` and gets no token, so its guest presents none. The
+        // gateway refuses that tokenless request; the route writes nothing.
+        if home.agent.is_some() {
+            let agent_path = launch_stored_agent(&mut home, relative).await;
+            assert_agent_launch_refused(
+                app,
+                "/api/apps/home-agent/workspace",
+                "PUT",
+                json!({
+                    "schema": "elastos.home-agent.workspace/v1",
+                    "if_revision": 0,
+                    "document": {"marker": "agent"}
+                }),
+                &agent_path,
+                "route 13",
+            )
+            .await;
+        }
+    })
+    .await;
 }
 
 /// Route 14. The location is `gateway_assistant.rs:134-139
@@ -580,115 +579,126 @@ async fn route_13_home_agent_workspace_refuses_an_agent_launch_and_two_people_ge
 /// The token is the one the person's Home launch produced for `assistant`.
 /// Two people's launches get two different locations. A stored agent of the
 /// same Home has no token for the route (`api/routes.rs:182-187`,
-/// `runtime.rs:402-462`); a tokenless request is refused by the gateway's
+/// `runtime.rs:5755-5810`); a tokenless request is refused by the gateway's
 /// admission step before the route's own token check runs
 /// (`gateway_frontdoor.rs:276`, literal at `:190`) and writes nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn route_14_assistant_workspace_refuses_an_agent_launch_and_two_people_get_two_locations() {
-    let mut home = two_person_home().await;
-    let state = test_state(home.dir.path());
-    make_web_projection(home.dir.path(), "assistant");
-    name_probe_in_signed_release(&mut home, &["assistant"]);
-    let app = gateway_router(state.clone());
-    let token_p = launched_token(&home, &state, 0, "assistant").await;
-    let token_q = launched_token(&home, &state, 1, "assistant").await;
-    let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
-    let relative = ".AppData/ElastOS/Assistant/workspace.json";
-    let path_p = object_path(&home, &root_p, relative);
-    let path_q = object_path(&home, &root_q, relative);
-    assert_ne!(path_p, path_q, "two launches, two locations");
-
-    let write = |token: String, draft: &'static str| {
-        app_request(
-            "PUT",
-            "/api/apps/assistant/workspace",
-            &token,
-            Some(json!({
-                "schema": "elastos.assistant.workspace/v1",
-                "if_revision": 0,
-                "sessions": [],
-                "draft": draft
-            })),
-        )
-    };
-    assert_eq!(
-        app.clone()
-            .oneshot(write(token_p.clone(), "p"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-
-    // The row's own separate-location assertion: Q's launch reads its own
-    // empty workspace, never P's draft.
-    let seen_by_q = app
-        .clone()
-        .oneshot(app_request(
-            "GET",
-            "/api/apps/assistant/workspace",
-            &token_q,
+    // On the heap: it is larger than the stack of a test has room for.
+    Box::pin(async {
+        let mut home = two_person_home().await;
+        let state = test_state(home.dir.path());
+        write_test_browser_capsule(
+            home.dir.path(),
+            "assistant",
+            "app",
+            "Test Assistant capsule",
             None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(seen_by_q.status(), StatusCode::OK);
-    assert_eq!(
-        response_json(seen_by_q).await,
-        json!({
-            "schema": "elastos.assistant.workspace/v1",
-            "revision": 0,
-            "sessions": [],
-            "draft": ""
-        }),
-        "Q's launch reads its own empty workspace"
-    );
+        );
+        write_test_wasm_entrypoint(home.dir.path(), "assistant");
+        name_probe_in_signed_release(&mut home, &["assistant"]);
+        let app = gateway_router(state.clone());
+        let token_p = launched_token(&home, &state, 0, "assistant").await;
+        let token_q = launched_token(&home, &state, 1, "assistant").await;
+        let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
+        let relative = ".AppData/ElastOS/Assistant/workspace.json";
+        let path_p = object_path(&home, &root_p, relative);
+        let path_q = object_path(&home, &root_q, relative);
+        assert_ne!(path_p, path_q, "two launches, two locations");
 
-    assert_eq!(
-        app.clone()
-            .oneshot(write(token_q.clone(), "q"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    let seen_by_p = response_json(
-        app.clone()
+        let write = |token: String, draft: &'static str| {
+            app_request(
+                "PUT",
+                "/api/apps/assistant/workspace",
+                &token,
+                Some(json!({
+                    "schema": "elastos.assistant.workspace/v1",
+                    "if_revision": 0,
+                    "sessions": [],
+                    "draft": draft
+                })),
+            )
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(write(token_p.clone(), "p"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // The row's own separate-location assertion: Q's launch reads its own
+        // empty workspace, never P's draft.
+        let seen_by_q = app
+            .clone()
             .oneshot(app_request(
                 "GET",
                 "/api/apps/assistant/workspace",
-                &token_p,
+                &token_q,
                 None,
             ))
             .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(seen_by_p["draft"], "p", "P's launch reads its own draft");
-    assert!(path_p.is_file());
-    assert!(path_q.is_file());
-
-    // The agent case: the same Home's stored agent launches through
-    // `launch_capsule` and gets no token, so its guest presents none. The
-    // gateway refuses that tokenless request; the route writes nothing.
-    if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&mut home, relative).await;
-        assert_agent_launch_refused(
-            app,
-            "/api/apps/assistant/workspace",
-            "PUT",
+            .unwrap();
+        assert_eq!(seen_by_q.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(seen_by_q).await,
             json!({
                 "schema": "elastos.assistant.workspace/v1",
-                "if_revision": 0,
+                "revision": 0,
                 "sessions": [],
-                "draft": "agent"
+                "draft": ""
             }),
-            &agent_path,
-            "route 14",
+            "Q's launch reads its own empty workspace"
+        );
+
+        assert_eq!(
+            app.clone()
+                .oneshot(write(token_q.clone(), "q"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let seen_by_p = response_json(
+            app.clone()
+                .oneshot(app_request(
+                    "GET",
+                    "/api/apps/assistant/workspace",
+                    &token_p,
+                    None,
+                ))
+                .await
+                .unwrap(),
         )
         .await;
-    }
+        assert_eq!(seen_by_p["draft"], "p", "P's launch reads its own draft");
+        assert!(path_p.is_file());
+        assert!(path_q.is_file());
+
+        // The agent case: the same Home's stored agent launches through
+        // `launch_capsule` and gets no token, so its guest presents none. The
+        // gateway refuses that tokenless request; the route writes nothing.
+        if home.agent.is_some() {
+            let agent_path = launch_stored_agent(&mut home, relative).await;
+            assert_agent_launch_refused(
+                app,
+                "/api/apps/assistant/workspace",
+                "PUT",
+                json!({
+                    "schema": "elastos.assistant.workspace/v1",
+                    "if_revision": 0,
+                    "sessions": [],
+                    "draft": "agent"
+                }),
+                &agent_path,
+                "route 14",
+            )
+            .await;
+        }
+    })
+    .await;
 }
 
 /// Route 15. The location is
@@ -697,233 +707,246 @@ async fn route_14_assistant_workspace_refuses_an_agent_launch_and_two_people_get
 /// The token is the one the person's Home launch produced for `assistant`.
 /// Two people's launches get two different locations. A stored agent of the
 /// same Home has no token for the route (`api/routes.rs:182-187`,
-/// `runtime.rs:402-462`); a tokenless request is refused by the gateway's
+/// `runtime.rs:5755-5810`); a tokenless request is refused by the gateway's
 /// admission step before the route's own token check runs
 /// (`gateway_frontdoor.rs:276`, literal at `:190`) and writes nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn route_15_assistant_workspace_v2_refuses_an_agent_launch_and_two_people_get_two_locations()
 {
-    let mut home = two_person_home().await;
-    let state = test_state(home.dir.path());
-    make_web_projection(home.dir.path(), "assistant");
-    name_probe_in_signed_release(&mut home, &["assistant"]);
-    let app = gateway_router(state.clone());
-    let token_p = launched_token(&home, &state, 0, "assistant").await;
-    let token_q = launched_token(&home, &state, 1, "assistant").await;
-    let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
-    let relative = ".AppData/ElastOS/Assistant/workspace-v2.json";
-    let path_p = object_path(&home, &root_p, relative);
-    let path_q = object_path(&home, &root_q, relative);
-    assert_ne!(path_p, path_q, "two launches, two locations");
+    // On the heap: it is larger than the stack of a test has room for.
+    Box::pin(async {
+        let mut home = two_person_home().await;
+        let state = test_state(home.dir.path());
+        write_test_browser_capsule(
+            home.dir.path(),
+            "assistant",
+            "app",
+            "Test Assistant capsule",
+            None,
+        );
+        write_test_wasm_entrypoint(home.dir.path(), "assistant");
+        name_probe_in_signed_release(&mut home, &["assistant"]);
+        let app = gateway_router(state.clone());
+        let token_p = launched_token(&home, &state, 0, "assistant").await;
+        let token_q = launched_token(&home, &state, 1, "assistant").await;
+        let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
+        let relative = ".AppData/ElastOS/Assistant/workspace-v2.json";
+        let path_p = object_path(&home, &root_p, relative);
+        let path_q = object_path(&home, &root_q, relative);
+        assert_ne!(path_p, path_q, "two launches, two locations");
 
-    // The first v2 save names the retained sources it read, as the client's
-    // own GET returns them.
-    let read_first =
-        |token: String| app_request("GET", "/api/apps/assistant/workspace-v2", &token, None);
-    let seen_p = app
-        .clone()
-        .oneshot(read_first(token_p.clone()))
-        .await
-        .unwrap();
-    assert_eq!(seen_p.status(), StatusCode::OK);
-    let seen_p = response_json(seen_p).await;
-    assert_eq!(seen_p["revision"], 0);
-    assert_eq!(seen_p["document"], json!({}));
-    let migration_p = seen_p["migration_revision"]
-        .as_str()
-        .expect("the first save names its retained sources")
-        .to_string();
-
-    let write = |token: String, marker: &'static str, migration_revision: String| {
-        app_request(
-            "PUT",
-            "/api/apps/assistant/workspace-v2",
-            &token,
-            Some(json!({
-                "schema": "elastos.assistant.workspace/v2",
-                "if_revision": 0,
-                "document": {"marker": marker},
-                "migration_revision": migration_revision
-            })),
-        )
-    };
-    assert_eq!(
-        app.clone()
-            .oneshot(write(token_p, "p", migration_p))
+        // The first v2 save names the retained sources it read, as the client's
+        // own GET returns them.
+        let read_first =
+            |token: String| app_request("GET", "/api/apps/assistant/workspace-v2", &token, None);
+        let seen_p = app
+            .clone()
+            .oneshot(read_first(token_p.clone()))
             .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+            .unwrap();
+        assert_eq!(seen_p.status(), StatusCode::OK);
+        let seen_p = response_json(seen_p).await;
+        assert_eq!(seen_p["revision"], 0);
+        assert_eq!(seen_p["document"], json!({}));
+        let migration_p = seen_p["migration_revision"]
+            .as_str()
+            .expect("the first save names its retained sources")
+            .to_string();
 
-    // The row's own separate-location assertion: Q's launch reads its own
-    // empty document, never P's.
-    let seen = app
-        .clone()
-        .oneshot(read_first(token_q.clone()))
-        .await
-        .unwrap();
-    assert_eq!(seen.status(), StatusCode::OK);
-    let seen = response_json(seen).await;
-    assert_eq!(
-        seen["revision"], 0,
-        "Q's launch reads its own empty workspace"
-    );
-    assert_eq!(
-        seen["document"],
-        json!({}),
-        "Q's launch reads its own empty workspace"
-    );
-    let migration_q = seen["migration_revision"]
-        .as_str()
-        .expect("the first save names its retained sources")
-        .to_string();
+        let write = |token: String, marker: &'static str, migration_revision: String| {
+            app_request(
+                "PUT",
+                "/api/apps/assistant/workspace-v2",
+                &token,
+                Some(json!({
+                    "schema": "elastos.assistant.workspace/v2",
+                    "if_revision": 0,
+                    "document": {"marker": marker},
+                    "migration_revision": migration_revision
+                })),
+            )
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(write(token_p, "p", migration_p))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
 
-    assert_eq!(
-        app.clone()
-            .oneshot(write(token_q, "q", migration_q))
+        // The row's own separate-location assertion: Q's launch reads its own
+        // empty document, never P's.
+        let seen = app
+            .clone()
+            .oneshot(read_first(token_q.clone()))
             .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert!(path_p.is_file());
-    assert!(path_q.is_file());
+            .unwrap();
+        assert_eq!(seen.status(), StatusCode::OK);
+        let seen = response_json(seen).await;
+        assert_eq!(
+            seen["revision"], 0,
+            "Q's launch reads its own empty workspace"
+        );
+        assert_eq!(
+            seen["document"],
+            json!({}),
+            "Q's launch reads its own empty workspace"
+        );
+        let migration_q = seen["migration_revision"]
+            .as_str()
+            .expect("the first save names its retained sources")
+            .to_string();
 
-    // The agent case: the same Home's stored agent launches through
-    // `launch_capsule` and gets no token, so its guest presents none. The
-    // gateway refuses that tokenless request; the route writes nothing.
-    if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&mut home, relative).await;
-        assert_agent_launch_refused(
-            app,
-            "/api/apps/assistant/workspace-v2",
-            "PUT",
-            json!({
-                "schema": "elastos.assistant.workspace/v2",
-                "if_revision": 0,
-                "document": {"marker": "agent"},
-                "migration_revision": "agent"
-            }),
-            &agent_path,
-            "route 15",
-        )
-        .await;
-    }
+        assert_eq!(
+            app.clone()
+                .oneshot(write(token_q, "q", migration_q))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(path_p.is_file());
+        assert!(path_q.is_file());
+
+        // The agent case: the same Home's stored agent launches through
+        // `launch_capsule` and gets no token, so its guest presents none. The
+        // gateway refuses that tokenless request; the route writes nothing.
+        if home.agent.is_some() {
+            let agent_path = launch_stored_agent(&mut home, relative).await;
+            assert_agent_launch_refused(
+                app,
+                "/api/apps/assistant/workspace-v2",
+                "PUT",
+                json!({
+                    "schema": "elastos.assistant.workspace/v2",
+                    "if_revision": 0,
+                    "document": {"marker": "agent"},
+                    "migration_revision": "agent"
+                }),
+                &agent_path,
+                "route 15",
+            )
+            .await;
+        }
+    })
+    .await;
 }
 
 /// Route 16. The location is `gateway_home_system.rs:6818-6820
 /// home_browser_localhost_root` read by `:7033-7038 home_browser_state_uri`,
 /// which builds `{context.root().localhost_root()}/.AppData/ElastOS/Home/browser-state.json`.
-/// The token is the one the person's Home launch produced for the `home-gui`
-/// shell, one of the three shell ids the route accepts (`:6453`).
+/// The token is the one of Home's page, in which the desktop stands.
 /// Two people's launches get two different locations. A stored agent of the
 /// same Home has no token for the route (`api/routes.rs:182-187`,
-/// `runtime.rs:402-462`); a tokenless request is refused by the gateway's
+/// `runtime.rs:5755-5810`); a tokenless request is refused by the gateway's
 /// admission step before the route's own token check runs
 /// (`gateway_frontdoor.rs:276`, literal at `:190`) and writes nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn route_16_home_state_refuses_an_agent_launch_and_two_people_get_two_locations() {
-    let mut home = two_person_home().await;
-    let state = test_state(home.dir.path());
-    make_web_projection(home.dir.path(), "home-gui");
-    name_probe_in_signed_release(&mut home, &["home-gui"]);
-    let app = gateway_router(state.clone());
-    let token_p = launched_token(&home, &state, 0, "home-gui").await;
-    let token_q = launched_token(&home, &state, 1, "home-gui").await;
-    let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
-    let relative = ".AppData/ElastOS/Home/browser-state.json";
-    let path_p = object_path(&home, &root_p, relative);
-    let path_q = object_path(&home, &root_q, relative);
-    assert_ne!(path_p, path_q, "two launches, two locations");
+    // On the heap: it is larger than the stack of a test has room for.
+    Box::pin(async {
+        let mut home = two_person_home().await;
+        let state = test_state(home.dir.path());
+        name_probe_in_signed_release(&mut home, &["home-cli"]);
+        let app = gateway_router(state.clone());
+        let token_p = issued_token(&home, 0, HOME_CAPSULE_ID);
+        let token_q = issued_token(&home, 1, HOME_CAPSULE_ID);
+        let (root_p, root_q) = (home.people[0].root.clone(), home.people[1].root.clone());
+        let relative = ".AppData/ElastOS/Home/browser-state.json";
+        let path_p = object_path(&home, &root_p, relative);
+        let path_q = object_path(&home, &root_q, relative);
+        assert_ne!(path_p, path_q, "two launches, two locations");
 
-    // A shell page's token carries the opaque capsule origin, as
-    // `require_capsule_browser_origin` requires.
-    let request = |method: &str, token: &str, body: Option<Value>| {
-        let builder = test_browser_request("localhost:61180", "null")
-            .method(method)
-            .uri("/api/apps/home/state")
-            .header("x-elastos-home-token", token);
-        match body {
-            Some(body) => builder
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-            None => builder.body(Body::empty()).unwrap(),
+        // The desktop stands in Home's page and has no right of its own: it
+        // saves with Home's, which counts at Home's exact address.
+        let request = |method: &str, token: &str, body: Option<Value>| {
+            let builder = test_browser_request("localhost:61180", "http://localhost:61180")
+                .method(method)
+                .uri("/api/apps/home/state")
+                .header("x-elastos-home-token", token);
+            match body {
+                Some(body) => builder
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+                None => builder.body(Body::empty()).unwrap(),
+            }
+        };
+        // The row's own separate-location assertion: each launch's state is under
+        // its own root.
+        let response = app
+            .clone()
+            .oneshot(request("GET", &token_p, None))
+            .await
+            .unwrap();
+        let status = response.status();
+        let seen_p = response_text_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{seen_p}");
+        assert_eq!(
+            seen_p["localhost_root"], root_p,
+            "each launch's state is under its own root"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", &token_q, None))
+            .await
+            .unwrap();
+        let status = response.status();
+        let seen_q = response_text_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{seen_q}");
+        assert_eq!(
+            seen_q["localhost_root"], root_q,
+            "each launch's state is under its own root"
+        );
+
+        let written = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &token_p,
+                Some(json!({"layout": {"columns": 3}})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(written.status(), StatusCode::OK);
+        assert!(path_p.is_file());
+        assert!(!path_q.exists());
+
+        let response = app
+            .clone()
+            .oneshot(request("GET", &token_q, None))
+            .await
+            .unwrap();
+        let status = response.status();
+        let seen_q = response_text_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{seen_q}");
+        assert_eq!(
+            seen_q["layout"],
+            Value::Null,
+            "Q's launch reads its own state"
+        );
+
+        // The agent case: the same Home's stored agent launches through
+        // `launch_capsule` and gets no token, so its guest presents none. The
+        // gateway refuses that tokenless request; the route writes nothing.
+        if home.agent.is_some() {
+            let agent_path = launch_stored_agent(&mut home, relative).await;
+            assert_agent_launch_refused(
+                app,
+                "/api/apps/home/state",
+                "POST",
+                json!({"layout": {"columns": 3}}),
+                &agent_path,
+                "route 16",
+            )
+            .await;
         }
-    };
-    // The row's own separate-location assertion: each launch's state is under
-    // its own root.
-    let response = app
-        .clone()
-        .oneshot(request("GET", &token_p, None))
-        .await
-        .unwrap();
-    let status = response.status();
-    let seen_p = response_text_json(response).await;
-    assert_eq!(status, StatusCode::OK, "{seen_p}");
-    assert_eq!(
-        seen_p["localhost_root"], root_p,
-        "each launch's state is under its own root"
-    );
-
-    let response = app
-        .clone()
-        .oneshot(request("GET", &token_q, None))
-        .await
-        .unwrap();
-    let status = response.status();
-    let seen_q = response_text_json(response).await;
-    assert_eq!(status, StatusCode::OK, "{seen_q}");
-    assert_eq!(
-        seen_q["localhost_root"], root_q,
-        "each launch's state is under its own root"
-    );
-
-    let written = app
-        .clone()
-        .oneshot(request(
-            "POST",
-            &token_p,
-            Some(json!({"layout": {"columns": 3}})),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(written.status(), StatusCode::OK);
-    assert!(path_p.is_file());
-    assert!(!path_q.exists());
-
-    let response = app
-        .clone()
-        .oneshot(request("GET", &token_q, None))
-        .await
-        .unwrap();
-    let status = response.status();
-    let seen_q = response_text_json(response).await;
-    assert_eq!(status, StatusCode::OK, "{seen_q}");
-    assert_eq!(
-        seen_q["layout"],
-        Value::Null,
-        "Q's launch reads its own state"
-    );
-
-    // The agent case: the same Home's stored agent launches through
-    // `launch_capsule` and gets no token, so its guest presents none. The
-    // gateway refuses that tokenless request; the route writes nothing.
-    if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&mut home, relative).await;
-        assert_agent_launch_refused(
-            app,
-            "/api/apps/home/state",
-            "POST",
-            json!({"layout": {"columns": 3}}),
-            &agent_path,
-            "route 16",
-        )
-        .await;
-    }
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,15 +1178,15 @@ async fn route_12_two_people_get_two_locations_and_a_cross_principal_uri_is_refu
     let app = gateway_router(library_route_state(home.dir.path()).await);
     viewer_capsule_with_storage(
         home.dir.path(),
-        "archive-manager",
+        "media-viewer",
         "localhost://Users/self/Documents/*",
     );
     let library_token_p = app_token(&home, 0, LIBRARY_CAPSULE_ID);
     let library_token_q = app_token(&home, 1, LIBRARY_CAPSULE_ID);
-    let viewer_token_p = app_token(&home, 0, "archive-manager");
-    let viewer_token_q = app_token(&home, 1, "archive-manager");
-    let uri_p = format!("{}/Documents/route12-p.zip", home.people[0].root);
-    let uri_q = format!("{}/Documents/route12-q.zip", home.people[1].root);
+    let viewer_token_p = app_token(&home, 0, "media-viewer");
+    let viewer_token_q = app_token(&home, 1, "media-viewer");
+    let uri_p = format!("{}/Documents/route12-p.epub", home.people[0].root);
+    let uri_q = format!("{}/Documents/route12-q.epub", home.people[1].root);
     assert_ne!(uri_p, uri_q, "two launches, two locations");
 
     for (token, uri, marker) in [
@@ -1189,7 +1212,7 @@ async fn route_12_two_people_get_two_locations_and_a_cross_principal_uri_is_refu
             test_browser_request("localhost:61180", "null")
                 .method("GET")
                 .uri(format!(
-                    "/api/viewers/archive-manager/library-object?stat_only=true&uri={}",
+                    "/api/viewers/media-viewer/library-object?stat_only=true&uri={}",
                     encoded_query_uri(uri)
                 ))
                 .header("x-elastos-home-token", token)
@@ -1344,7 +1367,7 @@ async fn route_20_two_people_get_two_locations_and_a_cross_principal_uri_is_refu
     let cross = download(token_p.clone(), &uri_q).await.unwrap();
     let cross_status = cross.status();
     let cross_json = response_text_json(cross).await;
-    assert_ne!(cross_status, StatusCode::OK, "{cross_json}");
+    assert_eq!(cross_status, StatusCode::FORBIDDEN, "{cross_json}");
     assert!(
         cross_json
             .to_string()

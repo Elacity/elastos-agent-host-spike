@@ -1,83 +1,85 @@
 // Fixed local copy and closed stage definitions. Design source: 58aaafe6db48f8a3600f1e3bb8312499405502fc.
 // Effects stay with the mounting window.
+/* words: english */
+import "./words.js";
 const definitions = {
   "walletconnect": {
     "nothing-saved": {
-      "notice": "Connect a wallet with a QR code, then sign a message.",
+      "notice": say.english("shared.connect_a_wallet_with_a_qr_code_then_sign_a"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       }
     },
     "internet-pending": {
-      "status": "Allow WalletConnect to use the internet?",
-      "notice": "Answer in Inbox to get your QR code.",
+      "status": say.english("shared.allow_walletconnect_to_use_the_internet"),
+      "notice": say.english("shared.answer_in_inbox_to_get_your_qr_code"),
       "primary": {
         "id": "inbox",
-        "label": "Show request",
+        "label": say.english("shared.show_request"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "cancel",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "internet-refused": {
-      "status": "Internet access for WalletConnect is off.",
-      "notice": "Allow internet access in Inbox, then connect your wallet.",
+      "status": say.english("shared.internet_access_for_walletconnect_is_off"),
+      "notice": say.english("shared.allow_internet_access_in_inbox_then_connect"),
       "primary": {
         "id": "inbox",
-        "label": "Open Inbox",
+        "label": say.english("shared.open_inbox"),
         "quiet": false
       }
     },
     "internet-off": {
-      "status": "Internet access for WalletConnect is off.",
-      "notice": "Allow internet access in Inbox, then connect your wallet.",
+      "status": say.english("shared.internet_access_for_walletconnect_is_off"),
+      "notice": say.english("shared.allow_internet_access_in_inbox_then_connect"),
       "primary": {
         "id": "inbox",
-        "label": "Open Inbox",
+        "label": say.english("shared.open_inbox"),
         "quiet": false
       }
     },
     "internet-expired": {
-      "status": "The access request expired.",
-      "notice": "Review the request in Inbox, then connect your wallet.",
+      "status": say.english("shared.the_access_request_expired"),
+      "notice": say.english("shared.review_the_request_in_inbox_then_connect_your"),
       "primary": {
         "id": "inbox",
-        "label": "Open Inbox",
+        "label": say.english("shared.open_inbox"),
         "quiet": false
       },
       "focus": "inbox"
     },
     "internet-clearing": {
-      "status": "Internet access for WalletConnect is off.",
-      "notice": "Choose Finish disconnecting in Inbox before you allow internet access again.",
+      "status": say.english("shared.internet_access_for_walletconnect_is_off"),
+      "notice": say.english("shared.choose_finish_disconnecting_in_inbox_before"),
       "primary": {
         "id": "inbox",
-        "label": "Open Inbox",
+        "label": say.english("shared.open_inbox"),
         "quiet": false
       }
     },
-    "update-finishing": {"status": "WalletConnect continues when the update finishes."},
+    "update-finishing": {"status": say.english("shared.walletconnect_continues_when_the_update")},
     "internet-ready": {
-      "notice": "Connect a wallet with a QR code, then sign a message.",
+      "notice": say.english("shared.connect_a_wallet_with_a_qr_code_then_sign_a"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       }
     },
     "preparing-qr": {
-      "status": "Getting your QR code…",
+      "status": say.english("shared.getting_your_qr_code"),
       "secondary": [
         {
           "id": "cancel",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
@@ -86,34 +88,34 @@ const definitions = {
       "qr": true
     },
     "qr-cancelled": {
-      "status": "Connection cancelled.",
+      "status": say.english("shared.connection_cancelled"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "qr-expired": {
-      "status": "QR code expired.",
+      "status": say.english("shared.qr_code_expired"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "connection-declined": {
-      "status": "Connection declined.",
+      "status": say.english("shared.connection_declined"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "link-wait": {
-      "status": "Open {{wallet}} and sign the message to confirm this account is yours.",
+      "status": say.english("shared.open_wallet_and_sign_the_message_to_confirm"),
       "notice": "",
       "selectedAccount": true,
       "wait": true,
@@ -121,130 +123,130 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Stop waiting",
+          "label": say.english("shared.stop_waiting"),
           "quiet": false
         }
       ]
     },
     "link-declined": {
-      "status": "Your wallet declined to sign the message.",
-      "notice": "Send another message to confirm this account.",
+      "status": say.english("shared.your_wallet_declined_to_sign_the_message"),
+      "notice": say.english("shared.send_another_message_to_confirm_this_account"),
       "selectedAccount": true,
       "primary": {
         "id": "finish",
-        "label": "Send new message",
+        "label": say.english("shared.send_new_message"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "start-over",
-          "label": "Get new QR code",
+          "label": say.english("shared.get_new_qr_code"),
           "quiet": true
         }
       ],
       "focus": "finish"
     },
     "link-timeout": {
-      "status": "Time to connect ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again.",
+      "status": say.english("shared.time_to_connect_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet"),
       "selectedAccount": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "start-over",
-          "label": "Get new QR code",
+          "label": say.english("shared.get_new_qr_code"),
           "quiet": true
         },
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "link-cancelled": {
-      "status": "You stopped waiting.",
-      "notice": "Check {{wallet}} before connecting again; the request may still be waiting there.",
+      "status": say.english("shared.you_stopped_waiting"),
+      "notice": say.english("shared.check_wallet_before_connecting_again_the"),
       "selectedAccount": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "start-over",
-          "label": "Get new QR code",
+          "label": say.english("shared.get_new_qr_code"),
           "quiet": true
         },
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "saved-unlinked": {
-      "status": "Confirm this account is yours.",
-      "notice": "Send a message to {{wallet}}, then sign it there.",
+      "status": say.english("shared.confirm_this_account_is_yours"),
+      "notice": say.english("shared.send_a_message_to_wallet_then_sign_it_there"),
       "selectedAccount": true,
       "primary": {
         "id": "finish",
-        "label": "Send message",
+        "label": say.english("shared.send_message"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "start-over",
-          "label": "Get new QR code",
+          "label": say.english("shared.get_new_qr_code"),
           "quiet": true
         }
       ]
     },
     "connection-expired": {
-      "status": "This wallet connection expired.",
+      "status": say.english("shared.this_wallet_connection_expired"),
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over"
     },
     "request-connection-expired": {
-      "status": "This wallet connection expired.",
-      "notice": "Reconnect with the account shown on this request, then send it.",
+      "status": say.english("shared.this_wallet_connection_expired"),
+      "notice": say.english("shared.reconnect_with_the_account_shown_on_this"),
       "account": true,
       "request": true,
       "wait": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over"
     },
     "wallet-removed": {
-      "status": "Your wallet removed this connection.",
-      "notice": "Scan a new QR code to reconnect.",
+      "status": say.english("shared.your_wallet_removed_this_connection"),
+      "notice": say.english("shared.scan_a_new_qr_code_to_reconnect"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "linked": {
-      "status": "Connected.",
+      "status": say.english("shared.connected"),
       "account": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window",
@@ -252,17 +254,17 @@ const definitions = {
       "secondary": [
         {
           "id": "add-account",
-          "label": "Add address",
+          "label": say.english("shared.add_address"),
           "quiet": true
         }
       ]
     },
     "linked-multiple": {
-      "status": "Connected.",
+      "status": say.english("shared.connected"),
       "account": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window",
@@ -270,7 +272,7 @@ const definitions = {
       "secondary": [
         {
           "id": "add-account",
-          "label": "Add address",
+          "label": say.english("shared.add_address"),
           "quiet": true
         }
       ]
@@ -281,13 +283,13 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
@@ -298,7 +300,7 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "queueCount": 3,
@@ -306,38 +308,38 @@ const definitions = {
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "request-unsendable": {
-      "status": "This request cannot be sent from WalletConnect. Reject it in Wallet.",
+      "status": say.english("shared.this_request_cannot_be_sent_from"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "focus": "open-wallet"
     },
     "request-expired": {
-      "status": "This request expired.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_expired"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-phone": {
-      "status": "Continue in {{wallet}}.",
+      "status": say.english("shared.continue_in_wallet_2"),
       "notice": "",
       "account": true,
       "request": true,
@@ -346,71 +348,71 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Stop waiting",
+          "label": say.english("shared.stop_waiting"),
           "quiet": false
         }
       ]
     },
     "request-declined": {
-      "status": "{{wallet}} declined this request.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_declined_this_request"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-timeout": {
-      "status": "Time to answer ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again.",
+      "status": say.english("shared.time_to_answer_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "request-done": {
-      "status": "Message signed.",
+      "status": say.english("shared.message_signed"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-cancelled": {
-      "status": "The request may still be in progress in {{wallet}}.",
-      "notice": "Check your wallet and Activity in Wallet before making another request.",
+      "status": say.english("shared.the_request_may_still_be_in_progress_in"),
+      "notice": say.english("shared.check_your_wallet_and_activity_in_wallet"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -422,34 +424,34 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "transaction-deadline": {
-      "status": "There is too little time to send this transaction.",
-      "notice": "Start a new transaction in {{app}}.",
+      "status": say.english("shared.there_is_too_little_time_to_send_this"),
+      "notice": say.english("shared.start_a_new_transaction_in_app"),
       "account": true,
       "request": true,
       "wait": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "transaction-phone": {
-      "status": "The transaction may still be waiting in {{wallet}} or may already have been sent.",
-      "notice": "Home disconnects when you stop waiting; check your wallet and Activity in Wallet.",
+      "status": say.english("shared.the_transaction_may_still_be_waiting_in"),
+      "notice": say.english("shared.home_disconnects_when_you_stop_waiting_check"),
       "account": true,
       "request": true,
       "wait": true,
@@ -457,280 +459,280 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Stop waiting",
+          "label": say.english("shared.stop_waiting"),
           "quiet": false
         }
       ]
     },
     "transaction-declined": {
-      "status": "{{wallet}} did not approve this transaction.",
-      "notice": "Review this request in Wallet.",
+      "status": say.english("shared.wallet_did_not_approve_this_transaction"),
+      "notice": say.english("shared.review_this_request_in_wallet"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "open-wallet"
     },
     "transaction-timeout": {
-      "status": "Home could not confirm the transaction result.",
-      "notice": "Before you send again, check {{wallet}} and Activity in Wallet.",
+      "status": say.english("shared.home_could_not_confirm_the_transaction_result"),
+      "notice": say.english("shared.before_you_send_again_check_wallet_and"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "transaction-cancelled": {
-      "status": "The transaction may have been sent.",
-      "notice": "Check {{wallet}} and Activity in Wallet before sending again.",
+      "status": say.english("shared.the_transaction_may_have_been_sent"),
+      "notice": say.english("shared.check_wallet_and_activity_in_wallet_before"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "focus": "open-wallet",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "transaction-wallet-error": {
-      "status": "Home could not confirm the transaction result.",
-      "notice": "Before you send again, check {{wallet}} and Activity in Wallet.",
+      "status": say.english("shared.home_could_not_confirm_the_transaction_result"),
+      "notice": say.english("shared.before_you_send_again_check_wallet_and"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "transaction-done": {
-      "status": "Transaction sent.",
+      "status": say.english("shared.transaction_sent"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity"
     },
     "transaction-reopened": {
-      "status": "Home could not confirm the transaction result.",
-      "notice": "Before you send again, check {{wallet}} and Activity in Wallet.",
+      "status": say.english("shared.home_could_not_confirm_the_transaction_result"),
+      "notice": say.english("shared.before_you_send_again_check_wallet_and"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "request-wallet-error": {
-      "status": "{{wallet}} could not sign this message.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_could_not_sign_this_message"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-new-connection": {
-      "status": "Connect on {{network}} to send this request.",
-      "notice": "Choose the account and network shown on this request.",
+      "status": say.english("shared.connect_on_network_to_send_this_request"),
+      "notice": say.english("shared.choose_the_account_and_network_shown_on_this"),
       "account": true,
       "request": true,
       "wait": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       }
     },
     "request-network-unsupported": {
-      "status": "This wallet does not support the requested network.",
-      "notice": "Use a wallet that supports {{network}} and has this account. This request has not been sent.",
+      "status": say.english("shared.this_wallet_does_not_support_the_requested"),
+      "notice": say.english("shared.use_a_wallet_that_supports_network_and_has"),
       "account": true,
       "request": true,
       "requiredAccount": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "open-wallet",
-          "label": "Open Wallet",
+          "label": say.english("shared.open_wallet"),
           "quiet": true
         }
       ]
     },
     "request-wallet-removed": {
-      "status": "{{wallet}} ended the connection.",
-      "notice": "This request has not been sent. Reconnect, then send it.",
+      "status": say.english("shared.wallet_ended_the_connection"),
+      "notice": say.english("shared.this_request_has_not_been_sent_reconnect_then"),
       "account": true,
       "request": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over"
     },
     "request-sent-wallet-removed": {
-      "status": "{{wallet}} ended the connection after this message was sent.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_ended_the_connection_after_this"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "transaction-wallet-removed": {
-      "status": "Home could not confirm the transaction result.",
-      "notice": "Before you send again, check {{wallet}} and Activity in Wallet.",
+      "status": say.english("shared.home_could_not_confirm_the_transaction_result"),
+      "notice": say.english("shared.before_you_send_again_check_wallet_and"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "request-internet-off": {
-      "status": "Internet access for WalletConnect is off.",
-      "notice": "Allow internet access in Inbox to continue with this request.",
+      "status": say.english("shared.internet_access_for_walletconnect_is_off"),
+      "notice": say.english("shared.allow_internet_access_in_inbox_to_continue"),
       "account": true,
       "request": true,
       "primary": {
         "id": "inbox",
-        "label": "Open Inbox",
+        "label": say.english("shared.open_inbox"),
         "quiet": false
       }
     },
     "request-internet-pending": {
-      "status": "Allow WalletConnect to use the internet?",
-      "notice": "Allow internet access in Inbox to continue with this request.",
+      "status": say.english("shared.allow_walletconnect_to_use_the_internet"),
+      "notice": say.english("shared.allow_internet_access_in_inbox_to_continue"),
       "account": true,
       "request": true,
       "primary": {
         "id": "inbox",
-        "label": "Show request",
+        "label": say.english("shared.show_request"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "cancel",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "disconnecting": {
-      "status": "Disconnecting…",
+      "status": say.english("shared.disconnecting"),
       "account": true,
       "disconnect": false
     },
     "disconnected": {
-      "status": "Disconnected. Your accounts remain in Wallet.",
+      "status": say.english("shared.disconnected_your_accounts_remain_in_wallet"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "window-expired": {
-      "status": "This window is no longer active.",
-      "notice": "{{closeThen}} choose WalletConnect in Wallet.",
+      "status": say.english("shared.this_window_is_no_longer_active"),
+      "notice": say.english("shared.close_then_choose_walletconnect_in_wallet"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window"
     },
     "guest-access": {
-      "status": "You cannot turn on internet access for WalletConnect.",
-      "notice": "Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow internet access in Inbox.",
+      "status": say.english("shared.you_cannot_turn_on_internet_access_for"),
+      "notice": say.english("shared.ask_an_admin_of_this_home_to_open"),
       "primary": {
         "id": "check-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "focus": "check-status"
     },
     "link-error": {
-      "status": "Could not connect.",
+      "status": say.english("shared.could_not_connect"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
@@ -742,12 +744,12 @@ const definitions = {
       "requestPicker": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Send to {{wallet}}",
+        "label": say.english("shared.send_to_wallet"),
         "quiet": false
       },
       "reviewAction": {
         "id": "open-wallet",
-        "label": "Review in Wallet",
+        "label": say.english("shared.review_in_wallet"),
         "quiet": true
       },
       "focus": "select-request",
@@ -760,12 +762,12 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Send to {{wallet}}",
+        "label": say.english("shared.send_to_wallet"),
         "quiet": false
       },
       "reviewAction": {
         "id": "open-wallet",
-        "label": "Review in Wallet",
+        "label": say.english("shared.review_in_wallet"),
         "quiet": true
       },
       "focus": "send-request",
@@ -773,7 +775,7 @@ const definitions = {
       "choices": 0
     },
     "request-next": {
-      "status": "Message signed.",
+      "status": say.english("shared.message_signed"),
       "account": true,
       "request": true,
       "outcome": true,
@@ -783,174 +785,174 @@ const definitions = {
       "choices": 1
     },
     "transaction-late-result": {
-      "status": "Transaction sent. The result arrived after waiting ended.",
-      "notice": "Activity in Wallet has the transaction result.",
+      "status": say.english("shared.transaction_sent_the_result_arrived_after"),
+      "notice": say.english("shared.activity_in_wallet_has_the_transaction_result"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity"
     },
     "guest-ready": {
-      "status": "Internet access is allowed.",
+      "status": say.english("shared.internet_access_is_allowed"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "link-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "Start again with a new QR code. This ends the earlier connection.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.start_again_with_a_new_qr_code_this_ends_the"),
       "selectedAccount": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         },
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "start-over"
     },
     "request-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         }
       ],
       "focus": "close-window"
     },
     "link-late-ignored": {
-      "status": "The signed message arrived after waiting ended.",
-      "notice": "Try again to connect with a new QR code.",
+      "status": say.english("shared.the_signed_message_arrived_after_waiting"),
+      "notice": say.english("shared.try_again_to_connect_with_a_new_qr_code"),
       "selectedAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "focus": {
-      "notice": "Connect a wallet with a QR code, then sign a message.",
+      "notice": say.english("shared.connect_a_wallet_with_a_qr_code_then_sign_a"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "request-unavailable": {
-      "status": "This request is unavailable here. To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_is_unavailable_here_to_try_again"),
       "request": true,
       "account": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       }
     },
     "wallet-loading": {
-      "status": "Loading your wallet connections.",
+      "status": say.english("shared.loading_your_wallet_connections"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": true
       }
     },
     "wallet-unavailable": {
-      "status": "Home could not load your wallet connections.",
+      "status": say.english("shared.home_could_not_load_your_wallet_connections"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "refresh-status"
     },
     "home-wallet-required": {
-      "status": "Create or import an account in Wallet to continue.",
+      "status": say.english("shared.create_or_import_an_account_in_wallet_to"),
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "provider-unavailable": {
-      "status": "The connection to your wallet is unavailable.",
-      "notice": "Open {{wallet}} to check its connection.",
+      "status": say.english("shared.the_connection_to_your_wallet_is_unavailable"),
+      "notice": say.english("shared.open_wallet_to_check_its_connection"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "account-changed": {
       "requiresSafeRetry": true,
-      "status": "Your wallet is using a different account.",
-      "notice": "Confirm this account is yours before you use it in Home.",
+      "status": say.english("shared.your_wallet_is_using_a_different_account"),
+      "notice": say.english("shared.confirm_this_account_is_yours_before_you_use"),
       "primary": {
         "id": "send-message",
-        "label": "Send message",
+        "label": say.english("shared.send_message"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "start-over",
-          "label": "Get new QR code",
+          "label": say.english("shared.get_new_qr_code"),
           "quiet": false
         },
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -958,253 +960,253 @@ const definitions = {
     },
     "account-unavailable-unknown": {
       "requiresSafeRetry": true,
-      "status": "Your wallet is not showing an account.",
-      "notice": "Choose an account in your wallet, then return here.",
+      "status": say.english("shared.your_wallet_is_not_showing_an_account"),
+      "notice": say.english("shared.choose_an_account_in_your_wallet_then_return"),
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "start-over"
     },
     "network-unsupported": {
-      "status": "This network is not supported here.",
-      "notice": "Choose Ethereum, Elastos Smart Chain, Base or Sepolia test network in {{wallet}}. {{close}}",
+      "status": say.english("shared.this_network_is_not_supported_here"),
+      "notice": say.english("shared.choose_ethereum_elastos_smart_chain_base_or"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": true
       }
     },
     "preparing-request": {
-      "status": "Preparing request.",
+      "status": say.english("shared.preparing_request"),
       "primary": {
         "id": "cancel",
-        "label": "Cancel",
+        "label": say.english("shared.cancel"),
         "quiet": false
       }
     },
     "preparing-connection": {
-      "status": "Preparing connection.",
+      "status": say.english("shared.preparing_connection"),
       "primary": {
         "id": "cancel",
-        "label": "Cancel",
+        "label": say.english("shared.cancel"),
         "quiet": false
       }
     },
     "add-account": {
-      "status": "Add an address.",
-      "notice": "Choose another account in {{wallet}}, then get a new QR code and scan it. You can also scan with another wallet. The new code replaces this connection. Your addresses stay in Wallet.",
+      "status": say.english("shared.add_an_address"),
+      "notice": say.english("shared.choose_another_account_in_wallet_then_get_a"),
       "account": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "back-to-connection",
-          "label": "Back to connection",
+          "label": say.english("shared.back_to_connection"),
           "quiet": true
         }
       ],
       "focus": "start-over"
     },
     "account-already-linked": {
-      "status": "This address is already in Wallet.",
-      "notice": "Choose another account in {{wallet}}, then get a new QR code and scan it. Your addresses stay in Wallet.",
+      "status": say.english("shared.this_address_is_already_in_wallet"),
+      "notice": say.english("shared.choose_another_account_in_wallet_then_get_a_2"),
       "account": true,
       "primary": {
         "id": "start-over",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "back-to-connection",
-          "label": "Back to connection",
+          "label": say.english("shared.back_to_connection"),
           "quiet": true
         }
       ],
       "focus": "start-over"
     },
     "add-qr-cancelled": {
-      "status": "Connection cancelled.",
+      "status": say.english("shared.connection_cancelled"),
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over",
       "secondary": [],
-      "notice": "Get a new QR code to connect again. Your addresses stay in Wallet."
+      "notice": say.english("shared.get_a_new_qr_code_to_connect_again_your")
     },
     "add-qr-expired": {
-      "status": "QR code expired.",
+      "status": say.english("shared.qr_code_expired"),
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over",
       "secondary": [],
-      "notice": "Get a new QR code to connect again. Your addresses stay in Wallet."
+      "notice": say.english("shared.get_a_new_qr_code_to_connect_again_your")
     },
     "add-connection-declined": {
-      "status": "Connection declined.",
+      "status": say.english("shared.connection_declined"),
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over",
       "secondary": [],
-      "notice": "Get a new QR code to connect again. Your addresses stay in Wallet."
+      "notice": say.english("shared.get_a_new_qr_code_to_connect_again_your")
     },
     "add-link-declined": {
-      "status": "Your wallet declined to sign the message.",
-      "notice": "Send a new message to confirm this account, or get a new QR code for another account. Your addresses stay in Wallet.",
+      "status": say.english("shared.your_wallet_declined_to_sign_the_message"),
+      "notice": say.english("shared.send_a_new_message_to_confirm_this_account_or"),
       "selectedAccount": true,
       "primary": {
         "id": "finish",
-        "label": "Send new message",
+        "label": say.english("shared.send_new_message"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "start-over",
-          "label": "Get new QR code",
+          "label": say.english("shared.get_new_qr_code"),
           "quiet": true
         }
       ],
       "focus": "finish"
     },
     "add-link-timeout": {
-      "status": "Time to connect ran out.",
-      "notice": "The message may still be waiting in {{wallet}}. Reject or close it there, then get a new QR code to connect again. Your addresses stay in Wallet.",
+      "status": say.english("shared.time_to_connect_ran_out"),
+      "notice": say.english("shared.the_message_may_still_be_waiting_in_wallet"),
       "selectedAccount": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "secondary": [],
       "focus": "start-over"
     },
     "add-link-error": {
-      "status": "Could not connect.",
+      "status": say.english("shared.could_not_connect"),
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "focus": "start-over",
       "secondary": [],
-      "notice": "Get a new QR code to connect again. Your addresses stay in Wallet."
+      "notice": say.english("shared.get_a_new_qr_code_to_connect_again_your")
     },
     "add-link-cancelled": {
-      "status": "Home disconnected from {{wallet}}.",
-      "notice": "The message may still be waiting there; get a new QR code to connect again.",
+      "status": say.english("shared.home_disconnected_from_wallet"),
+      "notice": say.english("shared.the_message_may_still_be_waiting_there_get_a"),
       "selectedAccount": true,
       "primary": {
         "id": "start-over",
-        "label": "Get new QR code",
+        "label": say.english("shared.get_new_qr_code"),
         "quiet": false
       },
       "secondary": [],
       "focus": "start-over"
     },
     "checking-response": {
-      "status": "Checking your wallet answer.",
+      "status": say.english("shared.checking_your_wallet_answer"),
       "notice": "",
       "optionalRequest": true,
       "account": true,
       "dispatched": true,
       "primary": {
         "id": "stop-waiting",
-        "label": "Stop waiting",
+        "label": say.english("shared.stop_waiting"),
         "quiet": true
       },
       "secondary": [],
       "focus": "stop-waiting"
     },
     "home-read-unavailable": {
-      "status": "Home could not load the wallet details.",
-      "notice": "Check again to load them.",
+      "status": say.english("shared.home_could_not_load_the_wallet_details"),
+      "notice": say.english("shared.check_again_to_load_them"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "refresh-status"
     },
     "disconnect-error": {
-      "status": "Home could not finish disconnecting this wallet.",
-      "notice": "Try disconnecting again. Closing this window does not finish disconnecting.",
+      "status": say.english("shared.home_could_not_finish_disconnecting_this"),
+      "notice": say.english("shared.try_disconnecting_again_closing_this_window"),
       "primary": {
         "id": "disconnect",
-        "label": "Disconnect",
+        "label": say.english("shared.disconnect"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "disconnect"
     },
     "request-rejected": {
-      "status": "This request was rejected.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_was_rejected"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "request": true,
       "account": true,
       "afterAnswer": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "request-dismissed": {
-      "status": "This request was dismissed.",
-      "notice": "The request may still be in progress in {{wallet}}. Check your wallet and Activity in Wallet before making another request.",
+      "status": say.english("shared.this_request_was_dismissed"),
+      "notice": say.english("shared.the_request_may_still_be_in_progress_in_2"),
       "request": true,
       "account": true,
       "afterAnswer": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
@@ -1212,34 +1214,34 @@ const definitions = {
   },
   "metamask": {
     "ready": {
-      "notice": "Choose an account in {{wallet}}, then sign the message.",
+      "notice": say.english("shared.choose_an_account_in_wallet_then_sign_the"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       }
     },
     "ready-multiple": {
-      "notice": "Connect will use {{wallet}}. {{alternative}} is also available.",
-      "paymentSafeNotice": "Connect will use {{wallet}}.",
+      "notice": say.english("shared.connect_will_use_wallet_alternative_is_also"),
+      "paymentSafeNotice": say.english("shared.connect_will_use_wallet"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       }
     },
     "extension-choose-wallet": {
-      "status": "Home could not find MetaMask in this browser.",
-      "notice": "Choose a wallet.",
+      "status": say.english("shared.home_could_not_find_metamask_in_this_browser"),
+      "notice": say.english("shared.choose_a_wallet"),
       "secondary": [
         {
           "id": "refresh-status",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         },
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -1248,12 +1250,12 @@ const definitions = {
       "focus": "select-wallet"
     },
     "extension-missing": {
-      "status": "Home could not find a wallet in this browser.",
-      "notice": "Open Home in a browser where your wallet is available, then choose MetaMask in Wallet.",
-      "paymentSafeNotice": "Open Home in a browser where your wallet is available, then choose MetaMask in Wallet.",
+      "status": say.english("shared.home_could_not_find_a_wallet_in_this_browser"),
+      "notice": say.english("shared.open_home_in_a_browser_where_your_wallet_is"),
+      "paymentSafeNotice": say.english("shared.open_home_in_a_browser_where_your_wallet_is"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "focus": "refresh-status",
@@ -1261,60 +1263,60 @@ const definitions = {
       "secondary": [
         {
           "id": "use-walletconnect",
-          "label": "Use a wallet on your phone",
+          "label": say.english("shared.use_a_wallet_on_your_phone"),
           "quiet": false
         },
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "extensions-unavailable": {
-      "status": "Home could not find a wallet in this browser.",
-      "notice": "Open Home in a browser where your wallet is available, then choose MetaMask in Wallet.",
-      "paymentSafeNotice": "Open Home in a browser where your wallet is available, then choose MetaMask in Wallet.",
+      "status": say.english("shared.home_could_not_find_a_wallet_in_this_browser"),
+      "notice": say.english("shared.open_home_in_a_browser_where_your_wallet_is"),
+      "paymentSafeNotice": say.english("shared.open_home_in_a_browser_where_your_wallet_is"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "account": true,
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "refresh-status"
     },
     "extension-wait": {
-      "status": "Waiting for {{wallet}}.",
+      "status": say.english("shared.waiting_for_wallet"),
       "notice": "",
       "wait": true,
       "dispatched": true,
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "extension-timeout": {
-      "status": "Time to connect ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.time_to_connect_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         },
         {
@@ -1326,17 +1328,17 @@ const definitions = {
       "focus": "check-access"
     },
     "extension-cancelled": {
-      "status": "You stopped waiting.",
-      "notice": "Check {{wallet}} before connecting again; the request may still be waiting there.",
+      "status": say.english("shared.you_stopped_waiting"),
+      "notice": say.english("shared.check_wallet_before_connecting_again_the"),
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         },
         {
@@ -1348,7 +1350,7 @@ const definitions = {
       "focus": "check-access"
     },
     "link-wait": {
-      "status": "Waiting for {{wallet}}.",
+      "status": say.english("shared.waiting_for_wallet"),
       "notice": "",
       "selectedAccount": true,
       "wait": true,
@@ -1356,44 +1358,44 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "connection-declined": {
-      "status": "Connection declined.",
+      "status": say.english("shared.connection_declined"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "link-declined": {
-      "status": "Account confirmation declined.",
-      "notice": "Send another message to connect this account.",
+      "status": say.english("shared.account_confirmation_declined"),
+      "notice": say.english("shared.send_another_message_to_connect_this_account"),
       "selectedAccount": true,
       "primary": {
         "id": "send-message",
-        "label": "Send new message",
+        "label": say.english("shared.send_new_message"),
         "quiet": false
       },
       "focus": "send-message"
     },
     "link-timeout": {
-      "status": "Time to connect ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.time_to_connect_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "selectedAccount": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         },
         {
@@ -1405,18 +1407,18 @@ const definitions = {
       "focus": "check-access"
     },
     "link-cancelled": {
-      "status": "You stopped waiting.",
-      "notice": "Check {{wallet}} before connecting again; the request may still be waiting there.",
+      "status": say.english("shared.you_stopped_waiting"),
+      "notice": say.english("shared.check_wallet_before_connecting_again_the"),
       "selectedAccount": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         },
         {
@@ -1428,56 +1430,56 @@ const definitions = {
       "focus": "check-access"
     },
     "link-late-ignored": {
-      "status": "The signed message arrived after waiting ended.",
-      "notice": "Try again to confirm this account.",
+      "status": say.english("shared.the_signed_message_arrived_after_waiting"),
+      "notice": say.english("shared.try_again_to_confirm_this_account"),
       "selectedAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "account-unavailable": {
-      "status": "Home cannot confirm access to this account in {{wallet}}.",
-      "notice": "In {{wallet}}, open Account options → Permissions → {{home}} → Manage connected accounts. Select the required account, then Save.",
+      "status": say.english("shared.home_cannot_confirm_access_to_this_account_in"),
+      "notice": say.english("shared.in_wallet_open_account_options_permissions"),
       "selectedAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check access",
+          "label": say.english("shared.check_access"),
           "quiet": true
         }
       ],
       "focus": "connect"
     },
     "site-access-ended": {
-      "status": "{{wallet}} is not sharing this account with Home.",
-      "notice": "Choose Connect wallet to restore access. In {{wallet}}, this Home is {{home}} under Account options → Permissions.",
+      "status": say.english("shared.wallet_is_not_sharing_this_account_with_home"),
+      "notice": say.english("shared.choose_connect_wallet_to_restore_access_in"),
       "selectedAccount": true,
       "primary": {
         "id": "restore-access",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       }
     },
     "connect-already-open": {
-      "status": "A connection request is already open in {{wallet}}.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.a_connection_request_is_already_open_in"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         },
         {
@@ -1489,77 +1491,77 @@ const definitions = {
       "focus": "check-access"
     },
     "request-access-error": {
-      "status": "{{wallet}} did not allow this message.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_did_not_allow_this_message"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "requiredAccount": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "transaction-access-error": {
-      "status": "{{wallet}} did not allow this transaction.",
-      "notice": "Review Activity in Wallet before starting a new request.",
+      "status": say.english("shared.wallet_did_not_allow_this_transaction"),
+      "notice": say.english("shared.review_activity_in_wallet_before_starting_a"),
       "account": true,
       "request": true,
       "outcome": true,
       "requiredAccount": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity"
     },
     "request-network-declined": {
-      "status": "Home could not confirm the requested network in {{wallet}}.",
-      "notice": "The transaction was not sent. Try again to choose its network.",
+      "status": say.english("shared.home_could_not_confirm_the_requested_network"),
+      "notice": say.english("shared.the_transaction_was_not_sent_try_again_to"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "send-request",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "send-request"
     },
     "request-network-unknown": {
-      "status": "{{wallet}} does not know the requested network.",
-      "notice": "Reject this request in Wallet, or ask {{app}} for a network available in {{wallet}}.",
+      "status": say.english("shared.wallet_does_not_know_the_requested_network"),
+      "notice": say.english("shared.reject_this_request_in_wallet_or_ask_app_for"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "focus": "open-wallet"
     },
     "linked": {
-      "status": "Address saved in Wallet.",
+      "status": say.english("shared.address_saved_in_wallet"),
       "account": true,
       "disconnect": false,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "add-account",
-          "label": "Add address",
+          "label": say.english("shared.add_address"),
           "quiet": true
         }
       ],
       "focus": "close-window",
-      "notice": "To stop sharing, remove this Home's connection in {{wallet}}. Your address stays in Wallet."
+      "notice": say.english("shared.to_stop_sharing_remove_this_homes_connection")
     },
     "request-waiting": {
       "account": true,
@@ -1567,13 +1569,13 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
@@ -1584,7 +1586,7 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "queueCount": 3,
@@ -1592,13 +1594,13 @@ const definitions = {
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "request-unsendable": {
-      "status": "Home cannot confirm access to the account this request needs in your wallet.",
+      "status": say.english("shared.home_cannot_confirm_access_to_the_account"),
       "notice": "",
       "account": true,
       "request": true,
@@ -1606,13 +1608,13 @@ const definitions = {
       "requiredAccount": true,
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -1624,33 +1626,33 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "request-expired": {
-      "status": "This request expired.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_expired"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-extension": {
-      "status": "Waiting for {{wallet}}.",
-      "notice": "Open {{wallet}} from your browser's extensions menu to check the request.",
+      "status": say.english("shared.waiting_for_wallet"),
+      "notice": say.english("shared.open_wallet_from_your_browsers_extensions"),
       "account": true,
       "request": true,
       "wait": true,
@@ -1658,71 +1660,71 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Stop waiting",
+          "label": say.english("shared.stop_waiting"),
           "quiet": false
         }
       ]
     },
     "request-declined": {
-      "status": "{{wallet}} declined this request.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_declined_this_request"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-timeout": {
-      "status": "Time to answer ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.time_to_answer_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "request-done": {
-      "status": "Message signed.",
+      "status": say.english("shared.message_signed"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-cancelled": {
-      "status": "The request may still be in progress in {{wallet}}.",
-      "notice": "Check your wallet and Activity in Wallet before making another request.",
+      "status": say.english("shared.the_request_may_still_be_in_progress_in"),
+      "notice": say.english("shared.check_your_wallet_and_activity_in_wallet"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -1734,20 +1736,20 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "transaction-extension": {
-      "status": "Waiting for {{wallet}}.",
-      "notice": "Check {{wallet}}; your wallet may still send the transaction after you stop waiting here.",
+      "status": say.english("shared.waiting_for_wallet"),
+      "notice": say.english("shared.check_wallet_your_wallet_may_still_send_the"),
       "account": true,
       "request": true,
       "wait": true,
@@ -1755,144 +1757,144 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Stop waiting",
+          "label": say.english("shared.stop_waiting"),
           "quiet": false
         }
       ]
     },
     "transaction-declined": {
-      "status": "{{wallet}} did not approve this transaction.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_did_not_approve_this_transaction"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "transaction-timeout": {
-      "status": "Home does not know if the transaction was sent.",
-      "notice": "Before you send again, check {{wallet}}, then open Wallet from Home and check Activity. Closing this window does not cancel the request in {{wallet}}.",
+      "status": say.english("shared.home_does_not_know_if_the_transaction_was"),
+      "notice": say.english("shared.before_you_send_again_check_wallet_then_open"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "transaction-cancelled": {
-      "status": "The transaction may have been sent.",
-      "notice": "Check {{wallet}} and Activity in Wallet before sending again.",
+      "status": say.english("shared.the_transaction_may_have_been_sent"),
+      "notice": say.english("shared.check_wallet_and_activity_in_wallet_before"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "focus": "open-wallet",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "transaction-wallet-error": {
-      "status": "Home does not know if the transaction was sent.",
-      "notice": "Before you send again, check {{wallet}}, then open Wallet from Home and check Activity. Closing this window does not cancel the request in {{wallet}}.",
+      "status": say.english("shared.home_does_not_know_if_the_transaction_was"),
+      "notice": say.english("shared.before_you_send_again_check_wallet_then_open"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "transaction-done": {
-      "status": "Transaction sent.",
+      "status": say.english("shared.transaction_sent"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity"
     },
     "request-wallet-error": {
-      "status": "{{wallet}} could not sign this message.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_could_not_sign_this_message"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-late-ignored": {
-      "status": "The signed message arrived after waiting ended.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.the_signed_message_arrived_after_waiting"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "window-expired": {
-      "status": "This window is no longer active.",
-      "notice": "{{closeThen}} open Wallet from Home and choose MetaMask.",
+      "status": say.english("shared.this_window_is_no_longer_active"),
+      "notice": say.english("shared.close_then_open_wallet_from_home_and_choose"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window"
     },
     "link-error": {
-      "status": "Home could not confirm the connection.",
+      "status": say.english("shared.home_could_not_confirm_the_connection"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "focus": "refresh-status",
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
@@ -1904,12 +1906,12 @@ const definitions = {
       "requestPicker": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Send to {{wallet}}",
+        "label": say.english("shared.send_to_wallet"),
         "quiet": false
       },
       "reviewAction": {
         "id": "open-wallet",
-        "label": "Review in Wallet",
+        "label": say.english("shared.review_in_wallet"),
         "quiet": true
       },
       "focus": "select-request",
@@ -1922,12 +1924,12 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Send to {{wallet}}",
+        "label": say.english("shared.send_to_wallet"),
         "quiet": false
       },
       "reviewAction": {
         "id": "open-wallet",
-        "label": "Review in Wallet",
+        "label": say.english("shared.review_in_wallet"),
         "quiet": true
       },
       "focus": "send-request",
@@ -1935,7 +1937,7 @@ const definitions = {
       "choices": 0
     },
     "request-next": {
-      "status": "Message signed.",
+      "status": say.english("shared.message_signed"),
       "account": true,
       "request": true,
       "outcome": true,
@@ -1945,25 +1947,25 @@ const definitions = {
       "choices": 1
     },
     "transaction-late-result": {
-      "status": "Transaction sent. The result arrived after waiting ended.",
-      "notice": "Activity in Wallet has the transaction result.",
+      "status": say.english("shared.transaction_sent_the_result_arrived_after"),
+      "notice": say.english("shared.activity_in_wallet_has_the_transaction_result"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "focus": "open-wallet-activity"
     },
     "other-ethereum-wallet": {
-      "status": "Home could not find a wallet in this browser.",
-      "notice": "Open Home in a browser where your wallet is available, then choose MetaMask in Wallet.",
-      "paymentSafeNotice": "Open Home in a browser where your wallet is available, then choose MetaMask in Wallet.",
+      "status": say.english("shared.home_could_not_find_a_wallet_in_this_browser"),
+      "notice": say.english("shared.open_home_in_a_browser_where_your_wallet_is"),
+      "paymentSafeNotice": say.english("shared.open_home_in_a_browser_where_your_wallet_is"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "focus": "refresh-status",
@@ -1971,50 +1973,50 @@ const definitions = {
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "access-wrong-account": {
-      "status": "{{wallet}} returned a different account.",
-      "notice": "Choose Connect wallet, then select the required account in {{wallet}}'s Manage connected accounts and Save.",
+      "status": say.english("shared.wallet_returned_a_different_account"),
+      "notice": say.english("shared.choose_connect_wallet_then_select_the"),
       "account": true,
       "request": true,
       "outcome": true,
       "requiredAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check access",
+          "label": say.english("shared.check_access"),
           "quiet": true
         },
         {
           "id": "open-wallet",
-          "label": "Open Wallet",
+          "label": say.english("shared.open_wallet"),
           "quiet": true
         }
       ],
       "focus": "connect"
     },
     "link-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in_2"),
       "selectedAccount": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         },
         {
@@ -2026,37 +2028,37 @@ const definitions = {
       "focus": "close-window"
     },
     "request-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in_2"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         }
       ],
       "focus": "close-window"
     },
     "extension-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in_2"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         },
         {
@@ -2068,103 +2070,103 @@ const definitions = {
       "focus": "close-window"
     },
     "extension-late-ignored": {
-      "status": "{{wallet}} answered after waiting ended.",
-      "notice": "Try again to connect.",
+      "status": say.english("shared.wallet_answered_after_waiting_ended"),
+      "notice": say.english("shared.try_again_to_connect"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "focus": {
-      "notice": "Choose an account in {{wallet}}, then sign the message.",
+      "notice": say.english("shared.choose_an_account_in_wallet_then_sign_the"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "request-unavailable": {
-      "status": "Home cannot use this request. Go back to {{app}} and start a new request.",
+      "status": say.english("shared.home_cannot_use_this_request_go_back_to_app"),
       "request": true,
       "account": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       }
     },
     "wallet-loading": {
-      "status": "Loading your wallet connections.",
+      "status": say.english("shared.loading_your_wallet_connections"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": true
       }
     },
     "wallet-unavailable": {
-      "status": "Home could not load your wallet connections.",
+      "status": say.english("shared.home_could_not_load_your_wallet_connections"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "refresh-status"
     },
     "home-wallet-required": {
-      "status": "Create or import an account in Wallet to continue.",
+      "status": say.english("shared.create_or_import_an_account_in_wallet_to"),
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "provider-unavailable": {
-      "status": "The connection to your wallet is unavailable.",
-      "notice": "Open {{wallet}} to check its connection.",
+      "status": say.english("shared.the_connection_to_your_wallet_is_unavailable"),
+      "notice": say.english("shared.open_wallet_to_check_its_connection"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "account-changed": {
       "requiresSafeRetry": true,
-      "status": "Your wallet is using a different account.",
-      "notice": "Confirm this account is yours before you use it in Home.",
+      "status": say.english("shared.your_wallet_is_using_a_different_account"),
+      "notice": say.english("shared.confirm_this_account_is_yours_before_you_use"),
       "primary": {
         "id": "connect",
-        "label": "Connect",
+        "label": say.english("shared.connect"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -2172,82 +2174,82 @@ const definitions = {
     },
     "account-unavailable-unknown": {
       "requiresSafeRetry": true,
-      "status": "Your wallet is not showing an account.",
-      "notice": "Open {{wallet}} and choose an account, then connect again.",
+      "status": say.english("shared.your_wallet_is_not_showing_an_account"),
+      "notice": say.english("shared.open_wallet_and_choose_an_account_then"),
       "primary": {
         "id": "connect",
-        "label": "Connect",
+        "label": say.english("shared.connect"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "network-unsupported": {
-      "status": "This network is not supported here.",
-      "notice": "Choose a supported network in {{wallet}}.",
+      "status": say.english("shared.this_network_is_not_supported_here"),
+      "notice": say.english("shared.choose_a_supported_network_in_wallet"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": true
       }
     },
     "preparing-request": {
-      "status": "Preparing request.",
+      "status": say.english("shared.preparing_request"),
       "primary": {
         "id": "cancel",
-        "label": "Cancel",
+        "label": say.english("shared.cancel"),
         "quiet": false
       }
     },
     "preparing-connection": {
-      "status": "Preparing connection.",
+      "status": say.english("shared.preparing_connection"),
       "primary": {
         "id": "cancel",
-        "label": "Cancel",
+        "label": say.english("shared.cancel"),
         "quiet": false
       }
     },
     "request-rejected": {
-      "status": "This request was rejected.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_was_rejected"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "request": true,
       "account": true,
       "afterAnswer": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "request-dismissed": {
-      "status": "This request was dismissed.",
-      "notice": "The request may still be in progress in {{wallet}}. Check your wallet and Activity in Wallet before making another request.",
+      "status": say.english("shared.this_request_was_dismissed"),
+      "notice": say.english("shared.the_request_may_still_be_in_progress_in_2"),
       "request": true,
       "account": true,
       "afterAnswer": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
@@ -2255,83 +2257,83 @@ const definitions = {
   },
   "unisat": {
     "ready": {
-      "notice": "Choose an account in UniSat, then sign a message.",
+      "notice": say.english("shared.choose_an_account_in_unisat_then_sign_a"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       }
     },
     "extension-missing": {
-      "status": "Home could not find UniSat in this browser.",
-      "notice": "{{close}} Open Home in a browser where UniSat is available, then open this connection from Wallet.",
+      "status": say.english("shared.home_could_not_find_unisat_in_this_browser"),
+      "notice": say.english("shared.close_open_home_in_a_browser_where_unisat_is"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window",
-      "paymentSafeNotice": "{{close}} Open Home in a browser where UniSat is available, then open this connection from Wallet."
+      "paymentSafeNotice": say.english("shared.close_open_home_in_a_browser_where_unisat_is")
     },
     "extensions-unavailable": {
-      "status": "Home could not find UniSat in this browser.",
-      "notice": "{{close}} Open Home in a browser where UniSat is available, then open this connection from Wallet.",
+      "status": say.english("shared.home_could_not_find_unisat_in_this_browser"),
+      "notice": say.english("shared.close_open_home_in_a_browser_where_unisat_is"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
-      "paymentSafeNotice": "{{close}} Open Home in a browser where UniSat is available, then open this connection from Wallet."
+      "paymentSafeNotice": say.english("shared.close_open_home_in_a_browser_where_unisat_is")
     },
     "extension-wait": {
-      "status": "Waiting for {{wallet}}.",
+      "status": say.english("shared.waiting_for_wallet"),
       "notice": "",
       "wait": true,
       "dispatched": true,
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "extension-timeout": {
-      "status": "Time to connect ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.time_to_connect_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "extension-cancelled": {
-      "status": "You stopped waiting.",
-      "notice": "Check {{wallet}} before connecting again; the request may still be waiting there.",
+      "status": say.english("shared.you_stopped_waiting"),
+      "notice": say.english("shared.check_wallet_before_connecting_again_the"),
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "link-wait": {
-      "status": "Waiting for {{wallet}}.",
+      "status": say.english("shared.waiting_for_wallet"),
       "notice": "",
       "selectedAccount": true,
       "wait": true,
@@ -2339,137 +2341,137 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "connection-declined": {
-      "status": "Connection declined.",
+      "status": say.english("shared.connection_declined"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "link-declined": {
-      "status": "Account confirmation declined.",
-      "notice": "Send another message to connect this account.",
+      "status": say.english("shared.account_confirmation_declined"),
+      "notice": say.english("shared.send_another_message_to_connect_this_account"),
       "selectedAccount": true,
       "primary": {
         "id": "send-message",
-        "label": "Send new message",
+        "label": say.english("shared.send_new_message"),
         "quiet": false
       },
       "focus": "send-message"
     },
     "link-timeout": {
-      "status": "Time to connect ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.time_to_connect_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "selectedAccount": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "link-cancelled": {
-      "status": "You stopped waiting.",
-      "notice": "Check {{wallet}} before connecting again; the request may still be waiting there.",
+      "status": say.english("shared.you_stopped_waiting"),
+      "notice": say.english("shared.check_wallet_before_connecting_again_the"),
       "selectedAccount": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "link-late-ignored": {
-      "status": "The signed message arrived after waiting ended.",
-      "notice": "Try again to confirm this account.",
+      "status": say.english("shared.the_signed_message_arrived_after_waiting"),
+      "notice": say.english("shared.try_again_to_confirm_this_account"),
       "selectedAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "account-unavailable": {
-      "status": "Home cannot use this UniSat account right now.",
-      "notice": "Choose the required account in {{wallet}}, then choose Connect wallet.",
+      "status": say.english("shared.home_cannot_use_this_unisat_account_right_now"),
+      "notice": say.english("shared.choose_the_required_account_in_wallet_then"),
       "selectedAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check access",
+          "label": say.english("shared.check_access"),
           "quiet": true
         }
       ],
       "focus": "connect"
     },
     "network-changed": {
-      "status": "{{wallet}} is using a Bitcoin test network.",
-      "notice": "Select Bitcoin mainnet in {{wallet}}, then try again.",
+      "status": say.english("shared.wallet_is_using_a_bitcoin_test_network"),
+      "notice": say.english("shared.select_bitcoin_mainnet_in_wallet_then_try"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       }
     },
     "network-fractal": {
-      "status": "Home supports Bitcoin mainnet only.",
-      "notice": "Select Bitcoin mainnet in {{wallet}}, then try again.",
+      "status": say.english("shared.home_supports_bitcoin_mainnet_only"),
+      "notice": say.english("shared.select_bitcoin_mainnet_in_wallet_then_try"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       }
     },
     "network-unknown": {
-      "status": "Home cannot identify this {{wallet}} network.",
-      "notice": "Select Bitcoin mainnet in {{wallet}}, then try again.",
+      "status": say.english("shared.home_cannot_identify_this_wallet_network"),
+      "notice": say.english("shared.select_bitcoin_mainnet_in_wallet_then_try"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       }
     },
     "linked": {
-      "status": "Connected.",
+      "status": say.english("shared.connected"),
       "account": true,
       "disconnect": false,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window",
       "secondary": [
         {
           "id": "add-account",
-          "label": "Add address",
+          "label": say.english("shared.add_address"),
           "quiet": true
         }
       ]
@@ -2480,13 +2482,13 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
@@ -2497,7 +2499,7 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Continue in {{wallet}}",
+        "label": say.english("shared.continue_in_wallet"),
         "quiet": false
       },
       "queueCount": 3,
@@ -2505,53 +2507,53 @@ const definitions = {
       "secondary": [
         {
           "id": "close-window",
-          "label": "Cancel",
+          "label": say.english("shared.cancel"),
           "quiet": true
         }
       ]
     },
     "request-unsendable": {
-      "status": "Home cannot use the UniSat account this request needs.",
-      "notice": "Choose the required account in {{wallet}}, then choose Connect wallet.",
+      "status": say.english("shared.home_cannot_use_the_unisat_account_this"),
+      "notice": say.english("shared.choose_the_required_account_in_wallet_then"),
       "account": true,
       "request": true,
       "outcome": true,
       "requiredAccount": true,
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check access",
+          "label": say.english("shared.check_access"),
           "quiet": true
         },
         {
           "id": "open-wallet",
-          "label": "Open Wallet",
+          "label": say.english("shared.open_wallet"),
           "quiet": true
         }
       ],
       "focus": "connect"
     },
     "request-expired": {
-      "status": "This request expired.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_expired"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-extension": {
-      "status": "Waiting for {{wallet}}.",
-      "notice": "Open UniSat from your browser's extensions menu to check the request.",
+      "status": say.english("shared.waiting_for_wallet"),
+      "notice": say.english("shared.open_unisat_from_your_browsers_extensions"),
       "account": true,
       "request": true,
       "wait": true,
@@ -2559,124 +2561,124 @@ const definitions = {
       "secondary": [
         {
           "id": "stop-waiting",
-          "label": "Stop waiting",
+          "label": say.english("shared.stop_waiting"),
           "quiet": false
         }
       ]
     },
     "request-declined": {
-      "status": "{{wallet}} declined this request.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_declined_this_request"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-timeout": {
-      "status": "Time to answer ran out.",
-      "notice": "The request may still be waiting in {{wallet}}. Reject or close it there, then check again. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.time_to_answer_ran_out"),
+      "notice": say.english("shared.the_request_may_still_be_waiting_in_wallet_2"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "check-access",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "request-done": {
-      "status": "Message signed.",
+      "status": say.english("shared.message_signed"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-cancelled": {
-      "status": "The request may still be in progress in {{wallet}}.",
-      "notice": "Check your wallet and Activity in Wallet before making another request.",
+      "status": say.english("shared.the_request_may_still_be_in_progress_in"),
+      "notice": say.english("shared.check_your_wallet_and_activity_in_wallet"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "open-wallet"
     },
     "request-wallet-error": {
-      "status": "{{wallet}} could not sign this message.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.wallet_could_not_sign_this_message"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "request-late-ignored": {
-      "status": "The signed message arrived after waiting ended.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.the_signed_message_arrived_after_waiting"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "focus": "open-request-app"
     },
     "window-expired": {
-      "status": "This window is no longer active.",
-      "notice": "{{closeThen}} choose {{wallet}} in Wallet.",
+      "status": say.english("shared.this_window_is_no_longer_active"),
+      "notice": say.english("shared.close_then_choose_wallet_in_wallet"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "focus": "close-window"
     },
     "wallet-locked": {
-      "status": "UniSat is locked.",
-      "notice": "Unlock UniSat, then select Try again.",
-      "primary": {"id":"connect","label":"Try again","quiet":false},
-      "secondary": [{"id":"close-window","label":"Cancel","quiet":true}],
+      "status": say.english("shared.unisat_is_locked"),
+      "notice": say.english("shared.unlock_unisat_then_select_try_again"),
+      "primary": {"id":"connect","label":say.english("shared.try_again"),"quiet":false},
+      "secondary": [{"id":"close-window","label":say.english("shared.cancel"),"quiet":true}],
       "focus":"connect"
     },
     "link-error": {
-      "status": "Could not connect.",
+      "status": say.english("shared.could_not_connect"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
@@ -2688,12 +2690,12 @@ const definitions = {
       "requestPicker": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Send to {{wallet}}",
+        "label": say.english("shared.send_to_wallet"),
         "quiet": false
       },
       "reviewAction": {
         "id": "open-wallet",
-        "label": "Review in Wallet",
+        "label": say.english("shared.review_in_wallet"),
         "quiet": true
       },
       "focus": "select-request",
@@ -2706,12 +2708,12 @@ const definitions = {
       "wait": true,
       "requestAction": {
         "id": "send-request",
-        "label": "Send to {{wallet}}",
+        "label": say.english("shared.send_to_wallet"),
         "quiet": false
       },
       "reviewAction": {
         "id": "open-wallet",
-        "label": "Review in Wallet",
+        "label": say.english("shared.review_in_wallet"),
         "quiet": true
       },
       "focus": "send-request",
@@ -2719,7 +2721,7 @@ const definitions = {
       "choices": 0
     },
     "request-next": {
-      "status": "Message signed.",
+      "status": say.english("shared.message_signed"),
       "account": true,
       "request": true,
       "outcome": true,
@@ -2729,218 +2731,218 @@ const definitions = {
       "choices": 1
     },
     "request-network-testnet": {
-      "status": "{{wallet}} is using a Bitcoin test network.",
-      "notice": "Select Bitcoin mainnet in {{wallet}}, then check network.",
+      "status": say.english("shared.wallet_is_using_a_bitcoin_test_network"),
+      "notice": say.english("shared.select_bitcoin_mainnet_in_wallet_then_check"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "check-access",
-        "label": "Check network",
+        "label": say.english("shared.check_network"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "open-wallet",
-          "label": "Open Wallet",
+          "label": say.english("shared.open_wallet"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "request-network-fractal": {
-      "status": "Home supports Bitcoin mainnet only.",
-      "notice": "Select Bitcoin mainnet in {{wallet}}, then check network.",
+      "status": say.english("shared.home_supports_bitcoin_mainnet_only"),
+      "notice": say.english("shared.select_bitcoin_mainnet_in_wallet_then_check"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "check-access",
-        "label": "Check network",
+        "label": say.english("shared.check_network"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "open-wallet",
-          "label": "Open Wallet",
+          "label": say.english("shared.open_wallet"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "request-network-unknown": {
-      "status": "Home cannot identify this {{wallet}} network.",
-      "notice": "Select Bitcoin mainnet in {{wallet}}, then check network.",
+      "status": say.english("shared.home_cannot_identify_this_wallet_network"),
+      "notice": say.english("shared.select_bitcoin_mainnet_in_wallet_then_check"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "check-access",
-        "label": "Check network",
+        "label": say.english("shared.check_network"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "open-wallet",
-          "label": "Open Wallet",
+          "label": say.english("shared.open_wallet"),
           "quiet": true
         }
       ],
       "focus": "check-access"
     },
     "link-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in_2"),
       "selectedAccount": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         }
       ],
       "focus": "close-window"
     },
     "request-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in_2"),
       "account": true,
       "request": true,
       "outcome": true,
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         }
       ],
       "focus": "close-window"
     },
     "extension-busy": {
-      "status": "{{wallet}} has not answered.",
-      "notice": "{{close}} The request may still be waiting in {{wallet}}. Reject or close it there. If {{wallet}} will not open, enable it in your browser, then use the browser's Reload control.",
+      "status": say.english("shared.wallet_has_not_answered"),
+      "notice": say.english("shared.close_the_request_may_still_be_waiting_in_2"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "check-access",
-          "label": "Check again",
+          "label": say.english("shared.check_again"),
           "quiet": true
         }
       ],
       "focus": "close-window"
     },
     "extension-late-ignored": {
-      "status": "{{wallet}} answered after waiting ended.",
-      "notice": "Try again to connect.",
+      "status": say.english("shared.wallet_answered_after_waiting_ended"),
+      "notice": say.english("shared.try_again_to_connect"),
       "primary": {
         "id": "connect",
-        "label": "Try again",
+        "label": say.english("shared.try_again"),
         "quiet": false
       },
       "focus": "connect"
     },
     "focus": {
-      "notice": "Choose an account in UniSat, then sign a message.",
+      "notice": say.english("shared.choose_an_account_in_unisat_then_sign_a"),
       "primary": {
         "id": "connect",
-        "label": "Connect wallet",
+        "label": say.english("shared.connect_wallet"),
         "quiet": false
       },
       "focus": "connect"
     },
     "request-unavailable": {
-      "status": "This request is unavailable. Go back to the app and start a new request.",
+      "status": say.english("shared.this_request_is_unavailable_go_back_to_the"),
       "request": true,
       "account": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       }
     },
     "wallet-loading": {
-      "status": "Loading your wallet connections.",
+      "status": say.english("shared.loading_your_wallet_connections"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": true
       }
     },
     "wallet-unavailable": {
-      "status": "Home could not load your wallet connections.",
+      "status": say.english("shared.home_could_not_load_your_wallet_connections"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
       "focus": "refresh-status"
     },
     "home-wallet-required": {
-      "status": "Create or import an account in Wallet to continue.",
+      "status": say.english("shared.create_or_import_an_account_in_wallet_to"),
       "primary": {
         "id": "open-wallet",
-        "label": "Open Wallet",
+        "label": say.english("shared.open_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "provider-unavailable": {
-      "status": "The connection to your wallet is unavailable.",
-      "notice": "Open {{wallet}} to check its connection.",
+      "status": say.english("shared.the_connection_to_your_wallet_is_unavailable"),
+      "notice": say.english("shared.open_wallet_to_check_its_connection"),
       "primary": {
         "id": "refresh-status",
-        "label": "Check again",
+        "label": say.english("shared.check_again"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "account-changed": {
       "requiresSafeRetry": true,
-      "status": "Your wallet is using a different account.",
-      "notice": "Confirm this account is yours before you use it in Home.",
+      "status": say.english("shared.your_wallet_is_using_a_different_account"),
+      "notice": say.english("shared.confirm_this_account_is_yours_before_you_use"),
       "primary": {
         "id": "connect",
-        "label": "Connect",
+        "label": say.english("shared.connect"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ],
@@ -2948,82 +2950,82 @@ const definitions = {
     },
     "account-unavailable-unknown": {
       "requiresSafeRetry": true,
-      "status": "Your wallet is not showing an account.",
-      "notice": "Open {{wallet}} and choose an account, then connect again.",
+      "status": say.english("shared.your_wallet_is_not_showing_an_account"),
+      "notice": say.english("shared.open_wallet_and_choose_an_account_then"),
       "primary": {
         "id": "connect",
-        "label": "Connect",
+        "label": say.english("shared.connect"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "network-unsupported": {
-      "status": "This network is not supported here.",
-      "notice": "Choose a supported network in {{wallet}}.",
+      "status": say.english("shared.this_network_is_not_supported_here"),
+      "notice": say.english("shared.choose_a_supported_network_in_wallet"),
       "primary": {
         "id": "close-window",
-        "label": "Close window",
+        "label": say.english("shared.close_window"),
         "quiet": true
       }
     },
     "preparing-request": {
-      "status": "Preparing request.",
+      "status": say.english("shared.preparing_request"),
       "primary": {
         "id": "cancel",
-        "label": "Cancel",
+        "label": say.english("shared.cancel"),
         "quiet": false
       }
     },
     "preparing-connection": {
-      "status": "Preparing connection.",
+      "status": say.english("shared.preparing_connection"),
       "primary": {
         "id": "cancel",
-        "label": "Cancel",
+        "label": say.english("shared.cancel"),
         "quiet": false
       }
     },
     "request-rejected": {
-      "status": "This request was rejected.",
-      "notice": "To try again, go back to {{app}} and start a new request.",
+      "status": say.english("shared.this_request_was_rejected"),
+      "notice": say.english("shared.to_try_again_go_back_to_app_and_start_a_new"),
       "request": true,
       "account": true,
       "afterAnswer": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-request-app",
-        "label": "Open {{app}}",
+        "label": say.english("shared.open_app"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]
     },
     "request-dismissed": {
-      "status": "This request was dismissed.",
-      "notice": "A request may still be waiting in UniSat. Before trying again, check UniSat and Activity in Wallet. Open Wallet from Home to review this request.",
+      "status": say.english("shared.this_request_was_dismissed"),
+      "notice": say.english("shared.a_request_may_still_be_waiting_in_unisat"),
       "request": true,
       "account": true,
       "afterAnswer": true,
       "focusOutcome": true,
       "primary": {
         "id": "open-wallet-activity",
-        "label": "Open Activity in Wallet",
+        "label": say.english("shared.open_activity_in_wallet"),
         "quiet": false
       },
       "secondary": [
         {
           "id": "close-window",
-          "label": "Close window",
+          "label": say.english("shared.close_window"),
           "quiet": true
         }
       ]

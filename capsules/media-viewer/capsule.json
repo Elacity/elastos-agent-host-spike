@@ -1,0 +1,76 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "media-viewer",
+  "version": "0.1.0",
+  "description": "Look at pictures and models, read comics and books, hear sounds",
+  "role": "viewer",
+  "window_policy": "multiple",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "author": "elastos",
+  "entrypoint": "media-viewer.component.wasm",
+  "icon": "icons",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "asks": [
+    {
+      "resource": "localhost://launch/opened",
+      "actions": ["read"]
+    },
+    {
+      "resource": "localhost://Users/self/*",
+      "actions": ["read"]
+    }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.media.viewer",
+      "version": "0.1.0",
+      "description": "Open a picture, a comic, a book, a model or a sound from Library",
+      "methods": [
+        {
+          "id": "file.open",
+          "description": "Show or play the chosen file. The viewer returns no data. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://Users/self/*",
+          "operation": "open",
+          "input_schema": {
+            "schema": "elastos.media.file-open/v1",
+            "accepts": [
+              {
+                "kind": "library_object",
+                "extensions": [".cbz", ".epub", ".glb", ".obj", ".stl", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".wav"]
+              }
+            ],
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "object",
+                "properties": {
+                  "resource": {"type": "string"},
+                  "name": {"type": "string"},
+                  "size": {"type": "integer", "minimum": 0}
+                },
+                "required": ["resource", "name", "size"],
+                "additionalProperties": false
+              },
+              "problem": {"type": ["string", "null"]}
+            },
+            "required": ["file"],
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "null"}
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 128,
+    "gpu": false
+  }
+}

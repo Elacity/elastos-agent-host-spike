@@ -90,9 +90,28 @@ pub(super) fn build_vm_host(
         profile.push_str(&format!(
             "(deny file* (regex #\"^{home}/(signing_key|ca\\.key|tls\\.key|[^/]*coords\\.json)$\"))\n"
         ));
+        let release = crate::INSTALLED_RELEASE;
+        profile.push_str(&format!(
+            "(deny file-write* (regex #\"^{home}/{release}(/|$)\"))\n"
+        ));
     }
-    // The last rule that fits counts. Whoever opens a disk looks at the folders
-    // on the way to it, by name: neither folder can be listed.
+    // The last rule that fits counts. Each folder on the way to the signed release of
+    // an earlier Home is there, and cannot be listed.
+    let (folder, files) = crate::SIGNED_RELEASE;
+    let release = home.join(folder);
+    for way in release
+        .ancestors()
+        .take(Path::new(folder).components().count())
+    {
+        let way = quote(way)?;
+        profile.push_str(&format!("(allow file-read-metadata (literal {way}))\n"));
+    }
+    for file in files {
+        let file = quote(&release.join(file))?;
+        profile.push_str(&format!("(allow file-read* (literal {file}))\n"));
+    }
+    // Whoever opens a disk looks at the folders on the way to it, by name: neither
+    // folder can be listed.
     let people = crate::browser_disks(home);
     let people = in_regex(&people.canonicalize().unwrap_or(people))?;
     profile.push_str(&format!(

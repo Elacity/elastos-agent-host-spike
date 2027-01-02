@@ -1,8 +1,8 @@
 //! wc-004: the one verify path, `wasm_capsule_tools::verify` (PRINCIPLES P10,
 //! P11, P13, P15). A checked bundle's in-memory name signature is checked by
-//! cc-capsule-identity's `verify_checked_signature`, then the manifest's
+//! capsule-identity's `verify_checked_signature`, then the manifest's
 //! entrypoint module, from the same checked bytes, goes through the
-//! cx-wasm-audit crate's `audit` with an empty declared list: task 065 grants
+//! wasm-audit crate's `audit` with an empty declared list: task 065 grants
 //! no core-module import, so any import is refused by its own name.
 //!
 //! wc-009a: `read_grants`, the one lab grants file reader, also in
@@ -10,7 +10,7 @@
 //! `capability-request` does (`wc-009.lab-grants/v3`), and the retired names
 //! of the core grant path are gone from the tools crate.
 //!
-//! Task 064: `bus_imports` is cx-wasm-audit's `audit_component` with the Bus
+//! Task 064: `bus_imports` is wasm-audit's `audit_component` with the Bus
 //! interface names the Runtime admits. Task 070: those names are read from the
 //! Runtime's `ALLOWED_BUS_IMPORTS` by `runtime_bus_interfaces`, the one
 //! allowlist read; the lab keeps no second copy.
@@ -30,6 +30,7 @@ use common::build::{lane_dir, lane_paths, run_build, sha256_file, Receipt, TempD
 use common::grants::{grants_file, write_grants, IMPORTING_MODULE};
 use common::PINNED_ARTIFACT_SHA256;
 use ed25519_dalek::SigningKey;
+use elastos_common::test_process::TestCommand as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1201,7 +1202,7 @@ fn retired_core_grant_names() -> [String; 4] {
     ]
 }
 
-/// Task 065 (Rong's WC-1 and WC-2): no core-module import is granted, typed
+/// Task 065 (WC-1 and WC-2): no core-module import is granted, typed
 /// or given a right, so no file under `tools/src/`, comments included, names
 /// the table, the v2 grants schema or their two refusals again.
 #[test]
@@ -1351,7 +1352,7 @@ fn key_and_seed_files_are_ignored_by_git() {
         .arg("--")
         .args(paths)
         .current_dir(lane_dir())
-        .output()
+        .test_output()
         .expect("run git check-ignore in the lane");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let ignored: Vec<&str> = stdout.lines().collect();
@@ -1507,7 +1508,7 @@ fn runtime_bus_interfaces_ignores_cwd() {
         .args(["--exact", "runtime_bus_interfaces_ignores_cwd"])
         .current_dir(elsewhere.path())
         .env(BUS_CWD_CHILD, "1")
-        .output()
+        .test_output()
         .expect("run the child test");
     assert!(
         output.status.success(),

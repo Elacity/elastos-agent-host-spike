@@ -13,7 +13,7 @@ type SnapshotEntry = (u32, Option<Vec<u8>>, Option<PathBuf>);
 type Snapshot = std::collections::BTreeMap<PathBuf, SnapshotEntry>;
 
 pub(crate) struct PrivateFixture {
-    _root: tempfile::TempDir,
+    _root: elastos_common::ProgramDir,
     pub(crate) data: PathBuf,
     directory: PathBuf,
     pub(crate) binary: PathBuf,
@@ -21,7 +21,14 @@ pub(crate) struct PrivateFixture {
 
 impl PrivateFixture {
     pub(crate) fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        Self::in_folder(elastos_common::ProgramDir::scratch().unwrap())
+    }
+
+    fn for_start() -> Self {
+        Self::in_folder(elastos_common::ProgramDir::new().unwrap())
+    }
+
+    fn in_folder(root: elastos_common::ProgramDir) -> Self {
         let data = fs::canonicalize(root.path()).unwrap();
         let directory = controller_directory(&data).unwrap();
         let binary = data.join("installed-runtime");
@@ -145,10 +152,7 @@ impl PrivateFixture {
             crate::install_transaction::InstallationGuard::acquire,
         )
         .unwrap();
-        assert_eq!(
-            admit_release_digest(&bootstrap.signed, source).unwrap(),
-            bootstrap.expected
-        );
+        admit_release_digest(&bootstrap.signed, source, &bootstrap.expected).unwrap();
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -1133,6 +1137,27 @@ fn retained_receipt_with_empty_publisher_pins_is_refused() {
 }
 
 #[test]
+fn a_controller_may_be_a_copy_of_either_program_of_its_release() {
+    let source = test_source();
+    let (own, system) = (digest(b"signed fixture Runtime"), digest(b"system program"));
+    let mut value: Value = serde_json::from_slice(&signed_release(&own)).unwrap();
+    let platform = &mut value["payload"]["platforms"][crate::update::detect_release_platform()];
+    platform["glibc"] = json!({"min_version": "2.35", "binary": {"sha256": system}});
+    let both = signed(value["payload"].clone(), "elastos.release.v1");
+    for (release, digest, admitted) in [
+        (&both, &own, true),
+        (&both, &system, true),
+        (&both, &digest(b"foreign"), false),
+        (&signed_release(&own), &system, false),
+    ] {
+        assert_eq!(
+            admit_release_digest(release, &source, digest).is_ok(),
+            admitted
+        );
+    }
+}
+
+#[test]
 fn installed_controller_admission_binds_signature_channel_version_platform_and_binary() {
     let fixture = PrivateFixture::new();
     let source = test_source();
@@ -1758,6 +1783,12 @@ fn launch_capture_and_restart_preserve_carrier_mdns_choice() {
 #[test]
 fn launch_capture_and_restart_preserve_the_idle_lock_time() {
     preserves_choice("ELASTOS_HOME_LOCK_IDLE_SECS", ["1800", "43200"]);
+}
+
+/// Home offers Custody to whoever asks for it here, before any pool exists.
+#[test]
+fn launch_capture_and_restart_preserve_the_wish_to_see_custody() {
+    preserves_choice("ELASTOS_CUSTODY_UI", ["1", "yes"]);
 }
 
 fn preserves_choice(name: &str, [first, second]: [&str; 2]) {
@@ -2717,6 +2748,7 @@ fn first_controller_low_space_refuses_preparation_without_creating_a_controller(
     for error in [
         anyhow::Error::from(elastos_common::NotEnoughFreeSpace { needed: 1 }),
         anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EDQUOT)),
     ] {
         let fixture = PrivateFixture::new();
         let _lease = acquire_lease(&fixture.directory).unwrap();
@@ -3615,6 +3647,30 @@ fn publish_owner_queue_status(
     .unwrap();
 }
 
+/// The pages that are open hear why Home goes: only the controller's own
+/// "restarting" counts as an update, and only while that controller runs.
+#[test]
+fn home_names_an_update_only_while_its_controller_restarts_it() {
+    let (fixture, request) = owner_queue_fixture();
+    for (phase, reason) in [
+        ("ready", "stop"),
+        ("downloading", "stop"),
+        ("restarting", "update"),
+        ("failed", "stop"),
+    ] {
+        publish_owner_queue_status(&fixture, &request, phase, None);
+        assert_eq!(why_home_leaves(&fixture.data), reason, "{phase}");
+    }
+    publish_owner_queue_status(&fixture, &request, "restarting", None);
+    let path = fixture.directory.join(STATUS);
+    let mut status: UpdateStatus = read_private_json(&path).unwrap();
+    status.controller_start = "another start".into();
+    write_private(&path, &status).unwrap();
+    assert_eq!(why_home_leaves(&fixture.data), "stop");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(why_home_leaves(&fixture.data), "stop");
+}
+
 /// Power goes at every step while the approved update is queued. The next look
 /// finds the whole request or none, and the same approval can queue it again.
 #[test]
@@ -4032,6 +4088,55 @@ fn owner_update_recovery_finishes_both_interrupted_queue_receipts() {
             read_private_json(&fixture.directory.join("owner-action.json")).unwrap();
         assert!(receipt.queued);
         assert_eq!(receipt.request, request);
+    }
+}
+
+/// Home ended after it sent the request and before it noted that. When the update has
+/// ended, no removal of Home and no later try takes the approval for one that waits.
+#[test]
+fn an_ended_update_is_noted_as_sent_when_home_could_not() {
+    #[derive(Debug, PartialEq)]
+    enum Approval {
+        TheSame,
+        Another,
+        Held,
+    }
+    for approval in [Approval::TheSame, Approval::Another, Approval::Held] {
+        let (fixture, request) = owner_queue_fixture();
+        let path = fixture.directory.join("owner-action.json");
+        let receipt = || read_private_json::<OwnerActionReceipt>(&path).unwrap();
+        queue_update(&fixture.data, request.clone()).unwrap();
+        let active = fixture.directory.join(ACTIVE_REQUEST);
+        fs::rename(fixture.directory.join(REQUEST), &active).unwrap();
+        if approval == Approval::Another {
+            let mut other = receipt();
+            other.request.id = "d".repeat(32);
+            write_private(&path, &other).unwrap();
+        }
+        let held = (approval == Approval::Held).then(|| owner_action_guard(&fixture.data).unwrap());
+        assert!(!receipt().queued);
+        let mut controller = idle_controller(&fixture);
+        controller.request = Some(request.clone());
+        controller.finish_request().unwrap();
+        assert!(!active.exists(), "{approval:?}");
+        assert_eq!(
+            receipt().queued,
+            approval == Approval::TheSame,
+            "{approval:?}"
+        );
+        drop(held);
+        if approval == Approval::TheSame {
+            // The status of the next start names no update any more.
+            publish_owner_queue_status(&fixture, &request, "ready", None);
+            queue_owner_update(
+                &fixture.data,
+                request,
+                "passkey:step-up:fixture",
+                &owner_effect_sha(),
+            )
+            .unwrap();
+            assert!(!has_queued_update(&fixture.data).unwrap());
+        }
     }
 }
 
@@ -4902,7 +5007,7 @@ async fn versioned_restart_scenario(
     (current, next): (&str, &str),
     start_initial: bool,
 ) -> RestartScenario {
-    let fixture = PrivateFixture::new();
+    let fixture = PrivateFixture::for_start();
     let interpreter = fixture.data.join("previous-interpreter");
     symlink("/bin/sh", &interpreter).unwrap();
     let previous = format!(
@@ -5730,8 +5835,7 @@ async fn an_app_that_arrives_during_an_update_waits_and_home_opens() {
         fs::create_dir(&folder).unwrap();
         let manifest = crate::runtime::tests::component_manifest_json(name);
         let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
-        manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
-        manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+        elastos_common::name_app_interfaces_in(&mut manifest);
         fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
         let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
         let program = wat::parse_str(wat).unwrap();
@@ -5991,7 +6095,7 @@ async fn a_terminal_update_waits_for_the_update_that_system_started() {
         )
         .await
     }
-    const WAITS: &str = "Home is installing an update that was started in System. Let it finish, then run this command again. Nothing was changed.";
+    const WAITS: &str = "Home is installing an update that was started in This Home. Let it finish, then run this command again. Nothing was changed.";
     let heavy = crate::test_support::enter_heavy_test().await;
     let scenario = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
     let (fixture, mut owner) = (scenario.fixture, scenario.owner);
@@ -10598,7 +10702,7 @@ impl Drop for LinkedStartFixture {
 impl LinkedStartFixture {
     pub(crate) fn new(record_link: bool) -> Self {
         let heavy = crate::test_support::enter_heavy_test_blocking();
-        let fixture = PrivateFixture::new();
+        let fixture = PrivateFixture::for_start();
         let binary = linked_start_binary(&fixture.data, "0.7.0", "previous");
         crate::test_support::write_from_child(&fixture.binary, binary, 0o755);
         let home = fixture.data.join("capsules/home");
@@ -11459,6 +11563,15 @@ async fn restarting_network_update(symlinked_parent: bool) {
 fn apply_failures_are_classified_only_from_typed_evidence() {
     for (error, expected) in [
         (
+            anyhow::Error::from(crate::update::VersionCheckTimeout(Duration::from_secs(60)))
+                .context("staging"),
+            ApplyFailure::VersionCheckTimeout,
+        ),
+        (
+            anyhow::anyhow!(say!("cli.version_check_timed_out")),
+            ApplyFailure::Unknown,
+        ),
+        (
             anyhow::Error::from(crate::update::UpdateSourceUnavailable).context("private endpoint"),
             ApplyFailure::SourceUnavailable,
         ),
@@ -12254,6 +12367,8 @@ fn macos_controller_run_holds_and_cleans_private_exec_copy() {
         exec_path.display()
     );
 
+    // A failed wait ends it and removes the copy, so macOS checks it first.
+    elastos_common::first_check::let_macos_check([exec_path.clone()]);
     let mut command = std::process::Command::new(&exec_path);
     command
         .arg("--exact")
@@ -12654,6 +12769,27 @@ fn terminal_status_write_failure_keeps_the_last_progress_record() {
 }
 
 #[test]
+fn version_check_timeout_keeps_the_same_release_available_for_retry() {
+    use crate::update::RestartOwner;
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    let request = choice_fixture().1;
+    controller.request = Some(request.clone());
+    controller.host_ready = true;
+    controller.checking_version().unwrap();
+    let checking = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(checking.phase, "verifying");
+    assert_eq!(checking.message, say!("cli.version_check_in_progress"));
+    let error = crate::update::VersionCheckTimeout(Duration::from_secs(60));
+    controller.save_apply_result(&Err(error.into())).unwrap();
+    let failed = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(failed.phase, "failed");
+    assert_eq!(failed.message, say!("cli.version_check_timed_out"));
+    assert!(failed.allows_update());
+    assert!(!release_refused(&fixture.data, &request.head_cid, &request.release_cid).unwrap());
+}
+
+#[test]
 fn verifying_flushes_final_download_progress_before_its_status() {
     use crate::update::RestartOwner;
     let fixture = PrivateFixture::new();
@@ -12991,7 +13127,7 @@ async fn check_cutover_restart(case: Cutover) {
     const CHILD: &str = "ELASTOS_TEST_CUTOVER_RESTART";
     let expect_restart = matches!(case, Cutover::Repair | Cutover::RestoredByUpdater);
     let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
-        let root = tempfile::tempdir().unwrap();
+        let root = elastos_common::ProgramDir::new().unwrap();
         let runtime = root.path().join("runtime");
         copy_of_this_program(&runtime);
         let mut fixture = Fixture::bound_to(&runtime);
@@ -13180,7 +13316,7 @@ async fn check_update_settles(case: Unsettled) {
     // Isolate the process-wide restart slot from the test runner.
     const CHILD: &str = "ELASTOS_TEST_UPDATE_SETTLES";
     let Some(data) = std::env::var_os(CHILD).map(PathBuf::from) else {
-        let root = tempfile::tempdir().unwrap();
+        let root = elastos_common::ProgramDir::new().unwrap();
         let runtime = root.path().join("runtime");
         copy_of_this_program(&runtime);
         let mut fixture = Fixture::bound_to(&runtime);
@@ -13241,7 +13377,10 @@ async fn check_update_settles(case: Unsettled) {
         let gate = signed_archive_cutover_gate(&data).unwrap();
         wait_for_fixture("repair did not reach the gate", || gate.try_read().is_err()).await;
         tokio::time::pause();
-        tokio::time::advance(signed_archive_repair_budget() - Duration::from_secs(1)).await;
+        // One second before the limit, however long this computer took so far.
+        let until = home_restart().unsettled.as_ref().unwrap().1;
+        let left = until - Duration::from_secs(1) - tokio::time::Instant::now();
+        tokio::time::advance(left).await;
         assert!(home_update_unsettled(&data));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(signed_archive_repair_pending(&data));
@@ -13316,7 +13455,7 @@ async fn check_update_settles(case: Unsettled) {
 #[test]
 fn the_longest_update_fits_into_the_wait_of_an_open_system_window() {
     const PUBLISHED_POLLS: u64 = 150;
-    let system = include_str!("../../../../../capsules/system/browser/system.js");
+    let system = include_str!("../../../../../capsules/home/browser/settings/system.js");
     let polls = system
         .split_once("const RUNTIME_UPDATE_RESTART_POLLS = ")
         .and_then(|(_, rest)| rest.split_once(';'))
@@ -14047,7 +14186,7 @@ pub(crate) const PLACED_APP: &str = "people";
 
 pub(crate) fn home_with_an_app_that_an_earlier_updater_placed(
 ) -> crate::installed_release::tests::Fixture {
-    let app = include_str!("../../../../../capsules/people/capsule.json");
+    let app = include_str!("../../../../../capsules/_next/people/capsule.json");
     let app: Value = serde_json::from_str(app).unwrap();
     let program = crate::runtime::tests::quiet_component();
     let entrypoint = app["entrypoint"].as_str().unwrap();
@@ -14097,7 +14236,7 @@ async fn an_app_that_an_earlier_updater_placed_is_noted_after_the_update() {
 async fn a_repair_that_cannot_list_an_app_says_so_and_home_opens() {
     const CHILD: &str = "ELASTOS_TEST_APP_NOT_LISTED";
     if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().unwrap();
+        let root = elastos_common::ProgramDir::new().unwrap();
         let root = fs::canonicalize(root.path()).unwrap();
         let runtime = root.join("runtime");
         copy_of_this_program(&runtime);
@@ -14658,7 +14797,7 @@ async fn controller_wait_ready_reads_home_while_signed_archive_repair_waits_on_t
         return;
     }
 
-    let root_dir = tempfile::tempdir().unwrap();
+    let root_dir = elastos_common::ProgramDir::new().unwrap();
     fs::set_permissions(root_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let root = fs::canonicalize(root_dir.path()).unwrap();
     let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
@@ -14843,4 +14982,45 @@ fn the_installed_release_answers_whatever_program_runs() {
     assert_eq!(refused(), UPDATE_UNCHECKED);
     fs::rename(&bin, root.join("moved")).unwrap();
     assert_eq!(refused(), UPDATE_UNCHECKED);
+}
+
+/// A cut update that System did not start is finished when Home starts.
+#[test]
+fn the_start_of_home_finishes_a_cut_update() {
+    use crate::install_transaction::ReleaseFile;
+
+    let cut = || {
+        let fixture = PrivateFixture::new();
+        fixture.publish_installed_release();
+        let writer = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+        let files = [
+            ReleaseFile::RuntimeBinary,
+            ReleaseFile::Components,
+            ReleaseFile::Sources,
+            ReleaseFile::ReleaseHead,
+            ReleaseFile::ReleaseManifest,
+        ]
+        .map(|id| {
+            let bytes = if id == ReleaseFile::Sources {
+                fs::read(fixture.data.join("sources.json")).unwrap()
+            } else {
+                format!("candidate {id:?}").into_bytes()
+            };
+            (id, bytes)
+        });
+        let borrowed = files.each_ref().map(|(id, bytes)| (*id, bytes.as_slice()));
+        writer.prepare(&borrowed).unwrap();
+        drop(writer);
+        fixture
+    };
+
+    let fixture = cut();
+    beside::finish_cut_update(&fixture.data, &fixture.binary).unwrap();
+    assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
+
+    // System's updater takes its own request up again.
+    let fixture = cut();
+    fs::write(fixture.directory.join("active-request.json"), b"{}").unwrap();
+    beside::finish_cut_update(&fixture.data, &fixture.binary).unwrap();
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
 }

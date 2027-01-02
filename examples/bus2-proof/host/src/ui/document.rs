@@ -8,7 +8,7 @@
 //! paragraphs, depth 2, 1000 text bytes in one string, 16 KiB of text in one
 //! document, and a drawn frame that fits the 48 KiB answer.
 
-use crate::elastos::bus::ui::{Block, Button, Item, Nested, Span};
+use crate::elastos::ui::ui::{Block, Button, Item, Nested, Span};
 use crate::{BusError, HostState};
 use std::collections::HashSet;
 

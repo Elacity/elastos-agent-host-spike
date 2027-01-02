@@ -1,3 +1,4 @@
+import "./words.js";
 import { signinBrowserWallets } from './home-wallet-connector-host.js?v=home-sync202-1';
 const fault = code => Object.assign(new Error(code),{code});
 function abortable(promise,signal) {
@@ -77,35 +78,61 @@ export async function selectSigninWallet(connector,options) {
     },close};
 }
 
-function selectWalletConnect({signal,transport,pairing,changed}) {
-  return new Promise((resolve,reject)=>{
-    const frame=document.createElement('iframe');frame.hidden=true;frame.setAttribute('sandbox','allow-scripts');frame.title='WalletConnect';
-    const origin=location.origin;
-    frame.src=`/apps/wallet-walletconnect/signin-transport.html?home_origin=${encodeURIComponent(origin)}`;
-    let selected=false,sequence=0;const pending=new Map();
-    const close=()=>{window.removeEventListener('message',receive);signal.removeEventListener('abort',abort);frame.remove();for(const job of pending.values())job.reject(fault('cancelled'));pending.clear();};
-    const abort=()=>{close();reject(fault('cancelled'));};
-    const send=(operation,body={})=>new Promise((resolve,reject)=>{
-      const id=String(++sequence);pending.set(id,{resolve,reject});frame.contentWindow.postMessage({type:'wallet-signin-transport',id,operation,...body},'*');
-    });
-    const receive=event=>{
-      if(event.source!==frame.contentWindow || event.origin!=='null' || event.data?.type!=='wallet-signin-transport-result')return;
-      const data=event.data;
-      if(data.event==='ready') {
-        send('connect',{transport}).then(wallet=>{
-          selected=true;
-          resolve({...wallet,check:()=>send('check'),sign:message=>send('sign',{message}),close});
-        },error=>{close();reject(error);});
-      } else if(data.event==='pairing' && typeof data.qr==='string' && /^data:image\/png;base64,/.test(data.qr) && data.qr.length<262144 && typeof data.uri==='string' && data.uri.startsWith('wc:') && data.uri.length<16384) pairing({qr:data.qr,uri:data.uri});
-      else if(data.event==='changed') {if(selected)changed(data.code==='disconnected'?'disconnected':'changed');else {close();reject(fault('changed'));}}
-      else {
-        const job=pending.get(data.id);if(!job)return;pending.delete(data.id);
-        if(data.error)job.reject(Object.assign(new Error('WalletConnect request failed'),{code:data.code,status:data.status}));else job.resolve(data.result);
-      }
+// Home holds the talk with the phone. This page shows its code and hears what came of it.
+async function selectWalletConnect({signal,transport,pairing,changed,method,api}) {
+  if(typeof transport?.attempt_token!=='string' || typeof transport.instance_id!=='string' || typeof api!=='function')throw fault('invalid');
+  const own=new AbortController();
+  const close=()=>{own.abort();signal.removeEventListener('abort',close);};
+  signal.addEventListener('abort',close,{once:true});
+  if(signal.aborted)close();
+  const call=async(operation,body={})=>{
+    if(own.signal.aborted)throw fault('cancelled');
+    const view=await abortable(api('/api/auth/wallet/signin/phone',{attempt_token:transport.attempt_token,instance_id:transport.instance_id,operation,...body},{signal:own.signal}),own.signal);
+    if(view?.stage==='ended')throw fault(view.code||'disconnected');
+    if(!['code','connected'].includes(view?.stage) || !Number.isSafeInteger(view.news))throw fault('invalid');
+    return view;
+  };
+  const next=async view=>{
+    const began=Date.now();
+    const after=await call('look',{after:view.news});
+    if(after.news===view.news && Date.now()-began<500)await abortable(new Promise(done=>setTimeout(done,500)),own.signal);
+    return after;
+  };
+  try {
+    const wanted=typeof method?.address==='string'&&Number.isSafeInteger(method.chain_id)?{address:method.address,chain_id:method.chain_id}:{};
+    let view=await call('connect',wanted);
+    if(typeof view.qr!=='string' || !/^data:image\/png;base64,/.test(view.qr) || view.qr.length>=262144 || typeof view.uri!=='string' || !view.uri.startsWith('wc:') || view.uri.length>=16384)throw fault('invalid');
+    pairing({qr:view.qr,uri:view.uri});
+    while(view.stage==='code')view=await next(view);
+    const {address,chain_id}=view;
+    if(typeof address!=='string' || !/^0x[0-9a-fA-F]{40}$/.test(address))throw fault('changed');
+    if(![20,8453].includes(chain_id))throw fault('network');
+    const name=typeof view.name==='string'?view.name.slice(0,80):'';
+    const same=seen=>{
+      if(seen.stage!=='connected' || typeof seen.address!=='string' || seen.address.toLowerCase()!==address.toLowerCase() || seen.chain_id!==chain_id)throw fault('changed');
+      return seen;
     };
-    window.addEventListener('message',receive);signal.addEventListener('abort',abort,{once:true});document.body.append(frame);
-    if(signal.aborted)abort();
-  });
+    let signing=false;
+    void (async()=>{
+      let seen=view;
+      try {for(;;)seen=same(await next(seen));}
+      catch(error) {
+        if(own.signal.aborted || signing)return;
+        changed(error.code==='changed'?'changed':'disconnected');
+      }
+    })();
+    return {connector:'walletconnect',address,chain_id,network:'',...(name?{name}:{}),
+      check:async()=>{same(await call('look'));},
+      async sign(message) {
+        signing=true;
+        try {
+          let seen=same(await call('sign',{message}));
+          while(!seen.signature)seen=same(await next(seen));
+          if(typeof seen.signature!=='string' || seen.signature.length>16384)throw fault('invalid');
+          return {signature:seen.signature,signature_type:'personal_sign',public_key:''};
+        } finally {signing=false;}
+      },close};
+  } catch(error) {close();throw error;}
 }
 
 // Reading an extension's selected account never requests a connection or signature.

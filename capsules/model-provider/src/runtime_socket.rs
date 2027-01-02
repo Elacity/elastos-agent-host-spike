@@ -228,6 +228,47 @@ mod handed {
             }
         }
 
+        /// Runtime refuses a request to an online model that carries any other
+        /// header, or another host.
+        #[tokio::test]
+        async fn a_request_to_an_online_model_carries_only_what_runtime_reads() {
+            let (told, heard) = std::sync::mpsc::channel();
+            let (_folder, socket, channel) = runtime(move |mut peer| {
+                told.send(head(&mut peer)).unwrap();
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            let client = reqwest::Client::builder()
+                .use_preconfigured_tls(crate::outbound_https_config())
+                .build()
+                .unwrap();
+            let names = ["offer-id", "run-id", "request-id", "effect"];
+            let mut request = client.post("http://runtime.invalid/v1/hosted-effect");
+            for name in names {
+                request = request.header(format!("x-elastos-{name}"), "fixture");
+            }
+            let request = request
+                .header("content-type", "application/json")
+                .json(&serde_json::json!({}));
+            send(channel, request, &socket, LIMIT).await.unwrap();
+            let head = heard.recv().unwrap();
+            let mut lines = head.trim_end().split("\r\n");
+            assert_eq!(lines.next(), Some("post /v1/hosted-effect http/1.1"));
+            let mut sent: Vec<_> = lines.map(|line| line.split_once(':').unwrap().0).collect();
+            sent.sort_unstable();
+            let known = [
+                "content-length",
+                "content-type",
+                "host",
+                "x-elastos-effect",
+                "x-elastos-offer-id",
+                "x-elastos-request-id",
+                "x-elastos-run-id",
+            ];
+            assert_eq!(sent, known);
+            assert!(head.contains("\r\nhost: runtime.invalid\r\n"), "{head}");
+        }
+
         #[tokio::test]
         async fn a_silent_answer_ends_as_a_timeout() {
             let limit = Duration::from_millis(300);

@@ -1,6 +1,9 @@
 //! Runtime-owned remote Engine page resources. Carrier authenticates the caller;
 //! the existing Engine adapter owns native effects and terminal receipts.
 
+pub(super) use super::gateway_browser_operator::{
+    generation_route_matches, route_matches, selection_id,
+};
 use super::*;
 
 pub(crate) fn provider_transport_ready(data_dir: &std::path::Path) -> bool {
@@ -49,6 +52,8 @@ struct ServedPage {
     terminal: Mutex<Option<Value>>,
     changed: Arc<Notify>,
     last_seen: Mutex<tokio::time::Instant>,
+    /// The page is one opening, so its preparation and its launch read once.
+    check: EngineHostCheck,
 }
 
 // Capture this guard before spawning: even cancellation before the first poll
@@ -468,14 +473,16 @@ pub(crate) async fn invoke(
                 terminal: Mutex::new(None),
                 changed: Arc::new(Notify::new()),
                 last_seen: Mutex::new(tokio::time::Instant::now()),
+                check: Default::default(),
             });
             pages.insert(key, page.clone());
             let task = page.clone();
             let completion = EngineTaskCompletion {
                 result: task.prepared.clone(),
-                fallback: Some(Err(
-                    "Engine preparation did not complete; retry cleanup".into()
-                )),
+                fallback: Some(Err(say!(
+                    "server.engine_preparation_did_not_complete_retry"
+                )
+                .into())),
                 closing: task.closing.clone(),
                 changed: task.changed.clone(),
             };
@@ -486,12 +493,17 @@ pub(crate) async fn invoke(
             });
             page
         }
-    } else if let Some(page) = pages.lock().await.get(&key).cloned() {
-        page
-    } else if operation == "status" {
-        return status_from_settlement_authority(registry, source, request).await;
     } else {
-        return Err(anyhow::anyhow!("Engine retained owner unavailable"));
+        // Taken in a statement of its own: the look for a status waits for the
+        // Engine, and no other page waits with it.
+        let known = pages.lock().await.get(&key).cloned();
+        match known {
+            Some(page) => page,
+            None if operation == "status" => {
+                return status_from_settlement_authority(registry, source, request).await;
+            }
+            None => return Err(anyhow::anyhow!("Engine retained owner unavailable")),
+        }
     };
     ensure!(
         page.owner.matches_request(&source, request),
@@ -532,7 +544,15 @@ pub(crate) async fn invoke(
     if operation == "close_page" {
         return close(&page).await;
     }
-    let prepared = page.wait_prepared().await?;
+    let prepared = match page.wait_prepared().await {
+        Err(error) if operation == "prepare_launch" && !page.closing.load(Ordering::Acquire) => {
+            if let Some(tool) = page.check.refused.get() {
+                return Ok(tool.remote_reply());
+            }
+            return Err(error);
+        }
+        result => result?,
+    };
     match operation {
         "prepare_launch" => {
             ensure!(
@@ -574,7 +594,7 @@ pub(crate) async fn invoke(
                 let completion = EngineTaskCompletion {
                     result: task.result.clone(),
                     fallback: Some(json!({"status":"error","code":"browser_engine_unavailable",
-                        "message":"Remote Engine launch did not complete; retry cleanup"})),
+                        "message":say!("server.remote_engine_launch_did_not_complete_retry")})),
                     closing: task.closing.clone(),
                     changed: task.changed.clone(),
                 };
@@ -582,8 +602,7 @@ pub(crate) async fn invoke(
                     let result = launch(&task).await.unwrap_or_else(|error| {
                         task.closing.store(true, Ordering::Release);
                         tracing::warn!(%error, "Runtime remote Engine launch requires reconciliation");
-                        json!({"status":"error","code":"browser_engine_unavailable",
-                            "message":"Remote Engine launch requires reconciliation"})
+                        launch_failure(&error)
                     });
                     if result["status"] != "ok" {
                         task.closing.store(true, Ordering::Release);
@@ -617,7 +636,8 @@ pub(crate) async fn invoke(
             );
             if operation == "readiness" {
                 // This question makes the Engine's host programs run.
-                crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
+                crate::setup::admit_browser_host_use(&page.gateway.data_dir, &page.check.read)
+                    .await?;
             }
             let mut local = request.clone();
             let object = local.as_object_mut().context("Engine request required")?;
@@ -625,6 +645,10 @@ pub(crate) async fn invoke(
                 object.remove(key);
             }
             local["principal_id"] = json!(prepared.principal_id);
+            if operation == "page_status" {
+                // The other Home waits 5 s: ask for what is known of a busy page.
+                local["fast"] = json!(true);
+            }
             if operation == "status" {
                 local.as_object_mut().unwrap().remove("page_id");
                 local["lifecycle_generation"] = json!(page.owner.generation);
@@ -864,10 +888,11 @@ async fn prepare(page: &ServedPage) -> Result<Prepared> {
         Some(&owner.adapter_id),
         mode,
         guarantee,
+        &page.check,
     )
     .await?;
     let registration = registry
-        .registration_for_uri("elastos://browser-engine/launch")
+        .registration_for_uri("localhost://browser-engine/launch")
         .await
         .context("Engine route missing")?;
     let owner_launch_id = format!(
@@ -901,13 +926,14 @@ async fn prepare(page: &ServedPage) -> Result<Prepared> {
         let stream_id = intent["stream_id"].as_str().filter(|s| s.len() <= 256 && is_safe_runtime_id(s)).context("Engine stream identity invalid")?;
         let stream = attach_remote_engine_stream(&gateway.data_dir, owner, gateway.carrier_endpoint.as_ref().unwrap(),
             json!({"stream_id":stream_id,"target":target})).await?;
+        let mut profile = remote_engine_profile(&gateway.data_dir, owner)?;
+        let disk_key = profile_under_lock(&gateway.data_dir, &mut profile).await?;
         let transport = prepare_browser_vz_transport_launch(&gateway.data_dir, BrowserVzTransportLaunchBinding {
             generation:&owner.generation, page_id:&owner.page_id, vm_id:&owner.vm_id, principal_id:&principal,
             egress_stream_id:stream_id, egress_target:&target,
             egress_runtime_socket_path:stream["adapter_ipc"]["runtime_stream_path"].as_str().unwrap_or_default(),
-        }).map_err(anyhow::Error::msg)?.context("Remote Engine transport preparation unsupported")?;
+        }).map_err(anyhow::Error::msg)?.context("Remote Engine transport preparation unsupported")?.with_disk_key(disk_key);
         bind_browser_vz_transport_authority(&gateway.data_dir, &reservation, stream_id, None, transport.authority.clone()).await.map_err(anyhow::Error::msg)?;
-        let profile = remote_engine_profile(&gateway.data_dir, owner)?;
         let viewer = browser_vz_viewer_turn_capability(&transport.authority, &transport.secret).map_err(anyhow::Error::msg)?;
         crate::carrier::browser_engine_media::bind_target(&gateway.data_dir, owner.requester_endpoint.parse()?, &transport.authority, page.closing.clone()).await?;
         let wallet = remote_wallet_consumer_mediation(&owner.requester_endpoint, &owner.page_id, &owner.generation);
@@ -946,6 +972,15 @@ async fn prepare(page: &ServedPage) -> Result<Prepared> {
     result
 }
 
+/// The calling Home supplies the words. Only the component name travels.
+pub(super) fn launch_failure(error: &anyhow::Error) -> Value {
+    if let Some(tool) = error.downcast_ref::<crate::setup::BrowserToolRefused>() {
+        return tool.remote_reply();
+    }
+    json!({"status":"error","code":"browser_engine_unavailable",
+        "message":say!("server.remote_engine_launch_requires_reconciliation")})
+}
+
 async fn launch(page: &ServedPage) -> Result<Value> {
     let prepared = page.wait_prepared().await?;
     ensure!(
@@ -954,7 +989,7 @@ async fn launch(page: &ServedPage) -> Result<Value> {
     );
     let gateway = page.home()?;
     // The other Home may launch long after it prepared.
-    crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
+    crate::setup::admit_browser_host_use(&page.gateway.data_dir, &page.check.read).await?;
     spawn_browser_vz_fixed_media_listener(&prepared.authority, None).await?;
     mark_browser_vz_transport_dispatched(
         &page.gateway.data_dir,
@@ -978,7 +1013,7 @@ async fn launch(page: &ServedPage) -> Result<Value> {
             &prepared.owner_launch_id,
             prepared.stream["stream_id"].as_str().unwrap(),
             None,
-            "Remote Engine launch failed",
+            say!("server.remote_engine_launch_failed"),
         )
         .await;
         return Ok(response);
@@ -1076,6 +1111,7 @@ async fn close(page: &ServedPage) -> Result<Value> {
     if page.launched.load(Ordering::Acquire) {
         let _ = page.wait_result().await?;
     }
+    page.check.read.clear();
     if !page.dispatched.load(Ordering::Acquire) {
         close_undispatched(page).await?;
         let response = json!({"status":"ok","data":{"schema":"elastos.browser.remote-engine-preparation-closed/v1",
@@ -1318,13 +1354,6 @@ pub(super) fn retire_consumer_generation(
         retire_consumer(data_dir, principal, &binding.page_id, generation)?;
     }
     Ok(())
-}
-
-pub(super) fn selection_id(grant: &Value, adapter_id: &str) -> String {
-    format!(
-        "remote-engine-{}",
-        hex::encode(&Sha256::digest(format!("{}\n{}", grant["id"], adapter_id))[..16])
-    )
 }
 
 fn consumer_dir(data_dir: &FsPath) -> PathBuf {
@@ -1672,10 +1701,10 @@ impl std::fmt::Display for ProfileTransferRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::OwningRuntime => {
-                "This Browser profile requires an approved transfer from its owning Runtime"
+                say!("server.this_browser_profile_requires_an_approved")
             }
             Self::BeforeRemotePlacement => {
-                "This Browser profile requires an approved transfer before remote placement"
+                say!("server.this_browser_profile_requires_an_approved_2")
             }
         })
     }
@@ -1754,6 +1783,7 @@ pub(super) async fn select(
         crate::carrier::probe_browser_engine(registry, &grant, "readiness", Some(&adapter_id)),
     )
     .await??;
+    RemoteToolRefused::check(&readiness)?;
     ensure!(
         readiness["data"]["readiness"]["state"] == "ready",
         "Remote Engine is not ready"
@@ -1900,6 +1930,7 @@ pub(in crate::api::gateway) async fn prepare_consumer(
     });
     let response =
         crate::carrier::call_browser_engine(registry, &choice.0, "prepare_launch", request).await?;
+    RemoteToolRefused::check(&response)?;
     let data = provider_response_data(&response).context("Remote Engine preparation missing")?;
     ensure!(
         data["schema"] == "elastos.browser.remote-engine-preparation/v1"
@@ -2012,36 +2043,6 @@ pub(super) async fn dispatch_consumer(
     .await
 }
 
-pub(super) fn route_matches(
-    gateway: &GatewayState,
-    principal: &str,
-    page: &str,
-    route: &str,
-) -> bool {
-    consumer_binding(
-        &gateway.data_dir,
-        &json!({"principal_id":principal,"page_id":page}),
-    )
-    .ok()
-    .flatten()
-    .is_some_and(|binding| binding.selection_id == route)
-}
-
-pub(super) fn generation_route_matches(
-    gateway: &GatewayState,
-    principal: &str,
-    generation: &str,
-    route: &str,
-) -> bool {
-    consumer_binding(
-        &gateway.data_dir,
-        &json!({"principal_id":principal,"lifecycle_generation":generation}),
-    )
-    .ok()
-    .flatten()
-    .is_some_and(|binding| binding.selection_id == route)
-}
-
 pub(super) async fn close_transport_listener(
     gateway: &GatewayState,
     authority: &Value,
@@ -2151,7 +2152,7 @@ async fn settle_consumer_preparation(
             close_browser_stream_cleanup(&gateway, binding.stream_cleanup.clone()).await.map_err(anyhow::Error::msg)?;
             mark_consumer_terminal_retirement(&gateway.data_dir, &binding.principal_id, &binding.generation)?;
             discard_browser_vz_transport_preparation(&gateway.data_dir, &reservation).await.map_err(anyhow::Error::msg)?;
-            release_browser_launch(&reservation).await;
+            end_browser_launch(&gateway.data_dir, &reservation).await;
             retire_consumer(&gateway.data_dir, &binding.principal_id, &binding.page_id, &binding.generation)?;
             Ok::<_, anyhow::Error>(())
         }).await.context("Engine preparation cleanup deadline").and_then(|result| result);
@@ -2182,7 +2183,7 @@ async fn retire_terminal_consumer(gateway: &GatewayState, binding: &ConsumerBind
         discard_browser_vz_transport_preparation(&gateway.data_dir, reservation)
             .await
             .map_err(anyhow::Error::msg)?;
-        release_browser_launch(reservation).await;
+        end_browser_launch(&gateway.data_dir, reservation).await;
     }
     retire_consumer(
         &gateway.data_dir,

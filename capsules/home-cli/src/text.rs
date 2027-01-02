@@ -1,6 +1,8 @@
+use crate::words::again;
+
 pub(crate) fn fit_line(text: &str, cols: usize) -> String {
     let max = cols.max(20);
-    let trimmed = truncate(text, max);
+    let trimmed = truncate(&again(text), max);
     format!("{:<width$}", trimmed, width = max)
 }
 
@@ -21,6 +23,7 @@ pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(20);
     let mut lines = Vec::new();
     let mut current = String::new();
+    let text = again(text);
 
     for word in text.split_whitespace() {
         let proposed_len = if current.is_empty() {

@@ -776,7 +776,7 @@ fn launch(
             let read = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut core) };
             core.rlim_max = core.rlim_max.min(1);
             core.rlim_cur = core.rlim_max;
-            if unsafe { libc::chdir(c"/".as_ptr()) } != 0
+            if unsafe { libc::chdir(prepared.folder.as_ptr()) } != 0
                 || read != 0
                 || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
             {

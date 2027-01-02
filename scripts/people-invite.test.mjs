@@ -8,9 +8,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+import { spoken } from "./words.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const read = (path) => readFile(join(root, path), "utf8");
+const read = async (path) => spoken(await readFile(join(root, path), "utf8"));
 const screens = JSON.parse(await read("capsules/people/tests/screens.json"));
 const host = await read("capsules/home/browser/home-shell-host.js");
 const MESSAGE = screens.invite.find((node) => node.kind === "code").text;
@@ -19,12 +20,13 @@ const MAYA = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 const SAM = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
 
 // The page calls the host's own function, so its lazy import is tried too.
-const drawPeopleInvite = host.slice(host.indexOf("async function drawPeopleInvite("));
+const drawPeopleInvite = host.slice(host.indexOf("const inviteFile"));
 const PAGE = `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
   <link rel="stylesheet" href="/style.css"><body><div class="home-host-shell">
   <section id="home-v2-frame" role="region" data-app="people" data-title="People"></section></div>
   <script type="module">
     import { paintFrame } from "/home-frame.js";
+    import { lateFile } from "/home-later-part.js";
     ${drawPeopleInvite.slice(0, drawPeopleInvite.indexOf("\n}") + 2)}
     window.sent = []; window.copied = [];
     window.paint = (nodes, revision = 7) => paintFrame(document.querySelector("#home-v2-frame"), { revision, nodes }, null, null,
@@ -38,7 +40,7 @@ async function home(t, { broken = "" } = {}) {
     const path = new URL(request.url, "http://home.fixture").pathname;
     const type = path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "text/html; charset=utf-8";
     const body = path === "/" ? PAGE : broken && path.includes(broken) ? null
-      : await read(`capsules/home/browser${path}`).catch(() => null);
+      : await readFile(join(root, `capsules/home/browser${path}`), "utf8").catch(() => null);
     // The rules that Home's page has for pictures (browser_capsules.rs).
     response.writeHead(body === null ? 404 : 200, { "content-type": type,
       "content-security-policy": "img-src 'self' blob: data:" }).end(body ?? "");
@@ -71,6 +73,33 @@ async function home(t, { broken = "" } = {}) {
 
 const person = (name, id) => screens.invite.map((node) => (node.kind === "code"
   ? { ...node, text: MESSAGE.replace(NAME, name).replace(MAYA, id) } : node));
+
+test("two windows keep their own text when People changes the name field", async (t) => {
+  const open = await home(t);
+  const left = await open(screens["first-run"]);
+  const right = await open(screens["first-run"]);
+  const turn = async (nodes, revision) => {
+    for (const { page } of [right, left]) {
+      await page.evaluate(([screen, at]) => window.paint(screen, at), [nodes, revision]);
+    }
+  };
+  const name = (view) => view.panel.getByRole("textbox");
+  await name(left).fill("Rosa");
+  await name(right).fill("Sam");
+  await name(right).press("Enter");
+  assert.deepEqual(await right.page.evaluate(() => window.sent),
+    [{ app: "people", revision: 7, action: "name", text: "Sam" }]);
+  await turn(screens.profile, 8);
+  assert.equal(await name(left).inputValue(), "");
+  await name(left).fill("New name");
+  await turn(screens["first-run"], 9);
+  assert.equal(await name(left).inputValue(), "Rosa");
+  assert.equal(await name(right).inputValue(), "");
+  await turn(screens.profile, 10);
+  assert.equal(await name(left).inputValue(), "New name");
+  assert.deepEqual(await left.page.evaluate(() => window.sent), []);
+  assert.deepEqual([...left.errors, ...right.errors], []);
+});
 
 test("a computer shows a card that can be scanned, and copies the whole message", async (t) => {
   const open = await home(t);
@@ -106,6 +135,24 @@ test("a computer shows a card that can be scanned, and copies the whole message"
   assert.equal(await panel.locator("code").innerText(), MESSAGE);
   assert.equal(await panel.getByRole("button", { name: "Scan an invite" }).count(), 0, "a computer has no camera to open");
   assert.deepEqual([await page.evaluate(() => window.sent), errors], [[], []]);
+});
+
+test("a German copy failure still shows the invite to select", async (t) => {
+  const open = await home(t);
+  // The language is there before the invite, or the person changes it while the invite stands on the screen.
+  for (const changes of [false, true]) {
+    const { page, panel, errors } = await open(changes ? screens.invite : []);
+    if (changes) await panel.getByRole("button", { name: "Copy invite", exact: true }).waitFor();
+    await page.evaluate(() => { elastosWords.set("de"); window.refuse = true; });
+    if (!changes) await page.evaluate((nodes) => window.paint(nodes), screens.invite);
+    await panel.getByRole("img").waitFor();
+    await panel.getByRole("button", { name: "Einladung kopieren", exact: true }).press("Enter");
+    await panel.getByText("Das konnte nicht kopiert werden. Markiere es und kopiere es selbst.").waitFor();
+    await panel.locator("code").waitFor({ state: "visible" });
+    assert.equal(await panel.locator("code").innerText(), MESSAGE);
+    assert.equal(await panel.getByRole("button", { name: "Copy invite", exact: true }).count(), 0);
+    assert.deepEqual(errors, []);
+  }
 });
 
 test("a phone sends the message with its own sheet", async (t) => {
@@ -170,8 +217,10 @@ test("without the card the message and Copy are there, and other codes stay as t
   const two = `Bo invites you to write to each other on Home.\n${MAYA}\n${SAM}`;
   for (const nodes of [screens.profile, [{ kind: "code", text: two }], [{ kind: "code", text: `Hello\n${MAYA}` }]]) {
     const { page, panel } = await open(nodes);
-    await page.evaluate(() => import("/home-invite.js?v=home-invite-1"));
-    await panel.getByRole("button", { name: "Copy", exact: true }).waitFor();
+    await page.evaluate(() => import("/home-invite.js?v=home-invite-3"));
+    const own = nodes === screens.profile;
+    await panel.getByRole("button", { name: own ? "Copy ID" : "Copy", exact: true }).waitFor();
+    if (own) assert.doesNotMatch(await panel.innerText(), /did:key:/);
     assert.equal(await panel.locator(".home-invite").count(), 0);
   }
 });
@@ -190,5 +239,19 @@ test("only People gets a card, and the app writes the message that the page read
   const chosen = host.match(/drawFrom: (\(app\) => \(app === "people" \? drawPeopleInvite : undefined\)),/)[1];
   const draws = vm.runInNewContext(`const drawPeopleInvite = "draws"; ${chosen}`);
   assert.deepEqual(["people", "documents", ""].map(draws), ["draws", undefined, undefined]);
-  assert.match(await read("capsules/people/src/view.rs"), /"\{who\} invites you to write to each other on Home\.\\n\\/);
+  assert.match(await read("capsules/people/src/view.rs"), /"\{who\} invites you to write to each other on Home\.\\n/);
+});
+
+test("in another language too, a message that could not be copied or sent is there to copy", async (t) => {
+  const open = await home(t);
+  for (const [phone, name, says] of [[false, "Einladung kopieren", "home.could_not_be_copied_select_it_and_copy_it"],
+    [true, "Einladung senden", "home.could_not_be_sent_select_it_and_copy_it"]]) {
+    const { page, panel, errors } = await open([], { phone, share: phone ? "NotAllowedError" : undefined });
+    await page.evaluate((nodes) => { elastosWords.set("de"); window.refuse = true; window.paint(nodes); }, screens.invite);
+    await panel.getByRole("button", { name, exact: true }).click();
+    await panel.getByText(await page.evaluate((key) => say(key), says)).waitFor();
+    await panel.locator("code").waitFor({ state: "visible" });
+    assert.equal(await panel.locator("code").innerText(), MESSAGE);
+    assert.deepEqual(errors, []);
+  }
 });

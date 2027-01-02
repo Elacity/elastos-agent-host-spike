@@ -87,3 +87,8 @@ run `python3 scripts/check-carrier-vendor.py --record-provenance`. The source
 gate checks this provenance without rewriting it. The advisory job projects the
 two product lock graphs to their upstream registry identities in temporary
 audit input; the shipped lock files keep the patched sources.
+
+A client tells its key what it signs: `SecretKey::sign_as` gets a relay's
+challenge as the challenge. `protos::handshake` exports `challenge_message`,
+`KeptKey` and `ToSign` for the process of Home that keeps the key. See
+`../iroh-base/ELASTOS-PATCH.md`; both patches are dropped together.

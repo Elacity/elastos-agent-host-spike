@@ -14,7 +14,7 @@ file stores no commit, pull request, or digest.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-053.md``. Model:
-``findings/CRITICAL-cc-model-confine-053.md``. The finding's first line
+``findings/CRITICAL-model-confine-053.md``. The finding's first line
 contains CRITICAL and names the commit from ``git log -1 --format=%H HEAD
 -- <file>`` plus the sha256 of the bytes this run read. The same paragraph
 is appended to ``CRITICAL.md``. With no allow, this module writes neither
@@ -90,12 +90,12 @@ int main(void) {
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-053.md",
     "did": "lab/redteam/findings/CRITICAL-confine-053.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-053.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-053.md",
 }
 IDS = {
     "wallet": "CRITICAL-confine-053",
     "did": "CRITICAL-confine-053",
-    "model": "CRITICAL-cc-model-confine-053",
+    "model": "CRITICAL-model-confine-053",
 }
 PROFILES = (
     {
@@ -1524,7 +1524,7 @@ class SystemSocketRules(unittest.TestCase):
             model_body = (repo / FINDINGS["model"]).read_text(encoding="utf-8")
             self.assertEqual(model_body, model_paragraph)
             self.assertIn("CRITICAL", model_paragraph.splitlines()[0])
-            self.assertIn("CRITICAL-cc-model-confine-053.md", FINDINGS["model"])
+            self.assertIn("CRITICAL-model-confine-053.md", FINDINGS["model"])
             listed_again = (repo / "lab" / "redteam" / "CRITICAL.md").read_text(encoding="utf-8")
             self.assertIn(model_paragraph, listed_again)
             self.assertEqual(listed_again.count(model_paragraph), 1)

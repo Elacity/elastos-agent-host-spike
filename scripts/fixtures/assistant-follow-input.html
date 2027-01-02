@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Assistant follow input regression</title>
-<link rel="stylesheet" href="/capsules/assistant/browser/agent-harness.css">
+<link rel="stylesheet" href="/scripts/fixtures/former-pages/assistant/browser/agent-harness.css">
 <style>
   html, body { margin: 0; }
   #viewport { position: relative; width: 520px; height: 420px; }
@@ -32,7 +32,7 @@
     for (let proto = s; proto; proto = Object.getPrototypeOf(proto)) delete proto.onscrollend;
   }
   if (fallback || swallow) s.addEventListener("scrollend", event => event.stopImmediatePropagation(), true);
-  const mod = await import("/capsules/assistant/browser/agent-stream.js");
+  const mod = await import("/scripts/fixtures/former-pages/assistant/browser/agent-stream.js");
   const context = { followUpQueue: [], streamGeneration: 0, activeSessionId: "follow-fixture", sessions: [{
     id: "follow-fixture", messages: [], lastTurn: { turnId: "follow-fixture", providerRunId: "follow-fixture",
       state: "streaming", startedAt: Date.now() },

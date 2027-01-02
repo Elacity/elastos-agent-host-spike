@@ -343,6 +343,8 @@ pub struct PrincipalRootProtectorV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryProfileCoverageV1 {
+    /// The identity key in the Kit. It equals the ID until that key is
+    /// exchanged; then a Kit from before no longer covers the Profile.
     pub profile_did: String,
     pub exported_at: u64,
 }

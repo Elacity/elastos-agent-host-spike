@@ -1,7 +1,7 @@
 // Library's own page with a large folder, against a stand-in for Home that
 // answers as Home does and counts what the page asks for.
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer } from "./stand-in.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "../product-smoke-browser.mjs";
@@ -27,7 +27,7 @@ export function listedFile(folder, name, number, mime = "image/jpeg") {
         schema: "elastos.library.visibility/v1", placement: "private_folder", placement_label: "Private folder",
         effective_access: "principal_private", published: false, published_cid: null, published_link: null, shared: false,
         share_policy: "not_shared", public_folder_policy: "placement_only", publish_required_for_public_link: true,
-        note: "Public folder placement is a user-facing Library projection. Public network access requires an explicit content-provider publish receipt.",
+        note: "Public folder placement is a user-facing Library projection. Access from outside requires an explicit content-provider publish receipt.",
       },
       content_identity: {
         schema: "elastos.library.content-identity/v1", current_cid: `bafkrei${digest.slice(0, 52)}`,
@@ -56,7 +56,7 @@ const PLACES = [
 export async function openLargeFolder({ objects, answer = () => undefined, slower = 1, uri = FOLDER }) {
   const asked = [];
   const streams = new Set();
-  const pages = [["/apps/library/", "capsules/library/browser"], ["/apps/home/", "capsules/home/browser"]];
+  const pages = [["/apps/library/", "scripts/fixtures/former-pages/library/browser"], ["/apps/home/", "capsules/home/browser"]];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     if (url.pathname === "/api/provider/object/events/stream") {

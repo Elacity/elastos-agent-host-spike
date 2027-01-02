@@ -8,7 +8,7 @@ use super::*;
 pub fn refuse_beside_system_update(data_dir: &Path) -> Result<()> {
     anyhow::ensure!(
         !(has_queued_update(data_dir)? && controller_lease_held(&data_dir.join(DIRECTORY))),
-        "Home is installing an update that was started in System. Let it finish, then run this command again. Nothing was changed."
+        say!("cli.home_is_installing_an_update_that_was_started")
     );
     Ok(())
 }
@@ -55,4 +55,44 @@ fn controller_lease_held(directory: &Path) -> bool {
 #[cfg(not(unix))]
 fn controller_lease_held(_: &Path) -> bool {
     false
+}
+
+/// A cut can leave an update that no updater takes up again. The start of Home does
+/// it, and goes on with the program that is installed then.
+#[cfg(unix)]
+pub(super) fn finish_cut_update(data: &Path, binary: &Path) -> Result<()> {
+    use crate::first_update::Finish;
+    if !InstallTransaction::has_pending_recovery(binary) {
+        return Ok(());
+    }
+    // From this version on, System's updater takes up its own request again.
+    if InstallTransaction::system_goes_on(data, binary)? {
+        return Ok(());
+    }
+    let finished = crate::first_update::finish_cut_update(data, binary)
+        .map_err(|error| crate::install_transaction::explain_recovery(binary, error))?;
+    // Not every system runs the entry of a sign-in.
+    if matches!(finished, Finish::Done { .. }) {
+        crate::first_update::put_away_if_over(data, binary);
+    }
+    if finished
+        == (Finish::Done {
+            other_program: true,
+        })
+    {
+        eprintln!(say!("cli.the_update_was_cut_off_the_version_before"));
+        let mut installed = std::process::Command::new(binary);
+        installed.args(std::env::args_os().skip(1));
+        // It returns only when that program cannot start.
+        let error =
+            crate::install_transaction::retry_text_file_busy(|| Err::<(), _>(installed.exec()));
+        return Err(error.unwrap_err().into());
+    }
+    Ok(())
+}
+
+/// Whether System's updater is at work in this Home, or a Home that it opened.
+#[cfg(unix)]
+pub(crate) fn updater_runs(data_dir: &Path) -> bool {
+    controller_lease_held(&data_dir.join(DIRECTORY))
 }

@@ -22,6 +22,9 @@ const DEVELOPER: &str = "developer or publisher command";
 /// The ElastOS program itself. It shuts itself in before it reads the first byte
 /// of a browser, and Home does not start without that.
 const FRONT: &str = "the browser front in its own box";
+/// The ElastOS program itself. It shuts itself in before it reads the first byte
+/// of its work.
+const SHUT: &str = "the ElastOS program itself in its own box";
 /// The parent is a boxed provider, and a child cannot leave its parent's box.
 const IN_BOX: &str = "inside its provider's box";
 /// The parent runs in the Browser machine's box.
@@ -107,6 +110,18 @@ const STARTS: &[(&str, &str, usize, &str)] = &[
         OWN,
     ),
     (
+        "crates/elastos-server/src/first_update.rs",
+        "start_keeper",
+        1,
+        OWN,
+    ),
+    (
+        "crates/elastos-server/src/update_controller/beside.rs",
+        "finish_cut_update",
+        1,
+        OWN,
+    ),
+    (
         "crates/elastos-server/src/update_controller.rs",
         "command",
         1,
@@ -129,6 +144,61 @@ const STARTS: &[(&str, &str, usize, &str)] = &[
         "start",
         1,
         FRONT,
+    ),
+    ("crates/elastos-server/src/household.rs", "program", 1, OWN),
+    (
+        "crates/elastos-server/src/key_keeper/home.rs",
+        "begin",
+        1,
+        OWN,
+    ),
+    (
+        "crates/elastos-server/src/photo_reader.rs",
+        "start",
+        1,
+        SHUT,
+    ),
+    (
+        "crates/elastos-server/src/connection_module_file.rs",
+        "signed_by",
+        1,
+        SYSTEM,
+    ),
+    (
+        "crates/elastos-server/src/computer_sleep.rs",
+        "ask_macos",
+        1,
+        SYSTEM,
+    ),
+    (
+        "crates/elastos-server/src/computer_sleep.rs",
+        "caffeinate",
+        1,
+        SYSTEM,
+    ),
+    (
+        "crates/elastos-server/src/computer_sleep.rs",
+        "systemd_inhibit",
+        1,
+        SYSTEM,
+    ),
+    (
+        "crates/elastos-server/src/computer_sleep.rs",
+        "until_the_line_is_cut",
+        1,
+        SYSTEM,
+    ),
+    (
+        "crates/elastos-server/src/c_apps.rs",
+        "plain_command",
+        1,
+        DEVELOPER,
+    ),
+    (
+        "crates/elastos-server/src/service_kit.rs",
+        "build",
+        1,
+        DEVELOPER,
     ),
     (
         "crates/elastos-server/src/api/gateway_server.rs",
@@ -193,7 +263,7 @@ const STARTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/elastos-server/src/init.rs",
-        "init_component_capsule_in",
+        "print_component_steps",
         2,
         DEVELOPER,
     ),

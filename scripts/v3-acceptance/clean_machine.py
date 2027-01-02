@@ -17,7 +17,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from v3home import NoResult, Outside
+ASKED = os.umask(0o077)  # what the caller gave; v3home sets its own while it is read, and that is nothing of the machine
+os.umask(ASKED)
+from v3home import NoResult, Outside, let_macos_check  # noqa: E402
 
 if not __debug__:
     raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
@@ -80,6 +82,7 @@ class CleanMachine:
                                   capture_output=True)
             if made.returncode:
                 raise Outside("tool", f"this machine cannot compile the list of files: {made.stderr[-300:]}")
+            let_macos_check(self.spy)
         for place, there in ((self.folder, True), *((Path(place).resolve(), False) for place in away if Path(place).exists())):
             tried = subprocess.run([*self.before(), "/bin/ls", "-d", str(place)], cwd=self.folder, capture_output=True, text=True)
             if tried.returncode == NO_BOX:
@@ -185,6 +188,7 @@ def main():
     except (OSError, KeyError) as error:
         print(f"no clean machine here: {error}", file=sys.stderr)
         sys.exit(NO_BOX)
+    os.umask(ASKED)
     os.execv(sys.argv[split + 1], sys.argv[split + 1:])
 
 

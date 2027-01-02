@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>The screen | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html" aria-current="page">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>The screen</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#uipresent">ui.present</a></li><li><a href="#text">Text</a></li><li><a href="#lists">Lists</a></li><li><a href="#tables-cards-and-badges">Tables, cards and badges</a></li><li><a href="#controls">Controls</a></li><li><a href="#files-and-pictures">Files and pictures</a></li><li><a href="#the-answers">The answers</a></li><li><a href="#the-whole-package">The whole package</a></li><li><a href="#try-it">Try it</a></li></ul></nav>
+<p><code>elastos:ui@0.2</code>. An app describes its screen, and Home draws it. So every app looks as the person set up their Home, on a phone too, and a page reader can read it.</p>
+<h2 id="uipresent"><a href="#uipresent">ui.present</a></h2>
+<p><code>present</code> shows a whole new screen, a list of blocks. The library calls it after each event with what <code>screen</code> returns.</p>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>present: async func(document: list&lt;block&gt;) -&gt; result&lt;u64, bus-error&gt;;</code></pre></figure>
+<p>Without the library an app calls it like this:</p>
+<figure class="from"><pre tabindex="0"><code>/// The answer is the revision of this screen. Every input names the one it was made on.
+async fn show(presses: u32) -&gt; Result&lt;u64, BusError&gt; {
+    present(vec![
+        Block::Paragraph(vec![Span::Plain(format!("Presses: {presses}"))]),
+        Block::Button(Button {
+            action: "add".into(),
+            label: vec![Span::Plain("Add one".into())],
+            grant: None,
+        }),
+    ])
+    .await
+}</code></pre></figure>
+<p>Every block below is from <a href="examples.html#blocks">one example</a>, and the tests press, write and choose in it.</p>
+<h2 id="text"><a href="#text">Text</a></h2>
+<figure class="from"><pre tabindex="0"><code>page.heading(1, "Every block")?; // from 1 to 6
+
+// A note can fill a whole span, so keep its label in a separate one.
+let (label, value) = &amp;self.last;
+page.push(Block::Paragraph {
+    spans: vec![
+        Span::Plain(format!("Last: {label}")),
+        Span::Plain(value.clone()),
+    ],
+})?;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Paragraph {
+    spans: vec![
+        Span::Strong("strong, ".into()),
+        Span::Emphasis("with emphasis, ".into()),
+        Span::Code("or code".into()),
+    ],
+})?;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Code {
+    text: "let x = 1;\nlet y = 2;".into(),
+})?;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Quote {
+    paragraphs: vec![words("First paragraph."), words("Second paragraph.")],
+})?;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Rule)?;</code></pre></figure>
+<p>In the interface these five are <code>heading</code>, <code>paragraph</code>, <code>code-block</code>, <code>quote</code> and <code>rule</code>. A text is plain: Home shows <code>&lt;b&gt;</code> as these three signs. The four kinds of text are <code>plain</code>, <code>strong</code>, <code>emphasis</code> and <code>code</code>.</p>
+<h2 id="lists"><a href="#lists">Lists</a></h2>
+<p>A line of a list is text, or blocks. Such blocks hold text, buttons, fields and choices, and no further blocks.</p>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::List {
+    ordered: true,
+    items: vec![
+        Item::Spans(words("a line of text")),
+        Item::Blocks(vec![
+            Block::Paragraph {
+                spans: words("blocks, one level deep"),
+            },
+            Block::Button(Control::new("inside", "A button in a list")),
+        ]),
+    ],
+})?;</code></pre></figure>
+<h2 id="tables-cards-and-badges"><a href="#tables-cards-and-badges">Tables, cards and badges</a></h2>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Table(Table(
+    vec!["Name".into(), "Size".into()],
+    vec![
+        vec!["note".into(), "4".into()],
+        vec!["letter".into(), "12".into()],
+    ],
+)))?;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Card(Card(
+    "A card".into(),
+    "A title and a text.".into(),
+)))?;</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::StatusBadge(StatusBadge(
+    "Backup".into(),
+    "ready".into(),
+)))?;</code></pre></figure>
+<h2 id="controls"><a href="#controls">Controls</a></h2>
+<p>A control has an action, which comes back in its event, and a label. A screen has at most 8 of them, and each works once: after it the app shows a new screen.</p>
+<p>A button, and the event <code>Pressed</code>:</p>
+<figure class="from"><pre tabindex="0"><code>page.button("press", "Press me")?;</code></pre></figure>
+<p>A text field, and <code>TextSubmitted</code>. In the interface it is called <code>composer</code>. A person sends at most 1,000 bytes:</p>
+<figure class="from"><pre tabindex="0"><code>page.text_field("note", "Write a line")?;</code></pre></figure>
+<p>A switch, and <code>ToggleChanged</code>:</p>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Choice {
+    control: Control::new("alerts", "Alerts"),
+    state: Choice::Toggle(self.alerts),
+})?;</code></pre></figure>
+<p>A choice of up to 16, and <code>SelectChanged</code>:</p>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Choice {
+    control: Control::new("mode", "Mode"),
+    state: Choice::Select {
+        options: vec!["quiet".into(), "loud".into()],
+        selected: if self.loud { "loud" } else { "quiet" }.into(),
+    },
+})?;</code></pre></figure>
+<p>Tabs. Home shows one page at a time. A tab with an action also tells the app with <code>TabSelected</code>:</p>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::Tabs {
+    tabs: vec![
+        Tab(
+            words("First"),
+            words("The first page."),
+            Some("first".into()),
+            None,
+        ),
+        Tab(
+            words("Second"),
+            words("The second page."),
+            Some("second".into()),
+            None,
+        ),
+    ],
+})?;</code></pre></figure>
+<p>A question before something that cannot be undone. A yes comes as <code>Confirmed</code>, a no does nothing:</p>
+<figure class="from"><pre tabindex="0"><code>page.push(Block::ModalConfirm(Confirmation(
+    Control::new("clear", "Clear"),
+    words("Clear the last line?"),
+)))?;</code></pre></figure>
+<p>A control can depend on a permission: give it the <code>grant</code>, and Home switches it off when the permission is over.</p>
+<h2 id="files-and-pictures"><a href="#files-and-pictures">Files and pictures</a></h2>
+<p><code>file-picker-intent</code> is the button with which a person hands over a file, <code>file_picker</code> in the library. <code>media-surface</code> shows one picture from a file that the app has read, <code>picture</code> in the library. An <code>image</code> inside a list names a file in the same way. <a href="files.html#a-file-that-the-person-hands-over">Files and saved data</a> has the example.</p>
+<h2 id="the-answers"><a href="#the-answers">The answers</a></h2>
+<figure class="from"><pre tabindex="0"><code>async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, _home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+    match event {
+        Event::Pressed(action) =&gt; self.last = ("pressed ", action),
+        Event::TextSubmitted { text, .. } =&gt; self.last = ("wrote ", text),
+        Event::ToggleChanged { on, .. } =&gt; {
+            self.alerts = on;
+            self.last = ("alerts ", if on { "on" } else { "off" }.into());
+        }
+        Event::SelectChanged { option, .. } =&gt; {
+            self.loud = option == "loud";
+            self.last = ("mode ", option);
+        }
+        Event::TabSelected(action) =&gt; {
+            self.second = action == "second";
+            self.last = ("tab ", action);
+        }
+        // Only a yes arrives. A no changes nothing and sends nothing.
+        Event::Confirmed(_) =&gt; self.last = ("cleared", String::new()),
+        // Home tells the app when its screen comes to the front or leaves it.
+        Event::Opened | Event::Closed =&gt; {}
+        // Bytes that Home hands to an app without a screen of its own.
+        Event::Message(_) =&gt; {}
+        // The answer to `App::news`, which this app does not ask for.
+        Event::News(_) =&gt; {}
+        // These belong to files and permissions: see the pages about them.
+        Event::FilePicked { .. } | Event::Cancelled(_) | Event::GrantRevoked(_) =&gt; {}
+    }
+    Ok(())
+}</code></pre></figure>
+<h2 id="the-whole-package"><a href="#the-whole-package">The whole package</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>interface ui {
+  use elastos:core/types@0.1.0.{bus-error};
+  use elastos:core/handles@0.1.0.{grant};
+  variant span { plain(string), strong(string), emphasis(string), code(string) }
+  record image { grant: borrow&lt;grant&gt;, alt: string }
+  record button { action: string, label: list&lt;span&gt;, grant: option&lt;borrow&lt;grant&gt;&gt; }
+  record control { action: string, grant: option&lt;borrow&lt;grant&gt;&gt; }
+  record tab { label: list&lt;span&gt;, content: list&lt;span&gt;, selection: option&lt;control&gt; }
+  record confirmation { opener: button, prompt: list&lt;span&gt; }
+  record selection { options: list&lt;string&gt;, selected: string }
+  variant choice-state { toggle(bool), select(selection) }
+  record choice { control: button, state: choice-state }
+  record table { headers: list&lt;string&gt;, rows: list&lt;list&lt;string&gt;&gt; }
+  record card { title: string, body: string }
+  record status-badge { label: string, state: string }
+  // A block inside a list. Its lists hold spans only, so depth stops at 2.
+  variant nested {
+    heading(tuple&lt;u8, list&lt;span&gt;&gt;),
+    paragraph(list&lt;span&gt;),
+    code-block(string),
+    quote(list&lt;list&lt;span&gt;&gt;),
+    %list(tuple&lt;bool, list&lt;list&lt;span&gt;&gt;&gt;),
+    rule,
+    image(image),
+    button(button),
+    composer(button),
+    choice(choice),
+  }
+  variant item { spans(list&lt;span&gt;), blocks(list&lt;nested&gt;) }
+  variant block {
+    heading(tuple&lt;u8, list&lt;span&gt;&gt;),
+    paragraph(list&lt;span&gt;),
+    code-block(string),
+    quote(list&lt;list&lt;span&gt;&gt;),
+    %list(tuple&lt;bool, list&lt;item&gt;&gt;),
+    rule,
+    image(image),
+    button(button),
+    composer(button),
+    tabs(list&lt;tab&gt;),
+    modal-confirm(confirmation),
+    choice(choice),
+    table(table),
+    card(card),
+    status-badge(status-badge),
+    file-picker-intent(button),
+    media-surface(image),
+  }
+  // The answer is the revision of this screen. Every input names the revision
+  // that it belongs to.
+  present: async func(document: list&lt;block&gt;) -&gt; result&lt;u64, bus-error&gt;;
+}</code></pre></figure>
+<h2 id="try-it"><a href="#try-it">Try it</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init blocks
+cd blocks</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="interface-core.html">The core interface</a><a class="next" href="interface-modules.html">Parts of an app</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

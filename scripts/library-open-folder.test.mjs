@@ -1,6 +1,7 @@
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { extname } from "node:path";
 import test from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
@@ -58,7 +59,7 @@ async function openLibrary(t, folders, { windows = 1, closed = [] } = {}) {
     try {
       const [, app, file] = /^\/apps\/([a-z-]+)\/(.*)$/.exec(pathname);
       return send(200, types[extname(file || "index.html")] || "application/octet-stream",
-        await readFile(new URL(`${app}/browser/${file || "index.html"}`, capsules)));
+        await readFile(new URL(`../${pageFolder(app)}/${file || "index.html"}`, capsules)));
     } catch {
       return send(404, "text/plain", "");
     }

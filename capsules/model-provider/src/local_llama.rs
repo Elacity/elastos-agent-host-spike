@@ -76,17 +76,37 @@ impl LocalTiming {
     }
 }
 
-/// Local engines, at most one running at a time. Runs are serialized; an
-/// engine is stopped after `idle_delay` without a run and restarted on demand.
+const REST_CHECK: Duration = Duration::from_secs(5);
+const MAX_REST: Duration = Duration::from_secs(600);
 
+#[derive(Default)]
+struct Reading {
+    run_id: String,
+    last: Option<tokio::time::Instant>,
+    until: Option<tokio::time::Instant>,
+    resting: bool,
+}
+
+impl Reading {
+    fn active(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.last
+            .is_some_and(|at| now - at < Duration::from_secs(35))
+            && self.until.is_some_and(|until| now < until)
+    }
+}
+
+/// Local engines, at most one running at a time. Runs are serialized. A
+/// visible answer may keep its engine ready past the usual idle release.
 #[derive(Clone)]
 pub(crate) struct LocalLlamaEngines {
     engines: Arc<Mutex<BTreeMap<String, String>>>,
     runtime_sockets: Arc<RwLock<BTreeMap<String, String>>>,
     runtime_aliases: Arc<RwLock<BTreeMap<String, String>>>,
-    execution: Arc<Semaphore>,
+    pub(crate) execution: Arc<Semaphore>,
     exit_fault: Arc<std::sync::Mutex<Option<LocalLlamaFault>>>,
     idle_release: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    reading: Arc<std::sync::Mutex<Reading>>,
     idle_delay: Duration,
     read_memory_pressure: crate::local_memory::MemoryPressureReader,
     pressure_interval: Duration,
@@ -202,6 +222,7 @@ impl LocalLlamaEngines {
             execution: Arc::new(Semaphore::new(1)),
             exit_fault: Arc::new(std::sync::Mutex::new(None)),
             idle_release: Arc::new(std::sync::Mutex::new(None)),
+            reading: Arc::default(),
             idle_delay: IDLE_RELEASE_DELAY,
             read_memory_pressure: crate::local_memory::memory_pressure,
             pressure_interval: PRESSURE_CHECK_INTERVAL,
@@ -225,20 +246,6 @@ impl LocalLlamaEngines {
         *self.runtime_sockets.write().await = sockets;
         *self.runtime_aliases.write().await = aliases;
     }
-    /// Takes the one engine for the next run, or nothing while another run has
-    /// it. Of two runs that ask at the same moment only one gets it.
-    pub(crate) fn free_turn(&self) -> Option<OwnedSemaphorePermit> {
-        self.execution.clone().try_acquire_owned().ok()
-    }
-    pub(crate) async fn begin_run(&self) -> Result<LocalRun, LocalLlamaFault> {
-        let permit = self
-            .execution
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| LocalLlamaFault::Failed)?;
-        Ok(self.begin_turn(permit).await)
-    }
     pub(crate) async fn begin_turn(&self, permit: OwnedSemaphorePermit) -> LocalRun {
         self.cancel_idle_release();
         {
@@ -261,6 +268,50 @@ impl LocalLlamaEngines {
             task.abort();
         }
     }
+    pub(crate) fn start_answer(&self, run_id: &str) {
+        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Reading {
+            run_id: run_id.into(),
+            ..Reading::default()
+        };
+    }
+
+    pub(crate) fn looked_at(&self, view: &serde_json::Value) {
+        let data = &view["data"];
+        let mut reading = self.reading.lock().unwrap_or_else(|p| p.into_inner());
+        if data["terminal"]["status"] == "completed" && data["run_id"] == reading.run_id {
+            let now = tokio::time::Instant::now();
+            reading.last = Some(now);
+            reading.until.get_or_insert(now + MAX_REST);
+        }
+    }
+
+    pub(crate) async fn end_rest_for_new_model(&self, sockets: &serde_json::Value) {
+        let known = self.runtime_sockets.read().await;
+        if !sockets
+            .as_object()
+            .is_some_and(|map| map.keys().any(|id| !known.contains_key(id)))
+        {
+            return;
+        }
+        drop(known);
+        // The coordinator has no workers and serializes this refresh with new runs.
+        // Leave the idle task alive until the broker confirms the stop.
+        let mut engines = self.engines.lock().await;
+        {
+            let mut reading = self.reading.lock().unwrap_or_else(|p| p.into_inner());
+            if !reading.resting {
+                return;
+            }
+            reading.until = None;
+            reading.run_id.clear();
+        }
+        let ids: Vec<_> = engines.keys().cloned().collect();
+        for id in ids {
+            // An unconfirmed stop stays owned and the idle task retries it.
+            let _ = release(&mut engines, &id, "switch").await;
+        }
+    }
+
     fn schedule_idle_release(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -272,15 +323,31 @@ impl LocalLlamaEngines {
         let engines = self.engines.clone();
         let execution = self.execution.clone();
         let delay = self.idle_delay;
+        let reading = self.reading.clone();
+        reading.lock().unwrap_or_else(|p| p.into_inner()).until =
+            Some(tokio::time::Instant::now() + MAX_REST);
         *task = Some(runtime.spawn(async move {
             sleep(delay).await;
-            let Ok(_permit) = execution.try_acquire() else {
-                return;
-            };
-            let mut engines = engines.lock().await;
-            let ids: Vec<_> = engines.keys().cloned().collect();
-            for id in ids {
-                let _ = release(&mut engines, &id, "idle").await;
+            loop {
+                {
+                    // Keep the turn until Runtime replies. The next question queues
+                    // behind the release, then cancels this timer when it starts.
+                    let Ok(_permit) = execution.try_acquire() else {
+                        return;
+                    };
+                    let mut engines = engines.lock().await;
+                    let read = reading.lock().unwrap_or_else(|p| p.into_inner()).active();
+                    let reason = if read { "rest" } else { "idle" };
+                    let ids: Vec<_> = engines.keys().cloned().collect();
+                    for id in ids {
+                        let _ = release(&mut engines, &id, reason).await;
+                    }
+                    if engines.is_empty() {
+                        return;
+                    }
+                    reading.lock().unwrap_or_else(|p| p.into_inner()).resting = true;
+                }
+                sleep(REST_CHECK).await;
             }
         }));
     }
@@ -313,7 +380,9 @@ impl LocalLlamaEngines {
         let mut engines = self.engines.lock().await;
         let ids: Vec<_> = engines.keys().filter(|id| *id != offer).cloned().collect();
         for id in ids {
-            release(&mut engines, &id, "switch").await?;
+            release(&mut engines, &id, "switch")
+                .await
+                .map_err(|_| LocalLlamaFault::StopUnconfirmed)?;
         }
         engines.insert(offer.into(), socket.clone());
         drop(engines);
@@ -333,6 +402,7 @@ impl LocalLlamaEngines {
                         matches!(
                             fault,
                             LocalLlamaFault::Timeout
+                                | LocalLlamaFault::StopUnconfirmed
                                 | LocalLlamaFault::UserNamespacesRestricted { .. }
                                 | LocalLlamaFault::MemoryUnavailable { .. }
                                 | LocalLlamaFault::MemoryObservationUnavailable
@@ -447,6 +517,9 @@ async fn release(
         let response = crate::runtime_socket::send(request, Some(socket), REQUEST_LIMIT)
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
+        if reason == "rest" && response.status() == reqwest::StatusCode::ACCEPTED {
+            return Ok(());
+        }
         if response.status() != reqwest::StatusCode::NO_CONTENT {
             return Err(LocalLlamaFault::Failed);
         }
@@ -711,6 +784,7 @@ mod tests {
     async fn local_engine_start_failure_is_recorded_before_release() {
         for fault in [
             LocalLlamaFault::StartFailed,
+            LocalLlamaFault::StopUnconfirmed,
             LocalLlamaFault::UserNamespacesRestricted { apparmor: true },
             LocalLlamaFault::UserNamespacesRestricted { apparmor: false },
         ] {
@@ -793,14 +867,21 @@ mod tests {
         assert_eq!(next.exit_fault().await, None);
     }
 
-    async fn broker(
-        health_reply: bool,
-    ) -> (
+    type Broker = (
         tempfile::TempDir,
         LocalLlamaEngines,
         tokio::sync::mpsc::UnboundedReceiver<String>,
         tokio::task::JoinHandle<()>,
-    ) {
+    );
+
+    async fn broker(health_reply: bool) -> Broker {
+        broker_with_release_failure(health_reply, false).await
+    }
+
+    async fn broker_with_release_failure(health_reply: bool, fail_first_stop: bool) -> Broker {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fail_first_stop = Arc::new(AtomicBool::new(fail_first_stop));
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let socket = root.path().join("broker.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -808,6 +889,7 @@ mod tests {
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let send = send.clone();
+                let fail_first_stop = fail_first_stop.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     while !request.ends_with(b"\r\n\r\n") {
@@ -826,11 +908,16 @@ mod tests {
                     stream.read_exact(&mut body).await.unwrap();
                     if headers.starts_with("POST /release ") {
                         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        send.send(body["reason"].as_str().unwrap().into()).unwrap();
-                        stream
-                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                            .await
-                            .unwrap();
+                        let reason = body["reason"].as_str().unwrap();
+                        send.send(reason.into()).unwrap();
+                        let response: &[u8] = if reason == "rest" {
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n"
+                        } else if fail_first_stop.swap(false, Ordering::Relaxed) {
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+                        };
+                        stream.write_all(response).await.unwrap();
                     } else {
                         if !health_reply {
                             std::future::pending::<()>().await;
@@ -874,10 +961,8 @@ mod tests {
         assert!(endpoint.unix_socket.is_some());
     }
 
-    #[tokio::test]
-    async fn s3_l_timeout_releases_loading_engine_before_returning() {
-        let (_root, engines, mut reasons, broker) = broker(false).await;
-        let settings = LocalLlamaSettings {
+    fn settings() -> LocalLlamaSettings {
+        LocalLlamaSettings {
             context_size: 256,
             parallel: 1,
             threads: 1,
@@ -886,10 +971,41 @@ mod tests {
             health_timeout_ms: 1000,
             shutdown_timeout_ms: 1000,
             enable_thinking: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_switch_reports_stop_unconfirmed_and_retains_only_the_previous_engine() {
+        let (root, engines, mut reasons, broker) = broker_with_release_failure(true, true).await;
+        warm(&engines).await;
+        let previous = engines.engines.lock().await["a"].clone();
+        engines
+            .update_runtime_sockets(
+                BTreeMap::from([("b".into(), root.path().join("b.sock").display().to_string())]),
+                BTreeMap::from([("b".into(), "other-alias".into())]),
+            )
+            .await;
+
         assert_eq!(
             engines
-                .endpoint_with_timeout("a", &settings, Duration::from_millis(20), None, None)
+                .endpoint_with_timeout("b", &settings(), Duration::from_secs(5), None, None)
+                .await,
+            Err(LocalLlamaFault::StopUnconfirmed)
+        );
+        assert_eq!(reasons.try_recv().unwrap(), "switch");
+        assert_eq!(
+            *engines.engines.lock().await,
+            BTreeMap::from([("a".into(), previous)])
+        );
+        broker.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_l_timeout_releases_loading_engine_before_returning() {
+        let (_root, engines, mut reasons, broker) = broker(false).await;
+        assert_eq!(
+            engines
+                .endpoint_with_timeout("a", &settings(), Duration::from_millis(20), None, None)
                 .await,
             Err(LocalLlamaFault::Timeout)
         );
@@ -1007,6 +1123,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unconfirmed_idle_and_switch_releases_retry_after_five_seconds() {
+        for reason in ["idle", "switch"] {
+            let (_root, engines, mut reasons, broker) =
+                broker_with_release_failure(true, true).await;
+            warm(&engines).await;
+            let run = engines.begin_run().await.unwrap();
+            engines.start_answer("one");
+            tokio::time::pause();
+            drop(run);
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(40)).await;
+            if reason == "switch" {
+                engines.looked_at(
+                    &serde_json::json!({"data":{"run_id":"one","terminal":{"status":"completed"}}}),
+                );
+            }
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                if reason == "switch" {
+                    assert_eq!(reasons.recv().await.unwrap(), "rest");
+                    engines
+                        .end_rest_for_new_model(&serde_json::json!({"b":"new"}))
+                        .await;
+                }
+                assert_eq!(reasons.recv().await.unwrap(), reason);
+                assert!(engines.retains_artifacts().await, "503 lost ownership");
+            })
+            .await
+            .unwrap();
+
+            // A retry takes the permit before it can reach the locked map.
+            tokio::time::pause();
+            let held = engines.engines.lock().await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert_eq!(engines.execution.available_permits(), 1);
+            assert!(reasons.is_empty());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(engines.execution.available_permits(), 0);
+            tokio::time::resume();
+            drop(held);
+            let idle = engines.idle_release.lock().unwrap().take().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), idle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reasons.try_recv().unwrap(), "idle");
+            assert!(!engines.retains_artifacts().await);
+            broker.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_visible_answer_rests_and_a_new_model_ends_the_rest() {
+        let (_root, engines, mut reasons, broker) = broker(true).await;
+        warm(&engines).await;
+        let run = engines.begin_run().await.unwrap();
+        engines.start_answer("one");
+        tokio::time::pause();
+        drop(run);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(40)).await;
+        engines.looked_at(
+            &serde_json::json!({"data":{"run_id":"one","terminal":{"status":"completed"}}}),
+        );
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(reasons.recv().await.unwrap(), "rest");
+            assert!(engines.retains_artifacts().await);
+            let sockets = serde_json::json!({"a":"same", "b":"new"});
+            engines.end_rest_for_new_model(&sockets).await;
+            assert_eq!(reasons.recv().await.unwrap(), "switch");
+            assert!(!engines.retains_artifacts().await);
+        })
+        .await
+        .unwrap();
+        engines.cancel_idle_release();
+        broker.abort();
+    }
+
+    #[tokio::test]
+    async fn a_question_waits_for_the_previous_release_to_finish() {
+        let (_root, engines, mut reasons, broker) = broker(true).await;
+        warm(&engines).await;
+        // Hold the release after it takes the permit, before the broker sees it.
+        let held = engines.engines.lock().await;
+        tokio::time::pause();
+        engines.schedule_idle_release();
+        tokio::task::yield_now().await;
+        tokio::time::advance(IDLE_RELEASE_DELAY).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engines.execution.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let place = engines.stand_in_line();
+        assert!(place.waits());
+        drop(held);
+        let next = tokio::time::timeout(Duration::from_secs(2), engines.turn_of(place))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reasons.try_recv().unwrap(), "idle");
+        assert!(!engines.retains_artifacts().await);
+        drop(next);
+        engines.cancel_idle_release();
+        broker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_last_completed_run_can_keep_an_engine_for_ten_minutes() {
+        let engines = LocalLlamaEngines::default();
+        engines.start_answer("current");
+        let look = |id: &str, status: &str| {
+            engines.looked_at(
+                &serde_json::json!({"data":{"run_id":id, "terminal":{"status":status}}}),
+            );
+        };
+        let reading = || engines.reading.lock().unwrap().active();
+        look("prior", "completed");
+        for status in ["failed", "cancelled", "settlement_unknown", "running"] {
+            look("current", status);
+            assert!(!reading());
+        }
+        for _ in 0..30 {
+            look("current", "completed");
+            assert!(reading());
+            tokio::time::advance(Duration::from_secs(20)).await;
+        }
+        look("current", "completed");
+        assert!(!reading());
+        engines.start_answer("next");
+        look("next", "completed");
+        assert!(reading());
+        tokio::time::advance(Duration::from_secs(35)).await;
+        assert!(!reading());
+    }
+
+    #[tokio::test]
     async fn idle_release_skips_when_run_permit_is_held() {
         let (_root, engines, mut reasons, broker) = broker(true).await;
         warm(&engines).await;
@@ -1030,7 +1290,7 @@ mod tests {
 
     #[test]
     fn engine_argument_vector_is_exact() {
-        use elastos_common::local_engine::{Settings, BATCH_SIZE, UBATCH_SIZE};
+        use elastos_common::local_engine::Settings;
         use std::{ffi::OsString, path::Path};
 
         let settings = Settings {
@@ -1054,9 +1314,9 @@ mod tests {
             "--parallel",
             "1",
             "--batch-size",
-            &BATCH_SIZE.to_string(),
+            "512",
             "--ubatch-size",
-            &UBATCH_SIZE.to_string(),
+            "512",
             "--cache-ram",
             "0",
             "--threads",
@@ -1065,6 +1325,8 @@ mod tests {
             "1",
             "--gpu-layers",
             "99",
+            "--fit",
+            "off",
             "--alias",
             "alias",
         ]

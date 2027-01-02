@@ -29,14 +29,14 @@
       "inventory": [
         "[mark: walletconnect.png]",
         "WalletConnect",
-        "Allow WalletConnect to use the internet?",
+        "Allow WalletConnect web access?",
         "Answer in Inbox to get your QR code.",
         "Show Request [primary]",
         "Cancel [bordered secondary]"
       ],
       "focus": null,
       "copy": {
-        "status": "Allow WalletConnect to use the internet?",
+        "status": "Allow WalletConnect web access?",
         "notice": "Answer in Inbox to get your QR code.",
         "afterNote": ""
       },
@@ -1089,7 +1089,7 @@
       "inventory": [
         "[mark: walletconnect.png]",
         "WalletConnect",
-        "Allow WalletConnect to use the internet?",
+        "Allow WalletConnect web access?",
         "Browser · example.org",
         "Sign a message",
         "Sign in to example.org.",
@@ -1100,7 +1100,7 @@
       ],
       "focus": null,
       "copy": {
-        "status": "Allow WalletConnect to use the internet?",
+        "status": "Allow WalletConnect web access?",
         "notice": "Answer in Inbox to send this message.",
         "afterNote": ""
       },
@@ -1324,12 +1324,12 @@
       "inventory": [
         "[mark: walletconnect.png]",
         "WalletConnect",
-        "Internet access is allowed.",
+        "Web access is allowed.",
         "Connect wallet [primary]"
       ],
       "focus": "connect",
       "copy": {
-        "status": "Internet access is allowed.",
+        "status": "Web access is allowed.",
         "notice": "",
         "afterNote": ""
       },
@@ -3435,7 +3435,7 @@
         "Sign in to Notes.",
         "bc1qxy2k…hx0wlh · Bitcoin",
         "Select Bitcoin mainnet in UniSat, then check network.",
-        "Check network [primary]",
+        "Check chain [primary]",
         "Open Wallet [quiet secondary]"
       ],
       "focus": "check-access",
@@ -3460,7 +3460,7 @@
         "Sign in to Notes.",
         "bc1qxy2k…hx0wlh · Bitcoin",
         "Select Bitcoin mainnet in UniSat, then check network.",
-        "Check network [primary]",
+        "Check chain [primary]",
         "Open Wallet [quiet secondary]"
       ],
       "focus": "check-access",
@@ -3485,7 +3485,7 @@
         "Sign in to Notes.",
         "bc1qxy2k…hx0wlh · Bitcoin",
         "Select Bitcoin mainnet in UniSat, then check network.",
-        "Check network [primary]",
+        "Check chain [primary]",
         "Open Wallet [quiet secondary]"
       ],
       "focus": "check-access",

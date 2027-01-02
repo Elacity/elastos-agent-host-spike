@@ -9,7 +9,7 @@ use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationAnyV1, CanonicalContract, ContentAccessIdV1, Digest32,
     EncryptedContentIdentityV1, EvmContractAddressV1, EvmFunctionSelectorV1,
     RightsEvaluationEvidenceV1, RightsExpectedItemV1, RightsObservationFinalityV1,
-    RightsPolicyBodyV1, RightsSubjectSourceV1, RuntimeIssuerPolicyV1, RuntimeOperationIssuerKeyV1,
+    RightsPolicyBodyV1, RightsSubjectSourceV1, RuntimeOperationIssuerKeyV1,
     RuntimeReleaseOperationAnyV1, WalletAddress, MAX_RIGHTS_EVIDENCE_LIFETIME_SECS,
 };
 use serde_json::{json, Value};
@@ -33,6 +33,10 @@ mod public_ip;
 mod rpc;
 mod validation;
 use protected_content_tx::{reverted_mint_receipt_answer, rpc_source_host, RevertedMintReceipt};
+
+#[cfg(test)]
+#[path = "../../../elastos/crates/elastos-server/src/api/method_examples.rs"]
+mod method_examples;
 
 #[cfg(test)]
 mod tests;
@@ -180,8 +184,8 @@ const PROTECTED_CONTENT_NATIVE_PAY_TOKEN_DECIMALS: u8 = 18;
 /// differs, so this is the neutral one.
 const PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL: &str = "native";
 
-/// A resale cut is carried in deci-percent, so 900 is 90%. The whole sale is
-/// the ceiling; anything above it is not a share.
+/// The reseller's share in deci-percent, so 900 is 90%. Library asks no more than
+/// the contract takes (950); a mint of an earlier version may hold the whole sale.
 const PROTECTED_CONTENT_RESELLER_CUT_MAX: u16 = 1000;
 const PROTECTED_CONTENT_CREATOR_ACCESS_TOKEN_ROLE: u64 = 1;
 const PROTECTED_CONTENT_CREATOR_ROYALTY_SHARE_ROLE: u64 = 2;
@@ -1189,7 +1193,7 @@ impl ChainProvider {
         Response::ok(json!({
             "network": network.id,
             "address": address,
-            "balance_sats": confirmed.saturating_add(mempool),
+            "balance_sats": (i128::from(confirmed) + i128::from(mempool)).max(0),
             "confirmed_sats": confirmed,
             "mempool_sats": mempool,
             "native_symbol": network.native_symbol,
@@ -1601,10 +1605,12 @@ impl ChainProvider {
                     .ok()
                     .map(AuthenticatedRuntimeReleaseOperationAnyV1::V1)
             }
-            RuntimeReleaseOperationAnyV1::V2(operation) => operation
-                .verify(RuntimeIssuerPolicyV1::Declared, now)
-                .ok()
-                .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2),
+            RuntimeReleaseOperationAnyV1::V2(_) | RuntimeReleaseOperationAnyV1::V2Direct(_) => {
+                operation
+                    .verify_declared_v2(now)
+                    .and_then(Result::ok)
+                    .map(AuthenticatedRuntimeReleaseOperationAnyV1::V2)
+            }
         };
         let Some(authenticated) = authenticated else {
             return Response::error(
@@ -1617,10 +1623,9 @@ impl ChainProvider {
                 operation.statement().policy_body(),
                 operation.statement().evidence_request(),
             ),
-            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => (
-                operation.statement().policy_body(),
-                operation.statement().evidence_request(),
-            ),
+            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
+                (operation.policy_body(), operation.evidence_request())
+            }
         };
         let operation_expires_at = authenticated.expires_at();
         if let Err(err) = request.validate_against_policy(policy) {
@@ -1716,9 +1721,7 @@ impl ChainProvider {
             AuthenticatedRuntimeReleaseOperationAnyV1::V1(operation) => {
                 operation.statement().issued_at()
             }
-            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
-                operation.statement().issued_at()
-            }
+            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => operation.issued_at(),
         };
         if read_ended_at
             .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
@@ -6047,100 +6050,11 @@ impl FinalizedObservation for ProtectedContentItemOffersObservation {
     }
 }
 
-/// Read a batch together and return the answers in source order.
-fn read_sources_in_parallel<T: Send>(
-    sources: &[String],
-    read: &(impl Fn(&str) -> T + Sync),
-) -> Vec<T> {
-    let Some((first, remaining)) = sources.split_first() else {
-        return Vec::new();
-    };
-    std::thread::scope(|scope| {
-        let calls = remaining
-            .iter()
-            .map(|url| scope.spawn(|| read(url)))
-            .collect::<Vec<_>>();
-        let first_reading = read(first);
-        std::iter::once(first_reading)
-            .chain(
-                calls
-                    .into_iter()
-                    .map(|call| call.join().expect("chain observation panicked")),
-            )
-            .collect()
-    })
-}
-
-/// R47: a corroborated read has what it needs once two observations agree on
-/// the same finalized block hash and the same tuple. Asking further sources
-/// then only multiplies load on public RPCs that rate-limit.
-fn two_observations_agree<T>(observed: &[(String, T)]) -> bool
-where
-    T: FinalizedObservation + PartialEq,
-{
-    observed.iter().enumerate().any(|(index, (_, first))| {
-        observed[index + 1..].iter().any(|(_, second)| {
-            first.finalized_block_hash() == second.finalized_block_hash() && first == second
-        })
-    })
-}
-
-/// R32 / SM-I5: independent evidence sources legitimately lag each other by
-/// a block or more in what they consider finalized (finality is monotone,
-/// so the lowest finalized head is final on every source). When the sources'
-/// finalized heads do not already agree, this pins every source to the
-/// lowest finalized block among them and asks `refetch_at` to re-observe
-/// each one there -- the block must be canonical there by hash -- so the
-/// corroboration that follows compares the same finalized state everywhere
-/// instead of requiring the sources to race finality into agreement.
-///
-/// Shared by the rights read and by the item / kid-binding / item-offers
-/// reads so the algorithm exists exactly once.
-fn pin_to_lowest_finalized<T, F>(observed: &[(String, T)], mut refetch_at: F) -> Vec<T>
-where
-    T: FinalizedObservation + Clone,
-    F: FnMut(&str, &T) -> Option<T>,
-{
-    let Some(pin) = lowest_finalized_pin(observed) else {
-        return observed
-            .iter()
-            .map(|(_, observation)| observation.clone())
-            .collect();
-    };
-    let mut pinned = Vec::with_capacity(observed.len());
-    for (rpc_url, _) in observed {
-        if let Some(repinned) = refetch_at(rpc_url, &pin) {
-            pinned.push(repinned);
-        }
-    }
-    pinned
-}
-
-/// The block [`pin_to_lowest_finalized`] re-observes every source at, or
-/// `None` when the observations stand as they are: fewer than two, or
-/// finalized heads that already agree. The rights read, which re-observes its
-/// sources together, decides with this same rule.
-fn lowest_finalized_pin<T>(observed: &[(String, T)]) -> Option<T>
-where
-    T: FinalizedObservation + Clone,
-{
-    if observed.len() < 2 {
-        return None;
-    }
-    let reference = &observed[0].1;
-    let heads_agree = observed[1..].iter().all(|(_, observation)| {
-        observation.finalized_block_number() == reference.finalized_block_number()
-            && observation.finalized_block_hash() == reference.finalized_block_hash()
-    });
-    if heads_agree {
-        return None;
-    }
-    observed
-        .iter()
-        .map(|(_, observation)| observation)
-        .min_by_key(|observation| observation.finalized_block_number())
-        .cloned()
-}
+#[path = "finalized_reads.rs"]
+mod finalized_reads;
+use finalized_reads::{
+    lowest_finalized_pin, pin_to_lowest_finalized, read_sources_in_parallel, two_observations_agree,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProtectedContentRightsObservationKind {

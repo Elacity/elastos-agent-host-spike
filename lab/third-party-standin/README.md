@@ -16,7 +16,7 @@ What this lab holds:
 - One no-name tripwire. A search of `elastos/crates/` for the stand-in name returns nothing.
 - One open row, declared limits are descriptive today. The log range and the topic message limit live in interface `input_schema`. The Runtime treats interface descriptors as discoverability metadata. No manifest field enforces those numbers. The owner is the P2-10 hook slices.
 
-The provider network right (named hosts, loopback) is a WAITING row. It waits for Sash's ruling and Rong's answer. This lab builds nothing for it.
+The provider network right (named hosts, loopback) is a WAITING row. It waits for a decision of the maintainer. This lab builds nothing for it.
 
 This crate does not depend on `elastos-server`. The wallet, chain, Carrier, approval, and install doors live there, so those rows read the server source.
 
@@ -32,7 +32,7 @@ The inventory rows watch the named files and call shapes below. A hook built in 
 | H1b | `elastos-runtime/src/provider/registry.rs`: held-scheme refusal and the first provider's answer. |
 | H2 | `elastos-server/src/api/gateway_browser_wallet.rs` and `api/gateway_provider_proxy.rs`: uses of `BROWSER_CAPSULE_ID`. |
 | H3 | `elastos-server/src/api/gateway_browser_wallet_reads.rs`: internet gate call argument and `.asks` or `.input_schema` field access. |
-| H4 | `elastos-server/src/carrier.rs`: wire maximum expression and uses, plus `topic_pattern` references. |
+| H4 | `elastos-server/src/carrier.rs` and `carrier/gossip_state.rs`: wire maximum expression and uses, plus `topic_pattern` references. |
 | H5 | `elastos-server/src/provider_resource.rs`: operation action map and approval reads; `api/handlers/provider.rs`: approval reads; production Rust under `elastos/crates/`: calls to the action map. |
 | H6 | `elastos-server/src/stage_cmd.rs`, `run_cmd.rs`, `main.rs`, and `runtime.rs`: stage and run calls, plus named calls for registration, routing, bundle admission, and start in the launch functions specified in `tests/matrix.rs`. |
 | Declared-limits | `fixtures/app/capsule.json`, `fixtures/rows.json`, and `elastos-common/src/manifest.rs`: fixture limit keys, manifest fields, and validation reads. |

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#050608">
+  <title>ElastOS Home</title>
+  <link rel="icon" href="home.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="page.css">
+  <script src="page.js" defer></script>
+</head>
+<body>
+  <main>
+    <img class="mark" src="home.svg" width="76" height="76" alt="">
+    <section id="now">
+      <div role="status" aria-live="polite">
+        <h1 id="title"></h1>
+        <p id="text"></p>
+      </div>
+      <div class="bar" id="bar" role="progressbar" aria-labelledby="text" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+      <p class="small" id="count" hidden></p>
+      <ul id="left" hidden></ul>
+      <div class="actions">
+        <button type="button" class="main" data-do="install" data-in="new" hidden>Install</button>
+        <button type="button" class="main" data-do="open" data-in="running" hidden>Open Home</button>
+        <button type="button" class="main" data-do="start" data-in="stopped" hidden>Start Home</button>
+        <button type="button" class="main" id="again" hidden>Try again</button>
+        <button type="button" data-do="stop" data-in="starting running" hidden>Stop Home</button>
+        <button type="button" data-do="log" data-in="trouble" id="log" hidden>Show the exact reason</button>
+      </div>
+      <label class="switch" data-in="new running stopped" hidden>
+        <input type="checkbox" role="switch" id="with">
+        <i aria-hidden="true"></i>
+        <span>Home starts with your computer<small>It stays locked until you open it.</small></span>
+      </label>
+      <p class="small foot" data-in="running stopped" hidden><span id="version"></span><button type="button" class="link" id="ask">Remove Home…</button></p>
+    </section>
+
+    <form id="remove" hidden>
+      <h1>Remove Home from this computer?</h1>
+      <fieldset>
+        <legend class="hidden">What happens to your things</legend>
+        <label class="choice"><input type="radio" name="what" value="keep" checked>
+          <span><b>Keep my things here</b>Your files, your apps, your name, your people and your wallets stay on this computer. When you install Home again, it goes on where it was.</span></label>
+        <label class="choice"><input type="radio" name="what" value="all">
+          <span><b>Delete everything</b>Your files, your apps, your name, your people and your wallets are gone from this computer.</span></label>
+      </fieldset>
+      <div id="sure" hidden>
+        <p>Only a Recovery Kit brings back your name, your people and your wallet. Nothing brings back your files. Without a kit nobody can help, not even we.</p>
+        <label for="typed">Type <b>delete everything</b> to go on</label>
+        <input type="text" id="typed" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <p id="remove-status" role="status"></p>
+      <div class="actions">
+        <button type="button" class="main" id="keep">Keep Home</button>
+        <button type="submit" class="danger" id="yes">Remove Home</button>
+      </div>
+    </form>
+
+    <section id="lost" hidden>
+      <h1>This page has ended</h1>
+      <p>Open ElastOS Home again from your apps.</p>
+    </section>
+  </main>
+</body>
+</html>

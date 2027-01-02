@@ -1,0 +1,10 @@
+{
+  "documents.document_outline": "Gliederung des Dokuments",
+  "documents.this_document_is_empty_documents_shows_text": "Dieses Dokument ist leer. Dokumente zeigt Text und kann ihn noch nicht ändern.",
+  "documents.more_content_is_not_shown_here_choose_next": "… hier wird nicht alles gezeigt. Wähle „Weiter“.",
+  "documents.next": "Weiter",
+  "documents.not_shown_name_why": "Nicht gezeigt: {name} {why}",
+  "documents.no_document_is_open": "Kein Dokument ist offen",
+  "documents.documents_shows_markdown_and_text_files": "Dokumente zeigt Markdown- und Textdateien.",
+  "documents.to_read_one_open_it_in_library_its_name_ends": "Um eine zu lesen, öffne sie in der Bibliothek. Ihr Name endet auf .md oder .txt."
+}

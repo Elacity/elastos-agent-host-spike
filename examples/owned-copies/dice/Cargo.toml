@@ -1,0 +1,22 @@
+[package]
+name = "dice-cup"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+elastos-owned-copy = { path = "../library" }
+elastos-capsule-os = { path = "../../../elastos/crates/elastos-capsule-os" }
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

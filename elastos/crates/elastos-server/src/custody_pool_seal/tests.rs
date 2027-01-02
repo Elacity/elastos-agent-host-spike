@@ -11,8 +11,8 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::crypto::DomainSigner as _;
 use base64::Engine as _;
-use ed25519_dalek::Signer as _;
 use elastos_protected_content_contracts::{
     CanonicalContract, NodePublicKey, RuntimeOperationIssuerKeyV1, SealSessionAttestationV1,
     SignedMintRequestV1, SignedPoolDescriptorAnyV1, SignedSealSessionAttestationV1,
@@ -167,7 +167,8 @@ impl RemoteObjectUploadStaging {
             finalized.session_id == self.attestation.session_id(),
             "seal_finalize_binding_mismatch"
         );
-        let (device_key, local_endpoint) = elastos_identity::load_existing_did(data_dir)?;
+        let device_key = elastos_identity::existing_runtime_signer(data_dir)?;
+        let local_endpoint = device_key.did().to_string();
         let sealer = self.attestation.sealer_node_public_key();
         anyhow::ensure!(
             self.descriptor.member_peer_did(sealer) == Some(local_endpoint.as_str()),
@@ -210,7 +211,7 @@ impl RemoteObjectUploadStaging {
             authorization,
         };
         let now = crate::auth::now_ts();
-        let sign = |bytes: &[u8]| device_key.sign(bytes).to_bytes();
+        let sign = |bytes: &[u8]| device_key.sign_statement_or_zeros(bytes);
         let jobs = outstanding
             .into_iter()
             .map(|(recipient, transport)| {
@@ -273,7 +274,7 @@ impl RemoteObjectUploadStaging {
             "remote sealed object has incomplete custody receipts"
         );
         let current = self.current_authority(data_dir).await?;
-        let (_, receipt_signer) = elastos_identity::load_existing_did(data_dir)?;
+        let receipt_signer = elastos_identity::existing_runtime_did(data_dir)?;
         let requirement = RuntimeContentAvailabilityRequirement::new(
             receipt_signer,
             runtime_protected_content_id(finalized.identity.encrypted_content())?,
@@ -886,7 +887,8 @@ pub async fn prepare_remote_seal_open(
     let pool = offered.pool();
     let key = crate::custody_node_card::Fingerprint::of(pool.issuer().as_bytes()).full;
     let pools = custody_consent::served_pools(data_dir)?;
-    let (device_key, endpoint) = elastos_identity::load_existing_did(data_dir)?;
+    let device_key = elastos_identity::existing_runtime_signer(data_dir)?;
+    let endpoint = device_key.did().to_string();
     let local_issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())?;
     let trusted = custody_pool_descriptor::trusted_pool_root(data_dir, pool)?
         .ok_or_else(|| anyhow::anyhow!("not_eligible_sealer"))?;

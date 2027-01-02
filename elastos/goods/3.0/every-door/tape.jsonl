@@ -1,0 +1,129 @@
+{"home":{"start":{"app":"every-door","device":"device:shelf","person":"person:shelf","session":"session:shelf"}}}
+{"app":{"present":{"call":1,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"interface: elastos:core@0.1.0"}]},{"spans":[{"plain":"version of ElastOS: there"}]},{"spans":[{"plain":"this app: bafybeig5ptjprblkyqo7p7zdcmaq3lbnhfykrr3n4dxcci7gmm4a7mpdnu"}]},{"spans":[{"plain":"named: every-door"}]},{"spans":[{"plain":"person: person:shelf"}]},{"spans":[{"plain":"their identity: false"}]},{"spans":[{"plain":"session: session:shelf"}]},{"spans":[{"plain":"device: device:shelf"}]},{"spans":[{"plain":"clock at the start: 0"}]},{"spans":[{"plain":"random bytes: 32"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":1,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":2,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":2,"with":{"granted":{"id":"right:write","person_did":null}}}}}
+{"app":{"invoke":{"body":true,"call":3,"grant":"right:write","operation":"write","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"note\":\"kept\"}"}}}}
+{"home":{"answer":{"call":3,"with":{"invoked":{"audit":"audit:1","bytes":{"text":""},"status":"stored"}}}}}
+{"app":{"request":{"actions":["read"],"call":4,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":4,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":5,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":5,"with":{"invoked":{"audit":null,"bytes":{"text":"{\"note\":\"kept\"}"},"status":"ok"}}}}}
+{"app":{"present":{"call":6,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: stored \"\" whole, ends None"}]},{"spans":[{"plain":"read: ok \"{\\\"note\\\":\\\"kept\\\"}\" whole, ends None"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":6,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":7,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":7,"with":{"granted":{"id":"right:write","person_did":null}}}}}
+{"app":{"invoke":{"body":true,"call":8,"grant":"right:write","operation":"write","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"note\":\"kept\"}"}}}}
+{"home":{"answer":{"call":8,"with":{"refused":{"text":"somebody else wrote","why":"conflict"}}}}}
+{"app":{"request":{"actions":["read"],"call":9,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":9,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":10,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":10,"with":{"invoked":{"audit":null,"bytes":{"hex":"89504e470d0a1a0a0000000d4948445200000018000000100802000000834628c20000029e4944415478da0dcc910285300040d171328ae74914cf93513c4f26f92e27937c9e4cf27134c9c7d1a40f78ef7cc01142d0097a81120c8249a005b3601158c12ad8045eb00b0e41149c824b9005b7e01154c12bf80442483a492f5192413249b464962c122b59259bc44b76c9218992537249b2e4963c922a79259ffc478a4ed12b9462504c0aad98158bc22a56c5a6f08a5d7128a2e2545c8aacb8158fa22a5ec5a7fed14837d28fa89161641ad123f3c8326247d6916dc48fec23c7481c3947ae913c728f3c2375e41df9c67fa4e934bd466906cda4d19a59b368ac66d56c1aafd93587266a4ecda5c99a5bf368aae6d57cfa1f193a436f5086c13019b461362c066b580d9bc11b76c3618886d37019b2e1363c866a780d9ff94796ced25b9465b04c166d992d8bc55a56cb66f196dd7258a2e5b45c966cb92d8fa55a5ecb67ff91a373f40ee5181c93433b66c7e2b08ed5b139bc63771c8ee8381d97233b6ec7e3a88ed7f1b97fe4e93cbd477906cfe4d19ed9b378ac67f56c1eefd93d87277a4ecfe5c99edbf378aae7f57cfe1f05ba401f508121300574600e2c011b58035bc007f6c011888133700572e00e3c811a78035ff847912ed2475464884c111d99234bc446d6c816f1913d724462e48c5c911cb9234fa446dec817ff51a24bf409951812534227e6c492b08935b1257c624f1c89983813572227eec493a88937f1a57f94e9327d466586cc94d19939b3646c66cd6c199fd933472666cecc95c9993bf3646ae6cd7cf91f15ba425f5085a1301574612e2c055b580b5bc117f6c2518885b3701572e12e3c855a780b5ff94795aed2575465a84c155d992b4bc556d6ca56f195bd725462e5ac5c955cb92b4fa556deca57ff51a36bf40dd5181a534337e6c6d2b08db5b1357c636f1c8dd8381b572337eec6d3a88db7f1357e16e02957f0d8bef10000000049454e44ae426082"},"status":"ok"}}}}}
+{"app":{"present":{"call":11,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: BusError::Conflict(\"somebody else wrote\")"}]},{"spans":[{"plain":"read: ok a picture whole"}]}]]},{"button":{"action":"go","grant":"right:read","label":[{"plain":"Go through"}]}},{"code-block":"fn door() {}"},{"quote":[[{"plain":"a quote"}]]},{"image":{"alt":"a picture","grant":"right:read"}},{"list":[false,[{"blocks":[{"heading":[3,[{"plain":"In a list"}]]},{"paragraph":[{"strong":"strong "},{"emphasis":"soft "},{"code":"code"}]},{"code-block":"let door = open;"},{"quote":[[{"plain":"said once"}],[{"plain":"said twice"}]]},{"list":[true,[{"spans":[{"plain":"first"}]},{"spans":[{"plain":"second"}]}]]},"rule",{"image":{"alt":"a picture in a list","grant":"right:read"}},{"button":{"action":"in.button","grant":null,"label":[{"plain":"Button"}]}},{"composer":{"action":"in.field","grant":null,"label":[{"plain":"Field"}]}},{"choice":{"control":{"action":"in.choice","grant":null,"label":[{"plain":"Choice"}]},"state":{"select":{"options":["one","two"],"selected":"one"}}}}]}]]}]}}}
+{"home":{"answer":{"call":11,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":12,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":12,"with":{"refused":{"text":"for this story","why":"denied"}}}}}
+{"app":{"request":{"actions":["read"],"call":13,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":13,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":14,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":14,"with":{"refused":{"text":"for this story","why":"denied"}}}}}
+{"app":{"present":{"call":15,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::Denied(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::Denied(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":15,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":16,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":16,"with":{"refused":{"text":"for this story","why":"not-found"}}}}}
+{"app":{"request":{"actions":["read"],"call":17,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":17,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":18,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":18,"with":{"refused":{"text":"for this story","why":"not-found"}}}}}
+{"app":{"present":{"call":19,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::NotFound(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::NotFound(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":19,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":20,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":20,"with":{"refused":{"text":"for this story","why":"invalid"}}}}}
+{"app":{"request":{"actions":["read"],"call":21,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":21,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":22,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":22,"with":{"refused":{"text":"for this story","why":"invalid"}}}}}
+{"app":{"present":{"call":23,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::Invalid(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::Invalid(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":23,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":24,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":24,"with":{"refused":{"text":"for this story","why":"unavailable"}}}}}
+{"app":{"request":{"actions":["read"],"call":25,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":25,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":26,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":26,"with":{"refused":{"text":"for this story","why":"unavailable"}}}}}
+{"app":{"present":{"call":27,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::Unavailable(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::Unavailable(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":27,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":28,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":28,"with":{"refused":{"text":"for this story","why":"timeout"}}}}}
+{"app":{"request":{"actions":["read"],"call":29,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":29,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":30,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":30,"with":{"refused":{"text":"for this story","why":"timeout"}}}}}
+{"app":{"present":{"call":31,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::Timeout(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::Timeout(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":31,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":32,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":32,"with":{"refused":{"text":"for this story","why":"conflict"}}}}}
+{"app":{"request":{"actions":["read"],"call":33,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":33,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":34,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":34,"with":{"refused":{"text":"for this story","why":"conflict"}}}}}
+{"app":{"present":{"call":35,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::Conflict(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::Conflict(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":35,"with":"presented"}}}
+{"home":{"event":{"pressed":"go"}}}
+{"app":{"request":{"actions":["write"],"call":36,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":36,"with":{"refused":{"text":"for this story","why":"internal"}}}}}
+{"app":{"request":{"actions":["read"],"call":37,"reason":"keep a note","resource":"localhost://Users/self/.AppData/every-door/notes.txt"}}}
+{"home":{"answer":{"call":37,"with":{"granted":{"id":"right:read","person_did":null}}}}}
+{"app":{"invoke":{"body":false,"call":38,"grant":"right:read","operation":"read","resource":"localhost://Users/self/.AppData/every-door/notes.txt","sent":{"text":"{\"max_bytes\":4096}"}}}}
+{"home":{"answer":{"call":38,"with":{"refused":{"text":"for this story","why":"internal"}}}}}
+{"app":{"present":{"call":39,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: go"}]},{"spans":[{"plain":"slept: true"}]},{"spans":[{"plain":"write: not asked, BusError::Internal(\"for this story\")"}]},{"spans":[{"plain":"read: BusError::Internal(\"for this story\")"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":39,"with":"presented"}}}
+{"home":{"event":"opened"}}
+{"app":{"present":{"call":40,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"opened"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":40,"with":"presented"}}}
+{"home":{"event":"closed"}}
+{"app":{"present":{"call":41,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"closed"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":41,"with":"presented"}}}
+{"home":{"event":{"user-input":{"hex":"1b5b41"}}}}
+{"app":{"present":{"call":42,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"keys: 3 bytes"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":42,"with":"presented"}}}
+{"home":{"event":{"message":{"text":"hello"}}}}
+{"app":{"present":{"call":43,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"message: 5 bytes"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":43,"with":"presented"}}}
+{"home":{"event":{"grant-revoked":"right:notes"}}}
+{"app":{"present":{"call":44,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"taken back: right:notes"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":44,"with":"presented"}}}
+{"home":{"event":{"cancelled":"a"}}}
+{"app":{"present":{"call":45,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"cancelled: a"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":45,"with":"presented"}}}
+{"home":{"event":{"confirmed":"b"}}}
+{"app":{"present":{"call":46,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"confirmed: b"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":46,"with":"presented"}}}
+{"home":{"event":{"tab-selected":"c"}}}
+{"app":{"present":{"call":47,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"tab: c"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":47,"with":"presented"}}}
+{"home":{"event":{"pressed":"in.button"}}}
+{"app":{"present":{"call":48,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"pressed: in.button"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":48,"with":"presented"}}}
+{"home":{"event":{"text-submitted":["in.field","d"]}}}
+{"app":{"present":{"call":49,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"text: in.field d"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":49,"with":"presented"}}}
+{"home":{"event":{"toggle-changed":["e",false]}}}
+{"app":{"present":{"call":50,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"toggle: e false"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":50,"with":"presented"}}}
+{"home":{"event":{"select-changed":["in.choice","two"]}}}
+{"app":{"present":{"call":51,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"select: in.choice two"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":51,"with":"presented"}}}
+{"home":{"event":{"file-picked":["f","shared-file:g"]}}}
+{"app":{"present":{"call":52,"document":[{"heading":[1,[{"plain":"Every door"}]]},{"list":[false,[{"spans":[{"plain":"file: f shared-file:g"}]}]]},{"button":{"action":"go","grant":null,"label":[{"plain":"Go through"}]}}]}}}
+{"home":{"answer":{"call":52,"with":"presented"}}}
+{"home":{"event":"stop-requested"}}
+{"app":{"ended":{"how":"returned","why":null}}}

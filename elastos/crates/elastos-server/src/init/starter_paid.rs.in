@@ -1,0 +1,81 @@
+//! Your paid app. It shows its content only after it has checked for itself that
+//! the person holds its pass. `screen` says what it shows, and `on_event` says
+//! what a press changes.
+//!
+//! Home checks the pass too, before it starts the app. This check is the app's
+//! own: it asks Home a question that nobody can know before, and believes only an
+//! answer that Home signed for exactly that question.
+
+use elastos_capsule_os::{export_app, App, Bus, Document, Event, HostError};
+use elastos_pass::Pass;
+
+/// `access` in this file names the item that opens the app. `elastos capsule
+/// pass` writes it there when you have put the pass up for sale in Home.
+const MANIFEST: &str = include_str!("../capsule.json");
+
+#[derive(Default)]
+struct MyApp {
+    /// What the last check found. `None`: the app has not asked yet.
+    pass: Option<Result<(), HostError>>,
+}
+
+impl App for MyApp {
+    fn screen(&self) -> Result<Document, String> {
+        let mut page = Document::new();
+        page.heading(1, "Starter")?;
+        match &self.pass {
+            None => page.paragraph("One moment. Home is looking for your pass.")?,
+            Some(Ok(())) => page.paragraph("Thank you. This is what you paid for.")?,
+            Some(Err(_)) => {
+                page.paragraph("This app stays closed until Home finds your pass.")?;
+                page.paragraph("Make sure this Home can use the wallet that holds your pass. Then select Check again.")?;
+            }
+        }
+        if self.pass.is_some() {
+            page.button("again", "Check again")?;
+        }
+        Ok(page)
+    }
+
+    async fn on_event<B: Bus>(&mut self, event: Event, home: &mut B) -> Result<(), HostError> {
+        match event {
+            Event::Opened => {}
+            Event::Pressed(action) if action == "again" => {}
+            _ => return Ok(()),
+        }
+        let found = match Pass::of(MANIFEST) {
+            Ok(pass) => pass.check(home).await,
+            Err(why) => Err(why),
+        };
+        self.pass = Some(found);
+        Ok(())
+    }
+}
+
+export_app!(MyApp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastos_capsule_os::fake::{drive, FakeHost};
+
+    // `cargo test` runs this on your computer, without Home. FakeHost says no
+    // when an app asks for its pass.
+    #[test]
+    fn without_a_pass_the_content_stays_away() {
+        let (mut app, mut home) = (MyApp::default(), FakeHost::new());
+        let stale = Some(Err(HostError::Timeout(String::new())));
+        for event in [Event::Opened, Event::Pressed("again".into())] {
+            drive(app.on_event(event, &mut home)).unwrap();
+            assert!(matches!(app.pass, Some(Err(_))));
+            assert_ne!(app.pass, stale);
+            let shown = format!("{:?}", app.screen().unwrap());
+            assert!(shown.contains("This app stays closed until Home finds your pass."));
+            assert!(shown.contains("Check again"));
+            assert!(shown.contains("wallet that holds your pass"));
+            assert!(!shown.contains("what you paid for"));
+            // Keep a refusal in the app. The next press must replace it.
+            app.pass = stale.clone();
+        }
+    }
+}

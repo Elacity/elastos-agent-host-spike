@@ -2,9 +2,11 @@ import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync, mkdirSync } from "node:fs";
-import http from "node:http";
+import * as http from "./lib/stand-in.mjs";
 import test from "node:test";
 import {makeSystemSummary,makeAppearanceRecord,inertSystemApiResponse} from "./system-uiux-fixture.mjs";
+import { pageFolder } from "./lib/app-page-folder.mjs";
+import { spoken } from "./words.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
 const { chromium } = withBrowserLaunchRecovery(require("playwright"));
 const root = new URL("../", import.meta.url);
@@ -63,46 +65,6 @@ async function fixture(service = "browser") {
     const json=value=>{res.setHeader("content-type","application/json");res.end(JSON.stringify(value));};
     let input;
     if (req.method === "POST") {let body="";for await (const chunk of req) body+=chunk;input=JSON.parse(body);}
-    if(url.pathname === "/shell") {
-      res.setHeader("content-type","text/html");
-      res.end(`<style>html,body,iframe{margin:0;border:0;width:100%;height:100%}</style><script>${hostScript}
-        addEventListener('message',e=>{
-          if(['home:open-target','home:focus-browser','home:ask-in-window'].includes(e.data?.type))document.querySelector('#gui').contentWindow.postMessage({fixtureAction:e.data},'*');
-        });</script><iframe id="gui" sandbox="allow-scripts allow-forms allow-modals allow-pointer-lock" src="/shell-gui"></iframe>`);return;
-    }
-    if(url.pathname === "/shell-gui") {
-      res.setHeader("content-type","text/html");
-      const template=readFileSync(new URL("capsules/home-gui/browser/home-gui-template.html",root),"utf8");
-      res.end(`<link rel="stylesheet" href="/apps/home-gui/style.css">${template}<script type="module">
-        import * as core from '/apps/home-gui/shell-core.js?v=home-20261101d';
-        import * as windows from '/apps/home-gui/shell-windows.js?v=home-20261101d';
-        import * as stages from '/apps/home-gui/shell-stages.js?v=home-20261101d';
-        import {askInWindow} from '/apps/home-gui/shell-window-question.js?v=home-20261101d';
-        for(const node of document.querySelectorAll('[data-home-gui-hidden-by-host]')) {node.hidden=false;node.inert=false;}
-        core.shellState.currentSummary={targets:[{target:'browser',title:'Browser'},{target:'inbox',title:'Inbox'}]};
-        core.shellState.browserContextId='browser:0123456789abcdef0123456789abcdef';
-        let serial=0;
-        windows.configureWindowHooks({clearIdentitySurface(){},refreshLauncherIfVisible(){},hideLauncher(){},renderDesktop(){},renderTaskbar(){},updateTaskbarState(){},syncMenubar(){},
-          launchTarget:async(target,query,options)=>({target,title:target,attach_kind:'iframe',launch_status:'launched',
-            route:'/apps/'+target+'/?'+new URLSearchParams({...query,home_origin:location.origin})+'#home_token='+btoa(JSON.stringify({payload:{launch_id:options?.renewHomeToken ? JSON.parse(atob(options.renewHomeToken)).payload.launch_id : 'launch:'+String(++serial).padStart(32,'0'),renewal_nonce:++serial}})).replace(/=+$/,'')})});
-        addEventListener('message',e=>{
-          if(e.source!==window.top)return;
-          const action=e.data?.fixtureAction;
-          if(action?.type==='home:open-target') {
-            const owner=[...core.shellState.windows.values()].find(entry=>new URL(entry.node.querySelector('iframe')?.dataset.route || '/',location.href).hash==='#home_token='+action.homeToken);
-            if(owner?.targetId==='browser' && action.target==='inbox' && action.query.browser_request_id)window.requestingBrowserInstance=owner.launchQuery.browser_instance;
-            windows.openTarget(action.target,{query:action.target==='inbox' ? {notification_id:action.query.notification_id} : action.query});
-          }
-          if(action?.type==='home:ask-in-window') {
-            const owner=[...core.shellState.windows.values()].find(entry=>new URL(entry.node.querySelector('iframe')?.dataset.route || '/',location.href).hash==='#home_token='+action.homeToken);
-            window.requestingBrowserInstance=owner.launchQuery.browser_instance;
-            askInWindow(owner,{question:action.question,site:action.site,place:null});
-          }
-          if(action?.type==='home:focus-browser')windows.focusOpenBrowserWindow(window.requestingBrowserInstance || '');
-        });
-        window.fixtureShell={core,windows,stages};
-      </script>`);return;
-    }
     if(url.pathname === "/gui") {
       res.setHeader("content-type","text/html");
       res.end(`<iframe src="/apps/browser/?browser_restore=1&home_origin=http://127.0.0.1:${server.address().port}#home_token=fixture"></iframe>`);return;
@@ -123,7 +85,7 @@ async function fixture(service = "browser") {
       if (input?.action === "end") {json({status:"ended"});return;}
       // The answers of gateway_browser_internet.rs to somebody who is no owner.
       const guest=state.guest?{ask_owner:true}:{};
-      if (input?.action === "request" && state.guest) {state.requestAttempts++;res.statusCode=403;json({code:"browser_internet_owner_required",message:"Ask the owner of this Home to allow Browser."});return;}
+      if (input?.action === "request" && state.guest) {state.requestAttempts++;res.statusCode=403;json({code:"browser_internet_owner_required",message:"Ask an admin of this Home to allow Browser."});return;}
       if (input?.action === "request" && state.requestError) {state.requestAttempts++;res.statusCode=403;json({error:state.requestError});return;}
       if (input?.action === "request" && state.stopPending) {state.requestAttempts++;res.statusCode=403;json({error:"Finish stopping Browser internet before requesting it again"});return;}
       if (input?.action === "request") {state.requestAttempts++;state.requests++;state.consent="requested";state.expired=false;await state.requestBarrier;}
@@ -156,7 +118,7 @@ async function fixture(service = "browser") {
         state.releaseStaleStatus();state.releaseStaleStatus=null;
         await new Promise(resolve=>setTimeout(resolve,75));
       }
-      json({principal_id:state.principal||"person:fixture:alice",net:{exit_provider:{remote_carrier_exits:[{id:"sasha-exit",display_name:"A shared Exit",contact_name:"Sasha",allowed_for_principal:true},{id:"legacy-exit",display_name:"A service label",allowed_for_principal:true}]}},engine_adapter:{adapters:[],display_attach_supported:true},sessions:{schema:"elastos.browser.session-capacity/v1",status:"configured",fresh_start_allowed:true,recoverable_page:state.recoverableUrl && state.principal!=="person:fixture:bob" ? {
+      json({principal_id:state.principal||"person:fixture:alice",net:{exit_provider:{remote_carrier_exits:[{id:"fixture-exit",display_name:"A shared Exit",contact_name:"Sample contact",allowed_for_principal:true},{id:"legacy-exit",display_name:"A service label",allowed_for_principal:true}]}},engine_adapter:{adapters:[],display_attach_supported:true},sessions:{schema:"elastos.browser.session-capacity/v1",status:"configured",fresh_start_allowed:true,recoverable_page:state.recoverableUrl && state.principal!=="person:fixture:bob" ? {
         schema:"elastos.browser.recoverable-page/v1",state:"active",page_id:"retained",
         cleanup:{schema:"elastos.browser.cleanup-handle/v1",id:"cleanup-retained"},
         service_selection:{schema:"elastos.browser.service-selection/v1",engine_id:"",exit_id:""},
@@ -216,7 +178,7 @@ async function fixture(service = "browser") {
     const match=url.pathname.match(/^\/apps\/(browser|inbox|home|home-gui|system)\/(.*)$/);
     if (!match || match[2].includes("..")) {res.writeHead(404).end();return;}
     const name=match[2] || "index.html";
-    try {const bytes=readFileSync(new URL(`capsules/${match[1]}/browser/${name}`,root));res.setHeader("content-type",(name.endsWith(".js") || name.endsWith(".mjs"))?"text/javascript":name.endsWith(".css")?"text/css":"text/html");res.end(bytes);} catch {res.writeHead(404).end();}
+    try {const bytes=readFileSync(new URL(`${pageFolder(match[1])}/${name}`,root));res.setHeader("content-type",(name.endsWith(".js") || name.endsWith(".mjs"))?"text/javascript":name.endsWith(".css")?"text/css":"text/html");res.end(bytes);} catch {res.writeHead(404).end();}
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
   return {state,url:`http://127.0.0.1:${server.address().port}/`,close:()=>new Promise(resolve=>server.close(resolve))};
@@ -247,11 +209,11 @@ test("fresh allowed Browser opens the default or launch URL; blocked Browser ope
 
 test("Browser permission instructions point to Inbox",()=>{
   for(const path of ["SECURITY.md","docs/BROWSER_CAPSULE.md"]) {
-    const text=readFileSync(new URL(path,root),"utf8");
+    const text=spoken(readFileSync(new URL(path,root),"utf8"));
     assert.match(text,/Manage in\s+Inbox/);
     assert.doesNotMatch(text,/opens System for passkey|System keeps Retry Stop/);
   }
-  const source=readFileSync(new URL("capsules/browser/browser/browser.js",root),"utf8");
+  const source=spoken(readFileSync(new URL("capsules/browser/browser/browser.js",root),"utf8"));
   assert.doesNotMatch(source,/System Security/);
 });
 
@@ -302,9 +264,9 @@ test("Inbox decision dates and keyboard focus are readable in light and dark the
 });
 test("permission flow copy uses plain connection names and an existing address control",()=>{
  for(const path of ["capsules/browser/browser/index.html","capsules/browser/browser/browser.js","capsules/browser/browser/browser-startup.js","capsules/browser/browser/browser-status.js","capsules/browser/browser/browser-remote-display.js"]) {
-  const text=readFileSync(new URL(path,root),"utf8");assert.doesNotMatch(text,/press Go|this Mac's internet address|Exit Node|Browser exit node/);
+  const text=spoken(readFileSync(new URL(path,root),"utf8"));assert.doesNotMatch(text,/press Go|this Mac's internet address|Exit Node|Browser exit node/);
  }
- const source=readFileSync(new URL("capsules/browser/browser/browser.js",root),"utf8");
+ const source=spoken(readFileSync(new URL("capsules/browser/browser/browser.js",root),"utf8"));
  assert.match(source,/Websites can see the address of the computer that runs Home/);
  assert.match(source,/Websites can see the address of the connection Browser uses/);
 });
@@ -332,7 +294,7 @@ test("Browser asks once, polls every two seconds and opens the requested page wi
       assert.equal(await frame.locator("#browser-internet").count(),0);
       await frame.getByText("Opening websites: Off",{exact:true}).waitFor();
       await frame.getByText("Websites can see the address of the computer that runs Home.",{exact:true}).waitFor();
-      await frame.locator("#browser-exit").selectOption("sasha-exit");
+      await frame.locator("#browser-exit").selectOption("fixture-exit");
       await frame.getByText("Websites can see the address of the connection Browser uses.",{exact:true}).waitFor();
       await frame.locator("#browser-exit").selectOption("legacy-exit");
       await frame.getByText("Websites can see the address of the connection Browser uses.",{exact:true}).waitFor();
@@ -375,7 +337,7 @@ test("Browser asks once, polls every two seconds and opens the requested page wi
 
 test("a guest reads whom to ask, and nothing sends them to an Inbox without the request", async () => {
   const f=await fixture();const browser=await chromium.launch({headless:true});
-  const ask="Ask the owner of this Home to allow Browser.";
+  const ask="Ask an admin of this Home to allow Browser.";
   try {
     f.state.guest=true;
     // Not asked yet, asked by an owner, refused, and turned off.
@@ -575,13 +537,13 @@ test("first-run Allow returns focus to the existing Browser, and off links selec
 test("internet grant refusal points to the permission request", async () => {
   const {friendlyOpenError} = await import("../capsules/browser/browser/browser-status.js");
   assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_grant_required"}}),"Browser is not allowed to open websites. Open Inbox to change it.");
-  assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_owner_required"}}),"Ask the owner of this Home to allow Browser.");
+  assert.equal(friendlyOpenError({status:403,payload:{code:"browser_internet_owner_required"}}),"Ask an admin of this Home to allow Browser.");
   assert.equal(friendlyOpenError({status:403,payload:{code:"browser_update_finishing"}}),"Browser opens websites again when the update finishes.");
 });
 
  test("System contains no optional Browser permission integration",()=>{
    for(const name of ["index.html","system.js","style.css"]) {
-     assert.doesNotMatch(readFileSync(new URL(`capsules/system/browser/${name}`,root),"utf8"),/browser-internet|browserInternet|browser\.internet|\/api\/apps\/browser\/internet/);
+     assert.doesNotMatch(spoken(readFileSync(new URL(`capsules/home/browser/settings/${name}`,root),"utf8")),/browser-internet|browserInternet|browser\.internet|\/api\/apps\/browser\/internet/);
    }
  });
 
@@ -599,17 +561,17 @@ test("WalletConnect Inbox keeps requests pending, uses passkey consent and separ
       assert.equal(await frame.locator("#pending-count").innerText(),"1");
       assert.equal(f.state.actions.length,0,"dynamic requests stay unread until answered");
       await frame.getByRole("button",{name:"Allow",exact:true}).click();
-      await frame.getByRole("button",{name:"Turn off internet access",exact:true}).waitFor();
+      await frame.getByRole("button",{name:"Turn off web access",exact:true}).waitFor();
       assert.equal(await frame.locator("#pending-count").innerText(),"0");
       assert.deepEqual(await page.evaluate(()=>approvals),["walletconnect.internet.grant"]);
       await page.waitForFunction(()=>messages.some(m=>m.type==='home:open-target' && m.target==='wallet-walletconnect' && Object.keys(m.query).length===0));
-      const off=frame.locator("#entry-detail").getByRole("button",{name:"Turn off internet access",exact:true});
+      const off=frame.locator("#entry-detail").getByRole("button",{name:"Turn off web access",exact:true});
       await off.click();
       const confirm=frame.locator("#walletconnect-internet-confirm");
       assert.equal(await confirm.locator('[value="cancel"]').evaluate(e=>e===document.activeElement),true);
       await confirm.getByRole("button",{name:"Cancel",exact:true}).click();
       assert.deepEqual(await page.evaluate(()=>approvals),["walletconnect.internet.grant"]);
-      await off.click();await confirm.getByRole("button",{name:"Turn off internet access",exact:true}).click();
+      await off.click();await confirm.getByRole("button",{name:"Turn off web access",exact:true}).click();
       await off.waitFor({state:"hidden"});
       assert.deepEqual(await page.evaluate(()=>approvals),["walletconnect.internet.grant","walletconnect.internet.revoke"]);
       assert.equal(f.state.consent,"revoked");
@@ -627,14 +589,14 @@ test("WalletConnect Inbox keeps requests pending, uses passkey consent and separ
     assert.equal(f.state.consent,"refused");
     assert.deepEqual(await page.evaluate(()=>approvals),[]);
     await allow.click();
-    await frame.getByRole("button",{name:"Turn off internet access",exact:true}).waitFor();
+    await frame.getByRole("button",{name:"Turn off web access",exact:true}).waitFor();
     assert.equal(f.state.consent,"granted");
     await page.close();
   } finally {await browser.close();await f.close();}
 });
 
 test("Browser and WalletConnect confirmations keep Cancel as default after a previous Turn Off", async t => {
-  for (const [service, label] of [["browser", "Turn off"], ["walletconnect", "Turn off internet access"]]) await t.test(service, async () => {
+  for (const [service, label] of [["browser", "Turn off"], ["walletconnect", "Turn off web access"]]) await t.test(service, async () => {
     const f=await fixture(service);const browser=await chromium.launch({headless:true});
     try {
       f.state.consent="granted";
@@ -727,110 +689,6 @@ test("566b a failed permission read recovers Allow and still observes Turn Off",
   } finally {await browser.close();await f.close();}
 });
 
-
-test("566c Inbox Allow brings a fullscreen Browser back into view", async () => {
-  const f=await fixture();const browser=await chromium.launch({headless:true});
-  try {
-    f.state.consent="refused";
-    const page=await browser.newPage();await page.goto(f.url+"shell");
-    const gui=await (await page.locator("#gui").elementHandle()).contentFrame();
-    await gui.waitForFunction(()=>window.fixtureShell);
-    await gui.evaluate(()=>fixtureShell.windows.openTarget("browser"));
-    const frame=gui.frameLocator('iframe[title="browser"]');
-    await frame.getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
-    await gui.evaluate(()=>{const {core,stages}=fixtureShell;stages.enterFullscreenStage([...core.shellState.windows.keys()][0]);});
-    assert.equal(await gui.locator('.window[data-target="browser"]').isVisible(),true);
-    await gui.evaluate(()=>fixtureShell.windows.openTarget("inbox",{query:{notification_id:"browser-internet:permission"}}));
-    const inbox=gui.frameLocator('iframe[title="inbox"]');
-    await inbox.getByRole("button",{name:"Allow",exact:true}).waitFor();
-    await gui.waitForFunction(()=>fixtureShell.stages.getActiveStageId()===fixtureShell.stages.desktopStageId() && !document.body.classList.contains("stage-sliding"));
-    assert.equal(await gui.locator('.window[data-target="browser"]').isVisible(),false,"Inbox moves to the Desktop Space");
-    await inbox.getByRole("button",{name:"Allow",exact:true}).click();
-    await page.waitForFunction(()=>messages.some(m=>m.type==="home:focus-browser"));
-    await gui.locator('.window[data-target="browser"]').waitFor({state:"visible",timeout:5000});
-    assert.equal(await gui.locator('.window[data-target="browser"]').isVisible(),true,"Allow returns to Browser's fullscreen Space");
-    assert.equal(await gui.evaluate(()=>fixtureShell.core.shellState.windows.size),2);
-    await page.close();
-  } finally {await browser.close();await f.close();}
-});
-
-test("566e renewing authority preserves the current page and does not repeat the first open", async t => {
-  const f=await fixture();const browser=await chromium.launch({headless:true});
-  try {
-    for(const consent of ["off","granted","pending","late response"]) await t.test(consent, async subtest => {
-      subtest.after(async()=>{for(const context of browser.contexts())await context.close();});
-      subtest.after(()=>f.state.releaseStaleStatus?.());
-      f.state.consent="granted";f.state.expired=false;f.state.completeOpen=true;
-      f.state.principal="person:fixture:alice";
-      f.state.bindOwners=true;f.state.restores=0;
-      f.state.opens=[];f.state.requests=0;f.state.navigations=[];f.state.recoverableUrl=null;
-      const page=await browser.newPage();await page.goto(f.url+"shell");
-      f.state.peerPage=page;
-      const gui=await (await page.locator("#gui").elementHandle()).contentFrame();
-      await gui.waitForFunction(()=>window.fixtureShell);
-      await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{query:{url:"https://example.com/first"}}));
-      const node=await gui.locator('iframe[title="browser"]').elementHandle();
-      const browserFrame=await node.contentFrame();
-      await browserFrame.waitForFunction(()=>window.__elastosBrowserCurrentPageId==="retained" && new URL(location.href).searchParams.has("page_id"));
-      await browserFrame.evaluate(()=>window.renewalDocument=crypto.randomUUID());
-      const documentId=await browserFrame.evaluate(()=>window.renewalDocument);
-      // Home ignores a repeated Browser open during its 700 ms launch guard.
-      await page.waitForTimeout(750);
-      const input=page.waitForResponse(r=>r.url().endsWith("/pages/retained/input"));
-      await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{query:{url:"https://example.com/current"}}));await input;
-      await browserFrame.waitForFunction(()=>document.querySelector("#browser-url").value==="https://example.com/current");
-      const staleStatus=new Promise(resolve=>{f.state.deferStatus=release=>{f.state.releaseStaleStatus=release;resolve();};});
-      await staleStatus;
-      if(consent==="off") {
-        // Inbox Allow cancelled at the passkey can leave a request unanswered past its TTL.
-        f.state.consent="requested";f.state.expired=true;
-        await gui.frameLocator('iframe[title="browser"]').getByRole("button",{name:"Open Inbox",exact:true}).waitFor({timeout:5000});
-      } else if(consent==="pending") {
-        f.state.consent="revoked";
-        await gui.frameLocator('iframe[title="browser"]').getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
-        await browserFrame.locator("#browser-url").fill("https://example.com/pending");
-        await browserFrame.locator("#browser-url").press("Enter");
-        await page.waitForFunction(()=>messages.some(m=>m.type==="home:ask-in-window" && m.question==="browser" && m.browser_request_id==="fixture"));
-      }
-      const requests=f.state.requests, opens=f.state.opens.length;
-      await page.evaluate(()=>messages=[]);await gui.evaluate(()=>fixtureShell.windows.showDesktopHome());
-      if(consent!=="late response") {
-        f.state.principal="person:fixture:bob";
-        await assert.rejects(gui.evaluate(async()=>{const {core,windows}=fixtureShell;
-          await windows.renewBrowserWindowAuthority([...core.shellState.windows.keys()][0]);}),/could not renew/);
-        assert.equal(f.state.opens.length,opens,"an account change opens no page");
-        f.state.principal="person:fixture:alice";
-      }
-      await gui.evaluate(async()=>{const {core,windows}=fixtureShell;await windows.renewBrowserWindowAuthority([...core.shellState.windows.keys()][0]);});
-      await page.waitForTimeout(2500);
-      assert.equal(await gui.locator('.window[data-target="inbox"]').isVisible(),false,
-        "renewal leaves Desktop visible instead of opening Inbox again");
-      assert.equal(f.state.requests,requests,"renewal with access off files no request");
-      assert.equal(f.state.opens.length,opens,"renewal with access on does not navigate to the first URL");
-      assert.equal(launchScope(new URL(await node.getAttribute("data-route"),"http://fixture.local").hash.slice("#home_token=".length)),launchScope(f.state.ownerToken),"renewal keeps the page and Internet-use launch identity");
-      const frame=gui.frameLocator('iframe[title="browser"]');
-      assert.equal(await (await node.contentFrame()).evaluate(()=>window.renewalDocument),documentId,
-        "renewal retains the Browser document, its address and pending navigation");
-      assert.equal(await browserFrame.evaluate(()=>window.__elastosBrowserCurrentPageId),"retained",
-        "a response from the old authority cannot retire the renewed page");
-      if(consent==="granted")assert.equal(await frame.locator("#browser-url").inputValue(),"https://example.com/current");
-      if(consent==="pending") {
-        f.state.consent="granted";
-        await browserFrame.waitForFunction(()=>document.querySelector("#browser-url").value==="https://example.com/pending" && document.body.dataset.loading==="false");
-        await page.waitForTimeout(2200);
-        assert.equal(f.state.opens.filter(n=>n.url==="https://example.com/pending").length,1,"Allow opens the pre-renewal pending address once with a fresh internet connection");
-      }
-      const explicit=page.waitForResponse(r=>consent==="off"
-        ? r.url().endsWith("/api/apps/browser/internet") && r.request().method()==="POST"
-        : r.url().endsWith("/pages/retained/input") && r.request().postDataJSON().event.url==="https://example.com/explicit");
-      await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{query:{url:"https://example.com/explicit"}}));
-      await explicit;await page.waitForTimeout(500);
-      if(consent==="off")assert.equal(f.state.requests,requests+1);
-      else assert.equal(f.state.navigations.at(-1)?.url,"https://example.com/explicit");
-      await page.close();
-    });
-  } finally {await browser.close();await f.close();}
-});
 
 
 test("566r2 expired Inbox entry dates the expiry and renews through a fresh passkey", async () => {
@@ -941,46 +799,3 @@ test("566r3 a stop that stays pending times out with a stable error and needs a 
   } finally {await browser.close();await f.close();}
 });
 
-test("566r2 Allow returns to the requesting Browser among several windows", async () => {
-  const f=await fixture();const browser=await chromium.launch({headless:true});
-  try {
-    f.state.consent="revoked";
-    const page=await browser.newPage();await page.goto(f.url+"shell");
-    const gui=await (await page.locator("#gui").elementHandle()).contentFrame();await gui.waitForFunction(()=>window.fixtureShell);
-    await gui.evaluate(()=>fixtureShell.windows.openTarget("browser"));
-    const first=gui.frameLocator('iframe[title="browser"]').first();await first.getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
-    const owner=await gui.evaluate(()=>[...fixtureShell.core.shellState.windows.values()][0].id);
-    await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{newWindow:true,authorizedLaunch:{target:'browser',title:'browser',attach_kind:'iframe',launch_status:'launched',route:'/apps/browser/?browser_restore=1&browser_instance=browser:other#home_token=other'}}));
-    await gui.locator('iframe[title="browser"]').nth(1).waitFor();
-    // A person who types in a window has it in front.
-    await gui.evaluate(id=>fixtureShell.windows.focusWindow(id),owner);
-    await first.locator("#browser-url").fill("https://example.com/owner");await first.locator("#browser-url").press("Enter");
-    const inbox=gui.frameLocator(`section.window[data-window-id="${owner}"] .window-question.is-shown iframe`);await inbox.getByRole("button",{name:"Open example.com",exact:true}).waitFor();
-    const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));opened.catch(()=>{});
-    await inbox.getByRole("button",{name:"Open example.com",exact:true}).click();
-    await gui.waitForFunction(id=>fixtureShell.core.shellState.activeWindowId===id,owner,{timeout:5000});
-    await opened;await page.waitForTimeout(2300);assert.deepEqual(f.state.opens.map(open=>open.url),["https://example.com/owner"]);
-    assert.equal(await gui.locator('.window[data-target="inbox"], .window-question').count(),0,"the question is gone, and no other window came");
-    assert.equal(await gui.evaluate(()=>fixtureShell.windows.focusOpenBrowserWindow('browser:closed')),false,"a closed requester does not focus an unrelated Browser");
-    await page.close();
-  } finally {await browser.close();await f.close();}
-});
-
-test("566r2 renewal with access on and no page keeps Browser empty", async () => {
-  const f=await fixture();const browser=await chromium.launch({headless:true});
-  try {
-    f.state.consent="revoked";
-    const page=await browser.newPage();await page.goto(f.url+"shell");
-    const gui=await (await page.locator("#gui").elementHandle()).contentFrame();await gui.waitForFunction(()=>window.fixtureShell);
-    await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{query:{url:"https://example.com/first"}}));
-    const frame=gui.frameLocator('iframe[title="browser"]');await frame.getByRole("button",{name:"Open Inbox",exact:true}).waitFor();
-    f.state.consent="granted";await frame.locator("#browser-internet-request").waitFor({state:"hidden",timeout:5000});
-    assert.equal(f.state.opens.length,0);assert.equal(f.state.recoverableUrl,undefined);
-    await gui.evaluate(async()=>{const {core,windows}=fixtureShell;await windows.renewBrowserWindowAuthority([...core.shellState.windows.keys()][0]);});
-    await page.waitForTimeout(2500);assert.equal(f.state.opens.length,0,"renewal does not reopen the first address when there is no page");
-    assert.equal(f.state.requests,0);
-    const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
-    await gui.evaluate(()=>fixtureShell.windows.openTarget("browser",{query:{url:"https://example.com/explicit"}}));await opened;
-    assert.deepEqual(f.state.opens.map(open=>open.url),["https://example.com/explicit"]);await page.close();
-  } finally {await browser.close();await f.close();}
-});

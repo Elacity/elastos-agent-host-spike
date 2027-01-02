@@ -1,0 +1,19 @@
+# Parts that say themselves what they can do, and one app that uses them.
+# See README.md. The fourth camera, in other-maker, is a project of its own.
+[workspace]
+members = ["kit", "drawn", "shelf", "wall", "stuck"]
+exclude = ["other-maker"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

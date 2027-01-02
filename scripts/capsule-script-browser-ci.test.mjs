@@ -3,14 +3,15 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-const job = workflow.split('  test-elastos:\n')[1].split('\n  test-elastos-agents:')[0];
+const job = workflow.split('  test-elastos:\n')[1].split('\n  test-elastos-programs:')[0];
+// Every other program of the workspace, which needs the server built once more, as a library.
+const programs = workflow.split('\n  test-elastos-programs:\n')[1].split('\n  test-elastos-linked:')[0];
 // The suites with other features, which need a build of their own.
 const agents = workflow.split('\n  test-elastos-agents:\n')[1].split('\n  test-capsules:')[0];
-// Named steps of this fork select on purpose, beside the shared workspace build:
-// the elastos-server lib-test pre-build (memory: it builds alone, then is reused) and the
-// B4-R rows run by exact name. Every other Cargo test in the job reuses the workspace build.
-// test-elastos-agents runs the other half of the elastos-server suite, which is the same test
-// program, and the custody suite with product-bundle off. One list gives each test to one job.
+// Each Cargo test of test-elastos selects the library of elastos-server and nothing else, so all of them
+// run the one test program that the pre-build makes alone (memory). Its programs are built beside it for
+// one test that starts two whole Homes. test-elastos-agents runs the other half of this library, which is
+// the same test program, and the custody suite with product-bundle off. One list gives each test to one job.
 const PREBUILD = 'build the elastos-server lib-test alone';
 // Before that pre-build, whose one rustc peaks at 14.5 GB of the runner's 16 GB, swap goes on
 // and a 12 GB cgroup with swap allowed takes the sccache daemon; each compile step joins it.
@@ -20,27 +21,21 @@ const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_C
 // In the merge queue the script repeats a failed test once, alone. Elsewhere it only starts the command.
 const REPEAT = 'python3 -I ../scripts/repeat-failed-test.py ';
 const HALVES = 'bash ../scripts/server-suite-halves.sh';
-const WORKSPACE = `${REPEAT}cargo test --workspace --no-fail-fast -- $(${HALVES} skips)`;
+const UNIT = `${REPEAT}cargo test --locked -p elastos-server --lib -- $(${HALVES} skips)`;
 const capped = {
   [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
-  'cargo test': WORKSPACE,
+  'build the programs of the live two-Home test': 'cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker',
+  'cargo test': UNIT,
 };
 const AGENTS_CAPPED = {
   'cargo test with prototype-agents':
     `${REPEAT}cargo test --locked -p elastos-server --lib --features prototype-agents -- $(${HALVES} names)`,
 };
-const separateSelections = [
-  PREBUILD,
-  'B4-R named localhost decision tests',
-];
 const agentsSelections = [
   'cargo test with prototype-agents',
   'cargo test custody without product-bundle',
 ];
 const STEP = '\n      - ';
-const separateStep = step => separateSelections.some(name => step.startsWith(`name: ${name}\n`));
-const withoutSeparate = source => source.split(STEP).filter(step => !separateStep(step)).join(STEP);
-const shared = withoutSeparate(job);
 const recipes = readFileSync(new URL('../justfile', import.meta.url), 'utf8');
 const recipe = recipes.split('\nproduct-ui-capsule-browser:\n')[1].split('\n\n')[0];
 
@@ -143,8 +138,8 @@ function assertMemoryCap(source) {
   const REPORTS = ['report Rust compile memory after the lib-test build', 'report Rust compile memory after every compile'];
   assertReports(source, REPORTS);
   assert.ok(at(PREBUILD) < at(REPORTS[0]) && at(REPORTS[0]) < at('cargo test'),
-    'the first report follows the lib-test build, before the workspace step');
-  assert.ok(at('list workspace tests') < at(REPORTS[1]) && at(REPORTS[1]) < at('remove the lib-test swap'),
+    'the first report follows the lib-test build, before the tests run');
+  assert.ok(at('list the tests of the server') < at(REPORTS[1]) && at(REPORTS[1]) < at('remove the lib-test swap'),
     'the second report follows every compile, before the swap goes');
 }
 
@@ -158,32 +153,36 @@ function assertWorkspaceSelection(source) {
   }
 }
 
-test('capsule browser CI and recipe reuse the workspace test build', () => {
-  assertWorkspaceSelection(shared);
+function assertServerSelection(source) {
+  const commands = [...source.matchAll(/cargo test ([^\n]+)/g)].map(match => match[1]);
+  assert.ok(commands.length > 0, 'Cargo test commands exist');
+  for (const command of commands) {
+    assert.match(command, /^--locked -p elastos-server --lib(?: |$)/, 'reuse the one test program of the server');
+    assert.doesNotMatch(command.replace('-p elastos-server ', ''), /(?:^| )(?:-p\S*|-F\S*|--(?:workspace|package|exclude|features|no-default-features|all-features|profile|release|bins?|tests?)(?:=\S*)?)(?: |$)/,
+      'keep the same package, feature and profile selection');
+  }
+}
+
+test('capsule browser CI reuses the test program of the server, and the recipe the workspace build', () => {
+  assertServerSelection(commands(job));
   assertWorkspaceSelection(recipe);
-  const unit = job.indexOf(`\n          ${WORKSPACE}\n`);
+  const unit = job.indexOf(`\n          ${UNIT}\n`);
   const install = job.indexOf('- name: install content boundary browser fixture');
-  const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture');
+  const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --locked -p elastos-server --lib content_sandbox_browser -- --ignored --nocapture');
   assert.ok(unit >= 0 && install > unit && browser > install, 'unit build, engine install, then cached browser tests');
   assert.match(recipe, /node \.\.\/scripts\/run-browser-launch-harness\.mjs cargo test --workspace content_sandbox_browser_capsule_scripts -- --ignored --nocapture/,
     'the recipe also shares one visible relaunch budget');
 });
 
-test('only the two named separate selections leave the shared build', () => {
-  for (const name of separateSelections) {
-    const steps = job.split(STEP).filter(step => step.startsWith(`name: ${name}\n`));
-    assert.equal(steps.length, 1, `${name} is one step`);
-    assert.match(steps[0], /cargo test --locked -p elastos-server --lib /, `${name} runs its own selection`);
-  }
+test('every suite of test-elastos runs the one program that was built first', () => {
   const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
   assert.match(prebuild, /\n        run: \|\n {10}[^\n]+\n {10}cargo test --locked -p elastos-server --lib --no-run\n?$/,
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
-  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf(`\n          ${WORKSPACE}\n`),
-    'the pre-build runs before the workspace step');
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf(`\n          ${UNIT}\n`), 'the pre-build runs before the tests');
   assertMemoryCap(job);
   assertSwapRemoval(job);
   const at = name => job.indexOf(`name: ${name}\n`);
-  for (const before of ['cargo test', 'list workspace tests']) {
+  for (const before of ['cargo test', 'list the tests of the server']) {
     assert.ok(at(before) >= 0 && at(REMOVE) > at(before), `swap is removed after ${before}`);
   }
   assert.ok(at(REMOVE) < at('install content boundary browser fixture'),
@@ -200,14 +199,27 @@ test('only the two named separate selections leave the shared build', () => {
   assert.doesNotMatch(hosted, /--with-deps/);
   assert.match(studio, /playwright" install chromium --with-deps/);
   assert.match(studio, /playwright" install webkit --with-deps/);
-  assert.throws(() => assertWorkspaceSelection(job), /reuse the workspace feature graph/);
-  const renamed = job.replace('name: B4-R named localhost decision tests\n', 'name: another feature suite\n');
-  assert.notEqual(renamed, job);
-  assert.throws(() => assertWorkspaceSelection(withoutSeparate(renamed)), /reuse the workspace feature graph/);
+  for (const other of ['cargo test --workspace a_name', 'cargo test --locked -p elastos-server --lib --features x a_name', 'cargo test --locked -p elastos-server a_name']) {
+    assert.throws(() => assertServerSelection(other), /reuse the one test program|keep the same package/, other);
+  }
+});
+
+test('every other program is tested in a job of its own, inside the same memory cap', () => {
+  assertCapStep(programs, { daemon: true });
+  assertReports(programs, ['report Rust compile memory after every compile']);
+  assertSwapRemoval(programs);
+  const at = name => programs.indexOf(`name: ${name}\n`);
+  for (const name of ['prove stock Ubuntu AppArmor refusal then allow confined engine tests', 'exercise plain provider confinement', 'cargo test']) {
+    const steps = stepsNamed(programs, name);
+    assert.equal(steps.length, 1, `${name} is one step`);
+    assert.ok(steps[0].includes(JOIN), `${name} joins the compile cgroup`);
+    assert.ok(at(CAP) >= 0 && at(CAP) < at(name) && at(name) < at(REMOVE), `${name} runs under the cap`);
+  }
+  assert.doesNotMatch(commands(programs), /cargo test[^\n]*-p elastos-server --lib|server-suite-halves/, 'the library is for the two other jobs');
 });
 
 test('every elastos-server test runs in one of the two jobs, and the lists are compared', () => {
-  const list = stepsNamed(job, 'list workspace tests');
+  const list = stepsNamed(job, 'list the tests of the server');
   assert.equal(list.length, 1);
   assert.match(list[0], /\n {10}set -euo pipefail\n(?: {10}#[^\n]*\n)* {10}bash \.\.\/scripts\/server-suite-halves\.sh check \| tee -a "\$\{GITHUB_STEP_SUMMARY\}"/);
   assert.doesNotMatch(commands(list[0]), /\n        (?:if|continue-on-error):/, 'the comparison always runs, and its failure counts');
@@ -263,7 +275,7 @@ test('musl-check-linux compiles inside the test-elastos memory cap', () => {
   assertMuslMemoryCap(musl, MUSL_CAPPED, false);
 });
 
-const muslArm = workflow.split('\n  musl-check-linux-arm64:\n')[1].split('\n  required:\n')[0];
+const muslArm = workflow.split('\n  musl-check-linux-arm64:\n')[1].split(/\n  [\w-]+:\n/)[0]; // up to the next job
 const MUSL_ARM_CAPPED = {
   'check native musl release crates': 'bash scripts/check-release-musl.sh aarch64-unknown-linux-musl',
   'start musl helpers under the fence': 'bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl',

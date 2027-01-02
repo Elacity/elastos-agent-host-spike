@@ -321,14 +321,15 @@
       });
       document.body.append(box);
     }
-    box.textContent = String(body.message);
+    box.textContent = window.say ? window.say.again(String(body.message)) : String(body.message);
     clearTimeout(hide);
     hide = setTimeout(() => box.remove(), 8000);
   }
   if (typeof window.fetch === "function") {
     const send = window.fetch.bind(window);
     window.fetch = async (...request) => {
-      const asked = byHand();
+      // What a page saves by itself says so: it often follows a press, too.
+      const asked = byHand() && request[1]?.byItself !== true;
       const response = await send(...request);
       if (asked && response?.status === 403) response.clone().json().then(notice, () => {});
       return response;

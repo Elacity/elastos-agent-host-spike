@@ -68,6 +68,10 @@ pub(super) struct DirectConversationView {
     /// The relationship ended. History stays readable; composing stops.
     #[serde(default)]
     pub(super) removed: bool,
+    /// The contact has a new key that nobody here has confirmed yet. Composing
+    /// stops as after a removal, so `removed` is set too.
+    #[serde(default)]
+    pub(super) on_hold: bool,
     /// A message arrived that this person has not opened yet.
     #[serde(default)]
     pub(super) unread: bool,
@@ -85,10 +89,19 @@ pub(super) struct DirectLastLine {
 }
 
 impl DirectConversationView {
+    /// Why nobody can write here, or nothing.
+    pub(super) fn closed(&self) -> &'static str {
+        match (self.on_hold, self.removed) {
+            (true, _) => "New key: confirm it in People",
+            (false, true) => "Removed contact",
+            (false, false) => "",
+        }
+    }
+
     /// What stands under the name in the list.
     pub(super) fn line(&self) -> String {
         match &self.last {
-            _ if self.removed => "Removed contact".into(),
+            _ if !self.closed().is_empty() => self.closed().into(),
             Some(last) if last.outgoing => format!("You: {}", last.text),
             Some(last) => last.text.clone(),
             None if self.unread => "New message".into(),
@@ -123,10 +136,7 @@ pub(super) fn take_conversations(
 
 /// The open conversation shows its messages, so its line is the last of them.
 fn take_last_line(state: &mut DirectUiState) {
-    let Some(message) = state.messages.last() else {
-        return;
-    };
-    let last = DirectLastLine {
+    let last = state.messages.last().map(|message| DirectLastLine {
         text: message
             .text
             .split_whitespace()
@@ -134,12 +144,27 @@ fn take_last_line(state: &mut DirectUiState) {
             .join(" "),
         created_at: message.created_at,
         outgoing: message.direction == DirectMessageDirection::Outgoing,
-    };
+    });
     let selected = state.selected_conversation_id.clone();
     if let Some(conversation) = state
         .conversations
         .iter_mut()
         .find(|row| Some(&row.conversation_id) == selected.as_ref())
+    {
+        conversation.last = last;
+    }
+}
+
+fn note_last_line(state: &mut DirectUiState, conversation_id: &str, text: &str, now: u64) {
+    let last = DirectLastLine {
+        text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        created_at: now,
+        outgoing: true,
+    };
+    if let Some(conversation) = state
+        .conversations
+        .iter_mut()
+        .find(|row| row.conversation_id == conversation_id)
     {
         conversation.last = Some(last);
     }
@@ -199,7 +224,7 @@ impl DirectDeliveryIssue {
             Self::PeerUnreachable => {
                 " Check that both Homes are on and connected. If your Profile is now on another computer, send from there."
             }
-            Self::SystemDnsUnavailable => " Check your network settings.",
+            Self::SystemDnsUnavailable => " Check your connection.",
             Self::ReceiptWaitPassed => " Your Home did not receive a delivery receipt in time.",
         }
     }
@@ -233,6 +258,26 @@ impl DirectDeliveryState {
             Self::Received | Self::ReceiptSettled => None,
         }
     }
+}
+
+/// A removed contact ends delivery at once. Chat shows that ended state and
+/// offers no Retry, even if a poll still says the message is pending.
+pub(super) fn shown_delivery_state(
+    removed: bool,
+    state: DirectDeliveryState,
+) -> DirectDeliveryState {
+    match (removed, state) {
+        (true, DirectDeliveryState::Pending) => DirectDeliveryState::Expired,
+        _ => state,
+    }
+}
+
+pub(super) fn retry_offered(removed: bool, state: DirectDeliveryState) -> bool {
+    !removed
+        && matches!(
+            state,
+            DirectDeliveryState::Pending | DirectDeliveryState::Expired
+        )
 }
 
 #[derive(Debug, Serialize)]
@@ -443,6 +488,7 @@ pub(super) fn add_taken_message(
     now: u64,
 ) -> bool {
     if state.selected_conversation_id.as_deref() != Some(conversation_id) {
+        note_last_line(state, conversation_id, text, now);
         return false;
     }
     state.taken += 1;
@@ -511,6 +557,7 @@ mod tests {
             conversation_id: id.to_string(),
             display_name: name.to_string(),
             removed: false,
+            on_hold: false,
             unread: false,
             last: None,
         }
@@ -700,6 +747,25 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_contact_ends_a_pending_message_and_offers_no_retry() {
+        assert_eq!(
+            shown_delivery_state(true, DirectDeliveryState::Pending),
+            DirectDeliveryState::Expired
+        );
+        assert_eq!(
+            shown_delivery_state(true, DirectDeliveryState::Pending).label(),
+            Some("Expired")
+        );
+        assert_eq!(
+            shown_delivery_state(false, DirectDeliveryState::Pending),
+            DirectDeliveryState::Pending
+        );
+        assert!(!retry_offered(true, DirectDeliveryState::Pending));
+        assert!(!retry_offered(true, DirectDeliveryState::Expired));
+        assert!(retry_offered(false, DirectDeliveryState::Pending));
+    }
+
+    #[test]
     fn pending_note_waits_on_this_session_clock_not_created_at() {
         let message = |id: &str, created_at: u64, state: &str| -> DirectMessageView {
             serde_json::from_value(serde_json::json!({
@@ -794,7 +860,7 @@ mod tests {
             ),
             (
                 DirectDeliveryIssue::SystemDnsUnavailable,
-                "Check your network settings",
+                "Check your connection",
             ),
             (
                 DirectDeliveryIssue::ReceiptWaitPassed,
@@ -901,6 +967,22 @@ mod tests {
     }
 
     #[test]
+    fn a_contact_with_a_new_key_is_not_called_removed() {
+        let mut held = wrote("held", 900, false, "bye");
+        assert_eq!(held.closed(), "");
+        (held.removed, held.on_hold) = (true, true);
+        assert_eq!(held.line(), "New key: confirm it in People");
+        held.on_hold = false;
+        assert_eq!(held.line(), "Removed contact");
+        // Home names it only then, so a list without it is read as before.
+        let view: DirectConversationView = serde_json::from_value(serde_json::json!({
+            "conversation_id": "direct:a", "display_name": "Bo", "removed": false
+        }))
+        .unwrap();
+        assert!(!view.on_hold);
+    }
+
+    #[test]
     fn the_list_puts_the_newest_person_first_and_says_what_was_written() {
         let mut gone = wrote("gone", 900, false, "bye");
         gone.removed = true;
@@ -990,6 +1072,46 @@ mod tests {
         .unwrap();
         assert_eq!(apply_direct_messages(&mut state, messages), Ok(true));
         assert_eq!(state.conversations[0].line(), "You: See you at three?");
+        assert_eq!(state.conversations[1].last, None);
+    }
+
+    #[test]
+    fn an_empty_conversation_clears_its_line_and_a_send_in_another_chat_updates_that_line() {
+        let mut state = DirectUiState {
+            selected_conversation_id: Some("nora".into()),
+            conversations: vec![conversation("nora", "nora"), conversation("ana", "ana")],
+            ..DirectUiState::default()
+        };
+        let one = serde_json::from_value(serde_json::json!({
+            "conversation_id": "nora",
+            "messages": [{
+                "message_id": "message:one",
+                "request_id": "request:one",
+                "direction": "outgoing",
+                "text": "See you",
+                "created_at": 42,
+                "delivery_state": "receipt_settled"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(apply_direct_messages(&mut state, one), Ok(true));
+        assert_eq!(state.conversations[0].line(), "You: See you");
+        let empty = DirectMessageList {
+            conversation_id: "nora".into(),
+            messages: vec![],
+        };
+        assert_eq!(apply_direct_messages(&mut state, empty), Ok(true));
+        assert_eq!(state.conversations[0].line(), "No messages yet");
+        state.selected_conversation_id = Some("ana".into());
+        assert!(!add_taken_message(
+            &mut state,
+            "request:two",
+            "nora",
+            "Later",
+            DirectSendStatus::Pending,
+            50
+        ));
+        assert_eq!(state.conversations[0].line(), "You: Later");
         assert_eq!(state.conversations[1].last, None);
     }
 

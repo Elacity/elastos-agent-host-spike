@@ -2274,6 +2274,9 @@ async fn two_inbox_approvals_mint_one_grant() {
         loser.1 == "This question is over.",
         "the loser hears that it is over: {loser:?}"
     );
+    // Whoever comes when the first answer is long there hears the same.
+    let late = http_approve(&gateway.addr, &token, &request_id).await;
+    assert_eq!(&late, loser);
     let rows = grant_audit(&home.data, &request_id);
     assert_eq!(
         rows.iter().filter(|row| row.1 == "approved").count(),
@@ -3074,6 +3077,38 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
         .iter()
         .all(|runtime| !Arc::ptr_eq(runtime, &retiring)));
     plane.shutdown().await;
+}
+
+/// Agents that run and give no answer have a card in Inbox that says what is not
+/// known. Agents that are off, or only still end, ask for nothing, and a
+/// card about them would stand there without an end.
+#[tokio::test]
+async fn inbox_speaks_of_unread_agents_only_while_they_run() {
+    let home = Home::open();
+    let said = async || {
+        super::super::gateway_inbox::inbox_request_entries_for_test(
+            &home.data,
+            &home.owner,
+            Some(&home.proof),
+            crate::auth::PrincipalKind::Human,
+        )
+        .await
+        .into_iter()
+        .find(|(_, kind, _)| kind == "agents_unreadable")
+        .map(|(_, _, body)| body)
+    };
+    home.plane().await;
+    assert_eq!(said().await, None);
+    let runs = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    std::fs::remove_file(crate::api::agent_plane::coords_path(&home.data)).unwrap();
+    let body = said()
+        .await
+        .expect("nobody hears that agents gave no answer");
+    assert!(body.starts_with("Your agents wait until then."), "{body}");
+    stop_plane(&home.data).await;
+    crate::api::agent_plane::plant_retiring_runtime(&home.data, runs);
+    assert!(!crate::api::agent_plane::watched_runtimes(&home.data).is_empty());
+    assert_eq!(said().await, None, "agents that are off have a card");
 }
 
 #[tokio::test]
@@ -4523,7 +4558,7 @@ async fn an_off_hold_refuses_starts_and_keeps_no_lock() {
     assert!(!starts_closed(&home.data, "agent-b"));
 }
 
-/// Round 5 kept the Off gate from Agents Off into the confirm, whose retry
+/// The earlier implementation kept the Off gate from Agents Off into the confirm, whose retry
 /// of a failed `agent off` took that same gate again and never answered.
 #[tokio::test]
 async fn agents_off_answers_with_a_failed_agent_off_owed() {
@@ -4548,7 +4583,7 @@ async fn agents_off_answers_with_a_failed_agent_off_owed() {
     gateway.shutdown().await;
 }
 
-/// Round 5 retried a failed `agent off` with the Off gate held across the
+/// The earlier implementation retried a failed `agent off` with the Off gate held across the
 /// Runtime stop, which waits on the launch turn of a Start still loading,
 /// while that Start waits on the gate to register.
 #[tokio::test]
@@ -4601,7 +4636,7 @@ async fn a_failed_agent_off_retry_does_not_deadlock_a_loading_start() {
 
 /// The route sees a live session, then that session ends before the route's
 /// Stop reaches the Runtime. A second Start, admitted before the route began,
-/// loads under its launch turn. Round 5 held the gate across that Stop, which
+/// loads under its launch turn. The earlier implementation held the gate across that Stop, which
 /// waits on the turn, while the Start waited on the gate to register.
 async fn a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(retire: bool) {
     let (home, dir) = live_home();
@@ -7013,6 +7048,56 @@ async fn the_list_says_which_agent_runs() {
     gateway.shutdown().await;
 }
 
+#[tokio::test]
+async fn the_list_keeps_an_ended_guest_stopping_until_its_effect_lands() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Live", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let token = system_token(&home);
+    let session = home.launch(&agent, &dir).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    runtime.bind_plan_instance(&session, &agent);
+    let guard = crate::runtime::Runtime::try_enter_plan_effect(
+        &runtime.plan_book(),
+        &session,
+        &agent,
+        "step-held-for-agents-list",
+    )
+    .expect("effect hold");
+    let listed = || async {
+        let (status, body) = home_http(
+            &gateway.addr,
+            &token,
+            reqwest::Method::GET,
+            "/api/apps/system/agents",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let row = &body["agents"][0];
+        assert_eq!(row["agent_id"], agent);
+        (row["running"].clone(), row["stopping"].clone())
+    };
+    assert_eq!(listed().await, (json!(true), Value::Null));
+    let (status, body) = post_json(
+        &gateway.addr,
+        &token,
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["stopped"], json!([]));
+    assert_eq!(reply["stopping"][0]["session_id"], session);
+    assert!(runtime.live_sessions_for_agent(&agent).await.is_empty());
+    assert!(runtime.plan_effect_inflight(&session));
+    assert_eq!(listed().await, (Value::Null, json!(true)));
+    guard.release();
+    assert_eq!(listed().await, (Value::Null, Value::Null));
+    gateway.shutdown().await;
+}
+
 /// Sign fails on the first of two running agents. Both stops were owed before
 /// the stop. The loop signs the other one. A retry of Agents Off signs the
 /// one that failed, once.
@@ -8094,7 +8179,7 @@ async fn the_started_agent_runtime_runs_a_guest_in_its_own_process() {
     };
     use elastos_compute::ComputeProvider;
     let name = "api::gateway::gateway_tests::agent_plane::the_started_agent_runtime_runs_a_guest_in_its_own_process";
-    if !crate::binaries::run_isolated(name) {
+    if !crate::binaries::run_isolated_with(name, &[crate::binaries::Needs::Worker]) {
         return;
     }
     let home = Home::open();
@@ -8107,8 +8192,7 @@ async fn the_started_agent_runtime_runs_a_guest_in_its_own_process() {
         &crate::runtime::tests::component_manifest_json("agent-guest"),
     )
     .unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces(&mut manifest);
     let before = children();
     let handle = guests
         .load_admitted(parked_guest(), manifest)

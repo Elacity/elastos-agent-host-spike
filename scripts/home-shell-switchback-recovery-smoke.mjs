@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-update-20261003a";
 const requests = [];
@@ -194,7 +195,7 @@ const summary = {
   active_shell: {
     active: "home-cli",
     candidates: [
-      { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+      { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
       { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
     ],
   },
@@ -290,7 +291,7 @@ globalThis.fetch = async (url, init = {}) => {
     });
   }
   if (url === "/api/apps/home/active-shell") {
-    assert(body?.active === "home-gui", "switchback recovery requested the wrong active shell", body);
+    assert(body?.active === "home-desk", "switchback recovery requested the wrong active shell", body);
     assert(
       init.headers?.["x-elastos-home-token"] === "host-token",
       "switchback recovery did not use the trusted Home host token",

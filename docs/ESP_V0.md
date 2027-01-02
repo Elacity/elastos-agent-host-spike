@@ -114,7 +114,7 @@ The catalog and interface facts are read-only manifest/catalog projections.
 They expose declared affordances, but declarations are not grants.
 
 Inspector facts are the Self-style mirror surface, re-secured for ElastOS:
-`elastos://inspect/*` is System scope and `elastos://inspect/self` is SelfOnly
+`localhost://inspect/*` is System scope and `localhost://inspect/self` is SelfOnly
 scope in the pure Runtime gate. Product browser routing currently keeps
 `/api/provider/inspect/self` System-only until a caller-bound ordinary-capsule
 SelfOnly route is explicitly wired and tested.

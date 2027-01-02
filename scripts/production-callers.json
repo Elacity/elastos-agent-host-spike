@@ -1,9 +1,9 @@
 {
- "about": "What scripts/check-production-callers.py checks. shipped: packages whose main() starts the call graph. entry_points: the v3 functions and programs that must be reachable. v3_files: files where every single function must be reachable, not only one. started_by: the function that starts a separate program; its owner names it when it exists.",
+ "about": "What scripts/check-production-callers.py checks. shipped: packages whose main() starts the call graph. entry_points: the v3 functions and programs that must be reachable. v3_files: files where every single function must be reachable, not only one. started_by: the function that starts a separate program; its owner names it when it exists. for_modules: a crate for makers of connection modules, a module that uses it, and the function of Home that answers such a module. loaded: a library that a shipped program brings with it, the functions that the program calls in it, and the function that loads it.",
  "shipped": [
   "elastos/crates/elastos-server",
   "elastos/crates/elastos-component-worker",
-  "elastos/capsules/shell",
+  "elastos/crates/elastos-home-icon",
   "elastos/capsules/localhost-provider",
   "capsules/did-provider",
   "capsules/chain-provider",
@@ -25,6 +25,34 @@
   "capsules/site-provider",
   "capsules/availability-provider",
   "capsules/operator-drive-adapter"
+ ],
+ "for_modules": [
+  {
+   "crate": "elastos/crates/elastos-home-proof",
+   "used_by": "examples/connection-module/knows_its_home.rs",
+   "answered_by": {
+    "file": "elastos/crates/elastos-server/src/connection_module_home.rs",
+    "fn": "introduce"
+   }
+  }
+ ],
+ "loaded": [
+  {
+   "crate": "elastos/crates/elastos-direct-line",
+   "exports": [
+    "elastos_carrier_library_v1",
+    "elastos_carrier_lines_v1",
+    "start",
+    "send",
+    "stop",
+    "open",
+    "ask"
+   ],
+   "loaded_by": {
+    "file": "elastos/crates/elastos-server/src/connection_module.rs",
+    "fn": "own_library"
+   }
+  }
  ],
  "entry_points": [
   {
@@ -117,6 +145,16 @@
    "fn": "record_lock"
   },
   {
+   "check": "SEC-NSU",
+   "file": "elastos/crates/elastos-server/src/home_key_slot.rs",
+   "fn": "turn_on"
+  },
+  {
+   "check": "SEC-NSU",
+   "file": "elastos/crates/elastos-server/src/home_key_slot.rs",
+   "fn": "open"
+  },
+  {
    "check": "BUS-2",
    "file": "elastos/crates/elastos-server/src/did_route_resolver.rs",
    "fn": "RuntimeDidRouteResolver::resolve"
@@ -165,6 +203,7 @@
   "elastos/crates/elastos-server/src/auth/setup_lifecycle.rs",
   "elastos/crates/elastos-server/src/build_cmd.rs",
   "elastos/crates/elastos-server/src/bundle_admission.rs",
+  "elastos/crates/elastos-server/src/bundle_admission/resources.rs",
   "elastos/crates/elastos-server/src/bundle_revocation.rs",
   "elastos/crates/elastos-server/src/carrier_web_gateway_policy.rs",
   "elastos/crates/elastos-server/src/carrier_www.rs",
@@ -178,9 +217,15 @@
   "elastos/crates/elastos-server/src/enclave/store.rs",
   "elastos/crates/elastos-server/src/enclave/wipe.rs",
   "elastos/crates/elastos-server/src/home_key_custody.rs",
+  "elastos/crates/elastos-server/src/home_key_slot.rs",
+  "elastos/crates/elastos-server/src/home_key_store.rs",
+  "elastos/crates/elastos-server/src/home_key_store/dbus.rs",
+  "elastos/crates/elastos-server/src/home_key_store/mac.rs",
+  "elastos/crates/elastos-server/src/home_key_store/secret_service.rs",
   "elastos/crates/elastos-server/src/host_trust.rs",
   "elastos/crates/elastos-server/src/init_cmd.rs",
   "elastos/crates/elastos-server/src/localhost_file_migration.rs",
+  "elastos/crates/elastos-server/src/localhost_file_migration_messages.rs",
   "elastos/crates/elastos-server/src/managed.rs",
   "elastos/crates/elastos-server/src/object_authority.rs",
   "elastos/crates/elastos-server/src/object_store.rs",
@@ -188,6 +233,7 @@
   "elastos/crates/elastos-server/src/server_infra/managed.rs",
   "elastos/crates/elastos-server/src/stage_cmd.rs",
   "elastos/crates/elastos-server/src/trust_cmd.rs",
+  "elastos/crates/elastos-server/src/api/home_key_store_gateway.rs",
   "elastos/crates/elastos-server/src/api/home_lock_gateway.rs",
   "elastos/crates/elastos-common/src/access_proof.rs",
   "elastos/crates/elastos-common/src/localhost.rs",

@@ -18,7 +18,7 @@ async function saveStatus() {
 }
 
 async function proveSavePreconditions() {
-  const url = "/api/viewers/gba-emulator/storage/gba-ucity/save/conditional-proof.sav";
+  const url = "/api/viewers/gba-emulator/storage/gba-nonogram/save/conditional-proof.sav";
   const token = new URLSearchParams(location.hash.slice(1)).get("home_token");
   const headers = { "x-elastos-home-token": token };
   const put = (condition, body) => fetch(url, { method: "PUT", headers: { ...headers, ...condition }, body });

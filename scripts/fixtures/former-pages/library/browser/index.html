@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-say="library.library_elastos">Library · ElastOS</title>
+  <script type="module" src="./words.js"></script>
+  <script src="./elastos-theme.js"></script>
+  <script defer src="./elastos-keyboard.js"></script>
+  <link rel="stylesheet" href="./transfer-progress.css">
+  <link rel="stylesheet" href="./elastos-ui.css">
+  <link rel="stylesheet" href="library.css">
+  <link rel="stylesheet" href="photos.css">
+</head>
+<body>
+  <section id="locked-shell" class="locked-shell hidden">
+    <div class="locked-card">
+      <p class="eyebrow">ElastOS</p>
+      <h1 data-say="library.open_from_home">Open from Home</h1>
+      <p class="subtitle" data-say="library.open_library_from_home">Open Library from Home.</p>
+    </div>
+  </section>
+
+  <section id="library-shell" class="shell hidden" data-search-open="false">
+    <aside class="sidebar window-sidebar">
+      <h2 class="window-sidebar-title" data-say="library.favorites">Favorites</h2>
+      <nav id="places" class="places" aria-label="Places" data-say-aria-label="library.places"></nav>
+    </aside>
+    <div
+      id="sidebar-resizer"
+      class="sidebar-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      aria-valuemin="180"
+      aria-valuemax="320"
+      aria-valuenow="220"
+      tabindex="0" data-say-aria-label="library.resize_sidebar"
+    ></div>
+
+    <main class="main">
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <button id="back-button" class="navbar-btn" type="button" title="Back" aria-label="Back" data-say-title="library.back" data-say-aria-label="library.back"><span class="inline-icon"><img src="icons/arrow-left.svg" alt=""></span></button>
+          <button id="forward-button" class="navbar-btn" type="button" title="Forward" aria-label="Forward" data-say-title="library.forward" data-say-aria-label="library.forward"><span class="inline-icon"><img src="icons/arrow-right.svg" alt=""></span></button>
+          <button id="up-button" class="navbar-btn" type="button" title="Up" aria-label="Up" data-say-title="library.up" data-say-aria-label="library.up"><span class="inline-icon"><img src="icons/arrow-up.svg" alt=""></span></button>
+          <section class="pathbar">
+            <div id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumbs" data-say-aria-label="library.breadcrumbs"></div>
+          </section>
+        </div>
+        <div class="toolbar-right">
+          <span role="status"><span id="status-text" class="subtitle hidden" data-say="library.loading_library">Loading Library...</span></span>
+          <div id="toolbar-search" class="toolbar-search">
+            <button
+              id="search-toggle-button"
+              class="navbar-btn"
+              type="button"
+              title="Search"
+              aria-label="Search"
+              aria-expanded="false" data-say-title="library.search" data-say-aria-label="library.search"
+            >
+              <span class="inline-icon"><img src="icons/search.svg" alt=""></span>
+            </button>
+            <input id="search" class="search" type="search" placeholder="Search" spellcheck="false" tabindex="-1" data-say-placeholder="library.search">
+          </div>
+          <button id="photos-add-button" class="btn btn-primary photos-add" type="button" data-say="library.add"><span aria-hidden="true">+</span> Add</button>
+          <button id="picker-action-button" class="btn btn-primary hidden" type="button" data-say="library.select">Select</button>
+          <button id="new-folder-button" class="btn hidden" type="button" data-say="library.new_folder">New folder</button>
+          <button id="upload-button" class="btn btn-primary btn-add hidden" type="button" title="Add photos and files" aria-label="Add photos and files" data-say="library.add" data-say-title="library.add_photos_and_files" data-say-aria-label="library.add_photos_and_files"><span class="plus" aria-hidden="true"></span>Add</button>
+          <div class="window-navbar-layout-toggle" role="group" aria-label="View mode" data-say-aria-label="library.view_mode">
+            <button id="grid-button" class="layout-toggle-segment" type="button" title="Icons view" aria-label="Icons view" data-say-title="library.icons_view" data-say-aria-label="library.icons_view">
+              <span class="inline-icon"><img src="icons/layout-icons.svg" alt=""></span>
+            </button>
+            <button id="list-button" class="layout-toggle-segment" type="button" title="Details view" aria-label="Details view" data-say-title="library.details_view" data-say-aria-label="library.details_view">
+              <span class="inline-icon"><img src="icons/layout-details.svg" alt=""></span>
+            </button>
+          </div>
+          <select id="sort-select" class="select hidden" aria-label="Sort items" data-say-aria-label="library.sort_items">
+            <option value="name" data-say="library.name">Name</option>
+            <option value="modified" data-say="library.modified">Modified</option>
+            <option value="size" data-say="library.size">Size</option>
+            <option value="type" data-say="library.type">Type</option>
+          </select>
+          <button id="refresh-button" class="btn hidden" type="button" data-say="library.refresh">Refresh</button>
+          <button id="more-button" class="navbar-btn" type="button" title="More actions" aria-label="More actions" aria-haspopup="true" data-say-title="library.more_actions" data-say-aria-label="library.more_actions">
+            <span class="inline-icon"><img src="icons/more.svg" alt=""></span>
+          </button>
+        </div>
+      </header>
+
+      <section id="upload-progress" class="upload-progress hidden" aria-label="Upload progress" aria-live="polite" data-say-aria-label="library.upload_progress"></section>
+      <section id="content" class="content" data-view="list" aria-label="Items" aria-multiselectable="true" data-say-aria-label="library.items"></section>
+      <section id="photos" class="photos hidden" aria-label="Photos" data-say-aria-label="library.photos"></section>
+      <footer class="statusbar explorer-footer">
+        <span id="footer-left" data-say="library.0_items">0 items</span>
+        <span id="footer-right" data-say="library.on_this_home">On this Home</span>
+      </footer>
+    </main>
+  </section>
+
+  <input id="file-input" class="hidden" type="file" multiple aria-label="Add photos and files" data-say-aria-label="library.add_photos_and_files">
+  <input id="photo-input" class="hidden" type="file" accept="image/jpeg,image/png,image/gif,image/webp" multiple aria-label="Add photos" data-say-aria-label="library.add_photos">
+  <div id="context-menu" class="context-menu hidden" role="group" aria-label="Actions" tabindex="-1" data-say-aria-label="library.actions"></div>
+  <div id="dialog" class="dialog-backdrop hidden"></div>
+
+  <script type="module" src="src/app.js?v=home-sixth-1"></script>
+</body>
+</html>

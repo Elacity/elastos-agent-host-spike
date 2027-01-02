@@ -399,7 +399,7 @@ dependencies = [
  "elastos-bundle-identity-windows-handle",
  "elastos-common",
  "rustix",
- "sha2 0.10.9",
+ "sha2 0.11.2",
  "windows-sys",
 ]
 

@@ -7,7 +7,6 @@
   "role": "shell",
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
-  "bus_contract": "elastos:bus@2.0.0",
   "execution": "component",
   "projections": ["facts", "affordances", "gates"],
   "entrypoint": "home-cli.component.wasm",
@@ -57,5 +56,8 @@
     "storage": [],
     "messaging": []
   },
-  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.2": "22a057ab77e0e97813e41d865f99f3220ae433ac1f3a804e09a9dc929f05c235"
+  }
 }

@@ -213,6 +213,9 @@ class UpstreamTest(Fixture):
         result = self.package(recipe)
         self.assertEqual(result["executable_checksum"], "sha256:" + hashlib.sha256(b"payload").hexdigest())
         with tarfile.open(self.output / result["release_path"]) as archive:
+            listed = archive.extractfile("fixture/_elastos_object.json").read()
+            self.assertEqual(result["files_checksum"], "sha256:" + hashlib.sha256(listed).hexdigest())
+            self.assertIn("lib/runtime.so", {record["path"] for record in json.loads(listed)["files"]})
             self.assertEqual(archive.extractfile("fixture/lib/runtime.so").read(), b"payload")
             self.assertEqual(archive.getmember("fixture/binary").mode, 0o755)
 
@@ -692,6 +695,7 @@ class UpstreamTest(Fixture):
         self.assertEqual((self.root / "shipped" / shipped["release_path"]).read_bytes(), before)
         self.assertEqual(shipped, {key: built[key] for key in shipped})
         self.assertIn("executable_checksum", shipped)
+        self.assertIn("files_checksum", shipped)
         self.assertEqual(upstream.published_package(recipe, self.cache, self.root / "receipt"), built)
         self.assertNotEqual(upstream.package(recipe, self.cache, self.root / "rebuilt-package")["checksum"], built["checksum"])
 

@@ -12,6 +12,27 @@ import tarfile
 import tempfile
 
 
+# The engine loads one of these at its start: the best that its processor can run. The
+# first needs nothing that not every x86-64 processor has. One that is missing here
+# leaves its computers with a slower one, and nobody would be told.
+PROCESSORS = {"amd64": {"x64", "sse42", "sandybridge", "ivybridge", "piledriver", "haswell", "skylakex", "cannonlake",
+                        "cascadelake", "icelake", "cooperlake", "zen4", "alderlake", "sapphirerapids"}}
+
+
+def verify_processors(root, architecture):
+    prefix = "libggml-cpu-"
+    names = set()
+    for path in Path(root).glob(prefix + "*.so"):
+        # verify_bundle passes over a link and over a file that is no program. Neither is a library here.
+        if not stat.S_ISREG(path.lstat().st_mode) or path.read_bytes()[:4] != b"\x7fELF":
+            raise ValueError(f"engine library for a processor is not a program file: {path.name}")
+        names.add(path.name[len(prefix):-len(".so")])
+    wanted = PROCESSORS.get(architecture, set())
+    if names != wanted:
+        raise ValueError("engine libraries for processors differ from the list: " + ", ".join(sorted(names ^ wanted)))
+    print(f"PASS: {architecture} engine; one library for each of {len(names)} kinds of processor")
+
+
 def verify_bundle(root, architecture):
     root = Path(root).resolve(strict=True)
     machine, loader = {"arm64": ("AArch64", "ld-linux-aarch64.so.1"),
@@ -65,7 +86,7 @@ def verify_bundle(root, architecture):
     return count
 
 
-def verify_archive(path, root, architecture):
+def verify_archive(path, root, architecture, processors=False):
     spec = importlib.util.spec_from_file_location("upstream", Path(__file__).with_name("release-upstream-input.py"))
     upstream = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(upstream)
@@ -80,7 +101,10 @@ def verify_archive(path, root, architecture):
                 with archive.extractfile(info["source"]) as source, target.open("xb") as output:
                     shutil.copyfileobj(source, output)
                 target.chmod(info["mode"])
-        return verify_bundle(destination / root, architecture)
+        count = verify_bundle(destination / root, architecture)
+        if processors:
+            verify_processors(destination / root, architecture)
+        return count
 
 
 def main():
@@ -90,14 +114,18 @@ def main():
     source.add_argument("--bundle", type=Path)
     source.add_argument("--archive", type=Path)
     parser.add_argument("--root", default="llama-b10516")
+    parser.add_argument("--processors", action="store_true",
+                        help="the engine must hold the library of every processor on the list")
     args = parser.parse_args()
     for tool in ("readelf", "ldd"):
         if shutil.which(tool) is None:
             parser.error(f"engine verification requires {tool}")
     if args.archive:
-        verify_archive(args.archive, args.root, args.platform.removeprefix("linux-"))
+        verify_archive(args.archive, args.root, args.platform.removeprefix("linux-"), args.processors)
     else:
         verify_bundle(args.bundle, args.platform.removeprefix("linux-"))
+        if args.processors:
+            verify_processors(args.bundle, args.platform.removeprefix("linux-"))
 
 
 if __name__ == "__main__":

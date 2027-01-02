@@ -3,12 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ElastOS Browser</title>
+    <title data-say="browser.elastos_browser">ElastOS Browser</title>
+    <script type="module" src="./words.js"></script>
     <script src="./elastos-theme.js"></script>
+    <script defer src="./elastos-keyboard.js"></script>
     <link rel="stylesheet" href="./elastos-ui.css">
     <link rel="stylesheet" href="./style.css?v=download-progress-20261112" />
-    <link rel="modulepreload" href="./browser.js?v=download-progress-20261112" />
-    <link rel="modulepreload" href="./browser-location.js?v=browser-20261224a" />
+    <link rel="modulepreload" href="./browser.js?v=browser-20261230b" />
+    <link rel="modulepreload" href="./browser-location.js?v=browser-20261230b" />
     <link rel="modulepreload" href="./browser-runtime-api.js?v=browser-20261110b" />
     <link rel="modulepreload" href="./browser-clipboard.js?v=browser-20261022d" />
     <link rel="modulepreload" href="./browser-page-cleanup.js?v=browser-20261224a" />
@@ -16,31 +18,31 @@
     <link rel="modulepreload" href="./browser-input-surface.js?v=browser-20261224b" />
     <link rel="modulepreload" href="./browser-page-question.js?v=browser-20261224a" />
     <link rel="modulepreload" href="./browser-status.js?v=browser-20261222a" />
-    <link rel="modulepreload" href="./browser-remote-display.js?v=browser-20261224a" />
+    <link rel="modulepreload" href="./browser-remote-display.js?v=browser-20261231a" />
     <link rel="modulepreload" href="./browser-service-selection.js?v=browser-20261015a" />
     <link rel="modulepreload" href="./browser-history.js?v=browser-20260520e" />
     <link rel="modulepreload" href="./browser-webrtc.js?v=browser-20260913h" />
-    <link rel="modulepreload" href="/apps/home/home-clipboard-client.js?v=home-20261111a" />
+    <link rel="modulepreload" href="/apps/home/home-clipboard-client.js?v=home-20261227a" />
     <script src="./browser-restore-boot.js?v=browser-20260915c"></script>
   </head>
   <!-- Home keeps the user's window bounds; the guest follows the stage. -->
   <body data-shell-window-fit="fixed">
     <main class="browser-shell">
-      <section class="browser-chrome" aria-label="Browser controls">
-        <div class="browser-nav-group" role="group" aria-label="History">
-          <button id="browser-back" class="browser-nav-button" type="button" aria-label="Back" disabled>
+      <section class="browser-chrome" aria-label="Browser controls" data-say-aria-label="browser.browser_controls">
+        <div class="browser-nav-group" role="group" aria-label="History" data-say-aria-label="browser.history">
+          <button id="browser-back" class="browser-nav-button" type="button" aria-label="Back" disabled data-say-aria-label="browser.back">
             &larr;
           </button>
           <span class="browser-nav-divider" aria-hidden="true"></span>
-          <button id="browser-forward" class="browser-nav-button" type="button" aria-label="Forward" disabled>
+          <button id="browser-forward" class="browser-nav-button" type="button" aria-label="Forward" disabled data-say-aria-label="browser.forward">
             &rarr;
           </button>
         </div>
-        <button id="browser-refresh" class="browser-nav-button browser-nav-lone" type="button" aria-label="Refresh" disabled>
+        <button id="browser-refresh" class="browser-nav-button browser-nav-lone" type="button" aria-label="Refresh" disabled data-say-aria-label="browser.refresh">
           &#8635;
         </button>
         <form id="browser-form" class="browser-address-row">
-          <label class="sr-only" for="browser-url">Web address</label>
+          <label class="sr-only" for="browser-url" data-say="browser.web_address">Web address</label>
           <input
             id="browser-url"
             disabled
@@ -49,51 +51,51 @@
             autocomplete="url"
             inputmode="url"
             spellcheck="false"
-            value="https://ela.city/"
+            value="https://ela.city/" data-say-aria-label="browser.web_address"
           />
         </form>
-        <div class="browser-util-group" role="group" aria-label="Browser tools">
-          <button id="browser-settings" class="browser-nav-button" type="button" aria-label="Browser settings" title="Browser settings" aria-controls="browser-settings-panel" aria-expanded="false">
+        <div class="browser-util-group" role="group" aria-label="Browser tools" data-say-aria-label="browser.browser_tools">
+          <button id="browser-settings" class="browser-nav-button" type="button" aria-label="Browser settings" title="Browser settings" aria-controls="browser-settings-panel" aria-expanded="false" data-say-aria-label="browser.browser_settings" data-say-title="browser.browser_settings">
             &#9881;
           </button>
         </div>
       </section>
-      <section id="browser-settings-panel" class="browser-settings-panel" aria-label="Browser settings" hidden>
+      <section id="browser-settings-panel" class="browser-settings-panel" aria-label="Browser settings" hidden data-say-aria-label="browser.browser_settings">
         <div class="browser-settings-head">
-          <strong>Settings</strong>
-          <button id="browser-settings-close" class="browser-settings-close" type="button" aria-label="Close Browser settings">
+          <strong data-say="browser.settings">Settings</strong>
+          <button id="browser-settings-close" class="browser-settings-close" type="button" aria-label="Close Browser settings" data-say-aria-label="browser.close_browser_settings">
             &times;
           </button>
         </div>
-        <p id="browser-internet-value" class="browser-settings-label">Opening websites: Off</p>
-        <button id="browser-internet-settings" class="browser-settings-action" type="button">Manage in Inbox</button>
-        <label class="browser-settings-label" for="browser-engine">Page display</label>
-        <select id="browser-engine" class="browser-select" aria-label="Page display" title="Page display">
-          <option value="">Automatic</option>
+        <p id="browser-internet-value" class="browser-settings-label" data-say="browser.opening_websites_off">Opening websites: Off</p>
+        <button id="browser-internet-settings" class="browser-settings-action" type="button" data-say="browser.manage_in_inbox">Manage in Inbox</button>
+        <label class="browser-settings-label" for="browser-engine" data-say="browser.page_display">Page display</label>
+        <select id="browser-engine" class="browser-select" aria-label="Page display" title="Page display" data-say-aria-label="browser.page_display" data-say-title="browser.page_display">
+          <option value="" data-say="browser.automatic">Automatic</option>
         </select>
-        <p id="browser-engine-summary" class="browser-settings-hint">Browser chooses where to display pages.</p>
-        <label class="browser-settings-label browser-settings-label-spaced" for="browser-exit">Pages go out through</label>
-        <select id="browser-exit" class="browser-exit-select" aria-label="Pages go out through" title="Pages go out through">
-          <option value="">This Home</option>
+        <p id="browser-engine-summary" class="browser-settings-hint" data-say="browser.browser_chooses_where_to_display_pages">Browser chooses where to display pages.</p>
+        <label class="browser-settings-label browser-settings-label-spaced" for="browser-exit" data-say="browser.pages_go_out_through">Pages go out through</label>
+        <select id="browser-exit" class="browser-exit-select" aria-label="Pages go out through" title="Pages go out through" data-say-aria-label="browser.pages_go_out_through" data-say-title="browser.pages_go_out_through">
+          <option value="" data-say="browser.this_home">This Home</option>
         </select>
-        <p id="browser-exit-summary" class="browser-settings-hint">Websites can see the address of the computer that runs Home.</p>
-        <button id="browser-profile-reset" class="browser-settings-action browser-settings-danger" type="button" aria-label="Reset Browser profile" title="Reset Browser profile">
+        <p id="browser-exit-summary" class="browser-settings-hint" data-say="browser.websites_can_see_the_address_of_the_computer">Websites can see the address of the computer that runs Home.</p>
+        <button id="browser-profile-reset" class="browser-settings-action browser-settings-danger" type="button" aria-label="Reset Browser profile" title="Reset Browser profile" data-say="browser.reset_profile" data-say-aria-label="browser.reset_browser_profile" data-say-title="browser.reset_browser_profile">
           Reset profile
         </button>
         <section id="browser-profile-reset-confirmation" class="browser-settings-confirm" role="alertdialog" aria-labelledby="browser-profile-reset-question" hidden>
-          <p id="browser-profile-reset-question">Reset Browser cookies, local storage, history, and cache for this account?</p>
+          <p id="browser-profile-reset-question" data-say="browser.reset_browser_cookies_local_storage_history">Reset Browser cookies, local storage, history, and cache for this account?</p>
           <div class="browser-settings-confirm-row">
-            <button id="browser-profile-reset-cancel" class="browser-settings-action" type="button">Cancel</button>
-            <button id="browser-profile-reset-commit" class="browser-settings-action browser-settings-confirm-commit" type="button">Reset profile</button>
+            <button id="browser-profile-reset-cancel" class="browser-settings-action" type="button" data-say="browser.cancel">Cancel</button>
+            <button id="browser-profile-reset-commit" class="browser-settings-action browser-settings-confirm-commit" type="button" data-say="browser.reset_profile">Reset profile</button>
           </div>
         </section>
       </section>
 
-      <section class="browser-stage" aria-label="Web page">
+      <section class="browser-stage" aria-label="Web page" data-say-aria-label="browser.web_page">
         <section id="browser-internet-request" class="browser-settings-panel browser-internet-request" role="status" hidden>
-          <h2 id="browser-internet-heading">Browser can't open websites yet</h2>
-          <p id="browser-internet-hint">Type a website address to open it.</p>
-          <button id="browser-internet-review" class="browser-settings-action" type="button" hidden>Show the question</button>
+          <h2 id="browser-internet-heading" data-say="browser.browser_cant_open_websites_yet">Browser can't open websites yet</h2>
+          <p id="browser-internet-hint" data-say="browser.type_a_website_address_to_open_it">Type a website address to open it.</p>
+          <button id="browser-internet-review" class="browser-settings-action" type="button" hidden data-say="browser.show_the_question">Show the question</button>
         </section>
         <section id="browser-page-question" class="browser-settings-panel" role="alertdialog" aria-labelledby="browser-page-question-heading" aria-describedby="browser-page-question-message" hidden>
           <form>
@@ -101,13 +103,13 @@
             <p id="browser-page-question-message" data-question-message></p>
             <input class="browser-page-question-field" type="text" aria-labelledby="browser-page-question-message" autocomplete="off" data-question-field hidden />
             <div class="browser-settings-confirm-row">
-              <button class="browser-settings-action" type="button" data-question-no>Cancel</button>
+              <button class="browser-settings-action" type="button" data-question-no data-say="browser.cancel">Cancel</button>
               <button class="browser-settings-action" type="submit" data-question-yes>OK</button>
             </div>
           </form>
         </section>
-        <div id="browser-render-panel" class="browser-render-panel" tabindex="0" role="group" aria-label="Web page" aria-describedby="browser-picture-note browser-keyboard-hint">
-          <div id="browser-render-empty" class="browser-render-empty" hidden>Type a website address to open it.</div>
+        <div id="browser-render-panel" class="browser-render-panel" tabindex="0" role="group" aria-label="Web page" aria-describedby="browser-picture-note browser-keyboard-hint" data-say-aria-label="browser.web_page">
+          <div id="browser-render-empty" class="browser-render-empty" hidden data-say="browser.type_a_website_address_to_open_it">Type a website address to open it.</div>
           <textarea
             id="browser-keyboard-capture"
             class="browser-keyboard-capture"
@@ -115,7 +117,7 @@
             aria-describedby="browser-picture-note browser-keyboard-hint"
             autocomplete="off"
             autocapitalize="off"
-            spellcheck="false"
+            spellcheck="false" data-say-aria-label="browser.browser_keyboard_and_clipboard_capture"
           ></textarea>
           <video
             id="browser-remote-display"
@@ -125,14 +127,14 @@
             muted
             hidden
           ></video>
-          <p id="browser-picture-note" class="sr-only">Browser shows websites as a picture. A screen reader cannot read them.</p>
-          <p id="browser-keyboard-hint" class="browser-keyboard-hint">Press F6 to go to the address field. On a Mac: Fn+F6.</p>
+          <p id="browser-picture-note" class="sr-only" data-say="browser.browser_shows_websites_as_a_picture_a_screen">Browser shows websites as a picture. A screen reader cannot read them.</p>
+          <p id="browser-keyboard-hint" class="browser-keyboard-hint" data-say="browser.press_f6_to_go_to_the_address_field_on_a_mac">Press F6 to go to the address field. On a Mac: Fn+F6.</p>
         </div>
         <div id="browser-metrics" class="browser-metrics" hidden></div>
-        <div id="browser-status" class="browser-status" role="status" data-visible="true">Browser is checking its Engine. Wait, or reopen Browser from Home to retry.</div>
+        <div id="browser-status" class="browser-status" role="status" data-visible="true" data-say="browser.browser_is_checking_its_engine_wait_or_reopen">Browser is checking its Engine. Wait, or reopen Browser from Home to retry.</div>
       </section>
     </main>
 
-    <script type="module" src="./browser.js?v=download-progress-20261112"></script>
+    <script type="module" src="./browser.js?v=browser-20261230b"></script>
   </body>
 </html>

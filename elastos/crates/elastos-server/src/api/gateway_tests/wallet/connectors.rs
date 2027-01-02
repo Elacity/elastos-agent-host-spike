@@ -556,14 +556,17 @@ async fn test_home_refuses_unconfigured_walletconnect_before_package_repair() {
             )
             .await
             .unwrap();
-        assert_eq!(
-            response.status(),
-            if configured {
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        );
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await;
+        let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        // The package here is the earlier one, whose page has no place in Home.
+        // Once its connection is set up, Home says that, and not "not found".
+        if configured {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "app_is_a_web_page");
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 }
 
@@ -572,8 +575,6 @@ fn test_marketplace_lists_walletconnect_only_once_its_config_is_pinned() {
     let dir = tempfile::tempdir().unwrap();
     for (name, title) in [
         (WALLET_WALLETCONNECT_CAPSULE_ID, "WalletConnect"),
-        (WALLET_METAMASK_CAPSULE_ID, "MetaMask"),
-        (WALLET_UNISAT_CAPSULE_ID, "UniSat"),
         ("archive-manager", "Archive"),
     ] {
         write_test_browser_capsule(dir.path(), name, "app", title, None);
@@ -586,9 +587,7 @@ fn test_marketplace_lists_walletconnect_only_once_its_config_is_pinned() {
             .map(|capsule| capsule.launchable)
     };
     let listed = || launchable(WALLET_WALLETCONNECT_CAPSULE_ID).is_some();
-    // Marketplace keeps Open for the wallet connectors; Archive opens from Library only.
-    assert_eq!(launchable(WALLET_METAMASK_CAPSULE_ID), Some(true));
-    assert_eq!(launchable(WALLET_UNISAT_CAPSULE_ID), Some(true));
+    // Archive opens from Library only.
     assert_eq!(launchable("archive-manager"), Some(false));
     assert!(
         !listed(),

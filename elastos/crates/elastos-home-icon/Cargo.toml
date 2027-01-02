@@ -1,0 +1,31 @@
+[package]
+name = "elastos-home-icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Home as a program with an icon: gets, starts, shows, stops and removes Home"
+
+# Every version below is already in elastos/Cargo.lock.
+[dependencies]
+elastos-common = { path = "../elastos-common" }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSButton", "NSCell", "NSControl", "NSImage", "NSMenu", "NSMenuItem",
+    "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSData", "NSGeometry", "NSObject", "NSString", "NSThread",
+] }
+
+[dev-dependencies]
+tempfile = "3.10"

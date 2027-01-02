@@ -7,6 +7,18 @@ const { context: _context, policy: _policy, ...onlineOffer } = { ...localOffer, 
   hosted: { placement: "hosted", backend_provider_label: "OpenRouter", requested_selector: "vendor/model" } };
 const paragraphs = count => Array.from({ length: count }, (_, i) => `Paragraph ${i + 1} says something about item ${i + 1}.`).join("\n");
 
+test("opening Assistant asks Home for its models once, and again when it is opened later", async t => {
+  const app = await openAssistant(t);
+  assert.deepEqual([...app.looks].sort(), ["catalog", "offers_list"]);
+  await new Promise(done => setTimeout(done, 2100));
+  // Home closes the room and opens it again. The page stays.
+  await app.page.evaluate(() => document.querySelector("iframe").contentWindow.postMessage({ type: "home-agent:close" }, "*"));
+  await app.frame.locator('#agent-harness[aria-hidden="true"]').waitFor({ state: "attached" });
+  await app.page.evaluate(() => document.querySelector("iframe").contentWindow.postMessage({ type: "home-agent:open" }, "*"));
+  await app.composer.waitFor({ state: "visible" });
+  await until(() => app.looks.length === 4, "a second look");
+});
+
 test("a question asked with a file or a long pasted text reaches the model", async t => {
   const app = await openAssistant(t);
   await app.attach("lease.txt", "text/plain", "The deposit is 900 euro. ".repeat(20));
@@ -460,6 +472,96 @@ test("Enter during an answer lets the next question wait, and the button stops t
   await begins(3);
   await app.frame.locator("#agent-composer-send").click();
   await until(() => app.cancels.length === 1, "the button stops");
+  assert.deepEqual(app.errors, []);
+});
+
+test("a question that waits is not lost when the one before it is stopped without a word", async t => {
+  const app = await openAssistant(t);
+  app.ctl.silent = ["run:1"];
+  await app.send("First question");
+  await until(() => app.creates.length === 1, "the first question");
+  await app.send("Second question");
+  await app.frame.locator(".agent-queue-item").waitFor();
+  await app.frame.locator("#agent-composer-send").click();
+  // Stop sends nothing: the person sends it, and it stands in the field for that.
+  await until(async () => await app.composer.inputValue() === "Second question", "the second question is in the field");
+  assert.equal(await app.frame.locator(".agent-queue-item").count(), 0);
+  await app.idle();
+  assert.equal(app.creates.length, 1);
+  await app.composer.press("Enter");
+  await until(async () => (await app.answers()).includes("Reply 2"), "the second question is answered");
+  await app.idle();
+  assert.deepEqual(app.cancels, ["run:1"], "the press stops the first answer only");
+  assert.deepEqual(await app.questions(), ["First question", "Second question"]);
+  assert.deepEqual(app.errors, []);
+});
+
+test("a question that waits is asked while the page is behind another one", async t => {
+  const app = await openAssistant(t);
+  app.ctl.hold = true;
+  await app.send("First question");
+  await until(async () => (await app.answers()).length === 1, "the answer begins");
+  await app.send("Second question");
+  await app.frame.locator(".agent-queue-item").waitFor();
+  // As a browser treats a page that nobody sees.
+  await app.page.frames().find(frame => frame.url().includes("/apps/assistant/")).evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden" });
+    window.requestAnimationFrame = () => 0;
+  });
+  app.ctl.hold = false;
+  await until(() => app.creates.length === 2, "the second question is asked");
+  await app.saved(document => document.sessions[0]?.messages.length === 4, "both answers");
+  assert.deepEqual(app.errors, []);
+});
+
+test("a question that waits is asked although the chat is drawn again when the answer before it ends", async t => {
+  const app = await openAssistant(t);
+  // The last step of an answer comes when the page has nothing else to do. Here that takes a while.
+  await app.page.frames().find(frame => frame.url().includes("/apps/assistant/"))
+    .evaluate(() => { window.requestIdleCallback = step => setTimeout(step, 1500); });
+  app.ctl.hold = true;
+  await app.send("First question");
+  await until(async () => (await app.answers()).length === 1, "the answer begins");
+  await app.send("Second question");
+  await app.frame.locator(".agent-queue-item").waitFor();
+  app.ctl.hold = false;
+  await app.idle();
+  await app.frame.locator(".agent-msg-user").hover();
+  await app.frame.locator("[data-edit-message]").click();
+  await app.frame.locator("[data-edit-cancel]").click();
+  await until(async () => (await app.answers()).includes("Reply 2"), "the second question is answered");
+  assert.deepEqual(app.errors, []);
+});
+
+test("one press on Stop only stops, also when the answer ends before the press does", async t => {
+  const app = await openAssistant(t);
+  const button = app.frame.locator("#agent-composer-send");
+  const mode = wanted => until(async () => await button.getAttribute("data-mode") === wanted, `the button says ${wanted}`);
+  const presses = {
+    mouse: async whilePressed => { await button.hover(); await app.page.mouse.down(); await whilePressed(); await app.page.mouse.up(); },
+    key: async whilePressed => { await button.focus(); await app.page.keyboard.down("Space"); await whilePressed(); await app.page.keyboard.up("Space"); },
+  };
+  let asked = 0;
+  for (const [name, press] of Object.entries(presses)) {
+    app.ctl.hold = true;
+    await app.send(`Question by ${name}`);
+    asked += 1;
+    await until(() => app.creates.length === asked, "the question");
+    await app.composer.fill("Only a draft");
+    await mode("stop");
+    await press(async () => {
+      await until(() => app.cancels.length === asked, `${name}: Home is asked to stop`);
+      await mode("send");
+    });
+    // The next press is a new one.
+    await new Promise(done => setTimeout(done, 200));
+    assert.equal(await app.composer.inputValue(), "Only a draft", name);
+    assert.equal(app.creates.length, asked, `${name}: nothing was sent`);
+  }
+  app.ctl.hold = false;
+  await button.click();
+  await until(() => app.creates.length === asked + 1, "a press on Send sends");
+  assert.equal(app.sent(asked + 1).at(-1).content, "Only a draft");
   assert.deepEqual(app.errors, []);
 });
 

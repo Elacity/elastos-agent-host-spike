@@ -157,6 +157,7 @@ release before, with the same account and data, and System must say so.
 
 import argparse
 import base64
+import contextlib
 import datetime
 import errno
 import ctypes
@@ -278,8 +279,16 @@ def files(path):
         return None
     paths = [path] if path.is_file() else sorted(path.rglob("*"))
     need(all(not p.is_symlink() for p in paths), "snapshot contains a symlink")
-    return {str(p.relative_to(path)) if p != path else ".": digest(p)
-            for p in paths if p.is_file()}
+    found = {}
+    for p in paths:
+        name = str(p.relative_to(path)) if p != path else "."
+        try:
+            if p.is_file():
+                found[name] = digest(p)
+        except FileNotFoundError:
+            # Nothing may change what a snapshot reads. Which file it was tells who does.
+            raise ValueError("snapshot lost a file while it read it: " + name) from None
+    return found
 
 
 def fixture_components(path):
@@ -597,7 +606,7 @@ def run(config, output):
             proc.poll()  # Reap dead group leaders before signalling on macOS.
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # nothing that runs is left of the group
                 pass
             except OSError as error:
                 cleanup_errors.append(str(error))
@@ -606,7 +615,7 @@ def run(config, output):
             proc.poll()
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # nothing that runs is left of the group
                 pass
             except OSError as error:
                 cleanup_errors.append(str(error))
@@ -630,7 +639,10 @@ def run(config, output):
 CLI_MODE = "cli-install-update"
 CLI_APPROVAL = "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202"
 CLI_BUILT_BY = "the build step of the v3 acceptance tests"
-CLI_BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
+# Without the names of its functions, as release_build_settings in publish-release.sh has it: with them the program is larger
+# than the updaters that people have take. Only the last link gets this, so nothing that was compiled before is built again.
+CLI_BUILD_COMMAND = ["cargo", "rustc", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos", "--", "-C", "strip=symbols"]
+CLI_UPDATER_FILE_LIMIT = 200 * 1024 * 1024
 
 
 def cli_build_commands(release_platform):
@@ -884,6 +896,12 @@ def cli_admit_model_fixture(root, manifest):
              "model fixture catalogue closure differs")
 
 
+def cli_source_changes(repository):
+    """What differs from the commit. The lab's record of a commit has no contents, and there git calls every link changed."""
+    said = subprocess.check_output(["git", "status", "--porcelain", "-z"], cwd=repository, text=True)
+    return runpy.run_path(str(Path(__file__).with_name("v3-acceptance") / "run.py"))["changed"](repository, said)
+
+
 def cli_local_rehearsal(reference):
     match = re.fullmatch(r"local-rehearsal:([0-9a-f]{40}):([A-Za-z0-9][A-Za-z0-9_.-]{0,127})", reference)
     need(match is not None, "local rehearsal requires an exact source commit and fixture name")
@@ -895,7 +913,7 @@ def cli_local_rehearsal(reference):
     need(os.environ.get("ELASTOS_CI_FIXTURE_SCOPE", "") in ("", "local-rehearsal"),
          "local rehearsal proof scope differs")
     repository = Path(__file__).resolve().parents[1]
-    need(not subprocess.check_output(["git", "status", "--porcelain"], cwd=repository, text=True).strip(),
+    need(not cli_source_changes(repository),
          "local rehearsal requires a clean admitted source")
     source = {key: subprocess.check_output(["git", "rev-parse", ref], cwd=repository, text=True).strip()
               for key, ref in (("commit", "HEAD"), ("tree", "HEAD^{tree}"))}
@@ -1314,7 +1332,7 @@ def cli_later_source(root, target_version=None):
     """What a build script needs to build the two later releases itself: this source's version, which must follow the
     published one, the version after it, and the copy with the planted line."""
     new_version = cli_next_version(cli_previous_pin()["version"], target_version)
-    need(not subprocess.check_output(["git", "status", "--porcelain"], cwd=Path(__file__).resolve().parents[1], text=True).strip(),
+    need(not cli_source_changes(Path(__file__).resolve().parents[1]),
          "the later releases need a clean admitted source")
     root.mkdir(mode=0o700)
     return {"version": cli_advance_version(new_version), "source": str(cli_planted_source(root))}
@@ -1345,7 +1363,7 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None, target_version=
     need(published_binary.is_file() and not published_binary.is_symlink()
          and digest(published_binary) == published["platforms"][release_platform]["binary"]["sha256"],
          "previous release Runtime differs from its signed hash")
-    need(not subprocess.check_output(["git", "status", "--porcelain"], text=True).strip(), "hop build requires a clean admitted source")
+    need(not cli_source_changes(Path.cwd()), "hop build requires a clean admitted source")
     root.mkdir(mode=0o700)
     source = local_source or {key: subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
               for key, ref in (("commit", "HEAD"), ("tree", "HEAD^{tree}"))}
@@ -1380,6 +1398,9 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None, target_version=
             binary = root / {"new": "elastos-new", CLI_SYSTEM_PHASE: "elastos-system"}.get(name, "elastos-" + name)
             shutil.copyfile(runtime if programs is None else programs[name], binary)
             binary.chmod(0o755)
+            size = binary.stat().st_size
+            need(size <= CLI_UPDATER_FILE_LIMIT, f"{name} Runtime has {size} bytes, and the updaters that people have "
+                 f"refuse a file of more than {CLI_UPDATER_FILE_LIMIT}")
             cli_native_executable(binary, release_platform)
             reply = processes.command([str(binary), "--version"], cli_environment(root), root, name + "-version", timeout=15)
             need(reply["exit"] == 0 and processes.text(name + "-version") == "elastos " + version + "\n"
@@ -1390,7 +1411,7 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None, target_version=
             if name == CLI_NEVER_READY:
                 receipt[name]["planted"] = list(CLI_NEVER_READY_PLANT)
                 shutil.rmtree(root / "never-ready-source", ignore_errors=programs is not None)
-        need(not subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()
+        need(not cli_source_changes(Path.cwd())
              and all(subprocess.check_output(["git", "rev-parse", ref], text=True).strip() == source[key]
                      for key, ref in (("commit", "HEAD"), ("tree", "HEAD^{tree}"))), "hop source changed during build")
         if local_rehearsal is not None:
@@ -1421,8 +1442,10 @@ def cli_home_activation_descriptor(registry, component_platform):
 
 
 def cli_entrypoint(name, old=False):
-    """What Home opens of an app: its page, or the program of an app of its own. People is a page in the published release
-    and an app of its own in this source."""
+    """What Home opens of an app: its page, or the program of an app of its own. Apps such as People and
+    Library are pages in the published release and apps of their own in this source."""
+    if name == "gba-nonogram":
+        return "nonogram.gba"
     return name + ".component.wasm" if name in CLI_SEALED_CAPSULES and not old else "browser/index.html"
 
 
@@ -1457,8 +1480,15 @@ def cli_qualified_home(support_home, component_platform, name="home", old=False)
                  "qualified Home tree contains private or build state")
             paths.append(path)
     installed = cli_json(capsule_root / "capsule.json")
-    need(installed["name"] == name and installed["entrypoint"] == entry["entrypoint"]
-         and installed["execution"] == ("web-projection" if page else "component"), "qualified Home manifest differs")
+    need(installed["name"] == name and installed["entrypoint"] == entry["entrypoint"], "qualified Home manifest differs")
+    if name == "gba-nonogram":
+        need(installed.get("role") == "content" and installed.get("type") == "data" and not installed.get("execution")
+             and installed.get("viewer") == "gba-emulator"
+             and installed.get("requires") == [{"name": "gba-emulator", "kind": "capsule"}]
+             and all(capsule_root / text in paths for text in ("LICENSE", "ATTRIBUTION.md")),
+             "qualified Nonogram package differs")
+    else:
+        need(installed["execution"] == ("web-projection" if page else "component"), "qualified Home manifest differs")
     document = capsule_root / entry["entrypoint"]
     need(entry["entrypoint_sha256"] == "sha256:" + digest(document)
          and entry["entrypoint_size"] == document.stat().st_size, "qualified Home document binding differs")
@@ -1474,7 +1504,7 @@ def cli_admit_home_support(root, manifest):
          and fixture["entrypoint"] == "capsules/home/browser/index.html", "initial Home fixture differs")
     mapping = manifest["consumer"]["files"]
     setup_components = cli_view_setup_components(manifest)
-    native_paths = {"bin/" + name for name in setup_components if name not in CLI_WEB_CAPSULES}
+    native_paths = {"bin/" + name for name in setup_components if name not in CLI_PACKED}
     expected = set(cli_setup_files(manifest)) | {CLI_OPENER}
     if "did-provider" in setup_components:
         expected |= cli_manifest_files(manifest) | {"capsules/did-provider/capsule.json"}
@@ -1501,7 +1531,8 @@ def cli_admit_home_support(root, manifest):
          and installed["execution"] == "web-projection", "inventoried Home manifest differs")
     assets = [{"path": target.removeprefix("capsules/home/"), "sha256": "sha256:" + manifest["files"][mapping[target]]["sha256"],
                "size": manifest["files"][mapping[target]]["bytes"]}
-              for target in sorted(expected) if target.startswith("capsules/home/browser/")]
+              for target in sorted(expected, key=lambda one: one.split("/"))  # as a walk through the folder names them
+              if target.startswith("capsules/home/browser/")]
     need(entry["browser_assets"] == assets, "signed Home browser closure differs from the inventory")
     for target in sorted(native_paths):
         native = manifest["files"][mapping[target]]
@@ -1520,19 +1551,42 @@ def cli_admit_home_support(root, manifest):
              "initial Home support CID closure differs")
 
 
-CLI_WEB_CAPSULES = ("home", "home-gui", "system", "library", "chat-room",
+# The older profile left these out even when the release offered them separately.
+CLI_HOME_MEDIA = ("media-viewer", "gba-emulator", "gba-nonogram")
+CLI_WEB_CAPSULES = ("home", "home-desk", "system", "library", "chat-room",  # Home's page, and the desktop that it draws
                     "people", "inbox", "browser", "wallet", "wallet-walletconnect",  # contacts, and what apps may do
-                    "wallet-metamask", "assistant",  # a linked wallet of another program, and a talk
-                    "helper")  # the app for agents, which a release signs by name
+                    "assistant",  # a talk
+                    "helper", "agent-host",  # the apps for agents, which a release signs by name
+                    *CLI_HOME_MEDIA)
 # Of these, what this source has as an app of its own, without a page.
-CLI_SEALED_CAPSULES = ("people", "helper")
+CLI_SEALED_CAPSULES = ("home-desk", "people", "system", "library", "chat-room", "inbox", "browser", "wallet", "assistant",
+                       "helper", "agent-host", "wallet-walletconnect", "media-viewer", "gba-emulator")
+# The journey of a buyer of films (scripts/v3-acceptance/buyer_update.py) adds what a Home needs for paid content. Its
+# variable names the folder of the media tools. Both releases also serve the helpers of a seller and of the
+# Homes that keep the keys, outside their Home profile.
+CLI_CONTENT_ENV = "ELASTOS_UPDATE_HOP_CONTENT"
+CLI_CONTENT = os.environ.get(CLI_CONTENT_ENV)
+CLI_CONTENT_APPS = ("marketplace", "creator", "elacity-player", "custody") if CLI_CONTENT else ()
+CLI_CONTENT_PROVIDERS = ("chain-provider",) if CLI_CONTENT else ()
+CLI_CONTENT_BESIDE = ("media-provider",) if CLI_CONTENT else ()
+CLI_MEDIA_TOOLS = "media-tools.tar.gz"
+CLI_WEB_CAPSULES += CLI_CONTENT_APPS
+CLI_SEALED_CAPSULES += ("marketplace",) if CLI_CONTENT else ()
 # Home-profile providers whose status must match the running Runtime; the update
 # journey compares their startup warnings before and after the update.
 CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-content-decrypt-provider")
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
-CLI_NATIVE_OPTIONAL = (*CLI_DID_SETUP, "elastos-component-worker")
-CLI_OPTIONAL_ON_PREVIOUS = (*CLI_NATIVE_OPTIONAL, "helper")
+CLI_NATIVE_OPTIONAL = (*CLI_DID_SETUP, "elastos-component-worker", "elastos-home-icon")
+CLI_OPTIONAL_ON_PREVIOUS = (*CLI_NATIVE_OPTIONAL, "home-desk", "helper", "agent-host", *CLI_HOME_MEDIA)
+# The old helper. 2.0.2 starts the runtime of its apps only with it, so everybody who updates has it. This source starts nothing
+# of the kind, and the journey's releases of it do not list it: System's update takes it away, and each way back brings it back.
+CLI_PREVIOUS_ONLY = ("shell",)
+# The same for packages with a page: Home's own page draws the desktop now, and Wallet connects MetaMask and UniSat
+# through Home's own page. Their folders can stay after an update; the new Home names them nowhere and gives nothing of
+# them out (NO_LONGER_A_PAGE in browser_capsules.rs). The old release links a wallet of another program with wallet-metamask.
+CLI_PREVIOUS_PAGES = ("home-gui", "wallet-metamask", "wallet-unisat")
+CLI_PACKED = (*CLI_WEB_CAPSULES, *CLI_PREVIOUS_PAGES)
 CLI_BUNDLE_STORE = "capsules/by-cid"
 CLI_ARCHIVE_KEY = "ElastOS/System/Auth/recovery-archive.key.enc"
 # The published release keeps the wallet key open. When the owner sets a passphrase it goes, and
@@ -1544,9 +1598,9 @@ CLI_V3_DATA = (CLI_ARCHIVE_KEY, CLI_WALLET_KEY,
 CLI_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # A signed component app that asks for nothing and ends by itself.
 CLI_SIGNED_APP = Path(__file__).resolve().parents[1] / "elastos/tests/fixtures/components/asks-nothing/bundle"
-# A running Home asks its owner about the publisher, and the command says so with the publisher's key (ask_publisher.rs).
+# A running Home asks its owner about the publisher, and the command says so with the key as Home shows it (ask_publisher.rs).
 CLI_UNTRUSTED_REFUSAL = "publisher_not_approved"
-CLI_UNTRUSTED_SAYS = "Nobody on this Home has approved this app's publisher (key {did}). Open Home, compare the key and approve it, then try again."
+CLI_UNTRUSTED_SAYS = "Nobody on this Home has approved this app's publisher (key {key}). Open Home, compare the key and approve it, then try again."
 # The owner wraps the recovery key in the live journey after the upgrade.
 CLI_KEY_BACKEND = "passphrase-argon2id"
 # From killing the new release to the previous Home being ready. Well under the 120 s a
@@ -1556,19 +1610,25 @@ CLI_CHANGED_REFUSAL = "bundle_signature_names_another_cid"
 CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 # 3.0 opens Browser only when the release has everything that Browser's manifest names, so the journey's releases have it.
 CLI_BROWSER_NEEDS = ("net-provider", "exit-provider", "browser-engine-adapter")
-CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider", *CLI_BROWSER_NEEDS)
+CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider", *CLI_BROWSER_NEEDS, *CLI_CONTENT_PROVIDERS)
 CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS)
 CLI_SETUP_COMPONENTS = (*CLI_WEB_CAPSULES, *CLI_NATIVE_SETUP)
+# A release brings the helper for blockchains, and the journey's small releases do not. System asks for it when somebody
+# looks there, and Home writes down this one answer. It counts as soon as the journey's releases have that helper.
+CLI_NO_CHAIN_HELPER = () if "chain-provider" in CLI_NATIVE_SETUP else (
+    "elastos_server::api::gateway::gateway_system_app: a request of System failed status=502 Bad Gateway "
+    "why=no provider for scheme: chain",)
 CLI_SETUP_ARTIFACTS = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in CLI_SETUP_COMPONENTS)
 CLI_HOME_CACHE = (".elastos-cid", ".elastos-artifact-sha256")
 CLI_LOCALHOST_METADATA = "localhost-provider-capsule-metadata.tar.gz"
+CLI_ENGINE_ARCHIVE = "llama-server-linux-amd64.tar.gz"
 # A release ships the manifest of each helper beside its program. 3.0 starts a helper only with the rights its manifest
 # names, and the one that 2.0.2 left names none. localhost-provider's lies in the archive above.
 CLI_MANIFEST_PROVIDERS = (*CLI_DATA_PROVIDERS, "ipfs-provider", *CLI_DID_SETUP)
 # Home opens Wallet's connection to other wallets only when its package holds the project number of the relay service.
 CLI_CONNECTOR = "capsules/wallet-walletconnect/vendor/connector.json"
-CLI_RELEASE_SUPPORT = (*("bin/" + name for name in CLI_NATIVE_SETUP),
-                       *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_MANIFEST_PROVIDERS)))
+CLI_RELEASE_SUPPORT = (*("bin/" + name for name in (*CLI_NATIVE_SETUP, *CLI_PREVIOUS_ONLY)),
+                       *("capsules/" + name + "/" for name in (*CLI_PACKED, "localhost-provider", *CLI_MANIFEST_PROVIDERS)))
 
 
 def cli_localhost_metadata_info(descriptor, platform_name):
@@ -1656,8 +1716,8 @@ def cli_localhost_metadata_files(raw, selected):
 
 def cli_setup_files(manifest):
     return {target: relative for target, relative in manifest["consumer"]["files"].items()
-            if target.startswith(tuple("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DATA_PROVIDERS))) or target in
-            tuple("bin/" + name for name in CLI_NATIVE_SETUP)}
+            if target.startswith(tuple("capsules/" + name + "/" for name in (*CLI_PACKED, "localhost-provider", *CLI_DATA_PROVIDERS))) or target in
+            tuple("bin/" + name for name in (*CLI_NATIVE_SETUP, *CLI_PREVIOUS_ONLY))}
 
 
 def cli_manifest_files(manifest):
@@ -1678,7 +1738,9 @@ def cli_view_setup_components(manifest):
         return CLI_SETUP_COMPONENTS
     artifacts = manifest["setup"]["artifacts"]
     return tuple(name for name, artifact in zip(CLI_SETUP_COMPONENTS, CLI_SETUP_ARTIFACTS)
-                 if name not in CLI_OPTIONAL_ON_PREVIOUS or artifact in artifacts)
+                 if name not in CLI_OPTIONAL_ON_PREVIOUS or artifact in artifacts) + tuple(
+                     name for name in CLI_PREVIOUS_ONLY if name in artifacts) + tuple(
+                         name for name in CLI_PREVIOUS_PAGES if name + ".tar.gz" in artifacts)
 
 
 def cli_support_view(manifest, release):
@@ -1756,14 +1818,15 @@ def cli_admit_previous(root, manifest, env):
     # fetch- or install-previous-release checked the archives (Kubo, capsules) by their signed hashes.
     published = cli_json(cli_path(root, previous["published_components"]))
     platform_name = cli_component_platform(manifest["platform"])
-    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS):
-        if name in CLI_OPTIONAL_ON_PREVIOUS and name not in published["external"]:
+    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS,
+                 *CLI_PREVIOUS_ONLY):
+        if name in (*CLI_OPTIONAL_ON_PREVIOUS, *CLI_PREVIOUS_ONLY) and name not in published["external"]:
             need("bin/" + name not in previous["support"], "old support has an unpublished helper")
             continue
         signed = cli_platform_entry(published["external"][name], platform_name)
         need(manifest["files"][previous["support"]["bin/" + name]]["sha256"] == signed["checksum"].removeprefix("sha256:"),
              "old native support differs from the published release")
-        if name in CLI_OPTIONAL_ON_PREVIOUS:
+        if name in (*CLI_OPTIONAL_ON_PREVIOUS, *CLI_PREVIOUS_ONLY):
             need(name in previous["setup"]["artifacts"], "old helper is absent from setup")
 
 
@@ -1784,6 +1847,14 @@ def cli_home_archive(root, manifest, mapping, name="home"):
     return output.getvalue()
 
 
+def cli_beside(side):
+    """What both releases of a buyer's journey serve outside their Home profile: {artifact: component}. The seller's Home
+    has these helpers, and its update brings the new ones."""
+    if not CLI_CONTENT or side not in ("old", "new"):
+        return {}
+    return {**{name: name for name in ("custody-provider", *CLI_CONTENT_BESIDE)}, CLI_MEDIA_TOOLS: "media-tools"}
+
+
 def cli_admit_setup(root, manifest):
     setup = manifest.get("setup")
     if setup is None:
@@ -1793,15 +1864,21 @@ def cli_admit_setup(root, manifest):
     has_metadata = "localhost_metadata" in setup
     setup_components = cli_view_setup_components(manifest)
     providers = CLI_MANIFEST_PROVIDERS if manifest.get("support_of") == "new" else ()
-    setup_artifacts = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in setup_components)
+    setup_artifacts = tuple(name + ".tar.gz" if name in CLI_PACKED else name for name in setup_components)
     setup_artifacts += tuple(name + ".tar.gz" for name in providers)
+    engine = cli_engine_recovery_needed(manifest["platform"], manifest["old"]["version"])
+    required = set(setup_artifacts) | ({CLI_LOCALHOST_METADATA} if has_metadata else set())
+    if engine:
+        required.add(CLI_ENGINE_ARCHIVE)
+    beside = cli_beside(manifest.get("support_of"))
+    required |= set(beside)
     need(set(setup) == ({"artifacts", "localhost_metadata"} if has_metadata else {"artifacts"})
-         and set(setup["artifacts"]) == set(setup_artifacts) | ({CLI_LOCALHOST_METADATA} if has_metadata else set()),
+         and set(setup["artifacts"]) == required,
          "fixed setup artifact closure required")
     mapping = cli_setup_files(manifest)
-    need(all("bin/" + name in mapping for name in setup_components if name not in CLI_WEB_CAPSULES)
+    need(all("bin/" + name in mapping for name in setup_components if name not in CLI_PACKED)
          and all("capsules/" + name + "/" + cli_entrypoint(name, manifest.get("support_of") == "old") in mapping
-                 for name in setup_components if name in CLI_WEB_CAPSULES),
+                 for name in setup_components if name in CLI_PACKED),
          "setup output inventory is incomplete")
     if "did-provider" in setup_components:
         need("capsules/did-provider/capsule.json" in manifest["consumer"]["files"],
@@ -1813,6 +1890,22 @@ def cli_admit_setup(root, manifest):
         components = cli_json(cli_path(root, publication["components"]))
         need(components.get("profiles", {}).get("home", {}).get("components") == list(setup_components),
              "fixed nonempty setup Home profile required")
+        if engine:
+            info = cli_platform_entry(components["external"]["llama-server"], platform_name)
+            relative = setup["artifacts"][CLI_ENGINE_ARCHIVE]
+            binding = manifest["files"][relative]
+            need(info["release_path"] == CLI_ENGINE_ARCHIVE and info["checksum"] == "sha256:" + binding["sha256"]
+                 and info["size"] == binding["bytes"] and manifest["holder"]["content"][info["cid"]] == relative,
+                 "signed engine archive differs from the one served")
+        for artifact, name in beside.items():
+            info = cli_platform_entry(components["external"][name], platform_name)
+            relative = setup["artifacts"][artifact]
+            binding = manifest["files"][relative]
+            # Both releases serve the same media tools, so the holder keeps one of the two.
+            held = manifest["files"].get(manifest["holder"]["content"].get(info["cid"]), {})
+            need(info["release_path"] == artifact and info["checksum"] == "sha256:" + binding["sha256"]
+                 and info["size"] == binding["bytes"] and held.get("sha256") == binding["sha256"],
+                 "signed content helper differs from the one served")
         for name, artifact in zip((*setup_components, *providers), setup_artifacts):
             relative = setup["artifacts"][artifact]
             need(relative in manifest["files"], "setup artifact missing from inventory")
@@ -1831,7 +1924,7 @@ def cli_admit_setup(root, manifest):
                  and selected.get("size") == binding["bytes"], "signed setup artifact binding differs")
             need(manifest["files"].get(manifest["holder"]["content"].get(binding["cid"]), {}).get("sha256") == binding["sha256"],
                  "setup holder artifact is missing")
-            if name in CLI_WEB_CAPSULES:
+            if name in CLI_PACKED:
                 entry = cli_capsule_entries(root, manifest, components)[name]
                 need(cli_path(root, relative).read_bytes() == cli_home_archive(root, manifest, mapping, name),
                      "Home setup archive differs from qualified bytes")
@@ -1871,6 +1964,12 @@ def cli_admit_setup(root, manifest):
     return mapping
 
 
+def cli_old_helpers(home_path):
+    """The programs of CLI_PREVIOUS_ONLY that still lie in this Home."""
+    folder = home_path / CLI_DATA / "bin"
+    return [name for name in CLI_PREVIOUS_ONLY if os.path.lexists(folder / name)]
+
+
 def cli_verify_setup_support(root, manifest, home_path):
     if "setup" not in manifest:
         need(manifest["proof_kind"] == "harness-self-test", "real Runtime setup closure is absent")
@@ -1894,7 +1993,7 @@ def cli_verify_setup_support(root, manifest, home_path):
             return entry["cid"], entry["sha256"]
         selected = cli_platform_entry(components["external"][name], platform_name)
         return selected["cid"], selected["checksum"]
-    caches = [("capsules/" + name, cache_identity(name)) for name in cli_view_setup_components(manifest) if name in CLI_WEB_CAPSULES]
+    caches = [("capsules/" + name, cache_identity(name)) for name in cli_view_setup_components(manifest) if name in CLI_PACKED]
     if manifest.get("support_of") == "new":
         for name in CLI_MANIFEST_PROVIDERS:
             info = components["external"][name]["capsule_metadata"]["platforms"][platform_name]
@@ -1929,15 +2028,15 @@ CLI_PIN_ENV = "ELASTOS_UPDATE_HOP_PREVIOUS_PIN"
 CLI_PREVIOUS_ORIGIN = "https://elastos.elacitylabs.com"
 CLI_PREVIOUS_ASSETS_ORIGIN = "https://github.com/elastos/elastos-runtime/releases/download"
 # The Home profile the journey installs, plus custody, which a release lists outside it (#238).
-CLI_PREVIOUS_COMPONENTS = (*CLI_SETUP_COMPONENTS, "custody-provider")
+CLI_PREVIOUS_COMPONENTS = (*(name for name in CLI_SETUP_COMPONENTS if name not in CLI_HOME_MEDIA), "custody-provider", *CLI_CONTENT_BESIDE)
 
 
 def cli_previous_components(published):
-    """Require the older release's established components and retain a DID helper if it shipped one."""
+    """Require the older release's established components and retain a DID helper and the old helper if it shipped them."""
     external = published["external"]
     for name in CLI_PREVIOUS_COMPONENTS:
         need(name in external or name in CLI_OPTIONAL_ON_PREVIOUS, "previous release component is absent: " + name)
-    return tuple(name for name in CLI_PREVIOUS_COMPONENTS if name in external)
+    return tuple(name for name in (*CLI_PREVIOUS_COMPONENTS, *CLI_PREVIOUS_ONLY, *CLI_PREVIOUS_PAGES) if name in external)
 
 
 # The pinned published release creates its update controller only when the Runtime copy
@@ -2159,12 +2258,38 @@ CLI_INSTALLED_KINDS = (None, "prebuilt", "source-build", "local-copy")
 # An installed AI engine is a folder without write permission. The first release whose
 # updater can replace one is this. While an older one still updates in System, a release
 # ships the engine packages of 2.0.2 byte for byte, which every updater leaves alone.
+# None: this system gets the engine that CI builds. A Home there that is older and has a
+# local model runs install.sh once, and the release notes say so.
 CLI_ENGINE_REPLACED_FROM = "3.0.0"
 CLI_ENGINE_PACKAGES = {
     "darwin-arm64": "sha256:a3ba8ae214c761a6f96b34e2c3ee6a87fde4716063a130df07bb906ba05c2876",
-    "linux-amd64": "sha256:c8243b7ec654e1a0e9fa4588dbbe0631d44bdb3bddabd8fd482ef715e4790e2d",
+    "linux-amd64": None,
     "linux-arm64": "sha256:cea0e983ea8e5f0e685623a784a14843234967560ec9074ef720dceaa644343c",
 }
+
+
+def cli_engine_recovery_needed(platform, version):
+    return platform == "x86_64-linux" and cli_stable_start(version)
+
+
+def cli_engine_archive(env):
+    archive = env.get("V3_ENGINE_ARCHIVE")
+    if not archive and env.get("V3_SAFE"):
+        archive = Path(env["V3_SAFE"]) / "inputs/llama-server.tar.gz"
+    return Path(archive) if archive and Path(archive).is_file() else None
+
+
+def cli_engine_package(scratch):
+    """Package the same pinned Linux engine as path 14, with the release packager."""
+    recipes = cli_json(Path(__file__).with_name("release-upstream-recipes.json"))["recipes"]
+    recipe = next(row for row in recipes if row["component"] == "llama-server" and row["platform"] == "linux-amd64")
+    archive = cli_engine_archive(os.environ)
+    need(archive, "the update from 2.0.2 needs the pinned Linux engine (V3_ENGINE_ARCHIVE)")
+    recipe["source"]["path"] = str(archive.absolute())
+    package = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
+    source = package["cached_input"](recipe["source"], scratch)
+    package["take_from_archives"]([item["source"] for item in recipe["license"]["files"]], [source], scratch)
+    return package["package"](recipe, scratch, scratch)
 
 
 def cli_oldest_pin(path=None):
@@ -2230,7 +2355,7 @@ def cli_check_oldest_start(manifest_path=None, oldest_path=None, previous_path=N
         engines = {recipe["platform"]: recipe.get("published", {}).get("checksum")
                    for recipe in recipes if recipe["component"] == "llama-server"}
         need(engines == CLI_ENGINE_PACKAGES, "Homes before " + CLI_ENGINE_REPLACED_FROM + " cannot replace an installed AI engine:"
-             " this release must ship the engine packages of 2.0.2 byte for byte on every platform." + remedy)
+             " this release must ship the engine packages of 2.0.2 byte for byte, and its own only where that is decided." + remedy)
     return {"status": "passed", "oldest": oldest["version"], "previous": previous["version"], "full_journey": same}
 
 
@@ -2345,7 +2470,7 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
         descriptor = published["external"][name]
         selected = cli_platform_entry(descriptor, component_platform)
         external[name] = descriptor
-        if name in CLI_WEB_CAPSULES:
+        if name in CLI_PACKED:
             need(selected.get("extract_path") == name, "previous capsule archive layout differs")
             folder = support / "capsules" / name
             cli_previous_members(artifact(selected), name, folder)
@@ -2377,7 +2502,7 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
         manifest_path.parent.mkdir(mode=0o700, parents=True)
         manifest_path.write_bytes(previous_manifest)
     write(support / "components.json", {"schema": published["schema"], "capsules": capsules, "external": external,
-                                        "profiles": {"home": {"components": [name for name in previous_components if name != "custody-provider"]}}})
+                                        "profiles": {"home": {"components": [name for name in previous_components if name not in ("custody-provider", *CLI_CONTENT_BESIDE)]}}})
     shutil.rmtree(output / "artifacts")
     receipt["release"] = {"version": release["version"], "source": source, "binary_sha256": digest(output / "elastos"),
                           "components_sha256": digest(output / "components.json"), "installer_sha256": digest(output / "install.sh")}
@@ -2445,6 +2570,9 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
           "elastos", asset_name="elastos-" + release_platform, fallback_path="/artifacts/elastos-" + release_platform)
     fetch(artifacts["components"]["cid"], artifacts["components"]["sha256"], artifacts["components"]["size"],
           "components.json")
+    if cli_engine_recovery_needed(release_platform, release["version"]):
+        engine = cli_json(output / "components.json")["external"]["llama-server"]
+        os.replace(artifact(cli_platform_entry(engine, "linux-amd64")), output / CLI_ENGINE_ARCHIVE)
     return cli_previous_layout(output, release, cli_component_platform(release_platform), artifact, executable, receipt,
                                pin["signer_did"])
 
@@ -2454,6 +2582,9 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
 # release signs: an earlier commit with the same version number made another Home, and the lab saw nothing.
 CLI_SOURCE_RELEASE = {"version": "2.1.0-rc.4", "signer": "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe", "source": {
     "commit": "bfeefa0ff55efa95f86d4a3dda86907ab436bc0d", "tree": "def3514eb3969197276c20587d421e04f3a1c9d0"}}
+# The releases that a buyer's journey compiles from their source: the one that its buyer starts from, and the one before.
+CLI_SOURCE_RELEASES = {"2.1.0-rc.4": CLI_SOURCE_RELEASE, "2.1.0-rc.5": {**CLI_SOURCE_RELEASE, "version": "2.1.0-rc.5", "source": {
+    "commit": "4fca48567ff725f90738062358dd698e03f05c1a", "tree": "59c8a6279f0010c341ab1f3d76f0428ccb80eb5b"}}}
 CLI_SOURCE_PACK = """set -euo pipefail
 source scripts/publish-release.sh
 for name in "$@"; do
@@ -2463,9 +2594,10 @@ done
 """
 
 
-def cli_build_source_release(work, output, kubo_cache):
+def cli_build_source_release(work, output, kubo_cache, kept_target=None):
     """Compile CLI_SOURCE_RELEASE in `work` and leave in `output` what fetch-previous-release leaves, and beside it pin.json,
-    which ELASTOS_UPDATE_HOP_PREVIOUS_PIN names to every later step. Kubo is the pinned upstream one, as in a release."""
+    which ELASTOS_UPDATE_HOP_PREVIOUS_PIN names to every later step. Kubo is the pinned upstream one, as in a release.
+    `kept_target` is a Cargo folder that stays after the build, so that the next build of that source is quicker."""
     need(all(path.is_absolute() and not path.exists() and path.parent.is_dir() for path in (work, output)),
          "fresh work and output folders required")
     version, source = CLI_SOURCE_RELEASE["version"], CLI_SOURCE_RELEASE["source"]
@@ -2478,7 +2610,7 @@ def cli_build_source_release(work, output, kubo_cache):
     cli_have_source(source, CLI_SOURCE_RELEASE["signer"])
     work.mkdir(mode=0o700)
     output.mkdir(mode=0o700)
-    tree, packed, target = work / "source", work / "packed", work / "target"
+    tree, packed, target = work / "source", work / "packed", Path(kept_target) if kept_target else work / "target"
     for folder in (tree, packed, output / "artifacts"):
         folder.mkdir(mode=0o700)
     subprocess.run(["git", "archive", "--output", str(work / "source.tar"), source["commit"]], cwd=repository, check=True)
@@ -2505,7 +2637,7 @@ def cli_build_source_release(work, output, kubo_cache):
 
     template = cli_json(tree / "components.json")
     names = cli_previous_components(template)
-    natives = [name for name in names if name not in (*CLI_WEB_CAPSULES, "kubo")]
+    natives = [name for name in names if name not in (*CLI_PACKED, "kubo")]
     compile_program(tree / "elastos", "-p", "elastos-server", "--bin", "elastos")
     for name in natives:
         folder = tree / "capsules" / name
@@ -2513,7 +2645,7 @@ def cli_build_source_release(work, output, kubo_cache):
     # A release gets the number of its Wallet project from whoever makes it. This one asks no relay.
     (work / "project").write_text("update-journey-without-a-relay")
     env["ELASTOS_WALLETCONNECT_PROJECT_FILE"] = str(work / "project")
-    pages = [name for name in names if name in CLI_WEB_CAPSULES]
+    pages = [name for name in names if name in CLI_PACKED]
     archives = subprocess.check_output(["bash", "-c", CLI_SOURCE_PACK, "pack", *pages, "localhost-provider"], cwd=tree, env=env, text=True)
     kubo, inputs = work / "kubo", work / "kubo-inputs"
     subprocess.run([sys.executable, str(repository / "scripts/ci-kubo-cache.py"), "fetch", platform_name, str(kubo_cache)],
@@ -2592,10 +2724,11 @@ def cli_build_source_release(work, output, kubo_cache):
     return receipt
 
 
-def cli_keep_source_release(cache, work, kubo_cache):
+def cli_keep_source_release(cache, work, kubo_cache, kept_target=None):
     """The release of cli_build_source_release as one file, release.tar, in a folder of `cache` that names its source. It is
     built when it is not there, and it counts only with the SHA-256 that stands beside it."""
-    folder = cache / CLI_SOURCE_RELEASE["source"]["commit"]
+    folder = cache / (CLI_SOURCE_RELEASE["source"]["commit"] + "-with-old-helper"  # what was kept before has none
+                      + ("-with-content" if CLI_CONTENT else ""))
     kept, note = folder / "release.tar", folder / "release.sha256"
     if not (kept.is_file() and note.is_file() and digest(kept) == note.read_text().strip()):
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2604,7 +2737,7 @@ def cli_keep_source_release(cache, work, kubo_cache):
         with tempfile.TemporaryDirectory(dir=folder) as fresh:
             made, packed = Path(fresh) / "release", Path(fresh) / "release.tar"
             try:
-                cli_build_source_release(work, made, kubo_cache)
+                cli_build_source_release(work, made, kubo_cache, *(() if kept_target is None else (kept_target,)))
             finally:
                 shutil.rmtree(work, ignore_errors=True)  # gigabytes, also after a build that failed
             with tarfile.open(packed, "w") as archive:
@@ -2647,7 +2780,7 @@ def cli_install_previous_release(home_path, output, pin_path=None):
         finally:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # nothing that runs is left of the group
                 pass
             proc.wait()
         need(code == 0, "previous release Home step failed: " + " ".join(argv[1:3]))
@@ -2706,7 +2839,9 @@ def cli_release_connector(support, published, scratch):
         return None
     need((published / CLI_CONNECTOR).is_file(), "the published release has no project number for Wallet's connection")
     app, project = scratch / "connector", scratch / "connector-project"
-    shutil.copytree((support / CLI_CONNECTOR).parent, app / "vendor")
+    # The manifest tells the release's script that this is the app of its own, which gets only the settings.
+    app.mkdir()
+    shutil.copyfile((support / CLI_CONNECTOR).parents[1] / "capsule.json", app / "capsule.json")
     project.write_text(cli_json(published / CLI_CONNECTOR)["project_id"])
     node = shutil.which("node")
     need(node is not None, "node is required to pack Wallet's connection")
@@ -2715,6 +2850,30 @@ def cli_release_connector(support, published, scratch):
                           capture_output=True, timeout=120, check=False)
     need(proc.returncode == 0, "the release's own script did not pack Wallet's connection")
     return app / "vendor/connector.json"
+
+
+def cli_raw_contents(execute, kubo, scratch, files):
+    """The CIDs of many files, as Kubo gives each one with raw leaves. Kubo adds them as one folder and pins that
+    folder once: a pin of its own for each file took most of the time of making the fixture on a Mac."""
+    folder = Path(tempfile.mkdtemp(prefix="contents-", dir=scratch))
+    for number, path in enumerate(files):
+        os.link(path, folder / str(number))
+    told = execute([str(kubo), "add", "--offline", "-r", "--progress=false", "--cid-version=1", "--raw-leaves=true",
+                    str(folder)]).decode().splitlines()
+    shutil.rmtree(folder)
+    found = {}
+    for line in told:
+        words = line.split(" ")
+        need(len(words) == 3 and words[0] == "added" and words[2] not in found, "Kubo named the added files unclearly")
+        found[words[2]] = words[1]
+    names = [f"{folder.name}/{number}" for number in range(len(files))]
+    need(set(found) == {folder.name, *names}, "Kubo did not add each of the files")
+    cids = [found[name] for name in names]
+    for path, cid in zip(files, cids):
+        if path.stat().st_size <= 256 * 1024:
+            need(cid.startswith("bafk"), "Kubo gave a file another kind of CID")
+            cli_metadata_cid(cid, path.read_bytes())
+    return cids
 
 
 def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt, support_home, previous,
@@ -2739,8 +2898,11 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                              if not old or name not in CLI_OPTIONAL_ON_PREVIOUS or name in qualified["external"])
         setup_components = tuple(name for name in CLI_SETUP_COMPONENTS
                                  if not old or name not in CLI_OPTIONAL_ON_PREVIOUS or name in qualified["external"])
+        former = tuple(name for name in CLI_PREVIOUS_ONLY if old and name in qualified["external"])
+        native_names, setup_components = native_names + former, setup_components + former + tuple(
+            name for name in CLI_PREVIOUS_PAGES if old and name in qualified["external"])
         capsules, paths = {}, []
-        for name in CLI_WEB_CAPSULES:
+        for name in CLI_PACKED:
             if name not in setup_components:
                 continue
             entry, found, localhost_descriptor = cli_qualified_home(support, component_platform, name, old)
@@ -2786,6 +2948,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
     sets = {"new": qualify(support_home, localhost_metadata, source_did_manifest)}
     pin = cli_previous_pin()
     old_version = pin["version"]
+    engine_recovery = cli_engine_recovery_needed(release_platform, old_version)
     new_version = cli_next_version(old_version, target_version)
     system_version = cli_advance_version(new_version)
     published = cli_previous_release(previous / "release.json", pin)
@@ -2865,6 +3028,13 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         manifest["holder"]["content"][cid] = relative
         return cid
 
+    def raw_contents(relatives):
+        need(len(set(relatives)) == len(relatives), "a support file was added twice")
+        cids = cli_raw_contents(execute, root / kubo_relative, scratch, [root / relative for relative in relatives])
+        for relative, cid in zip(relatives, cids):
+            manifest["files"][relative]["cid"] = cid
+            manifest["holder"]["content"][cid] = relative
+
     def package_support(prefix, current, catalogue):
         """Package one release's qualified support and the components.json that binds it."""
         support = current["support"]
@@ -2872,21 +3042,23 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         mapping = {"bin/" + name: relative for name, relative in native.items()}
         for relative in native.values():
             content(relative)
+        supported = []
         for path in current["paths"]:
             target = path.relative_to(support).as_posix()
             if path.name in CLI_HOME_CACHE:
                 continue
             relative = add(prefix + "home-support/" + target, path)
-            content(relative, raw=True)
+            supported.append(relative)
             mapping[target] = relative
         if current.get("connector"):
             mapping[CLI_CONNECTOR] = add(prefix + "home-support/" + CLI_CONNECTOR, current["connector"])
-            content(mapping[CLI_CONNECTOR], raw=True)
+            supported.append(mapping[CLI_CONNECTOR])
         if current["did_manifest"] is not None:
             target = "capsules/did-provider/capsule.json"
             relative = add(prefix + "home-support/" + target, current["did_manifest"])
-            content(relative, raw=True)
+            supported.append(relative)
             mapping[target] = relative
+        raw_contents(supported)
         capsules, archives, external = dict(current["capsules"]), {}, {}
         for name in capsules:
             archive = add(prefix + name + ".tar.gz", cli_home_archive(root, manifest, mapping, name))
@@ -2900,7 +3072,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 "cid": binding["cid"], "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
             if "agent_app" in current["qualified"]["external"][name]:
                 external[name]["agent_app"] = current["qualified"]["external"][name]["agent_app"]
-        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS):
+        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_NATIVE_OPTIONAL, *CLI_PROTECTED_PROVIDERS, *CLI_PREVIOUS_ONLY):
             if name not in native:
                 continue
             relative = native[name]
@@ -2941,10 +3113,12 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             cli_metadata_cid(metadata_cid, current["metadata_raw"])
             external["localhost-provider"]["capsule_metadata"] = json.loads(json.dumps(current["localhost"]["capsule_metadata"]))
             cli_localhost_metadata_info(external["localhost-provider"], component_platform)["cid"] = metadata_cid
+            supported = []
             for target, (raw, mode) in sorted(current["metadata_files"].items()):
                 relative = add(prefix + "localhost-metadata/" + target, raw, mode)
-                content(relative, raw=True)
+                supported.append(relative)
                 mapping[target] = relative
+            raw_contents(supported)
             setup["artifacts"][CLI_LOCALHOST_METADATA] = metadata_relative
             setup["localhost_metadata"] = {"artifact": CLI_LOCALHOST_METADATA, "files": sorted(current["metadata_files"])}
         # Like the release, list custody-provider outside the Home profile. Its
@@ -2955,6 +3129,41 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         external["custody-provider"] = {**current["qualified"]["external"]["custody-provider"], "platforms": {component_platform: {
             "release_path": "custody-provider", "install_path": "bin/custody-provider", "cid": custody_cid,
             "checksum": "sha256:" + digest(custody), "size": custody.stat().st_size}}}
+        if CLI_CONTENT:
+            for name in ("custody-provider", *CLI_CONTENT_BESIDE):
+                relative = add(prefix + name, support / "bin" / name, 0o755)
+                descriptor = current["qualified"]["external"][name]
+                binding = manifest["files"][relative]
+                need(descriptor["platforms"][component_platform]["checksum"] == "sha256:" + binding["sha256"],
+                     "built content helper checksum differs")
+                setup["artifacts"][name] = relative
+                external[name] = {**descriptor, "platforms": {component_platform: {
+                    "release_path": name, "install_path": "bin/" + name, "cid": content(relative),
+                    "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
+            relative = add(prefix + CLI_MEDIA_TOOLS, cli_capsule_archive(Path(CLI_CONTENT), "media-tools")[1])
+            binding = manifest["files"][relative]
+            setup["artifacts"][CLI_MEDIA_TOOLS] = relative
+            external["media-tools"] = {"install_path": "tools/media-tools", "platforms": {component_platform: {
+                "release_path": CLI_MEDIA_TOOLS, "install_path": "tools/media-tools", "extract_path": "media-tools",
+                "cid": content(relative), "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
+        # Only the recovery Home asks setup for the engine. All ordinary updates
+        # still start without one, as on a computer that has never run a model.
+        if engine_recovery:
+            if prefix:
+                engine = cli_json(previous / "components.json")["external"]["llama-server"]
+                info = cli_platform_entry(engine, component_platform)
+                archive = previous / CLI_ENGINE_ARCHIVE
+            else:
+                engine = cli_json(Path(__file__).resolve().parents[1] / "components.json")["external"]["llama-server"]
+                info = cli_engine_package(scratch)
+                archive = scratch / info["release_path"]
+            relative = add(prefix + CLI_ENGINE_ARCHIVE, archive)
+            setup["artifacts"][CLI_ENGINE_ARCHIVE] = relative
+            need("sha256:" + manifest["files"][relative]["sha256"] == info["checksum"], "engine archive differs")
+            row = {key: info[key] for key in ("release_path", "install_path", "extract_path", "binary_path",
+                                              "checksum", "size", "executable_checksum", "files_checksum") if key in info}
+            external["llama-server"] = {"version": engine["version"], "platforms": {component_platform: {
+                **row, "cid": content(relative)}}}
         # As releases publish (release-platform-input.py): an empty capsules map; web capsules
         # are external archives. A capsules entry makes `update` evict capsules/<name> after
         # refreshing it, which no released Home does.
@@ -3424,6 +3633,19 @@ def cli_ci_stderr_detail(processes, manifest, label, description):
         return "; CI " + description + " diagnostic is unavailable"
 
 
+def cli_not_compared(stderr, stage):
+    """The browser ends also when a press or a look of the person runs out of time. Then nobody has compared what Home
+    kept, and the report may not say that it is lost. Empty when the browser did compare it, or gave no such reason."""
+    if not stage.startswith("data-"):
+        return ""
+    try:
+        told = stderr.read_text(errors="replace")[-8192:]
+    except OSError:
+        return ""
+    stopped = re.search(r"the person at a \w+ \([\w-]+\)|Timeout \d+ms exceeded", told)
+    return f"nobody compared what Home kept ({stage}): the journey stopped before it, at {stopped[0]}" if stopped else ""
+
+
 CLI_SECRET_KEY = re.compile(r"secret|token|passkey|credential|password|cookie|ticket|authorization|private|signature", re.I)
 CLI_SECRET_TEXT = (
     (re.compile(r"\x1b\[[0-9;]*m"), ""),
@@ -3541,11 +3763,16 @@ def cli_failure_diagnostics(processes, manifest, homes, stage):
     return {"directory": str(destination.relative_to(processes.output)), "files": written, "errors": errors}
 
 
+# A Home that looks for content which the release's holder does not have asks the holder's gateway where the holder is now.
+CLI_CONTENT_LOOKUP = "/.well-known/elastos/carrier-bootstrap.json?role=publisher"
+
+
 class CliBootstrap:
     """Serve admitted installer bytes; record and refuse every M2 HTTP fallback."""
     def __init__(self, root, manifest):
         self.root, self.manifest = root, manifest
         self.publication, self.enabled, self.fallback_requests, self.errors = None, False, 0, 0
+        self.reading, self.content_lookups = False, 0
         owner = self
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -3555,7 +3782,10 @@ class CliBootstrap:
                 self.connection.settimeout(5)
             def do_GET(self):
                 if not owner.enabled:
-                    owner.fallback_requests += 1
+                    if owner.reading and self.path == CLI_CONTENT_LOOKUP:
+                        owner.content_lookups += 1
+                    else:
+                        owner.fallback_requests += 1
                     self.send_error(503)
                     return
                 routes = {"/release-head.json": "head", "/release.json": "release",
@@ -3584,6 +3814,15 @@ class CliBootstrap:
         self.url = "http://127.0.0.1:" + str(self.server.server_port)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+
+    @contextlib.contextmanager
+    def content(self):
+        """While a journey of its own reads content and updates nothing, a look for the holder's address is counted apart."""
+        self.reading = True
+        try:
+            yield
+        finally:
+            self.reading = False
 
     def close(self):
         self.server.shutdown()
@@ -4231,9 +4470,25 @@ def cli_home_response(url, limit, payload=None, token=None):
     return raw
 
 
+def cli_changed(before, after, name=""):
+    """The names of what is not the same in both. No content is told."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in sorted({*before, *after}):
+            yield from cli_changed(before.get(key), after.get(key), f"{name}/{key}" if name else str(key))
+    elif before != after:
+        yield name + (" is new" if before is None else " is gone" if after is None else " differs")
+
+
+def cli_runtime(home_path):
+    """The installed Runtime of a Home. From 2.1.0-rc.5 on the installer puts it into the data folder, and the command in
+    ~/.local/bin is a link to it."""
+    command, kept = home_path / ".local/bin/elastos", home_path / CLI_DATA / "bin/elastos"
+    return kept if command.is_symlink() and os.readlink(command) == str(kept) else command
+
+
 def cli_home_snapshot(manifest, home_path):
     directory = home_path / CLI_DATA
-    return {"binary": digest(home_path / ".local/bin/elastos"), "components": digest(directory / "components.json"),
+    return {"binary": digest(cli_runtime(home_path)), "components": digest(directory / "components.json"),
             "catalogue": digest(directory / "model-catalog.json"), "sources": cli_json(directory / "sources.json"),
             "identity": digest(directory / "identity/device.key"),
             "installed_metadata": cli_installed_metadata(home_path),
@@ -4305,7 +4560,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     receipt_path = directory / "update-controller/receipt.json"
     receipt = cli_private_json(receipt_path)
     need(receipt["schema"] == "elastos.update-controller/v1" and receipt["data_dir"] == str(directory)
-         and receipt["binary"] == str(home_path / ".local/bin/elastos") and receipt["controller"] == str(controller)
+         and receipt["binary"] == str(cli_runtime(home_path)) and receipt["controller"] == str(controller)
          and receipt["controller_sha256"] == expected and digest(controller) == expected,
          "installed controller receipt or Runtime hash differs")
     info = controller.lstat()
@@ -4331,7 +4586,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
             and host_identity["group"] == host_identity["pid"]):
         controller_matches = cli_executable_matches(process.pid, controller, binding,
                                                     handed_over=release == "old" and recovery_id is not None)
-        host_matches = cli_executable_matches(host_identity["pid"], home_path / ".local/bin/elastos", binding)
+        host_matches = cli_executable_matches(host_identity["pid"], cli_runtime(home_path), binding)
     if not (controller_matches and host_matches):
         detail = cli_home_identity_detail(process.pid, status, controller_identity, host_identity, sample_ns,
                                           {"controller": controller_matches, "host": host_matches}, release)
@@ -4477,33 +4732,67 @@ def cli_interrupt_update(process, directory, manifest, stop, existing=()):
     raise ValueError("System did not stage candidate support")
 
 
+def cli_new_release_repairs(old):
+    """Whether the new release puts right what a stopped updater of this release leaves (first_update.rs, `before.major < 3`)."""
+    return int(old.split(".")[0]) < 3
+
+
+def cli_kept_for_a_cut(home_path):
+    """What the new release keeps beside a first update until the old updater has ended (first_update.rs). A folder that is
+    being removed has the second name."""
+    data = home_path / CLI_DATA
+    return (home_path / ".local/bin/.elastos.first-update", data / "first-update.json", data / "first-update-parts",
+            data / ".elastos.removing.first-update-parts")
+
+
+def cli_tidied(home_path):
+    """The command of the old updater has ended. The new release removes what it kept, and nothing of it may stay."""
+    deadline = time.monotonic() + 90
+    while left := [path.name for path in cli_kept_for_a_cut(home_path) if path.exists()]:
+        need(time.monotonic() < deadline, "the new release did not remove what it kept for the first update: " + ", ".join(left))
+        time.sleep(.1)
+
+
+def cli_stable_start(version):
+    return cli_version_order(version) == cli_version_order("2.0.2")
+
+
 # The published v2.0.2 `elastos update` journals its release files and catalogue, then
 # replaces installed support in place without a journal entry. "cli" stops it as soon as
-# the journal exists. It does not cover a stop during that replacement: offline recovery in
-# v2.0.2 leaves those files, and its next Home start has to fetch its own support again.
-# System updates, and this source's own command, stage support first. Likewise the v2.0.2
-# controller, which runs the first update, deletes a replaced app folder in place: a power
-# cut in the middle of that can need manual repair. This source moves the folder aside.
+# the journal exists. System updates, and this source's own command, stage support first.
+# v2.0.2 needs a command to go on after either stop. So the new release, which the updater of any
+# release before 3.0 started once to read the version, stays beside it and puts right what it leaves:
+# "itself". Meanwhile it holds the installation, and a Home of before does not start.
+# From 3.0 on the next start of Home does it: "home-start".
+CLI_BEFORE_RESTART = ("staging", "prepared")
 CLI_CRASH_CASES = {
-    "staging": (("downloading", "verifying"), "controller-group", ("restored", "offline", "retained-controller")),
+    "staging": (("downloading", "verifying"), "controller-group", ("restored", "itself", "retained-controller")),
     "automatic": (("candidate_running",), "candidate", ("restored",)),
     "cold": (("candidate_running",), "controller-group", ("retained-controller",)),
-    "cli": (("staging", "prepared", "committing"), "cli-group", ("offline",)),
+    "cli": (("staging", "prepared", "committing"), "cli-group", ("itself", "home-start")),
 }
+
+
+def cli_crash_routes(name, old):
+    # The stop of the stable journey lands after v2.0.2 wrote its journal, and before the restart plan
+    # that v2.0.2 itself could go on with.
+    if name == "staging" and cli_stable_start(old):
+        return ("itself",)
+    return CLI_CRASH_CASES[name][2]
 
 
 def cli_check_crash_rollback(crash, old, new):
     need(isinstance(crash, dict) and crash.get("snapshot_sha256_matches") is True
          and crash.get("user_data_preserved") is True, "missing crash rollback proof")
-    for name, (phases, killed, routes) in CLI_CRASH_CASES.items():
+    for name, (phases, killed, _) in CLI_CRASH_CASES.items():
         row = crash.get(name)
         need(isinstance(row, dict) and row.get("phase") in phases and row.get("sigkill") == killed
-             and row.get("recovery") in routes and row.get("version") == old
+             and row.get("recovery") in cli_crash_routes(name, old) and row.get("version") == old
              and row.get("snapshot_sha256_matches") is True and row.get("user_data_preserved") is True
              and isinstance(row.get("snapshot_sha256"), str) and re.fullmatch("[0-9a-f]{64}", row["snapshot_sha256"])
              and row.get("restored_sha256") == row["snapshot_sha256"], "invalid crash rollback: " + name)
-        if row["recovery"] == "offline":
-            need(row.get("pending_hint") is True, "missing pending CLI recovery refusal")
+        if name == "staging" and cli_stable_start(old):
+            need(row.get("journal_phase") in CLI_BEFORE_RESTART, "missing pre-restart staging journal")
     need(crash["staging"]["snapshot_sha256"] == crash["automatic"]["snapshot_sha256"]
          == crash["cold"]["snapshot_sha256"], "System rollback baseline changed")
     cutover = crash.get("cutover")
@@ -4512,8 +4801,10 @@ def cli_check_crash_rollback(crash, old, new):
          and cutover.get("clean_teardown") is True, "missing clean cutover after recovery")
 
 
-def cli_confirm_rollback(home, roots, original):
+def cli_confirm_rollback(home, roots, original, keeper=None, kept=None):
     restored = cli_rollback_release_snapshot(home, roots)
+    if keeper in restored:
+        need(restored.pop(keeper)[-1] == kept, "another program waits beside the installed one")
     need(restored == original, "crash recovery changed release or support checksums")
     def checksum(snapshot):
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
@@ -4523,7 +4814,7 @@ def cli_confirm_rollback(home, roots, original):
 
 def cli_crash_rollback_journey(processes, manifest, home, root, session):
     """One isolated CLI Home and one System Home. Only a durable checkpoint authorizes a kill."""
-    data, binary = home / CLI_DATA, home / ".local/bin/elastos"
+    data, binary = home / CLI_DATA, cli_runtime(home)
     journal = binary.parent / ".elastos.update-journal.json"
     controller = data / "update-controller"
     old, new = manifest["old"]["version"], manifest["new"]["version"]
@@ -4532,29 +4823,44 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
     roots = (*release.values(), *(data / key for key in ("model-catalog.json", "bin", "capsules", "libexec", "tools", "scripts")))
     original = cli_rollback_release_snapshot(home, roots)
     hashes = {key: original[str(path.relative_to(home))][-1] for key, path in release.items()}
+    # The program of the new release that waits beside the installed one stays as long as the updater runs. Where the
+    # installed one lies among the helpers, that program lies there too, and it is no part of either release.
+    keeper = str((binary.parent / ".elastos.first-update").relative_to(home)) if binary.parent == data / "bin" else None
     need(hashes["runtime_binary"] == manifest["old"]["binary_sha256"], "wrong crash baseline")
     before = cli_home_snapshot(manifest, home)
     proof = {}
+    stable = cli_stable_start(old)
 
     def checkpoint(proc, name):
         deadline = time.monotonic() + 420
         while proc.poll() is None and time.monotonic() < deadline:
-            if name == "staging":
-                status = cli_private_json(controller / "status.json")
-                if status["phase"] in CLI_CRASH_CASES[name][0]:
+            # The stable journey interrupts the download separately. Its second
+            # stop must land after the journal appears and before the restart plan.
+            if (name == "staging" and not stable) or journal.exists():
+                if name == "staging":
+                    status = cli_private_json(controller / "status.json")
+                    if status["phase"] not in CLI_CRASH_CASES[name][0]:
+                        need(not journal.exists(), "missed staging journal")
+                        time.sleep(.02)
+                        continue
                     need(status["controller_pid"] == proc.pid and status["controller_start"] == processes.providers[proc.pid]
                          and status["current_version"] == old and status["new_version"] == new and status["id"]
                          and status["host_pid"] == session.identities[-1]["pid"], "wrong staging controller")
-                    return status
-            elif journal.exists():
+                    need(cli_private_json(controller / "active-request.json")["id"] == status["id"], "wrong staging request")
+                    if not stable:
+                        return status
                 record = cli_private_json(journal)
                 restart = record.get("restart", {})
-                if name == "cli" or restart.get("phase") == "candidate_running":
+                if name in ("staging", "cli") or restart.get("phase") == "candidate_running":
                     entries = {entry["id"]: entry for entry in record["entries"]}
                     need(record["data_dir"] == str(data) and record["binary_basename"] == binary.name
                          and len(record["entries"]) == 5 and {k: v["original_sha256"] for k, v in entries.items()} == hashes
                          and entries["runtime_binary"]["staged_sha256"] == manifest["new"]["binary_sha256"],
                          "journal does not bind the installed snapshot and candidate")
+                    if name == "staging":
+                        need(record.get("restart") is None and record["phase"] in CLI_BEFORE_RESTART,
+                             "missed pre-restart staging journal")
+                        return dict(status, journal=record)
                     if name == "cli":
                         need(not restart and record["phase"] in CLI_CRASH_CASES[name][0], "missed CLI staging")
                         return record
@@ -4588,32 +4894,47 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
             need(bool(expected) == (entry["original"] is not None) and actual == expected,
                  "staged support differs from the original Home")
 
-    def offline(name, pending):
-        # A frozen controller cannot hand off a journal written before prepare_restart.
-        refused = session.command(name + "-pending", ["home", "--browser"])
-        need(refused["exit"] > 0 and not refused["timed_out"] and cli_private_json(journal) == pending
-             and "interrupted command-line update requires recovery. Run `elastos update`"
-             in processes.text(name + "-pending", "stderr"), "Home skipped the pending update hint")
+    by_new_release = cli_new_release_repairs(old)
+
+    def itself():
+        """No command and no publisher: the new release repairs what the updater of v2.0.2 left, and goes."""
         session.publish(None)
-        result = session.command(name + "-offline", ["update"])
-        need(result["exit"] > 0 and not result["timed_out"] and not journal.exists()
-             and "Checking for updates" in processes.text(name + "-offline"), "offline recovery did not finish before discovery")
-        cli_confirm_rollback(home, roots, original)
+        waiting = (journal, binary.parent / ".elastos.first-update", data / "first-update.json", data / "first-update-parts")
+        deadline = time.monotonic() + 90
+        while any(path.exists() for path in waiting):
+            need(time.monotonic() < deadline, "the new release did not repair the interrupted update")
+            time.sleep(.1)
+        cli_confirm_rollback(home, roots, original, keeper, manifest["new"]["binary_sha256"])
         session.publish("new")
+        return "itself"
+
+    def stopped_journal():
+        # The new release can be at work by now, or have finished.
+        try:
+            return cli_private_json(journal)
+        except FileNotFoundError:
+            need(by_new_release, "CLI retired the journal before the kill")
+            return None
+
+    def same_transaction(record, stopped):
+        # Support preparation can add the support list and cycle through staging again.
+        fixed = ("schema", "transaction_id", "data_dir", "binary_basename", "entries")
+        return (stopped.get("restart") is None
+                and all(key in record and stopped.get(key) == record[key] for key in fixed)
+                and (not record.get("support") or stopped.get("support") == record["support"]))
 
     def staging_recovery(request):
         if not journal.exists():
-            return "restored"
+            return itself() if by_new_release and (binary.parent / ".elastos.first-update").exists() else "restored"
         # v2.0.2 writes CandidatePending before status changes to restarting.
-        pending = cli_private_json(journal)
+        pending = stopped_journal()
+        if pending is None:
+            return itself()
         restart = pending.get("restart")
         if restart is None:
-            need(pending.get("phase") in ("staging", "prepared"), "missed staging journal")
+            need(pending.get("phase") in ("staging", "prepared", *(("recovering",) if by_new_release else ())), "missed staging journal")
             # Newer Homes can hand the active System request to the retained controller before restart.
-            if cli_version_order(old) > cli_version_order("2.0.2"):
-                return "retained-controller"
-            offline("staging", pending)
-            return "offline"
+            return itself() if by_new_release else "retained-controller"
         need(pending.get("phase") == "prepared" and isinstance(restart, dict)
              and restart.get("phase") == "candidate_pending" and restart.get("plan", {}).get("request_id") == request,
              "wrong staging restart plan")
@@ -4632,17 +4953,13 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
         phase, recovery = record["phase"], "restored"
         if name == "cli":
             kill_group(proc)
-            need(journal.exists(), "CLI retired the journal before the kill")
-            stopped = cli_private_json(journal)
-            # Support preparation can add the support list and cycle through staging again.
-            fixed = ("schema", "transaction_id", "data_dir", "binary_basename", "entries")
-            need(stopped.get("phase") in CLI_CRASH_CASES[name][0] and stopped.get("restart") is None
-                 and all(key in record and stopped.get(key) == record[key] for key in fixed)
-                 and (not record.get("support") or stopped.get("support") == record["support"]),
-                 "CLI transaction changed or passed cutover")
-            phase = stopped["phase"]
-            offline(name, stopped)
-            recovery = "offline"
+            stopped = stopped_journal()
+            if stopped is not None:
+                repairing = by_new_release and stopped.get("phase") == "recovering"
+                need((repairing or stopped.get("phase") in CLI_CRASH_CASES[name][0]) and same_transaction(record, stopped),
+                     "CLI transaction changed or passed cutover")
+                phase = phase if repairing else stopped["phase"]
+            recovery = itself() if by_new_release else "home-start"
             ready = session.start("cli-restored", "old")
         else:
             child = session.identities[-1]
@@ -4688,7 +5005,12 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
                     stopped = cli_private_json(controller / "status.json")
                     need(stopped["id"] == request and stopped["phase"] in CLI_CRASH_CASES[name][0], "missed download")
                     phase = stopped["phase"]
-                    recovery = staging_recovery(request)
+                    if stable:
+                        # The journal was there when the updater was stopped. If it is gone by now, the repair was quick.
+                        pending = stopped_journal()
+                        need(pending is None or pending["phase"] in (*CLI_BEFORE_RESTART, "recovering")
+                             and same_transaction(record["journal"], pending), "staging transaction changed or reached the restart plan")
+                    recovery = itself() if stable else staging_recovery(request)
                 ready = session.start(name + "-restored", "old", request)
                 if recovery == "retained-controller":
                     need("Finishing the interrupted Home restart" in processes.text(name + "-restored", "stderr"),
@@ -4696,7 +5018,7 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
         need(not (controller / "active-request.json").exists() and not any(
             path for parent in (binary.parent, data, data / "installation") for path in parent.glob(".elastos.update-*"))
             and cli_home_snapshot(manifest, home) == before, "crash recovery left pending work or changed user state")
-        row = cli_confirm_rollback(home, roots, original)
+        row = cli_confirm_rollback(home, roots, original, keeper, manifest["new"]["binary_sha256"])
         cli_verify_setup_support(root, cli_support_view(manifest, "old"), home)
         write(session.stages / ("restart-" + name + ".json"), {"generation": ready["generation"]})
         session.reached("data-" + name, 420, "browser did not verify " + name)
@@ -4705,8 +5027,8 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
             session.reached(name + "-offer", 180, "same update missing after " + name)
         proof[name] = dict(row, phase=phase, sigkill=CLI_CRASH_CASES[name][1], recovery=recovery,
                            version=old, user_data_preserved=True)
-        if recovery == "offline":
-            proof[name]["pending_hint"] = True
+        if name == "staging" and stable:
+            proof[name]["journal_phase"] = record["journal"]["phase"]
     return proof
 
 
@@ -4760,7 +5082,7 @@ def cli_sign_app(processes, manifest, home_path, command, home_url):
     asked = cli_publisher_ask(home_url, "request", {
         "requester_secret": secret, "did": named["signer_did"], "app_name": "asks-nothing"})
     cli_refused_app(processes, manifest, home_path, command, "v3-bundle-untrusted", app, signature,
-                    "Error: " + CLI_UNTRUSTED_SAYS.format(did=named["signer_did"]))
+                    "Error: " + CLI_UNTRUSTED_SAYS.format(key=named["fingerprint"]))
     return SimpleNamespace(app=app, changed=changed, signature=signature, named=named,
                            question={"request_id": asked["request_id"], "requester_secret": secret})
 
@@ -4868,10 +5190,12 @@ def cli_publish_and_tell(publish, stages):
     return published
 
 
-def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None, *, cli_only=False):
+def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None, *, cli_only=False,
+                     own=None, second=""):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
-    and undoes it, starting Home again on the first release with signed records."""
+    and undoes it, starting Home again on the first release with signed records. `own` is another journey on this Home,
+    which gets these steps once Home is ready. `second` names a later Home of such a journey, whose files stand apart."""
     before = cli_home_snapshot(manifest, home_path)
     expected_metadata = cli_expected_installed_metadata(manifest, "old")
     need(before["installed_metadata"] in (None, expected_metadata), "initial Home installed metadata differs from signed old release")
@@ -4902,9 +5226,9 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
              + " bytes plus its 2 GB reserve, so its Home would start without the update controller")
     process, proof, failure, cleanup_failure, exit_code, identities = None, None, None, None, None, []
     evidence = {} if evidence is None else evidence
-    binary = home_path / ".local/bin/elastos"
-    label = "cli-crash-home" if cli_only else "initial-home-start"
-    stages = processes.output / ("cli-system" if cli_only else "home-system") if hasattr(processes, "output") else None
+    binary = cli_runtime(home_path)
+    label = second + ("cli-crash-home" if cli_only else "initial-home-start")
+    stages = processes.output / (second + ("cli-system" if cli_only else "home-system")) if hasattr(processes, "output") else None
     if publish is not None and stages is not None:
         publish = cli_publish_and_tell(publish, stages)
 
@@ -5183,11 +5507,17 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     try:
         if manifest["proof_kind"] == "real-runtime" and not cli_only:
-            need(command("previous-did", ["keys", "node-id"])["exit"] == 0, "the published release did not show its identity")
-            home_did = processes.text("previous-did").strip()
+            need(command(second + "previous-did", ["keys", "node-id"])["exit"] == 0, "the published release did not show its identity")
+            home_did = processes.text(second + "previous-did").strip()
         proof = start(label, "old")
         need(cli_home_snapshot(manifest, home_path) == before, "initial Home changed installed trust, identity or preserved data")
-        if cli_only:
+        if own is not None:
+            proof["own"] = own(SimpleNamespace(proof=proof, before=before, env=env, stages=stages, publish=publish, head=head,
+                                               expect=expect, command=command, start=start, wait_ready=wait_ready, stop=stop,
+                                               released=released, restart=restart, recover_home=recover_home, identities=identities,
+                                               current=lambda: process, never_ready=never_ready,
+                                               post_update_rollback=post_update_rollback))
+        elif cli_only:
             cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover_home, crashes, True)
         elif manifest["proof_kind"] == "real-runtime":
             need(callable(recover), "installed System journey requires pre-cutover recovery")
@@ -5321,7 +5651,8 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
             if update:
                 state = controller_state()
                 raise failure(f"{state[0]} {state[1]}" if state else "status absent")
-            raise ValueError(message + cli_ci_stderr_detail(processes, manifest, label, "System"))
+            raise ValueError((cli_not_compared(output.with_name(label + ".stderr"), stage) or message)
+                             + cli_ci_stderr_detail(processes, manifest, label, "System"))
 
     def installed(release):
         return digest(binary) == binaries[release]["sha256"] and source() == manifest[release]["version"]
@@ -5363,6 +5694,8 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
          "System cutover installed the wrong Runtime")
     processes.observe_providers(published_host["pid"])
     cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
+    left = cli_old_helpers(home_path)
+    need(not left, "System's update left a program of the release before, which the new one does not know: " + ", ".join(left))
     # alpha.6: the updated Runtime refused the installed protected-content providers
     # while System said "up to date". check-result requires `new` to be empty.
     warnings_after = cli_provider_warnings(home_path)
@@ -5467,11 +5800,84 @@ def cli_provider_warnings(home_path):
 def cli_provider_warnings_text(text):
     lines = (re.sub(r"\x1b\[[0-9;]*m", "", line) for line in text.splitlines())
     return sorted({match[1].strip() for line in lines
-                   if "provider" in line and (match := re.search(r"\b(?:WARN|ERROR)\b(.*)", line))})
+                   if "provider" in line and (match := re.search(r"\b(?:WARN|ERROR)\b(.*)", line))} - set(CLI_NO_CHAIN_HELPER))
 
 
 # The person's commands on the default Ubuntu account; Popen applies it in the child only.
 CLI_UBUNTU_UMASK = 0o002
+
+
+def cli_linux_home(processes, manifest, home_path, evidence, env, label, umask=-1):
+    """Start the installed Home, check the version and served page, then stop it."""
+    process = processes.spawn([str(home_path / ".local/bin/elastos"), "home", "--browser", "--no-open"], env, home_path, label, umask=umask)
+    try:
+        status_path, deadline, ready = home_path / CLI_DATA / "update-controller/status.json", time.monotonic() + 150, None
+        while ready is None and process.poll() is None and time.monotonic() < deadline:
+            status = cli_private_json(status_path) if status_path.exists() else {}
+            if status.get("phase") == "ready" and status.get("controller_pid") == process.pid:
+                ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new", no_open=True)
+            else:
+                time.sleep(.2)
+        need(ready is not None and ready["authenticated_health"], label + " did not start"
+             + cli_ci_stderr_detail(processes, manifest, label, "Home"))
+        evidence["home"] = {"generation": ready["generation"], "authenticated_health": True, "no_open": True}
+    finally:
+        if process.poll() is None:
+            processes.signal_process(process.pid, signal.SIGTERM, group=True)
+        evidence["home_exit"] = process.wait(timeout=35)
+    need(evidence["home_exit"] == 0, label + " did not stop cleanly")
+
+
+def cli_engine_recovery(processes, root, manifest, home_path, steps):
+    """The last model is gone, but its engine remains. Follow the one-time install
+    instructions in UPGRADE_FROM_2.0.2.md on a separate, stopped Home."""
+    home_path.mkdir(mode=0o700)
+    data, binary = home_path / CLI_DATA, home_path / ".local/bin/elastos"
+    publications = manifest["publications"]
+    processes.roots[str(binary)] = {manifest["files"][publications[side]["binary"]]["sha256"] for side in ("old", "new")}
+
+    def installed(side):
+        for key, path in (("binary", binary), ("components", data / "components.json"), ("catalogue", data / "model-catalog.json")):
+            need(digest(path) == manifest["files"][publications[side][key]]["sha256"], "engine recovery: wrong " + key)
+        component = cli_json(data / "components.json")["external"]["llama-server"]
+        info = cli_platform_entry(component, "linux-amd64")
+        bundle = cli_path(data, info["install_path"])
+        program = cli_path(bundle, info["binary_path"])
+        receipt = cli_json(bundle / ".elastos-engine.json")
+        checksum = "sha256:" + digest(program)
+        need(receipt["archive_sha256"] == info["checksum"] and receipt["platform"] == "linux-amd64"
+             and receipt["version"] == component["version"] and os.access(program, os.X_OK)
+             and stat.S_IMODE(bundle.stat().st_mode) == 0o500
+             and any(row["path"] == info["binary_path"] and row["sha256"] == checksum for row in receipt["entries"]),
+             "engine recovery: installed engine differs from its receipt")
+        if side == "old":
+            published = cli_json(root / manifest["previous"]["published_components"])
+            need(info["checksum"] == cli_platform_entry(published["external"]["llama-server"], "linux-amd64")["checksum"],
+                 "engine recovery: this is not the published engine")
+        else:
+            need(checksum == info["executable_checksum"], "engine recovery: wrong replacement executable")
+        return info["install_path"], checksum.removeprefix("sha256:")
+
+    steps.phase("old")
+    need(cli_success(processes, "engine-install", steps.install(home_path, "engine-install", "old")),
+         "engine recovery: previous install failed")
+    # On 2.0.2, --with alone selects only the named component.
+    steps.setup(home_path, "engine-setup", "old", extra=["--profile", "home", "--with", "llama-server"])
+    old_path, before = installed("old")
+    document = data / "state/engine-document.txt"
+    document.parent.mkdir(exist_ok=True)
+    document.write_bytes(b"My Home upgrade document.\n")
+    steps.phase("new")
+    reply = steps.install(home_path, "engine-recovery", "new", with_setup=True)
+    need(cli_success(processes, "engine-recovery", reply), "install command failed with an existing engine")
+    cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
+    new_path, after = installed("new")
+    need(old_path == new_path and before != after, "install command did not replace the existing engine")
+    evidence = {}
+    env = dict(cli_environment(home_path), ELASTOS_CARRIER_MDNS="0")
+    cli_linux_home(processes, manifest, home_path, evidence, env, "engine-home")
+    need(digest(document) == CLI_DOCUMENT_SHA256, "engine recovery changed the document")
+    return {**reply, **evidence, "status": "passed", "before": before, "after": after, "document_sha256": digest(document)}
 
 
 def cli_ubuntu_layout(processes, manifest, home_path, evidence, steps):
@@ -5496,24 +5902,7 @@ def cli_ubuntu_layout(processes, manifest, home_path, evidence, steps):
     opener = cli_path(home_path / CLI_DATA, CLI_OPENER)
     env["PATH"] = str(opener.parent) + ":" + env["PATH"]
     processes.roots[str(opener)] = {manifest["files"][manifest["consumer"]["files"][CLI_OPENER]]["sha256"]}
-    process = processes.spawn([str(home_path / ".local/bin/elastos"), "home", "--browser", "--no-open"], env, home_path, "ubuntu-home",
-                              umask=CLI_UBUNTU_UMASK)
-    try:
-        status_path, deadline, ready = home_path / CLI_DATA / "update-controller/status.json", time.monotonic() + 150, None
-        while ready is None and process.poll() is None and time.monotonic() < deadline:
-            status = cli_private_json(status_path) if status_path.exists() else {}
-            if status.get("phase") == "ready" and status.get("controller_pid") == process.pid:
-                ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new", no_open=True)
-            else:
-                time.sleep(.2)
-        need(ready is not None and ready["authenticated_health"], "Home did not start on the default Ubuntu account layout"
-             + cli_ci_stderr_detail(processes, manifest, "ubuntu-home", "Home"))
-        evidence["home"] = {"generation": ready["generation"], "authenticated_health": True, "no_open": True}
-    finally:
-        if process.poll() is None:
-            processes.signal_process(process.pid, signal.SIGTERM, group=True)
-        evidence["home_exit"] = process.wait(timeout=35)
-    need(evidence["home_exit"] == 0, "Home did not stop cleanly on the default Ubuntu account layout")
+    cli_linux_home(processes, manifest, home_path, evidence, env, "ubuntu-home", CLI_UBUNTU_UMASK)
     # This Home's own state after prepare and Home close; the update must keep it. The lock
     # now names the gateway that just stopped, so only files and data are read here.
     before = cli_state(manifest, home_path, coordination=False)
@@ -5545,6 +5934,7 @@ def cli_fixed_carrier(home_path):
     each other. Settings before the first section belong to the whole file."""
     config = home_path / CLI_DATA / "config.toml"
     line = 'carrier_bind_addr = "127.0.0.1:' + str(cli_free_port(socket.SOCK_DGRAM)) + '"\n'
+    line += "same_computer_pipe = false\n"  # they stand for two computers, before the update and after it
     config.write_text(line + (config.read_text() if config.exists() else ""))
     config.chmod(0o600)
 
@@ -5626,7 +6016,13 @@ def cli_contact(processes, manifest, home_path, steps):
     return end
 
 
-def cli_run(config, output, local_rehearsal=None):
+class CliOwnJourneyDone(Exception):
+    """The journey of its own that cli_run was given has ended well."""
+
+
+def cli_run(config, output, local_rehearsal=None, own=None):
+    """`own` is another journey, which installs and starts its Homes with the steps of this one."""
+    need(own is None or local_rehearsal is not None, "a journey of its own is a local rehearsal")
     manifest = cli_admit(config, local_rehearsal)
     root = Path(config["root"])
     need(output == cli_path(root, "results"), "CLI run requires its fresh root/results directory")
@@ -5646,7 +6042,8 @@ def cli_run(config, output, local_rehearsal=None):
         pin = cli_previous_pin()
         result["target_version"] = manifest["new"]["version"]
         result["candidate_support"] = cli_candidate_support(manifest)
-        result["previous_release"] = {"version": pin["version"], "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"]}
+        result["previous_release"] = {"version": pin["version"], "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"],
+                                      "old_helpers": [name for name in CLI_PREVIOUS_ONLY if "bin/" + name in manifest["previous"]["support"]]}
     holder = output / "homes/holder"
     holder.mkdir(mode=0o700, parents=True)
     holder_data = holder / CLI_DATA
@@ -5719,25 +6116,29 @@ def cli_run(config, output, local_rehearsal=None):
         bootstrap = current
         installer_bootstrap.publication, published = publication, name
 
-    def install(home_path, label, release, umask=-1):
+    def install(home_path, label, release, umask=-1, *, with_setup=False):
+        if with_setup:
+            view = cli_support_view(manifest, release)
+            track(home_path, {CLI_DATA + "/" + target: relative for target, relative in cli_setup_files(view).items()})
         env = cli_environment(home_path)
         env.update(ELASTOS_PUBLISHER_GATEWAY=installer_bootstrap.url,
                    ELASTOS_SOURCE_CONNECT_TICKET=bootstrap["ticket"], ELASTOS_PUBLISHER_NODE_ID=bootstrap["node_id"])
         installer_bootstrap.enabled = True
         try:
-            reply = processes.command(["/bin/bash", str(installers[release]), "--install-only"], env, home_path, label,
+            args = [] if with_setup else ["--install-only"]
+            reply = processes.command(["/bin/bash", str(installers[release]), *args], env, home_path, label,
                                       timeout=180, umask=umask)
             result["coordination"][label] = cli_coordination(home_path, required=reply["exit"] == 0)
             return reply
         finally:
             installer_bootstrap.enabled = False
 
-    def setup(home_path, label, release, umask=-1):
+    def setup(home_path, label, release, umask=-1, *, extra=()):
         view = cli_support_view(manifest, release)
         track(home_path, {CLI_DATA + "/" + target: relative for target, relative in cli_setup_files(view).items()})
         evidence = {"status": "failed", "release": release}
         result["setup"][label] = evidence
-        reply = command(home_path, ["setup"], label, evidence, umask)
+        reply = command(home_path, ["setup", *extra], label, evidence, umask)
         need(cli_success(processes, label, reply), "installed setup failed; command exit " + str(reply["exit"])
              + cli_ci_stderr_detail(processes, manifest, label, label))
         for filename, key in (("components.json", "components"), ("model-catalog.json", "catalogue")):
@@ -5760,6 +6161,7 @@ def cli_run(config, output, local_rehearsal=None):
 
     def verify(home_path, publication_name, label, fresh):
         """fresh: written by an installer, which caches no head; else by an update."""
+        cli_tidied(home_path)
         observation = cli_state(manifest, home_path)
         publication = manifest["publications"][publication_name]
         for key in ("binary", "components", "catalogue"):
@@ -5772,7 +6174,7 @@ def cli_run(config, output, local_rehearsal=None):
         need(stored["publisher_dids"] == [manifest["signer_did"]] and stored["channel"] == manifest["channel"]
              and stored["publisher_node_id"] == bootstrap["node_id"] and stored["connect_ticket"]
              and stored["gateways"] == [installer_bootstrap.url]
-             and stored["install_path"] == str(home_path / ".local/bin/elastos")
+             and stored["install_path"] == str(cli_runtime(home_path))
              and stored["installed_version"] == version, "installed trust/config binding differs")
         expected = cli_expected_installed_metadata(manifest, publication_name)
         if fresh:
@@ -5807,7 +6209,8 @@ def cli_run(config, output, local_rehearsal=None):
         own_port = runpy.run_path(str(Path(__file__).with_name("fixture_port.py")))["own_port"]
         carrier_port = own_port(socket.SOCK_DGRAM)
         holder_config_text = ('carrier_bind_addr = "127.0.0.1:' + str(carrier_port) + '"\n'
-                              'gateway_public_publisher_bootstrap = true\n')
+                              'gateway_public_publisher_bootstrap = true\n'
+                              'same_computer_pipe = false\n')  # the holder stands for another computer
         holder_config.write_text(holder_config_text)
         holder_config.chmod(0o600)
         track(holder, manifest["holder"]["files"])
@@ -5825,6 +6228,13 @@ def cli_run(config, output, local_rehearsal=None):
         installer_bootstrap = CliBootstrap(root, manifest)
         cli_install_holder_signed_release(holder, root, manifest)
         phase("old")
+        if own is not None:
+            result["own"] = own(SimpleNamespace(root=root, manifest=manifest, output=output, processes=processes, phase=phase,
+                                                install=install, setup=setup, prepare=prepare, verify=verify, command=command,
+                                                track=track, content=installer_bootstrap.content))
+            result["content_lookups"] = installer_bootstrap.content_lookups
+            phase(None)
+            raise CliOwnJourneyDone
         consumer = output / "homes/cli"
         consumer.mkdir(mode=0o700)
         main_bin = str(consumer / ".local/bin/elastos")
@@ -5875,6 +6285,9 @@ def cli_run(config, output, local_rehearsal=None):
                 recover=cli_crash_rollback_journey)
             if real:
                 end_contact()
+                if cli_engine_recovery_needed(manifest["platform"], manifest["old"]["version"]):
+                    result["paths"]["m1-install"]["checks"]["engine-recovery"] = cli_engine_recovery(
+                        processes, root, manifest, output / "homes/engine", SimpleNamespace(phase=phase, install=install, setup=setup))
             if "crash_rollback" in result:
                 home = result["paths"]["m1-install"]["checks"]["initial-home"]
                 crash = result["crash_rollback"]
@@ -5904,7 +6317,12 @@ def cli_run(config, output, local_rehearsal=None):
             cli_verify_setup_support(root, cli_support_view(manifest, "new"), consumer)
             expected_sources = json.loads(json.dumps(before["sources"]))
             expected_sources["sources"][0].update(installed_version=manifest["new"]["version"], head_cid=manifest["files"][manifest["publications"]["new"]["head"]]["cid"])
-            need(after["sources"] == expected_sources and after["preserved"] == before["preserved"] and after["data"] == before["data"], "config/data/support preservation differs")
+            changed = list(cli_changed({**{key: before[key] for key in ("preserved", "data")}, "sources": expected_sources},
+                                       {key: after[key] for key in ("preserved", "data", "sources")}))
+            need(not changed, "config/data/support preservation differs: " + ", ".join(changed[:9]))
+            # `elastos update` of the release before only adds and replaces: a program that the new release does not know stays on
+            # the disk, on no list, and nothing starts it. That updater is published, so the result says it and does not hide it.
+            apply["old_helpers_left"] = cli_old_helpers(consumer)
             apply["status"] = "passed"
             custody_before = files(consumer / CLI_DATA)
             custody = cli_repeat_custody(root, manifest, consumer)
@@ -5959,6 +6377,7 @@ def cli_run(config, output, local_rehearsal=None):
                 need(check_refusal["status"] == "passed", "Carrier check refusal boundary differs")
             label = "m2-" + case
             reply = command(target, ["update"], label)
+            cli_tidied(target)
             refusal = cli_refusal(case, reply, processes.text(label), processes.text(label, "stderr"), cli_refusal_state(manifest, case, target) == original)
             result["paths"]["m2-discovery"]["checks"][case] = refusal
             need(refusal["status"] == "passed", "plain update refusal boundary differs")
@@ -5967,6 +6386,8 @@ def cli_run(config, output, local_rehearsal=None):
         phase(None)
         for entry in result["paths"].values():
             entry["status"] = "passed"
+    except CliOwnJourneyDone:
+        pass
     except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError, KeyboardInterrupt) as error:
         result["failure"] = cli_safe_error(error, processes)
         failed_homes = sorted(path for path in (output / "homes").iterdir() if path.is_dir()) if (output / "homes").is_dir() else []
@@ -5995,7 +6416,8 @@ def cli_run(config, output, local_rehearsal=None):
         except (OSError, ValueError, KeyError) as error:
             result["cleanup"]["errors"].append(cli_safe_error(error))
         result["cleanup"]["passed"] = not result["cleanup"]["errors"]
-        result["status"] = "passed" if "failure" not in result and result["cleanup"]["passed"] and len(result["paths"]) == 2 and all(entry["status"] == "passed" for entry in result["paths"].values()) else "failed"
+        whole = "own" in result if own is not None else len(result["paths"]) == 2
+        result["status"] = "passed" if "failure" not in result and result["cleanup"]["passed"] and whole and all(entry["status"] == "passed" for entry in result["paths"].values()) else "failed"
         write(output / "result.json", result)
     print(str(output / "result.json"))
     return run_exit(result, result["status"] == "passed")
@@ -6043,6 +6465,7 @@ CLI_CID = cli_pattern("a content id", "baf[a-z2-7]{4,}")
 CLI_TEXT = cli_rule("some text", lambda value: value.strip())
 CLI_PID = cli_rule("a process number", lambda value: 0 < value <= 0x7fffffff, int)
 CLI_COUNT = cli_rule("a duration", lambda value: value >= 0, int)
+CLI_FORMER = cli_rule("a list of old helpers", lambda value: value in ([], list(CLI_PREVIOUS_ONLY)), list)
 CLI_PATH = cli_rule("a relative path", lambda value: re.fullmatch(r"[A-Za-z0-9._@+/-]+", value)
                     and not any(part in ("", ".", "..") for part in value.split("/")))
 
@@ -6112,6 +6535,9 @@ def cli_ties(result):
                  **({"ubuntu": ("ubuntu-install", "ubuntu-setup", "ubuntu-version", "ubuntu-identity")} if linux else {})}
     updated = {"m2-apply": ("m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop"),
                **({"ubuntu-update": ("ubuntu-update", "ubuntu-updated-version")} if linux else {})}
+    if cli_engine_recovery_needed(result["platform"], result["old"]["version"]):
+        installed["engine"] = ("engine-install", "engine-setup")
+        replies["paths.m1-install.checks.engine-recovery"] = "engine-recovery"
 
     def locks(labels):
         return ["coordination." + label + ".pid" for label in labels]
@@ -6133,6 +6559,7 @@ def cli_ties(result):
                                   for name in ("before", "rollback", "cutover", "next", "undo")]),
         *((what, ["~.user_data_zero_loss." + name + "." + key for name in ("before", "rollback", "cutover", "next", "undo")])
           for key, what in CLI_MADE.items()),
+        ("the old helpers that a terminal update leaves", ["previous_release.old_helpers", "paths.m2-discovery.checks.apply.old_helpers_left"]),
         ("the pinned release that Undo was given", ["~.undo.refused_pre_records.head_cid", "~.undo.refused_closed_home.head_cid"]),
         ("the preference after the update", [after, "~.undo.account.written.revision", "~.undo.account.after_undo.revision",
                                              "~.user_data_zero_loss.undo.revision"]),
@@ -6149,6 +6576,9 @@ def cli_ties(result):
         *(("the lock of " + label, [own + label + ".pid", *locks(labels)]) for label, labels in updated.items())]
     if "reference" in result["build"]:
         equal.append(("the reference of a local run", ["reference", "build.reference"]))
+    home_locks = locks(labels[0] for labels in (*installed.values(), *updated.values()))
+    if "engine" in installed:
+        home_locks.append("coordination.engine-recovery.pid")
     different = [
         ("the programs of the releases", ["build.old.sha256", "build.new.sha256", "build." + CLI_SYSTEM_PHASE + ".sha256",
                                           *(["build." + CLI_NEVER_READY + ".sha256"] if CLI_NEVER_READY in result["build"] else [])]),
@@ -6157,9 +6587,12 @@ def cli_ties(result):
         ("the processes of Home", ["~.controller.pid", own + "cold-restored.pid", own + "fresh-home-start.pid", *(host + ".pid" for host in hosts)]),
         ("the start times of Home", ["~.controller.start", *(host + ".start" for host in hosts)]),
         ("the starts of Home", ["~.generation", "~.undo.readiness.generation",
-                                *(["paths.m2-discovery.checks." + CLI_UBUNTU_CASE + ".home.generation"] if linux else [])]),
+                                *(["paths.m2-discovery.checks." + CLI_UBUNTU_CASE + ".home.generation"] if linux else []),
+                                *(["paths.m1-install.checks.engine-recovery.home.generation"] if "engine" in installed else [])]),
         ("the two preferences", [before, after]),
-        ("the locks of the Homes", ["coordination." + labels[0] + ".pid" for labels in (*installed.values(), *updated.values())])]
+        ("the locks of the Homes", home_locks)]
+    if "engine" in installed:
+        different.append(("the two engines", ["paths.m1-install.checks.engine-recovery." + side for side in ("before", "after")]))
     return equal, different
 
 
@@ -6191,11 +6624,9 @@ def cli_good_result(result, target, next_version):
 
     # Every command by its label. A refusal ends with 1; the journey kills three on purpose.
     crash = result["crash_rollback"]
-    waiting = [name for name in ("staging", "cli") if crash[name]["recovery"] == "offline"]
     refused = {*("m1-" + case for case in CLI_REFUSALS), *("m2-" + case for case in (*CLI_REFUSALS, CLI_INSTALLER_CASE)),
                "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", "undo-plain-update", "undo-closed-home", "undo-pre-records",
-               "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed",
-               *(name + end for name in waiting for end in ("-pending", "-offline"))}
+               "undo-unsigned-rollback", "v3-bundle-untrusted", "v3-bundle-changed"}
     ends = {**dict.fromkeys(refused, 1), "rollback-home-start": -9, "staging-restored": -9, "cli-interrupt": -9}
     owned = {row["label"]: row for row in result["cleanup"]["owned_processes"]}
 
@@ -6248,39 +6679,51 @@ def cli_good_result(result, target, next_version):
     older = {"version": old, "head_cid": CLI_CID, "release_files_unchanged": True, "home_kept": True}
 
     def rolled_back(name):
-        phases, killed, routes = CLI_CRASH_CASES[name]
+        phases, killed, _ = CLI_CRASH_CASES[name]
+        routes = cli_crash_routes(name, old)
         return {"phase": cli_rule("a phase before the cutover", lambda value: value in phases), "sigkill": killed, "version": old,
                 "recovery": cli_rule("a known recovery", lambda value: value in routes), "snapshot_sha256": CLI_SHA256, "restored_sha256": CLI_SHA256,
                 "snapshot_sha256_matches": True, "user_data_preserved": True,
-                **({"pending_hint": True} if crash[name]["recovery"] == "offline" else {}), **({"clean_teardown": True} if name == "cli" else {})}
+                **({"journal_phase": cli_rule("staging before restart", lambda value: value in CLI_BEFORE_RESTART)}
+                   if name == "staging" and cli_stable_start(old) else {}),
+                **({"clean_teardown": True} if name == "cli" else {})}
 
     # The runs' own setups, and the Runtime lock that each installed Home left behind.
     seeds = (*CLI_REFUSALS, CLI_INSTALLER_CASE)
     setups = {"m1-setup": "old", "contact-setup": "old", "crash-setup": "old", "initial-home-setup": "old", **{"seed-setup-" + case: "new" for case in seeds},
               **({"ubuntu-setup": "new"} if linux else {})}
+    engine_recovery = cli_engine_recovery_needed(result["platform"], old)
+    if engine_recovery:
+        setups["engine-setup"] = "old"
     locks = {*setups, "m1-install", "m1-version", "main-identity", "contact-install", "contact-version", "contact-identity",
              "crash-install", "crash-version", "crash-identity", "initial-home-install",
              "initial-home-version", "initial-home-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop",
              "m2-check-wrong-signer-head", "m2-check-wrong-signer-release", *("m2-" + case for case in seeds),
              *(start + case + end for case in seeds for start, end in (("seed-", ""), ("seed-version-", ""), ("seed-", "-identity"))),
              *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())}
+    if engine_recovery:
+        locks.update(("engine-install", "engine-recovery"))
     lock = {"addr": "offline", "pid": CLI_PID, "role": "principal-root-upgrade", "status": "released"}
     # Since 2.1 the lock also says when its program was born. In a Home that 2.0.2 set up, it says so from the first update on.
-    silent = {label for label in locks if label.startswith(("m1-", "contact-", "crash-", "initial-home-")) or label in
+    silent = {label for label in locks if label.startswith(("m1-", "contact-", "crash-", "initial-home-", "engine-install", "engine-setup")) or label in
               ("main-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop")} \
         if cli_version_order(old) <= cli_version_order("2.0.2") else set()
     born = {**lock, "process_birth": cli_pattern("when a program began", "[A-Za-z0-9.:-]+")}
     commands = {*locks, *refused, *ends, "initial-home-start", "fresh-home-start", "undo-home-start", "undo-rollback", "undo-version", "cold-restored",
                 "home-system", "cli-crash-home", "cli-system", "cli-restored", "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage",
                 "v3-bundle-run", "v3-lock-status", "holder-identity", "holder-kubo-init", "cutover-version", "previous-did", *CLI_CONTACT_COMMANDS,
-                *(("ubuntu-home",) if linux else ())}
+                *(("ubuntu-home",) if linux else ()), *(("engine-home",) if engine_recovery else ())}
     holders = {label for label in owned if re.fullmatch("holder-[0-9]+", label)}
 
     def refusal(label, case):
         return reply(label, status="passed", preserved=True, boundary=cli_refusal_boundary(case))
     apps = {path.split("/")[1] for path in result["candidate_support"] if path.startswith("capsules/")}
     m1 = {"positive": reply("m1-install", status="passed"), **{case: refusal("m1-" + case, case) for case in CLI_REFUSALS}}
-    m2 = {"check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed"),
+    if engine_recovery:
+        m1["engine-recovery"] = reply("engine-recovery", status="passed", before=CLI_SHA256, after=CLI_SHA256,
+                                      document_sha256=CLI_DOCUMENT_SHA256, home_exit=0,
+                                      home={"generation": CLI_GENERATION, "authenticated_health": True, "no_open": True})
+    m2 = {"check": reply("m2-check", status="passed"), "apply": reply("m2-apply", status="passed", old_helpers_left=CLI_FORMER),
           "repeat": reply("m2-repeat", status="passed", custody_additions=cli_rule(
               "one archive and one receipt for each app of the release, and their ledger", lambda rows: rows == sorted(set(rows))
               and len(rows) == 2 * len(apps) + 2 and sum(re.fullmatch(r"capsules/\.archives/[0-9a-f]{64}", row) is not None for row in rows) == len(apps)
@@ -6302,7 +6745,7 @@ def cli_good_result(result, target, next_version):
         "platform": cli_rule("a release platform", lambda value: value in CLI_PLATFORMS), "reference": reference, "retrieval_reference": "",
         "signer_did": cli_pattern("a publisher identity", "did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}"), "manifest_sha256": CLI_SHA256,
         "started_at": cli_pattern("a time in UTC", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\.[0-9]+)?\+00:00"), "source": source,
-        "previous_release": {key: pin[key] for key in ("version", "release_cid", "release_sha256")},
+        "previous_release": {**{key: pin[key] for key in ("version", "release_cid", "release_sha256")}, "old_helpers": CLI_FORMER},
         "old": {"version": old, "source": source, "binary_sha256": CLI_SHA256, "version_environment": None},
         "new": {"version": target, "source": source, "binary_sha256": CLI_SHA256, "version_environment": target},
         "build": {"schema": "elastos.update-hop.build/v1", "status": "passed", "source": source, **optional,
@@ -6359,9 +6802,9 @@ def cli_good_result(result, target, next_version):
                     "tampered-offer": stage(target, next_version, "Fixture tampered-binary", CLI_OFFERED),
                     "refused": stage(target, next_version, "Fixture tampered-binary", cli_rule("a new message", lambda value:
                                      value.strip() and value != system["stages"]["tampered-offer"]["status"]), True),
-                    "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, CLI_OFFERED, True),
+                    "installer-offer": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, CLI_OFFERED),
                     "installer-required": stage(target, next_version, "Fixture " + CLI_INSTALLER_CASE, install, True),
-                    "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, CLI_OFFERED, True),
+                    "next-offer": stage(target, next_version, "Fixture " + CLI_SYSTEM_PHASE, CLI_OFFERED),
                     "next-updated": updated("next-updated", next_version), "post-update-item": later}},
             "undo": {
                 "status": "passed", "from": next_version, "version": target, "head_cid": CLI_CID,
@@ -6506,6 +6949,7 @@ def cli_judge_result(result, platform):
 
 
 def main():
+    global CLI_PREVIOUS_PIN
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("operation", choices=("inspect", "run", "compare", "prepare-ci-disk", "pin-previous-release", "fetch-previous-release",
                                               "install-previous-release", "build-source-release", "keep-source-release", "later-source", "build-ci-hop", "generate-ci-hop", "check-result",
@@ -6519,6 +6963,7 @@ def main():
     parser.add_argument("--build-receipt", type=Path, help="exact CI Runtime build receipt")
     parser.add_argument("--support-home", type=Path, help="built source-home data directory for CI refusal generation")
     parser.add_argument("--previous", type=Path, help="fetch- or install-previous-release output: the pinned published release")
+    parser.add_argument("--from-stable", action="store_true", help="start the additional UPG-1 journey at the fixed 2.0.2 release")
     parser.add_argument("--target-version", help="expected first upgrade for build, generation, inspection, run and result checks")
     parser.add_argument("--localhost-metadata", type=Path, help="original qualified localhost capsule metadata archive")
     parser.add_argument("--local-rehearsal", metavar="REFERENCE", help="approved local-rehearsal:<source-commit>:<fixture-name> selector")
@@ -6531,7 +6976,14 @@ def main():
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt("terminated")))
     configured = os.environ.get(CLI_TARGET_ENV)
+    regular_pin = CLI_PREVIOUS_PIN
     try:
+        if args.from_stable:
+            need(args.operation in ("fetch-previous-release", "build-ci-hop", "generate-ci-hop", "inspect", "run", "check-result"),
+                 "stable release applies only to the upgrade journey")
+            need(not os.environ.get(CLI_PIN_ENV), "conflicting previous release pin")
+            CLI_PREVIOUS_PIN = Path(__file__).with_name("update-hop-stable-release.json")
+            need(cli_previous_pin()["version"] == "2.0.2", "expected the published 2.0.2 release")
         if args.target_version is not None:
             need(args.operation in ("later-source", "build-ci-hop", "generate-ci-hop", "inspect", "run", "check-result"),
                  "target version applies only to upgrade operations")
@@ -6612,6 +7064,7 @@ def main():
         print(json.dumps(result), file=sys.stderr)
         return 2
     finally:
+        CLI_PREVIOUS_PIN = regular_pin
         if args.target_version is not None and configured is None:
             os.environ.pop(CLI_TARGET_ENV, None)
 

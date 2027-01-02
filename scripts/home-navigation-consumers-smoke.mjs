@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { createHomeNavigationClient } from "../capsules/home/browser/home-navigation-client.js";
+import { spoken } from "./words.mjs";
 
 export function navigationClientFixture({ homeToken, homeOrigin, parent, top, enabled = true }) {
   const listeners = new Map();
@@ -12,7 +13,7 @@ export function navigationClientFixture({ homeToken, homeOrigin, parent, top, en
   return { client, dispatch: (type, event = {}) => listeners.get(type)?.(event) };
 }
 
-const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = (path) => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 export function selectionFunction(source, name) {
   const match = source.match(new RegExp(`^([ \\t]*)(?:async )?function ${name}\\(`, "m"));
   assert.ok(match, `missing selection function ${name}`);
@@ -37,7 +38,7 @@ export async function exerciseNavigationConsumers(makeClient) {
     showPublishedDocuments() {}, rootStateStale: false,
     isDirectory: object => object?.kind === "directory", itemsText: count => `${count} items`,
   });
-  vm.runInContext(selectionFunction(read("capsules/library/browser/src/app.js"), "loadCurrentFolder"), library);
+  vm.runInContext(selectionFunction(read("scripts/fixtures/former-pages/library/browser/src/app.js"), "loadCurrentFolder"), library);
   await library.loadCurrentFolder();
   assert.deepEqual(reports.library, { uri: library.state.currentUri });
   const folderB = library.state.currentUri;
@@ -70,7 +71,7 @@ export async function exerciseNavigationConsumers(makeClient) {
     fastForwardButton: { classList: { remove() {} } }, document: {}, canvas: { focus() {} },
     setGameControlsEnabled() {}, syncPauseButton() {}, refreshStateSlots() {}, startSaveLifecycle() {}, startInputLoop() {},
   });
-  vm.runInContext(selectionFunction(read("capsules/gba-emulator/browser/emulator.js"), "openGame"), gba);
+  vm.runInContext(selectionFunction(read("examples/gba-viewer/page/browser/emulator.js"), "openGame"), gba);
   await gba.openGame({ capsule: "gba-nonogram" });
   assert.deepEqual(reports["gba-emulator"], { capsule: "gba-nonogram" });
   gba.persistSave = async () => {};
@@ -101,7 +102,7 @@ export async function exerciseNavigationConsumers(makeClient) {
 
   // Rust owns the guarded Chat selection. This exact bridge consumes its JSON;
   // the native regression covers the producer with current/stale guards.
-  const chatSource = read("capsules/chat-room/browser/chat-room.js");
+  const chatSource = read("scripts/fixtures/former-pages/chat-room/browser/chat-room.js");
   const chat = vm.createContext({ globalThis: {}, currentQuery: {}, homeNavigation: client("chat-room") });
   const bridge = chatSource.match(/globalThis\.elastosChatNavigation = \(query\) => \{[\s\S]*?\n\s*\};/);
   assert.ok(bridge, "Chat must connect the actual Rust selector to Home navigation");

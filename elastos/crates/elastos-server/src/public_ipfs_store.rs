@@ -559,7 +559,7 @@ impl PublicIpfsStore {
             .await
         {
             match registry.send_public_ipfs(PublicIpfsOp::EnsureStarted).await {
-                // A crashed provider (user decision 2026-11-12 10:40): its
+                // A crashed provider: its
                 // bridge reports the process exited or its pipe failed. The
                 // Stop transition below unregisters it and clears its Kubo
                 // by identity, then a fresh provider is spawned.
@@ -696,8 +696,7 @@ impl PublicIpfsStore {
                         preferred_swarm_port: live.preferred_swarm_port,
                         preferred_port_busy: live.preferred_port_busy,
                         detail: (peers == 0).then(|| {
-                            "Waiting for at least 1 connected IPFS peer before publishing metadata."
-                                .to_string()
+                            say!("server.waiting_for_at_least_1_connected_ipfs_peer").to_string()
                         }),
                     },
                     _ => PublicStoreStatus::Running {
@@ -707,7 +706,7 @@ impl PublicIpfsStore {
                         preferred_swarm_port: live.preferred_swarm_port,
                         preferred_port_busy: live.preferred_port_busy,
                         detail: Some(
-                            "Could not read connected peers from public IPFS.".to_string(),
+                            say!("server.could_not_read_connected_peers_from_public").to_string(),
                         ),
                     },
                 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-update-20261003a";
 const requests = [];
@@ -11,6 +12,7 @@ const hostStaticSelectors = new Set([
   ".home-host-shell",
   ".home-unlock-card",
   "#active-shell-frame",
+  "#home-desktop",
   "#active-shell-root",
   "#home-shell-boot-mask",
   "#home-unlock",
@@ -242,7 +244,7 @@ function summaryFor(activeShell) {
     active_shell: {
       active: activeShell,
       candidates: [
-        { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+        { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
         { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
       ],
     },
@@ -338,7 +340,7 @@ globalThis.fetch = async (url, init = {}) => {
         "stale-hint boot did not apply the alternate shell paint hint before summary",
         document.documentElement.dataset,
       );
-      return jsonResponse(summaryFor("home-gui"));
+      return jsonResponse(summaryFor("home-desk"));
     }
     return jsonResponse(summaryFor("home-cli"));
   }

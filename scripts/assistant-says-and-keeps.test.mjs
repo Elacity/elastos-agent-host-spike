@@ -81,7 +81,7 @@ for (const [what, code] of [["Stop", "model_busy"], ["a locked Home", "home_lock
     const app = await openAssistant(t);
     app.ctl.failCreate = { code: "model_busy" };
     await app.send("Write a long story");
-    await until(async () => /Yours starts when it ends/.test(await app.status.textContent()), "the question waits for its turn");
+    await until(async () => /questions wait for this model/.test(await app.status.textContent()), "the question waits for its turn");
     await app.send("Then delete the first draft");
     await app.frame.locator(".agent-queue-item").waitFor();
     app.ctl.failCreate = { code };
@@ -111,11 +111,11 @@ test("Stop does not say of an online model that it has stopped when nobody knows
 });
 
 // After a reload only the run itself knows which model writes, not the menu.
-const HERE = "Stopped.", ELSEWHERE = "Stopped here. The online model may still finish its answer.";
+const HERE = "Stopped here. Home could not confirm that the model has stopped.", ELSEWHERE = "Stopped here. The online model may still finish its answer.";
 for (const [name, asked, next, removed, words] of [
   ["an online answer is not said to have stopped because a model of this Home is chosen now", "offer:online", localOffer.id, false, ELSEWHERE],
   ["nor when its model is no longer in the list", "offer:online", localOffer.id, true, ELSEWHERE],
-  ["an answer of this Home has stopped though an online model is chosen now", localOffer.id, "offer:online", false, HERE],
+  ["an answer of this Home is not said to go on online though an online model is chosen now", localOffer.id, "offer:online", false, HERE],
 ]) {
   test(`Stop after a reload: ${name}`, async t => {
     const others = [{ ...online, id: "offer:online" }];

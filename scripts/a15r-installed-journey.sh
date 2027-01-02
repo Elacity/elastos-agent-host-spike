@@ -109,16 +109,16 @@ echo "building prototype-agents runtime"
   cd "$ROOT/elastos"
   cargo build --locked -p localhost-provider --release --bin localhost-provider
 ) >"$OUT/cargo-provider.log" 2>&1 || fail release_signed "localhost-provider build failed; see $OUT/cargo-provider.log"
-echo "building did-provider and shell"
+echo "building did-provider and component worker"
 (
   cd "$ROOT"
   cargo build --locked --manifest-path capsules/did-provider/Cargo.toml --release --bin did-provider
 ) >"$OUT/cargo-did.log" 2>&1 || fail release_signed "did-provider build failed; see $OUT/cargo-did.log"
 (
   cd "$ROOT/elastos"
-  cargo build --locked -p shell --release --bin shell
-) >"$OUT/cargo-shell.log" 2>&1 || fail release_signed "shell build failed; see $OUT/cargo-shell.log"
-"$ROOT/scripts/build-component-capsule.sh" "$ROOT/examples/agent-host" \
+  cargo build --locked -p elastos-component-worker --release --bin elastos-component-worker
+) >"$OUT/cargo-worker.log" 2>&1 || fail release_signed "worker build failed; see $OUT/cargo-worker.log"
+"$ROOT/scripts/build-component-capsule.sh" "$ROOT/capsules/agent-host" \
   >"$OUT/cargo-agent-host.log" 2>&1 || fail release_signed "agent-host component build failed; see $OUT/cargo-agent-host.log"
 
 MODEL_ARGS=()
@@ -131,9 +131,9 @@ fi
 RUNTIME="$CARGO_TARGET_DIR/release/elastos"
 PROVIDER="$CARGO_TARGET_DIR/release/localhost-provider"
 DID="$CARGO_TARGET_DIR/release/did-provider"
-SHELL_BIN="$CARGO_TARGET_DIR/release/shell"
-WASM="$ROOT/examples/agent-host/agent-host.component.wasm"
-[[ -f "$RUNTIME" && -f "$PROVIDER" && -f "$DID" && -f "$SHELL_BIN" && -f "$WASM" ]] || fail release_signed "built artifacts are missing"
+WORKER_BIN="$CARGO_TARGET_DIR/release/elastos-component-worker"
+WASM="$ROOT/capsules/agent-host/agent-host.component.wasm"
+[[ -f "$RUNTIME" && -f "$PROVIDER" && -f "$DID" && -f "$WORKER_BIN" && -f "$WASM" ]] || fail release_signed "built artifacts are missing"
 
 python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --home "$HOME_ROOT" \
@@ -142,13 +142,13 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --provider "$PROVIDER" \
   ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
   --did "$DID" \
-  --shell "$SHELL_BIN" \
+  --worker "$WORKER_BIN" \
   --wasm "$WASM" \
-  --manifest "$ROOT/examples/agent-host/capsule.json" \
+  --manifest "$ROOT/capsules/agent-host/capsule.json" \
   --out "$OUT/install.json" || fail release_signed "disposable release staging failed"
 [[ ! -e "$DATA/.a15r-publisher.key" ]] || fail signing_key_deleted "disposable signing key still exists"
 
-PAGES=(home system inbox home-gui)
+PAGES=(home system inbox)
 if [[ -n "${ELASTOS_A4R_MODEL_URL:-}" ]]; then
   PAGES+=(assistant)
 fi

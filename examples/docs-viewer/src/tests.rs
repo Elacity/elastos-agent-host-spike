@@ -434,7 +434,7 @@ fn served(bus: &FakeBus, docs: &[(String, Vec<u8>)]) -> u64 {
 
 #[test]
 fn a_short_document_that_is_not_text_still_counts_toward_the_shelf_budget() {
-    // Codex's shelf: six short heads of NULs, then two full text documents.
+    // The shelf holds six short heads of NULs, then two full text documents.
     let full = MAX_DOCUMENT_BYTES as usize;
     let mut docs: Vec<(String, Vec<u8>)> = (0..6)
         .map(|n| (doc(n), vec![0; HEAD_BYTES as usize - 1]))
@@ -679,7 +679,7 @@ fn rendered_size(bytes: &[u8]) -> usize {
 
 #[test]
 fn a_document_whose_blocks_fit_but_whose_pages_would_not_is_skipped() {
-    // Codex's case: the blocks fit under the cap, the pages around them do not.
+    // The blocks fit under the cap, the pages around them do not.
     let uri = format!("localhost://Users/self/Documents/{}.md", "n".repeat(600));
     let frame = pages_json(&[], &[]).len();
     let tail = (0..120)

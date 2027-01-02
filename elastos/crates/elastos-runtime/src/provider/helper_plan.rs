@@ -675,6 +675,7 @@ fn lit(path: &Path) -> Result<String, String> {
 ))]
 mod tests {
     use super::*;
+    use elastos_common::test_process::TestCommand as _;
     use sha2::{Digest, Sha256};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
@@ -758,7 +759,7 @@ int main(void) {
             .arg("-pthread")
             .arg("-o")
             .arg(&executable)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             compiled.status.success(),
@@ -770,7 +771,10 @@ int main(void) {
     }
 
     fn pin(path: &Path, data: &Path) -> CheckedExecutable {
-        let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
+        );
         CheckedExecutable::pinned(path, &digest)
             .unwrap()
             .with_home_data_dir(data)
@@ -962,7 +966,8 @@ int main(void) {
 
     #[test]
     fn helper_probe_requires_parent_eof() {
-        let temp = owned_temp();
+        let temp = elastos_common::ProgramDir::new().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = temp.path().canonicalize().unwrap();
         let probe = compile_probe(&data);
         let input = data.join("input");
@@ -970,7 +975,7 @@ int main(void) {
         let result = std::process::Command::new(probe)
             .env_clear()
             .stdin(std::fs::File::open(input).unwrap())
-            .status()
+            .test_status()
             .unwrap();
         assert_eq!(result.code(), Some(26));
     }
@@ -1012,7 +1017,7 @@ int main(void) {
         let (found, made) = std::thread::scope(|scope| {
             let lists = scope.spawn(move || {
                 (0..200)
-                    .map(|_| list.output().unwrap().stdout)
+                    .map(|_| list.test_output().unwrap().stdout)
                     .collect::<Vec<_>>()
                     .concat()
             });
@@ -1537,7 +1542,7 @@ int main(void) {{
             .arg(&source)
             .arg("-o")
             .arg(&probe)
-            .output()
+            .test_output()
             .unwrap();
         assert!(compiled.status.success());
         std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1569,7 +1574,7 @@ int main(void) {{
             .arg(&source)
             .arg("-o")
             .arg(&probe)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             compiled.status.success(),
@@ -1745,7 +1750,7 @@ mod unsupported_tests {
         std::fs::write(&binary, b"helper").unwrap();
         let digest = {
             use sha2::{Digest, Sha256};
-            format!("sha256:{:x}", Sha256::digest(b"helper"))
+            format!("sha256:{}", hex::encode(Sha256::digest(b"helper")))
         };
         let executable = super::CheckedExecutable::pinned(&binary, &digest).unwrap();
         let plan = HelperPlan {

@@ -19,6 +19,7 @@ const exceptions = new Map([
   ["browser-launch-measure.mjs", "raw failure-rate control"],
   ["browser-hosted-product-navigation-smoke.mjs", "CDP attaches an existing browser; preserve its first result"],
   ["browser-window-close-handshake.test.mjs", "Home launch routing fixture, not a native browser"],
+  ["home-desk-page.test.mjs", "the New Desktop's own launch, not a native browser"],
   ["browser-launch-recovery.test.mjs", "injected launch fixtures exercise this boundary"],
   ["lib/browser-launch-recovery.test.mjs", "fake engines verify the recovery boundary"],
   ["lib/browser-launch-recovery.mjs", "the single native launch implementation"],

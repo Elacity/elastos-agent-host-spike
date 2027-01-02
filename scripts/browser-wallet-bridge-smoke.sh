@@ -26,7 +26,8 @@ trap cleanup EXIT
 
 cd "$repo_root"
 
-cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml
+local_exit_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-local-exit/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml --target-dir "$local_exit_target"
 
 site_port="$((48000 + RANDOM % 10000))"
 local_exit_socket="$tmp_dir/local-exit.sock"
@@ -90,7 +91,7 @@ console.log(JSON.stringify({
 }));
 NODE
 )" \
-  elastos/tools/browser-local-exit/target/debug/browser-local-exit \
+  "$local_exit_target/debug/browser-local-exit" \
   >"$tmp_dir/local-exit.out" 2>"$tmp_dir/local-exit.err" &
 local_exit_pid="$!"
 

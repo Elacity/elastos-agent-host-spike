@@ -1,0 +1,476 @@
+{
+  "gateway_browser.rs": [
+    "Browser Exit is off",
+    "Browser cleanup is pending for this account; no replacement page may open before terminal provider closure",
+    "net provider unavailable.",
+    "Remote Carrier Exit is not permitted for this principal",
+    "Remote Carrier Exit active stream quota is exhausted",
+    "Remote Carrier Exit grant is expired",
+    "exit provider unavailable.",
+    "Browser profile reset requires all Browser pages for this account to be closed",
+    "This Browser profile requires an approved transfer from its owning Runtime",
+    "This Browser profile requires an approved transfer before remote placement",
+    "Browser Engine Adapter rejected page launch",
+    "Browser launch refused"
+  ],
+  "gateway_home_runtime.rs": [
+    "Conversation provider",
+    "Remote Exit",
+    "Remote Engine",
+    "Remote model",
+    "Exit provider",
+    "Model provider",
+    "Object provider",
+    "Webspace provider",
+    "Home could not renew Browser authority",
+    "Home target not found",
+    "Runtime started ({version})",
+    "Runtime stopped",
+    "Opened {capsule_name}",
+    "Stopped {capsule_id}",
+    "Stopped {capsule_id} — error: {detail}",
+    "Stopped {capsule_id} — resource limit: {detail}",
+    "Stopped {capsule_id} — security violation: {detail}",
+    "Capability revoked — {reason}",
+    "Content fetch failed — {cid}",
+    "Authentication failed for {identity} via {method}",
+    "Capability epoch advanced to {new_epoch} — {reason}",
+    "Changed {setting}",
+    "Security warning — {warning_type}: {details}",
+    "Capability denied — {reason}",
+    "Registered identity {user_id} via {method}",
+    "Storage access failed — {action} {uri}",
+    "Policy divergence — real {real_outcome}, shadow {shadow_outcome}",
+    "Custom event — {event_type}",
+    "Home GUI",
+    "Home CLI",
+    "Remote Browser Exit",
+    "Browser Engine Adapter",
+    "Content provider / IPFS backend",
+    "Unverified device",
+    "Runtime attach failed: {err}",
+    "Runtime attached, but capsule list is unavailable: {err}"
+  ],
+  "gateway_home_system.rs": [
+    "Browser Engine",
+    "AI model",
+    "Browser Exit",
+    "Save your Profile before turning on Public",
+    "Save your Profile before using People contacts",
+    "Save your Profile before sharing with other people",
+    "Runtime is unavailable",
+    "Home GUI"
+  ],
+  "home_cmd.rs": [
+    "Local World",
+    "Content Exchange",
+    "Full-screen Apps"
+  ],
+  "notifications/public_metadata.rs": [
+    "Metadata sharing",
+    "Stopping metadata sharing",
+    "Metadata sharing is on",
+    "Your Home shares minted assets' metadata on public IPFS.{}",
+    "Metadata sharing is paused"
+  ],
+  "gateway_update_notice.rs": [
+    "Update available",
+    "Check for updates automatically"
+  ],
+  "access_gate.rs": [
+    "Home could not sign the proof"
+  ],
+  "agents.rs": [
+    "Two agents have the same signing identity",
+    "An agent's signing identity is not valid"
+  ],
+  "auth_gateway.rs": [
+    "Choose a public display name",
+    "Mac or iPad",
+    "Saved on a phone or tablet",
+    "Device passkey",
+    "Another device or security key",
+    "Added from {browser}",
+    "Recovery Kit with an unusable Profile: {error:#}",
+    "Imported Recovery Kit",
+    "Recovery Kit",
+    "Passkey cancellation refused"
+  ],
+  "auth_passkey_limits.rs": [
+    "Home unlock"
+  ],
+  "browser_capsules.rs": [
+    "Browser capsule not found",
+    "File not found"
+  ],
+  "browser_profile_reset.rs": [
+    "Browser profile is in use; close its Browser pages before Reset",
+    "Browser profile reset refused: {reason}",
+    "Browser profile reset failed: {error}"
+  ],
+  "gateway.rs": [
+    "App update refused",
+    "Cannot read installed apps",
+    "Revoked by publisher: {reason}"
+  ],
+  "gateway_browser_internet.rs": [
+    "Shared Browser Exit",
+    "Browser access",
+    "This Browser instance has ended",
+    "Browser web access has stopped"
+  ],
+  "gateway_browser_own_computer.rs": [
+    "Browser reaches this computer only for its page's Wallet calls"
+  ],
+  "gateway_browser_remote.rs": [
+    "Engine preparation did not complete; retry cleanup",
+    "Remote Engine launch failed",
+    "This Browser profile requires an approved transfer from its owning Runtime",
+    "This Browser profile requires an approved transfer before remote placement"
+  ],
+  "gateway_browser_sessions.rs": [
+    "Browser cleanup is pending for this account; no replacement page may open before terminal provider closure",
+    "Browser capacity unavailable: {active_total}/{} Runtime Browser sessions are active or launching",
+    "Browser capacity unavailable: {active_for_principal}/{} Browser sessions are active or launching for this account"
+  ],
+  "read_model.rs": [
+    "Revoked by publisher: {}",
+    "Content Availability",
+    "Content Index",
+    "Browser Exit",
+    "Content Storage",
+    "Connection Tunnel",
+    "Wallet Security"
+  ],
+  "gateway_capsule_catalog.rs": [
+    "Runtime launch failed"
+  ],
+  "gateway_collaboration_presence.rs": [
+    "People Profile is unavailable"
+  ],
+  "gateway_creator_channels.rs": [
+    "Creator requests your channel list"
+  ],
+  "gateway_home_cli_mint.rs": [
+    "Approve terminal request "
+  ],
+  "gateway_home_system_ai_provider.rs": [
+    "www is off. Open System > Models > Web access."
+  ],
+  "gateway_home_terminal.rs": [
+    "Terminal start refused: {error}"
+  ],
+  "gateway_inbox.rs": [
+    "www is off. Home blocked {host}.",
+    "Publisher: {publisher}\nBundle: {cid}\nRequested permissions",
+    "A capsule",
+    "Waiting for the owner",
+    "Waiting for another person",
+    "An app",
+    "Read access request",
+    "Write access request",
+    "Execute access request",
+    "Delete access request",
+    "Message access request",
+    "Admin access request",
+    "Review Browser account access in Wallet before allowing it",
+    "Open the approval method to approve external wallet requests",
+    "Review this request in Wallet before you approve it"
+  ],
+  "gateway_inbox/grants.rs": [
+    "Install a connection module",
+    "Module: {}\nThis module connects your Home to other people's Homes. It runs as part of Home itself, not in a box of its own: it can read and change everything Home can. Approve it only if you trust its publisher with your whole Home.\n{next}\nPublisher: {}\nBundle CID: {}"
+  ],
+  "gateway_inspect_actions.rs": [
+    "System requests approval to run {operation} on {target} with request {request_hash_short}. {summary}",
+    "Text: {text:?}",
+    "Content: {} bytes that are no text",
+    "Agent plan for {target}",
+    "Step {}: {step}",
+    "Binding sha256: {sha256}",
+    "Capability {resource}",
+    "Capability {resource}: {}"
+  ],
+  "gateway_local_control.rs": [
+    "Home passphrase must be UTF-8",
+    "Unknown security command"
+  ],
+  "gateway_marketplace_capsules.rs": [
+    "An app"
+  ],
+  "gateway_marketplace_directory.rs": [
+    "Marketplace requests the channel list"
+  ],
+  "custody_buy.rs": [
+    "Buy protected content access"
+  ],
+  "library_transfer.rs": [
+    "Library upload exceeds Runtime object upload limit of {} bytes",
+    "Library upload chunk exceeds Runtime chunk limit of {} bytes"
+  ],
+  "gateway_transaction_effects.rs": [
+    "Browser transaction approval uses an unsupported eip155 chain",
+    "Browser transaction approval is missing its Chain intent",
+    "Browser transaction approval"
+  ],
+  "gateway_wallet_adapter.rs": [
+    "Wallet provider rejected the request"
+  ],
+  "gateway_wallet_approvals.rs": [
+    "Confirm in Home first"
+  ],
+  "gateway_wallet_prices.rs": [
+    "Wallet requests market prices"
+  ],
+  "gateway_wallet_send.rs": [
+    "Wallet send currently supports EVM accounts on ESC and Base",
+    "Wallet send account is not linked to this Runtime principal",
+    "Wallet send currently requires a passkey-managed EVM account",
+    "Wallet sends {amount} native units on {network}"
+  ],
+  "gateway_walletconnect.rs": [
+    "WalletConnect admission connections are busy"
+  ],
+  "gateway_walletconnect_attempts.rs": [
+    "Wallet connector configuration is unavailable"
+  ],
+  "capability.rs": [
+    "Too many pending requests",
+    "Request timed out"
+  ],
+  "home_door.rs": [
+    "Home gave no answer in time"
+  ],
+  "home_lock_gateway.rs": [
+    "The Home gateway is shutting down",
+    "Home unlock is unavailable",
+    "A signed-in Home owner is required",
+    "This Home has no plaintext recovery key to wrap",
+    "Home lock status is unavailable",
+    "Set a Home passphrase first",
+    "Home could not finish the key check",
+    "Check that these people have their Recovery Kit file: ",
+    "No current Recovery Kit was made for: "
+  ],
+  "routes.rs": [
+    "Revoked by publisher: {reason}"
+  ],
+  "app_catalog.rs": [
+    "Catalog exceeds {MAX_CATALOG_ENTRIES} apps",
+    "Catalog exceeds {MAX_REVOCATIONS} withdrawals",
+    "Signed catalog exceeds {MAX_CATALOG_BYTES} bytes",
+    "You offer now:{}",
+    "Withdrawn: {app}\n{}"
+  ],
+  "app_data.rs": [
+    "This folder belongs to another app"
+  ],
+  "app_library.rs": [
+    "This app uses the app library of {}; yours is elastos {ELASTOS_VERSION}. To renew the app's copy: elastos capsule renew"
+  ],
+  "audit_check.rs": [
+    "This Home's audit record is not intact. {why}"
+  ],
+  "auth.rs": [
+    "is a link.",
+    "is not a regular file.",
+    "is more than 16 folders deep."
+  ],
+  "auth_state_files.rs": [
+    "Check ownership of {} and set permissions to 0600"
+  ],
+  "build_cmd.rs": [
+    "cannot put the new build at {}: {error}."
+  ],
+  "collaboration_contact_store.rs": [
+    "Contact request mailbox is full"
+  ],
+  "collaboration_discovery_runtime/relay.rs": [
+    "Profile contact request rate limit reached for this Home",
+    "Profile contact request limit reached for this sender",
+    "Profile contact mailbox is full",
+    "Profile contact relay capacity is full",
+    "Profile contact decision mailbox is full"
+  ],
+  "connection_module.rs": [
+    "Unreadable module"
+  ],
+  "elacity_access_gate.rs": [
+    "Home could not answer the rights check"
+  ],
+  "home_key_custody.rs": [
+    "This Home has no wrapped recovery key"
+  ],
+  "host_lock.rs": [
+    "another ElastOS host already owns {} ({detail}). Stop it before starting a second live host with the same runtime identity. Use exactly one live host for this home, typically `elastos serve` or `elastos gateway`."
+  ],
+  "library.rs": [
+    "Runtime custody sharing is not available yet",
+    "Runtime custody publish does not support this file type",
+    "Invalid object request",
+    "Object storage is unavailable on this platform",
+    "This folder holds an agent's signing key and cannot be renamed",
+    "This folder holds an agent's signing key and cannot be moved",
+    "This folder holds an agent's signing key and cannot be copied",
+    "This folder holds an agent's signing key and cannot be moved to Trash",
+    "This folder holds an agent's signing key and cannot be a restore target",
+    "Library cannot use an agent's signing key",
+    "Private folder",
+    "This folder holds an agent's signing key and cannot be overwritten",
+    "This folder holds an agent's signing key and cannot be replaced",
+    "Library request failed on this Runtime; the Runtime log has the cause",
+    "Library request failed: {error:#}"
+  ],
+  "operator_control.rs": [
+    "no active local runtime. Start `elastos serve` on the target and retry."
+  ],
+  "protected_content_market.rs": [
+    "Runtime market item is invalid",
+    "Runtime market offer is invalid"
+  ],
+  "creator.rs": [
+    "An earlier attempt to protect this file is still on record at different terms",
+    "An earlier attempt to protect this file already sent its transaction, so its terms can no longer change; resume it to finish",
+    "This file is already protected and listed, so its terms can no longer change",
+    "Allow the payment",
+    "Approve this purchase",
+    "The wallet approval is still completing; nothing else is needed",
+    "The purchase is approved and waiting for the network to confirm it; nothing else is needed",
+    "The purchase is on the network and the copy is being confirmed as yours; nothing else is needed",
+    "This purchase was declined in the wallet, so it did not go ahead",
+    "No account is set as the transaction default for {network}; set one in Wallet, then try again",
+    "More than one account claims the transaction default for {network}; set a single default in Wallet, then try again",
+    "The transaction default for {network} names an account this wallet no longer holds; set a current account as the default in Wallet, then try again",
+    "The transaction default for {network} is an external wallet with no connector linked, so it cannot sign; link it in Wallet, or set a built-in account as the default, then try again",
+    "The transaction default for {network} has an address this network cannot use; set an account on {network} as the default in Wallet, then try again",
+    "This mint is already bound to {bound} from an earlier attempt, but the transaction default for {network} is now {default}. A mint keeps the account it started with, so finish it by setting {bound} back as the default, or discard the recorded terms for this object and protect it again on {default}"
+  ],
+  "unfinished_mint.rs": [
+    "This file has no recorded terms to resume from. Enter its terms and protect it again",
+    "The earlier unfinished attempt to protect this file was set aside; protecting it again starts a new one",
+    "This file's listing could not be read, so its earlier attempt is kept as it is"
+  ],
+  "viewer.rs": [
+    "This transaction was declined in the wallet, so the listing did not complete",
+    "This transaction approval expired before it was answered, so the listing did not complete",
+    "This transaction was not made, because the address used its number for another payment, so the listing did not complete",
+    "Approve opening this item in {connector}; it opens on its own once you do",
+    "Approve opening this item in your wallet; it opens on its own once you do",
+    "This item is unavailable for now; opening it again later can succeed",
+    "This item belongs to a different account",
+    "This item's transaction is confirmed and awaits chain finality; it opens once finality passes"
+  ],
+  "protected_content_runtime.rs": [
+    "Runtime custody mint failed: a node in this item's pool refused the key share because {why}",
+    "Runtime custody mint failed"
+  ],
+  "provider_resource.rs": [
+    "Runtime protects this agent's signing key",
+    "This folder holds an agent's signing key and cannot be deleted"
+  ],
+  "room_service.rs": [
+    "ElastOS device"
+  ],
+  "runtime_control.rs": [
+    "`elastos serve` already owns this home. Stop it first if you want the managed {} lane, or keep using the operator lane with commands like `elastos node ...`, `elastos run`, or `elastos capsule`.",
+    "local operator runtime is stale (running {}, expected {}). Restart it with `elastos serve`.",
+    "local operator runtime version is unknown (expected {}). Restart it with `elastos serve`.",
+    "local operator runtime fingerprint is missing. Restart it with `elastos serve`.",
+    "local operator runtime binary changed on disk. Restart it with `elastos serve`."
+  ],
+  "server_infra.rs": [
+    "localhost-provider did not start ({}). Restart Home.",
+    "localhost-provider did not start ({err}). Restart Home."
+  ],
+  "setup.rs": [
+    "components.json not found. Searched:\n  $ELASTOS_COMPONENTS_MANIFEST when set\n  ~/.local/share/elastos/components.json\n  <exe-dir>/components.json\n  <source-checkout>/components.json\n\nSource-built binaries are not self-contained installs.\nUse the published installer, run the binary from the repo checkout,\nset ELASTOS_COMPONENTS_MANIFEST to a generated manifest,\nor place components.json next to the binary or in ~/.local/share/elastos/.",
+    "unknown checksum format for {}: expected sha256:... or sha512:..."
+  ],
+  "update_controller.rs": [
+    "elastos home --browser uses port {BROWSER_HOME_PORT}. For another address, use elastos gateway --addr localhost:8091."
+  ],
+  "wallet_key_custody.rs": [
+    "Home locked, but its audit record could not be saved"
+  ],
+  "lib.rs": [
+    "1 person"
+  ],
+  "chat-room/app/src/facts.rs": [
+    "1 file",
+    "{count} files"
+  ],
+  "chat-room/app/src/view.rs": [
+    "{count} files",
+    "{count} waiting",
+    "picture",
+    "text",
+    "{device} wants to join. ",
+    "{device} is here with the link. ",
+    "a file",
+    "the file",
+    "this file",
+    "this guest",
+    "this contact",
+    "arrived ",
+    ". {friend}’s Home has confirmed it.",
+    "OK",
+    "Bringing {name}",
+    "Saving {name}",
+    "Open the file ({number})",
+    "Add this ID ({number})"
+  ],
+  "chat-room/app/src/view/rows.rs": [
+    "1 message",
+    "{kind} picture",
+    "picture",
+    "{kind} sound",
+    "sound",
+    "{kind} video",
+    "video",
+    "text",
+    "{who} joined the room",
+    "{who} left the room",
+    "this person",
+    "these words",
+    "OK"
+  ],
+  "gateway_app_question.rs": [
+    "Always, for this file",
+    "Always, for this folder",
+    "Until the app ends",
+    "Only this time",
+    "No",
+    "Nobody",
+    "An app asks you"
+  ],
+  "gateway_rights.rs": [
+    "An app",
+    "Your contacts",
+    "Assistant",
+    "Browser",
+    "The apps of this Home",
+    "Wallet",
+    "Marketplace",
+    "Wallet and Marketplace",
+    "Other apps of this Home",
+    "People in Community",
+    "Uses your ",
+    "Can open ",
+    "Sends what you write to it to ",
+    "Get what they need from "
+  ],
+  "app_right_words.rs": [
+    "Let ",
+    "your ",
+    " folder",
+    " asks whom you mean",
+    "Opens ",
+    "Changes ",
+    "Saves in ",
+    "Deletes in ",
+    "Reads ",
+    "Deletes ",
+    "Buys with ",
+    "Uses "
+  ]
+}

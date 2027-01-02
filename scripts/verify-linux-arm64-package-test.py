@@ -58,6 +58,9 @@ class CompatibilityTests(unittest.TestCase):
     def test_other_architecture_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "AArch64"):
             gate.glibc_requirements(executable(machine=62))
+        self.assertEqual(gate.glibc_requirements(executable(machine=62), 62), ["GLIBC_2.35"])
+        with self.assertRaisesRegex(ValueError, "x86-64"):
+            gate.glibc_requirements(executable(), 62)
 
     def test_version_record_counts_and_chain_termination_are_checked(self):
         for offset, value in ((192 + 44, 0), (192 + 44, 2),

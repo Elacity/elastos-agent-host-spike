@@ -1,6 +1,10 @@
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import http from "node:http";
+import { realDesktop as http } from "./lib/home-desk-server.mjs";
+import { answerScreens, createHome, element, field, plain } from "./lib/app-screen-fixture.mjs";
+import { pointerSeen } from "./lib/home-pages-fixture.mjs";
+import { pressIcon } from "./lib/home-place.mjs";
 import { extname } from "node:path";
 import test, { after, before, describe } from "node:test";
 import { makeAppearanceRecord } from "./system-uiux-fixture.mjs";
@@ -19,15 +23,12 @@ const OTHER = "Somebody else has signed in to Home in another tab. Their Home st
 const root = new URL("../capsules/", import.meta.url);
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 const open = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "cache-control": "no-store" };
-// An app window in which the person writes.
-const notes = `<!doctype html><label>Note <textarea></textarea></label><script>
-  const homeToken = new URLSearchParams(location.hash.slice(1)).get("home_token");
-  top.postMessage({ type: "home:app-ready", homeToken }, "*");
-</script>`;
+// An app in which the person writes.
+const notes = (title) => plain(title, [element("note", "field", field("Note", { kind: "lines" }))]);
 
 function summary(home) {
   const apps = (home.apps || ["Library", ...(home.wallet ? ["Wallet"] : [])]).map((title) => ({ target: title === "Chat" ? "chat-room" : title.toLowerCase(), title,
-    description: title, role: "app", target_kind: "app", attach_kind: "iframe" }));
+    description: title, role: "app", target_kind: "app", attach_kind: title === "Notes" ? "component" : "screen", route: "" }));
   return {
     home: { route: "/apps/home/", attach_kind: "iframe" },
     app: { id: "home", route: "/apps/home/" },
@@ -39,8 +40,8 @@ function summary(home) {
     browser_state: { schema: "elastos.home.browser-state/v1", principal_id: home.person, localhost_root: "localhost://fixture",
       // This person has used Home before, so no first question is open.
       layout: { taskbar: apps.map(({ target }) => target), firstWishDue: false }, recent_targets: [], session: home.windows },
-    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-gui", candidates: [{ name: "home-gui", title: "Desktop",
-      description: "Desktop", route: "/apps/home-gui/", role: "shell", trust_state: "trusted", launchable: true }] },
+    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-desk", candidates: [{ name: "home-desk", title: "Desktop",
+      description: "Desktop", route: "/apps/home/gui/", role: "shell", trust_state: "trusted", launchable: true }] },
     appearance: makeAppearanceRecord({ revision: 0, accent: "blue", dock_auto_hide: false }),
     runtime: { running: true, kind: "local", version: "3.0.0", running_capsules: [] },
     site: { staged: false }, room: { pending_requests: [], active_sessions: [] },
@@ -56,25 +57,37 @@ function summary(home) {
 
 async function serve(t) {
   // `asleep` moves the Runtime's clock along with the page's.
-  const home = { person: PERSON, session: "auth:1", signIns: 1, signOuts: 0, launches: 0, asleep: 0, windows: { browser_context_id: "", root_shell: "home-gui", windows: [] } };
+  const home = { person: PERSON, session: "auth:1", signIns: 1, signOuts: 0, launches: 0, asleep: 0, runs: {}, windows: { browser_context_id: "", root_shell: "home-gui", windows: [] } };
   const seconds = () => Math.floor((Date.now() + home.asleep) / 1000);
   const answers = {
     "POST /api/auth/sessions/refresh": () => home.session ? { principal_id: home.person, session_id: home.session, proof_binding_id: "proof:one", home_token: "fixture.home", role: home.role || "admin",
       expires_at: seconds() + 12 * 3600 } : 401,
-    "POST /api/auth/sessions/sign-out": (_body, headers) => {
+    "POST /api/auth/sessions/sign-out": ({ lock }, headers) => {
       home.signOuts += 1;
       if (home.unreachable) return 503;
       if (!home.session) return 401;
       const shown = headers["x-elastos-home-person"];
       if (shown && shown !== home.person) return 412;
       home.session = "";
-      home.locked = home.passphrase === true;
+      // Without anybody a Home that opens by itself stays open, and Lock Screen of an owner locks it.
+      home.locked = home.passphrase === true && (!home.opensByItself || lock === true && home.role !== "guest");
+      if (home.locked) home.locks = (home.locks || 0) + 1;
       return home.failsLate ? 409 : { status: "signed_out", ...(home.unfinished ? { lock_unfinished: home.unfinished } : {}) };
     },
     "GET /api/auth/passkeys": () => home.session && !home.refused ? { passkeys: [] } : 401,
-    "GET /api/auth/home/lock-status": () => ({ locked: home.locked === true, kek_backend: home.passphrase ? "passphrase-argon2id" : "none",
+    "GET /api/auth/home/lock-status": () => ({ locked: home.locked === true, since_lock: home.locks || 0, kek_backend: home.passphrase ? "passphrase-argon2id" : "none",
+      ...(home.opensByItself ? { opens_by_itself: true } : {}),
       ...(home.locked && home.unfinished ? { lock_unfinished: home.unfinished } : {}) }),
-    "POST /api/auth/home/unlock": () => { home.locked = false; return { locked: false }; },
+    "POST /api/auth/home/unlock": () => {
+      if (home.refusesPhrase) return 401;
+      home.locked = false;
+      return { locked: false };
+    },
+    // A Home gets its passphrase and is locked with it.
+    "POST /api/auth/home/wrap-keys": () => {
+      Object.assign(home, { passphrase: true, locked: true, locks: (home.locks || 0) + 1 });
+      return { locked: true, kek_backend: "passphrase-argon2id", since_lock: home.locks };
+    },
     "GET /api/auth/passkey/status": () => ({ registered: true }),
     "POST /api/auth/passkey/authenticate/begin": () => ({ ceremony_id: "sign-in", options: { publicKey: { challenge: "AAAA" } } }),
     "POST /api/auth/passkey/authenticate/complete": () => {
@@ -90,18 +103,27 @@ async function serve(t) {
     },
     "POST /api/apps/home/launch": ({ target, query }) => {
       if (!home.session) return 401;
-      const route = target === "home-gui" ? `/apps/home-gui/?${new URLSearchParams(query)}` : "/apps/notes/";
-      return { target, title: target, attach_kind: "iframe", launch_status: "launched", expires_at: seconds() + 3600,
-        route: `${route}#home_token=fixture-${target}-${home.launches += 1}` };
+      // A small app: Home draws its one screen in the window.
+      if (target === "notes") return { target, title: "Notes", attach_kind: "component", launch_status: "launched", route: "", capsule_id: target, opening: "notes-1" };
+      const run = home.runs[query?.run] ? query.run : `run-${home.launches += 1}`, app_token = `fixture-${target}-${home.launches}`;
+      const app = home.runs[run] ||= createHome();
+      if (!app.revision) app.present(notes(target));
+      app.tokens.add(app_token);
+      return { target, title: target, attach_kind: "screen", launch_status: "launched", expires_at: seconds() + 3600,
+        route: "", capsule_id: run, app: target, run, window: 0, app_token };
     },
+    "GET /api/apps/home/frame": () => ({ revision: 1, nodes: [{ kind: "heading", level: 1, spans: [{ style: "plain", text: "A small app" }] }] }),
     "POST /api/home/cli-mint/waiting": () => ({ schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] }),
     "POST /api/home/publisher-trust/waiting": () => ({ requests: [], trusted_publishers: [] }),
     "GET /api/apps/home/events": () => ({ schema: "elastos.home.events/v1", cursor: "one", events: [], retry_after_ms: 60_000 }),
   };
   const server = http.createServer(async (request, response) => {
-    const { pathname } = new URL(request.url, "http://localhost");
+    const url = new URL(request.url, "http://localhost"), { pathname } = url;
     if (request.method === "OPTIONS") return response.writeHead(204, open).end();
     if (pathname.startsWith("/api/")) {
+      const send = (status, body, type = "application/json") => response.writeHead(status, { ...open, "content-type": type })
+        .end(Buffer.isBuffer(body) || typeof body === "string" ? body : JSON.stringify(body));
+      if (home.session && !home.locked && await answerScreens(home, { request, response, url, send }) !== false) return undefined;
       const route = `${request.method} ${pathname}`, chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       if (pathname.endsWith("/events/stream")) return response.writeHead(404, open).end();
@@ -110,10 +132,9 @@ async function serve(t) {
       const refused = typeof answer === "number";
       return response.writeHead(refused ? answer : 200, { ...open, "content-type": "application/json" }).end(answer === 412 ? OTHER : JSON.stringify(refused ? { error: "refused" } : answer));
     }
-    if (pathname === "/apps/notes/") return response.writeHead(200, { ...open, "content-type": "text/html" }).end(notes);
     try {
-      const [, app, path] = pathname.match(/^\/apps\/(home|home-gui)\/([\w./-]*)$/);
-      const name = path || "index.html", file = await readFile(new URL(`${app}/browser/${name}`, root));
+      const [, app, path] = pathname.match(/^\/apps\/(home)\/([\w./-]*)$/);
+      const name = path || "index.html", file = await readFile(new URL(`../${pageFolder(app)}/${name}`, root));
       response.writeHead(200, { ...open, "content-type": types[extname(name)] || "application/octet-stream" }).end(file);
     } catch {
       response.writeHead(404, open).end();
@@ -124,7 +145,11 @@ async function serve(t) {
   return { home, address: `http://localhost:${server.address().port}/apps/home/` };
 }
 
-const desktop = (page) => page.frameLocator("#active-shell-frame");
+const desktop = (page) => page;
+// What the page asks while it starts has its answer. The desktop itself goes on asking for its news.
+const settled = (page) => page.waitForTimeout(3_000);
+const noteOf = (page) => page.locator("section.window .window-frame").getByRole("textbox", { name: "Note" });
+const wallet = (page) => page.locator('[data-rail="wallet"]');
 const question = (page) => page.getByRole("dialog", { name: "Lock Screen?" });
 const picture = (page) => page.locator("#home-unlock-person");
 const keys = (page) => page.getByRole("dialog", { name: "Home keys" });
@@ -150,10 +175,10 @@ async function openHome(context, address) {
 }
 
 // A press goes to what the browser has drawn, and what came just now is not drawn yet. The time of a test can stand still,
-// and with it the page's own word that it is drawn, so this takes a picture first.
+// and with it the page's own word that it is drawn. So the pointer moves until the place hears it.
 async function press(page, place) {
   await place.waitFor();
-  await page.screenshot();
+  await pointerSeen(place, { timeout: 10_000 });
   await place.click();
 }
 
@@ -170,12 +195,12 @@ async function lockScreen(page) {
 
 async function signOut(page) {
   await press(page, desktop(page).getByRole("button", { name: "ElastOS menu" }));
-  await press(page, desktop(page).locator("#identity-menu-sign-out"));
+  await press(page, desktop(page).locator('[data-id="home.leave"]'));
 }
 
 async function answered(page, asked = question(page)) {
   await asked.waitFor({ state: "hidden" });
-  await desktop(page).locator("#toolbar-identity-menu").waitFor({ state: "hidden" });
+  await desktop(page).locator('[data-panel="home-menu"]').waitFor({ state: "hidden" });
 }
 
 // Home works on the next request to `path` at once, and its answer reaches the page only with `letGo()`.
@@ -196,8 +221,9 @@ async function holdAnswer(page, path) {
 }
 
 async function writeNote(page) {
-  await press(page, desktop(page).locator('.taskbar [data-target="library"], .desktop-workspace [data-target="library"]').first());
-  const note = desktop(page).frameLocator('.window iframe').locator("textarea");
+  await pointerSeen(page.locator('[data-id="dock.app.library"]'), { timeout: 10_000 });
+  await pressIcon(desktop(page), "library");
+  const note = noteOf(page);
   await note.fill("not saved yet");
   return note;
 }
@@ -213,7 +239,7 @@ describe("Lock Screen ends the session", () => {
     await home.getByRole("menuitem", { name: "Shortcuts" }).waitFor();
     const madeUp = (await home.getByRole("menuitem").allInnerTexts()).filter((words) => /versions|approval/i.test(words));
     // Documents is the only app that this Runtime has.
-    const apps = await home.locator("#launcher-grid .launcher-card").evaluateAll((all) => all.map((one) => one.dataset.target));
+    const apps = await home.locator('[data-id^="app."]').evaluateAll((all) => all.map((one) => one.dataset.id.slice(4)));
     assert.deepEqual([...madeUp, ...apps.filter((target) => target !== "documents")], []);
   });
 
@@ -224,10 +250,10 @@ describe("Lock Screen ends the session", () => {
     const sessionAtPicture = home.session;
     await page.reload();
     await picture(page).waitFor();
-    assert.equal(await page.locator("#active-shell-frame").isVisible(), false);
+    assert.equal(await page.locator("#desktop").isVisible(), false);
     const tab = await openHome(context, address);
     await picture(tab).waitFor();
-    assert.equal(await tab.locator("#active-shell-frame").isVisible(), false);
+    assert.equal(await tab.locator("#desktop").isVisible(), false);
     assert.equal(sessionAtPicture, "", "the session is over when the sign-in picture is shown");
   });
 
@@ -252,7 +278,7 @@ describe("Lock Screen ends the session", () => {
     await picture(page).waitFor();
     assert.equal(home.session, "");
     await press(page, picture(page));
-    await desktop(page).frameLocator(".window iframe").locator("textarea").waitFor();
+    await noteOf(page).waitFor();
     assert.equal(home.session, "auth:2");
   });
 
@@ -268,9 +294,9 @@ describe("Lock Screen ends the session", () => {
       assert.equal(await note.inputValue(), "not saved yet");
     }
     // Two presses in a row are one question.
-    await signOut(page);
+    await press(page, desktop(page).getByRole("button", { name: "ElastOS menu" }));
+    await desktop(page).locator('[data-id="home.leave"]').evaluate((button) => { button.click(); button.click(); });
     await leaving.waitFor();
-    await desktop(page).locator("#identity-menu-sign-out").evaluate((button) => button.click());
     await page.evaluate(() => fetch("/api/auth/passkey/status"));
     assert.deepEqual([home.signOuts, home.session], [0, "auth:1"], "nobody was signed out");
     // Lock Screen still asks its own question.
@@ -286,22 +312,41 @@ describe("Lock Screen ends the session", () => {
     assert.deepEqual([home.signOuts, home.session], [1, ""]);
   });
 
-  test("Wallet that Home loaded ahead is no open window until somebody opens it", CASE, async (t) => {
+  test("Wallet beside the windows is an open window from the moment that somebody opens it", CASE, async (t) => {
     const { home, address, context } = await start(t, browser);
     home.wallet = true;
-    const page = await openDesktop(context, address), ahead = desktop(page).locator("#wallet-rail iframe[data-route]");
-    await ahead.waitFor({ state: "attached" });
+    const page = await openDesktop(context, address);
     await signOut(page);
     await picture(page).waitFor();
     assert.equal(home.session, "", "nothing was open, so nothing is asked");
     await press(page, picture(page));
     await desktop(page).locator('body[data-home-status="ready"]').waitFor();
-    await ahead.waitFor({ state: "attached" });
-    await press(page, desktop(page).locator("#toolbar-wallet"));
-    await desktop(page).frameLocator("#wallet-rail iframe").locator("textarea").fill("0.5");
+    await press(page, desktop(page).locator('[data-id="bar.wallet"]'));
+    await wallet(page).getByRole("textbox", { name: "Note" }).fill("0.5");
     await signOut(page);
     await page.getByRole("dialog", { name: "Sign Out?" }).waitFor();
     assert.equal(home.session, "auth:2");
+  });
+
+  test("the window of a small app is an open window too, until it is closed", CASE, async (t) => {
+    const { home, address, context } = await start(t, browser);
+    home.apps = ["Library", "Notes"];
+    const page = await openDesktop(context, address), leaving = page.getByRole("dialog", { name: "Sign Out?" });
+    await page.locator('[data-id="dock.app.notes"]').waitFor();
+    await pressIcon(desktop(page), "notes");
+    await page.getByRole("heading", { name: "A small app" }).waitFor();
+    for (const [leave, asks] of [[lockScreen, question(page)], [signOut, leaving]]) {
+      await leave(page);
+      await asks.waitFor();
+      await page.keyboard.press("Escape");
+      await answered(page, asks);
+    }
+    assert.equal(home.session, "auth:1");
+    await page.locator('section.window[data-target="notes"] [data-action="close"]').click();
+    await page.locator('section.window[data-target="notes"]').waitFor({ state: "detached" });
+    await signOut(page);
+    await picture(page).waitFor();
+    assert.equal(home.session, "", "nothing was open any more, so nothing is asked");
   });
 
   test("a Home with a passphrase asks for it after the passkey, then opens as before", CASE, async (t) => {
@@ -320,7 +365,7 @@ describe("Lock Screen ends the session", () => {
     await keys(page).getByText("Home was locked, so it asks once.").waitFor();
     await keys(page).getByRole("textbox", { name: "Home passphrase" }).fill("a passphrase for Home");
     await press(page, keys(page).getByRole("button", { name: "Unlock Home" }));
-    await desktop(page).frameLocator(".window iframe").locator("textarea").waitFor();
+    await noteOf(page).waitFor();
     assert.equal(home.session, "auth:2");
   });
 
@@ -356,23 +401,10 @@ describe("Lock Screen ends the session", () => {
     await lockScreen(page);
     await answerLock(page);
   };
-  // The press on Sign Out was on its way when the question of Lock Screen opened. That is no answer to it, and nothing is lost.
-  const signOutBehindQuestion = async (page, home) => {
-    await lockScreen(page);
-    await question(page).waitFor();
-    const status = () => page.evaluate(() => document.body.dataset.homeStatus), before = await status();
-    // Home has heard the press, and has done at once what it does about it.
-    await page.evaluate(() => { window.heardSignOut = new Promise((heard) => addEventListener("message", ({ data }) => data?.type === "home:sign-out" && setTimeout(heard))); });
-    await desktop(page).locator("#identity-menu-sign-out").evaluate((button) => button.click());
-    await page.evaluate(() => window.heardSignOut);
-    assert.deepEqual([await status(), home.signOuts, home.session, await question(page).isVisible()], [before, 0, "auth:1", true], "Home waits for the answer");
-    await answerLock(page);
-  };
   for (const [name, writes, leave, ...again] of [
     ["Lock Screen, then Lock Screen and Sign Out", false, lockScreen, lockScreen, signOut],
     ["Sign Out, then Sign Out and Lock Screen", false, signOut, signOut, lockScreen],
     ["Lock Screen with an open window, then Lock Screen and Sign Out", true, confirmLock, lockScreen, signOut],
-    ["Sign Out behind the question of Lock Screen, then its answer", true, signOutBehindQuestion, signOut],
   ]) {
     test(`a second and a third press wait for the first answer: ${name}`, CASE, async (t) => {
       const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
@@ -393,20 +425,20 @@ describe("Lock Screen ends the session", () => {
       await desktop(page).locator('body[data-home-status="ready"]').waitFor();
       if (!writes) await writeNote(page);
       await page.evaluate(() => fetch("/api/auth/passkey/status"));
-      await desktop(page).frameLocator(".window iframe").locator("textarea").waitFor();
+      await noteOf(page).waitFor();
       assert.deepEqual([home.signOuts, home.session], [1, "auth:2"]);
     });
   }
 
   test("the next sign-in does not wait for a look at Home from before the lock", CASE, async (t) => {
     const { address, context } = await start(t, browser), page = await openDesktop(context, address);
-    await page.waitForLoadState("networkidle");
+    await settled(page);
     const { letGo, done } = await holdAnswer(page, "/api/apps/home/summary"), loads = [];
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await done;
     await lockScreen(page);
     await picture(page).waitFor();
-    page.on("request", (request) => { if (request.isNavigationRequest() && request.url().includes("/apps/home-gui/")) loads.push(request.url()); });
+    page.on("request", (request) => { if (request.url().endsWith("/api/apps/home/launch") && request.postDataJSON().target === "home-desk") loads.push(request.url()); });
     await press(page, picture(page));
     await desktop(page).locator('body[data-home-status="ready"]').waitFor();
     const note = await writeNote(page);
@@ -444,31 +476,23 @@ describe("Lock Screen ends the session", () => {
   test("what comes after 'Could not sign out' does not keep the desktop away", CASE, async (t) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
-    const page = await openDesktop(context, address), frame = page.locator("#active-shell-frame");
-    let active = "home-cli";
-    await page.route("**/api/apps/home/summary", async (route) => {
-      const response = await route.fetch(), json = await response.json();
-      const candidates = [...json.active_shell.candidates, { name: "home-cli", title: "Terminal", role: "shell", trust_state: "trusted", launchable: true }];
-      await route.fulfill({ response, json: { ...json, active_shell: { ...json.active_shell, active, candidates } } });
-    });
-    const tell = async (message) => {
-      const homeToken = new URLSearchParams((await frame.getAttribute("data-route")).split("#")[1]).get("home_token");
-      await frame.contentFrame().locator("body").evaluate((_, said) => top.postMessage(said, "*"), { ...message, homeToken });
-    };
-    // Terminal has begun and does not say that it is ready.
-    await tell({ type: "home:active-shell-applied", activeShell: "home-cli" });
-    await page.locator('#active-shell-frame[data-route*="fixture-home-cli"]').waitFor({ state: "attached" });
-    await desktop(page).locator("textarea").waitFor({ state: "attached" });
+    const page = await openDesktop(context, address), title = (name) => page.getByRole("heading", { name });
+    const again = page.locator("#shell-host-recovery-home"), launch = "**/api/apps/home/launch";
+    await settled(page);
     home.unreachable = true;
-    await tell({ type: "home:sign-out" });
-    await page.getByRole("heading", { name: "Could not sign out" }).waitFor();
-    assert.equal(await page.locator("#shell-host-recovery-home").isDisabled(), true, "this message is answered with Reload or Sign out");
-    await context.clock.fastForward(5_000);
-    await page.getByRole("heading", { name: "Could not start Terminal" }).waitFor();
-    // Another window goes back to the desktop, and this page looks at Home again.
-    active = "home-gui";
+    await signOut(page);
+    await title("Could not sign out").waitFor();
+    assert.equal(await again.isDisabled(), true, "this message is answered with Reload or Sign out");
+    // The page loads again, and the desktop does not start.
+    await page.route(launch, (route) => route.fulfill({ status: 503, body: "{}" }));
+    await page.reload();
+    await title("Could not start Desktop").waitFor();
+    // Home answers again: the way back opens without a reload.
+    home.unreachable = false;
+    await page.unroute(launch);
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await context.clock.runFor(1_000);
+    await again.click();
     await desktop(page).locator('body[data-home-status="ready"]').waitFor();
     await page.locator("#shell-host-recovery").waitFor({ state: "hidden" });
   });
@@ -492,7 +516,7 @@ describe("Lock Screen ends the session", () => {
       const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
       home.unfinished = unfinished;
       const loads = [];
-      page.on("request", (request) => { if (request.isNavigationRequest() && request.url().includes("/apps/home-gui/")) loads.push(request.url()); });
+      page.on("request", (request) => { if (request.url().endsWith("/api/apps/home/launch") && request.postDataJSON().target === "home-desk") loads.push(request.url()); });
       await leave(page);
       await picture(page).waitFor();
       await page.locator("#home-unlock-face-status").getByText(unfinished, { exact: true }).waitFor();
@@ -504,12 +528,72 @@ describe("Lock Screen ends the session", () => {
     });
   }
 
-  test("the passphrase prompt says what Home still stops, and nothing says it twice", CASE, async (t) => {
+  test("Lock Screen locks a Home that opens by itself, and Sign Out leaves it open", CASE, async (t) => {
     const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
+    Object.assign(home, { passphrase: true, opensByItself: true });
+    await signOut(page);
+    await press(page, picture(page));
+    await desktop(page).locator('body[data-home-status="ready"]').waitFor();
+    assert.equal(home.locked, false);
+    await lockScreen(page);
+    await keys(page).getByText("Home was locked, so it asks once.").waitFor();
+    assert.equal(home.locked, true);
+  });
+
+  for (const [who, role, sentence] of [["an owner", "admin", "Home may still be open. Sign in and choose Lock Screen again."], ["a guest", "guest", ""]]) {
+    test(`${who} whose sign-in had ended before Lock Screen ${sentence ? "reads that Home may be open" : "locks nobody's Home and reads nothing"}`, CASE, async (t) => {
+      const { home, address, context } = await start(t, browser);
+      Object.assign(home, { passphrase: true, opensByItself: true, role });
+      const page = await openDesktop(context, address);
+      await settled(page);
+      // It ended and the page has not heard of it: on a busy computer the page would notice before both presses are made.
+      await page.route("**/api/auth/sessions/sign-out", (route) => { home.session = ""; return route.continue(); });
+      await lockScreen(page);
+      await picture(page).waitFor();
+      const said = page.locator("#home-unlock-face-status");
+      if (sentence) await said.getByText(sentence, { exact: true }).waitFor();
+      else assert.equal(await said.isVisible(), false);
+      assert.deepEqual([home.signOuts, home.locked], [1, undefined]);
+    });
+  }
+
+  test("the passphrase prompt says what Home still stops, and nothing says it twice", CASE, async (t) => {
+    const { home, address, context } = await start(t, browser);
+    await context.clock.install();
+    const page = await openDesktop(context, address);
     Object.assign(home, { passphrase: true, unfinished });
     await lockScreen(page);
-    await keys(page).getByText(unfinished, { exact: true }).waitFor();
+    const said = keys(page).getByText(unfinished, { exact: true });
+    await said.waitFor();
     await page.locator("#home-unlock-face-status").waitFor({ state: "hidden" });
+    // Everything has stopped, so nobody reads the old words any more.
+    home.unfinished = "";
+    await context.clock.fastForward(10_000);
+    await said.waitFor({ state: "hidden" });
+    assert.equal(home.locked, true);
+  });
+
+  test("the passphrase prompt says no longer what Home has stopped by now", CASE, async (t) => {
+    const { home, address, context } = await start(t, browser);
+    await context.clock.install();
+    const page = await openDesktop(context, address);
+    Object.assign(home, { passphrase: true, unfinished });
+    await lockScreen(page);
+    const said = keys(page).getByText(unfinished, { exact: true }), field = keys(page).getByLabel("Home passphrase");
+    await said.waitFor();
+    await field.fill("half a passphrase");
+    const look = async () => {
+      const looked = page.waitForResponse((answer) => answer.url().endsWith("/api/auth/home/lock-status"));
+      await context.clock.fastForward(10_000);
+      await (await looked).finished();
+      await page.evaluate(() => fetch("/api/auth/passkey/status"));
+    };
+    await look();
+    assert.equal(await said.isVisible(), true, "Home still stops something");
+    home.unfinished = "";
+    await look();
+    assert.equal(await said.isVisible(), false, "a person would stop Home for nothing");
+    assert.equal(await field.inputValue(), "half a passphrase");
   });
 
   test("a guest reads whom to ask, and an owner goes on with what was typed", CASE, async (t) => {
@@ -572,7 +656,7 @@ describe("Home locked behind an open desktop shows the unlock prompt without a t
     Object.assign(home, { passphrase: true, locked: true });
     if (wait) await context.clock.fastForward(wait);
     await keys(page).getByRole("button", { name: "Unlock Home" }).waitFor();
-    assert.equal(await page.locator("#active-shell-frame").isVisible(), false, "the open windows are gone");
+    assert.equal(await page.locator("#desktop").isVisible(), false, "the open windows are gone");
     // The prompt stays for whoever is typing in it.
     const field = keys(page).getByLabel("Home passphrase");
     await field.fill("half a passphrase");
@@ -740,7 +824,7 @@ describe("a sign-in in one tab opens the other tab, and neither closes the other
     await context.clock.fastForward(TICK);
     await other.evaluate(() => fetch("/api/auth/passkey/status"));
     assert.equal(await other.locator("#home-unlock-face-status").innerText(), "Choose your passkey.");
-    assert.equal(await other.locator("#active-shell-frame").isVisible(), false);
+    assert.equal(await other.locator("#desktop").isVisible(), false);
   });
 
   test("the sign-in that the lock closed does not open it", CASE, async (t) => {
@@ -756,7 +840,7 @@ describe("a sign-in in one tab opens the other tab, and neither closes the other
     assert.equal((await asked).status(), 200);
     await page.evaluate(() => fetch("/api/auth/passkey/status"));
     assert.equal(await picture(page).isVisible(), true);
-    assert.equal(await page.locator("#active-shell-frame").isVisible(), false);
+    assert.equal(await page.locator("#desktop").isVisible(), false);
   });
 });
 
@@ -766,23 +850,17 @@ describe("the sign-in picture says why the windows are gone", () => {
   before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
   after(() => browser?.close());
   const HOUR = 3_600_000, over = "Your sign-in ended after 12 hours";
-  for (const [name, writes, asleep, sentence, wallet = false] of [
+  for (const [name, writes, asleep, sentence] of [
     ["after a night with a text", true, 13 * HOUR, `${over}, so Home closed your windows. Text you had not saved or sent is lost.`],
     ["after a night without a window", false, 13 * HOUR, `${over}.`],
-    ["after a night in which only Wallet was loaded ahead", false, 13 * HOUR, `${over}.`, true],
     ["not after somebody ended the sign-in earlier", true, 10_000, ""],
   ]) test(name, CASE, async (t) => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
-    home.wallet = wallet;
     const page = await openDesktop(context, address);
-    if (wallet) {
-      await context.clock.fastForward(5_000);
-      await desktop(page).locator("#wallet-rail iframe[data-route]").waitFor({ state: "attached" });
-    }
     if (writes) await writeNote(page);
     // What the page asks while it starts is answered before the night begins.
-    await page.waitForLoadState("networkidle");
+    await settled(page);
     Object.assign(home, { session: "", asleep });
     // The lid opens: every check and renewal that fell due runs once.
     await context.clock.fastForward(asleep);
@@ -793,7 +871,7 @@ describe("the sign-in picture says why the windows are gone", () => {
     await desktop(page).locator('body[data-home-status="ready"]').waitFor();
     // The next lock has another reason.
     if (writes) {
-      await desktop(page).frameLocator(".window iframe").locator("textarea").waitFor();
+      await noteOf(page).waitFor();
       await lockScreen(page);
       await pressTopPageControl(question(page).getByRole("button", { name: "Lock Screen" }));
       await page.locator("#home-unlock-person:enabled").waitFor();
@@ -812,7 +890,7 @@ describe("a page that loads after the sign-in ended says that it ended", () => {
     const { home, address, context } = await start(t, browser);
     await context.clock.install();
     const page = await openDesktop(context, address);
-    await page.waitForLoadState("networkidle");
+    await settled(page);
     await before(page, home);
     await page.close();
     Object.assign(home, { session: "", asleep: 13 * HOUR });
@@ -873,70 +951,147 @@ describe("a page that loads after the sign-in ended says that it ended", () => {
   });
 });
 
-// Home's page keeps what a closed Chat window left, and only until the sign-in ends.
-test("what was written in Chat and not sent goes with the sign-in, and Home says so", { timeout: 120_000 }, async (t) => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  t.after(() => browser.close());
-  const HOUR = 3_600_000, over = "Your sign-in ended after 12 hours.";
-  // Opens Chat, gives back what Home had for it, leaves `written` there and closes it.
-  const visitChat = async (page, written) => {
-    await press(page, desktop(page).locator('.taskbar [data-target="chat-room"]'));
-    const chat = desktop(page).locator('.window[data-target="chat-room"]'), text = chat.frameLocator("iframe").locator("textarea");
-    await text.waitFor();
-    const given = await text.evaluate((_, written) => new Promise((resolve) => {
-      addEventListener("message", ({ data }) => {
-        if (data?.type !== "home:chat-drafts") return;
-        top.postMessage({ type: "home:chat-drafts", homeToken, drafts: written }, "*");
-        resolve(data.drafts);
-      });
-      top.postMessage({ type: "home:chat-drafts", homeToken, drafts: null }, "*");
-    }), written);
-    // A new window ignores the first moment.
-    await chat.evaluate(async (node) => {
-      while (performance.now() < (Number(node.dataset.closeGuardUntil) || 0)) await new Promise(requestAnimationFrame);
-    });
-    await press(page, chat.locator('[data-action="close"]'));
-    await chat.waitFor({ state: "detached" });
-    return given;
+// Somebody left the sign-in form of one window half filled in, and works in another one.
+describe("the sign-in form of every window is empty after a lock and after a sign-out", () => {
+  let browser;
+  before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
+  after(() => browser?.close());
+  const KIT = { schema: "elastos.full-recovery-bundle.package/v1", ciphertext: "a-kit-of-nobody" };
+  const EXPIRED = "Recovery Kit selection expired. Choose the kit again.";
+  const fill = async (page) => {
+    if (!await page.locator("#home-recovery-kit").isVisible()) await press(page, page.locator("#home-recover-owner"));
+    await page.locator("#home-owner-recovery-code").fill("a-code-of-nobody");
+    await page.locator("#home-recovery-file").setInputFiles({ name: "kit.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(KIT)) });
+    await page.locator("#home-recovery-password").fill("a password of nobody");
   };
-  const text = [["direct:anna", "Dear Anna"]];
+  const stands = (page) => page.evaluate(() => [...["#home-owner-recovery-code", "#home-recovery-password"].map((at) => document.querySelector(at).value),
+    document.querySelector("#home-unlock-primary").textContent]);
+  const FULL = ["a-code-of-nobody", "a password of nobody", "Continue with passkey"], EMPTY = ["", "", "Choose Recovery Kit"];
+  const looked = (page) => page.waitForResponse((response) => response.url().endsWith("/api/auth/home/lock-status"));
 
-  await t.test("Lock Screen", async (t) => {
+  for (const [name, leave, elsewhere, staysOpen] of [
+    ["Lock Screen in another window", lockScreen, false],
+    ["Sign Out in another window, and Home stays open", signOut, false, true],
+    ["Lock Screen in another browser", lockScreen, true],
+  ]) test(name, CASE, async (t) => {
     const { home, address, context } = await start(t, browser);
-    home.apps = ["Library", "Chat"];
-    const page = await openDesktop(context, address);
-    assert.deepEqual(await visitChat(page, text), []);
-    await lockScreen(page);
-    await question(page).waitFor();
-    assert.match(await question(page).innerText(), /Text you have not saved or sent is lost\./);
-    await page.keyboard.press("Escape");
-    await answered(page);
-    assert.deepEqual(await visitChat(page, text), text, "Cancel keeps it");
-    await lockScreen(page);
-    await pressTopPageControl(question(page).getByRole("button", { name: "Lock Screen" }));
-    await press(page, picture(page));
-    await desktop(page).locator('body[data-home-status="ready"]').waitFor();
-    assert.deepEqual(await visitChat(page, []), []);
-    // Nothing is left now, so there is nothing to ask.
-    await lockScreen(page);
-    await picture(page).waitFor();
-    assert.equal(home.session, "");
+    home.session = "";
+    home.passphrase = true;
+    home.opensByItself = staysOpen;
+    let own = context;
+    if (elsewhere) {
+      own = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      t.after(() => own.close());
+    }
+    const form = await openHome(own, address);
+    await picture(form).waitFor();
+    await fill(form);
+    home.session = "auth:1";
+    const desk = await openDesktop(context, address);
+    // It stays while somebody only signs in, and while Home says that it is open.
+    await looked(form);
+    await looked(form);
+    assert.deepEqual(await stands(form), FULL);
+    await leave(desk);
+    await form.locator("#home-unlock-status").getByText(EXPIRED, { exact: true }).waitFor();
+    assert.deepEqual(await stands(form), EMPTY);
+    assert.equal(home.locked, !staysOpen);
+    // The next one stays: the lock was about the one before.
+    await fill(form);
+    await looked(form);
+    await looked(form);
+    assert.deepEqual(await stands(form), FULL);
   });
 
-  await t.test("twelve hours", async (t) => {
+  // The recovery in this window ends the sign-in of the other one (Home revokes it), and that one finds it refused.
+  test("the form stays when Home only refuses the sign-in of another window", CASE, async (t) => {
     const { home, address, context } = await start(t, browser);
-    home.apps = ["Library", "Chat"];
-    await context.clock.install();
-    const page = await openDesktop(context, address);
-    await visitChat(page, text);
-    await page.waitForLoadState("networkidle");
-    Object.assign(home, { session: "", asleep: 13 * HOUR });
-    await context.clock.fastForward(13 * HOUR);
-    await page.locator("#home-unlock-person:enabled").waitFor();
-    assert.equal(await page.locator("#home-unlock-face-status").textContent(), `${over} Text you had not saved or sent is lost.`);
-    await press(page, picture(page));
-    await desktop(page).locator('body[data-home-status="ready"]').waitFor();
-    assert.deepEqual(await visitChat(page, []), []);
+    home.session = "";
+    const form = await openHome(context, address);
+    await picture(form).waitFor();
+    await fill(form);
+    home.session = "auth:1";
+    const desk = await openDesktop(context, address);
+    await settled(desk);
+    home.refused = true;
+    await desk.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await picture(desk).waitFor();
+    await looked(form);
+    await looked(form);
+    assert.deepEqual(await stands(form), FULL);
+    // A window that asked Home last does not hide the sign-out that comes after it.
+    home.refused = false;
+    await press(desk, picture(desk));
+    await desktop(desk).locator('body[data-home-status="ready"]').waitFor();
+    await signOut(desk);
+    await form.locator("#home-unlock-status").getByText(EXPIRED, { exact: true }).waitFor();
+    assert.deepEqual(await stands(form), EMPTY);
+  });
+
+  // Whoever typed half of the passphrase here and opened Home there comes back after a lock.
+  for (const elsewhere of [false, true]) test(`the passphrase on the sign-in picture, ${elsewhere ? "another browser" : "another window"}`, CASE, async (t) => {
+    const { home, address, context } = await start(t, browser);
+    Object.assign(home, { session: "", passphrase: true, locked: true, locks: 1 });
+    let own = context;
+    if (elsewhere) {
+      own = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      t.after(() => own.close());
+    }
+    const form = await openHome(own, address), phrase = keys(form).getByLabel("Home passphrase");
+    await phrase.fill("half a passphrase");
+    // Nobody looks at this page, so it does not hear that Home was opened.
+    await form.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
+    Object.assign(home, { session: "auth:1", locked: false });
+    const desk = await openDesktop(context, address);
+    assert.equal(await phrase.inputValue(), "half a passphrase");
+    await lockScreen(desk);
+    await form.waitForFunction(() => document.querySelector("#keys-phrase").value === "");
+    assert.equal(await phrase.isVisible(), true, "and it can be typed again");
+  });
+
+  // A Home without a passphrase gets one during the recovery, and is locked for a moment. That is a step of it.
+  test("the lock of a new passphrase does not end the recovery that asked for it", CASE, async (t) => {
+    const { home, address, context } = await start(t, browser);
+    home.session = "";
+    const page = await openHome(context, address);
+    await picture(page).waitFor();
+    await page.evaluate(() => {
+      const bytes = new Uint8Array(8).buffer;
+      navigator.credentials.create = async () => ({ id: "one", rawId: bytes, type: "public-key", response: { clientDataJSON: bytes, attestationObject: bytes } });
+    });
+    const answer = (path, json) => page.route(`**/api/auth/${path}`, (route) => route.fulfill({ json }));
+    await answer("owner-recovery/begin", { schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "new",
+      options: { publicKey: { challenge: "AA", user: { id: "AQ", name: "Maya", displayName: "Maya" } } } });
+    await answer("owner-recovery/complete", { schema: "elastos.auth.passkey.verify/v2", principal_id: PERSON, session_id: "auth:new", home_token: "fixture.home" });
+    await answer("recovery/status", { principal_id: PERSON, localhost_root: "localhost://Users/one" });
+    await fill(page);
+    await page.locator("#home-unlock-primary").click();
+    const sheet = page.locator("#home-keys");
+    await sheet.getByRole("button", { name: "Write my own" }).click();
+    await sheet.locator("#keys-phrase").fill("a passphrase of nobody");
+    // Next the page asks for the new passkey, and with that it brings the kit in.
+    const goesOn = page.waitForRequest((request) => request.url().endsWith("/api/auth/passkey-step-up/begin"));
+    await sheet.getByRole("button", { name: "Set passphrase" }).click();
+    await goesOn;
+    assert.deepEqual([home.locked, home.locks], [false, 1]);
+  });
+
+  // Somebody locks Home in another browser while the passphrase is on its way, and it was not the right one.
+  // Home's answer names the new lock, so nothing typed before that lock stays.
+  test("a lock from another browser during an unlock counts too", CASE, async (t) => {
+    const { home, address, context } = await start(t, browser);
+    Object.assign(home, { session: "auth:1", passphrase: true, locked: true, locks: 1, refusesPhrase: true });
+    const page = await openHome(context, address), phrase = keys(page).getByLabel("Home passphrase");
+    await phrase.fill("one wrong passphrase");
+    await keys(page).getByRole("button", { name: "Unlock Home" }).click();
+    await keys(page).getByText("That is not your passphrase.", { exact: false }).waitFor();
+    assert.equal(await phrase.inputValue(), "one wrong passphrase", "no lock, so one letter can be corrected");
+    const answer = await holdAnswer(page, "/api/auth/home/unlock");
+    await keys(page).getByRole("button", { name: "Unlock Home" }).click();
+    await answer.done;
+    home.locks += 1;
+    answer.letGo();
+    await page.waitForFunction(() => document.querySelector("#keys-phrase").value === "");
   });
 });
 

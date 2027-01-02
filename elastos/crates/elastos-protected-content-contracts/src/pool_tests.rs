@@ -1282,7 +1282,7 @@ fn operation_v2_declared_issuer_verifies() {
     assert_eq!(declared.runtime_operation_issuer(), runtime_issuer());
     assert_eq!(declared.pool(), &pool_did());
     assert_eq!(declared.descriptor_sequence(), 1);
-    assert_eq!(declared.delivery_key(), delivery_key());
+    assert_eq!(declared.delivery_key(), Some(delivery_key()));
     assert_eq!(declared.recipients().len(), 1);
     assert_eq!(declared.epoch_bundle(), &spec.item_bundle);
     assert_eq!(
@@ -1471,7 +1471,7 @@ fn v2_terminal_receipt_binds_the_operation_hash() {
 }
 
 // ---------------------------------------------------------------------------
-// One terminal receipt per signed recipient (user decision 2026-11-12 11:00):
+// One terminal receipt per signed recipient:
 // a receipt verifies only with the contributions of the recipient it was
 // issued for; cross-recipient and mixed sets are refused.
 // ---------------------------------------------------------------------------
@@ -2053,10 +2053,10 @@ fn operation_v2_authenticated_delivery_key_is_the_signed_one() {
         .verify(RuntimeIssuerPolicyV1::Declared, NOW + 3)
         .unwrap();
     assert_eq!(
-        Some(operation.delivery_key()),
+        operation.delivery_key(),
         signed.statement().rights_request().request().delivery_key()
     );
-    assert_eq!(operation.delivery_key(), delivery_key());
+    assert_eq!(operation.delivery_key(), Some(delivery_key()));
 }
 
 /// AD01-F7 test 1: two VALID requests whose policies differ only in their
@@ -2121,7 +2121,7 @@ fn guard_pre_alignment_v2_rights_in_an_operation_are_refused_as_unsupported() {
 }
 
 // ---------------------------------------------------------------------------
-// Item 10 (user 2026-11-12 22:50; DEC-F1): ticketless v2 descriptor and
+// Item 10 (DEC-F1): ticketless v2 descriptor and
 // address formats. The v1 formats stay as read-only historical decoders and
 // the vectors are append-only.
 // ---------------------------------------------------------------------------
@@ -2158,7 +2158,7 @@ fn release_spec() -> crate::test_fixtures::PoolReleaseSpecV1 {
     crate::test_fixtures::PoolReleaseSpecV1::new(xwing_public_key_bytes, policy_body(), NOW)
 }
 
-/// Plan B S4 session lifetime (user 2026-11-13 04:45): a session opened
+/// Plan B S4 session lifetime: a session opened
 /// under a release ends at the signed rights expiry, capped by the earliest
 /// recipient attestation expiry. The operation's own expiry bounds only the
 /// node release.
@@ -2166,7 +2166,7 @@ fn release_spec() -> crate::test_fixtures::PoolReleaseSpecV1 {
 fn session_expires_at_is_rights_expiry_capped_by_attestation() {
     let fixture = crate::test_fixtures::pool_release_fixture(&release_spec());
     let operation = fixture.authenticated();
-    assert_eq!(operation.statement().expires_at(), NOW + 40);
+    assert_eq!(operation.expires_at(), NOW + 40);
     assert_eq!(operation.session_expires_at(), NOW + 180);
     // The signed statement says the same before it is verified (the buyer's
     // client checks a server's answer against it).
@@ -2454,7 +2454,7 @@ fn item10_vector_dump() {
 }
 
 // ---------------------------------------------------------------------------
-// #388 A2 (Anders 2026-11-12; USER decisions 2026-11-13 02:55): descriptor v3
+// Descriptor v3
 // with the pool's trust mode and a per-member attestation slot, and the v2
 // recipient attestation that binds the trust mode and evidence. v1 and v2
 // stay as read-only historical formats; the vectors are append-only.

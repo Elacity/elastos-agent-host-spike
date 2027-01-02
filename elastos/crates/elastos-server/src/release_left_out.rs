@@ -10,20 +10,27 @@
 use std::path::Path;
 
 pub const PEOPLE: &str = "people";
+pub const MODELS: &str = "models";
+pub const UPDATES: &str = "updates";
 pub const WALLETCONNECT: &str = "walletconnect";
 const BROWSER: &str = "browser";
 
 /// A Home from source has no list of a release, and an unreadable one says nothing: both leave out nothing.
 pub fn left_out(data_dir: &Path) -> Vec<String> {
+    let Ok(listed) = std::fs::read(data_dir.join("components.json")) else {
+        return Vec::new();
+    };
+    left_out_from_list(&listed)
+}
+
+/// Readers that already have the release list use the same bytes for both decisions.
+pub fn left_out_from_list(listed: &[u8]) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Release {
         #[serde(default)]
         left_out: Vec<String>,
     }
-    let Ok(listed) = std::fs::read(data_dir.join("components.json")) else {
-        return Vec::new();
-    };
-    serde_json::from_slice(&listed).map_or_else(
+    serde_json::from_slice(listed).map_or_else(
         |error| {
             tracing::warn!(%error, "The list of this release cannot be read; Home shows everything");
             Vec::new()
@@ -39,7 +46,7 @@ pub fn leaves_out(data_dir: &Path, part: &str) -> bool {
 /// Home's own apps that do nothing without such a part.
 pub fn leaves_out_app(data_dir: &Path, app: &str) -> bool {
     match app {
-        "chat-room" | "people" | "services" => leaves_out(data_dir, PEOPLE),
+        "chat-room" | "people" => leaves_out(data_dir, PEOPLE),
         "browser" => leaves_out(data_dir, BROWSER),
         _ => false,
     }
@@ -87,7 +94,7 @@ mod tests {
     #[test]
     fn only_the_release_itself_leaves_something_out() {
         let test = home(TEST_RELEASE);
-        for app in ["chat-room", "people", "services", "browser"] {
+        for app in ["chat-room", "people", "browser"] {
             assert!(leaves_out_app(test.path(), app), "{app}");
         }
         for app in ["library", "wallet", "system", "assistant", "marketplace"] {

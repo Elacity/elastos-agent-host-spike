@@ -48,12 +48,25 @@ use super::home_lock_gateway as keys;
 #[cfg(unix)]
 pub(in crate::api) use gateway_agents::finish_task_ended;
 pub(in crate::api) use gateway_agents::stop_agents_after_admin_lost;
+#[cfg(unix)]
+#[path = "gateway_app_services.rs"]
+mod gateway_app_services;
 #[path = "gateway_assistant.rs"]
 mod gateway_assistant;
+#[cfg(unix)]
+#[path = "gateway_assistant_service.rs"]
+mod gateway_assistant_service;
 #[path = "gateway_assistant_workspace_v2.rs"]
 mod gateway_assistant_workspace_v2;
 #[path = "gateway_browser.rs"]
 mod gateway_browser;
+#[cfg(unix)]
+#[path = "gateway_browser_app.rs"]
+mod gateway_browser_app;
+#[cfg(unix)]
+pub(in crate::api) use gateway_browser_app::{
+    all_ended as all_browser_apps_ended, ended as browser_app_ended,
+};
 #[path = "gateway_browser_internet.rs"]
 mod gateway_browser_internet;
 #[cfg(test)]
@@ -73,6 +86,11 @@ pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserIn
 mod gateway_app_rights;
 #[path = "gateway_capsule_catalog.rs"]
 mod gateway_capsule_catalog;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "gateway_catalog_service.rs"]
+pub(in crate::api) mod gateway_catalog_service;
+#[path = "gateway_chat_find.rs"]
+mod gateway_chat_find;
 #[path = "gateway_collaboration_presence.rs"]
 mod gateway_collaboration_presence;
 #[path = "gateway_creator_channels.rs"]
@@ -93,14 +111,28 @@ mod gateway_home_agent;
 mod gateway_home_cli_mint;
 #[path = "gateway_home_connection.rs"]
 mod gateway_home_connection;
+#[path = "gateway_home_connections.rs"]
+mod gateway_home_connections;
+#[path = "gateway_home_desk.rs"]
+mod gateway_home_desk;
 #[path = "gateway_home_external_link.rs"]
 mod gateway_home_external_link;
+#[cfg(unix)]
+#[path = "gateway_home_key_command.rs"]
+mod gateway_home_key_command;
+#[path = "gateway_home_number.rs"]
+mod gateway_home_number;
+#[path = "gateway_home_page.rs"]
+pub(in crate::api) mod gateway_home_page;
 #[path = "gateway_home_publisher_trust.rs"]
 mod gateway_home_publisher_trust;
 #[path = "gateway_home_runtime.rs"]
 mod gateway_home_runtime;
 #[path = "gateway_home_shared_content.rs"]
 mod gateway_home_shared_content;
+pub(crate) use gateway_home_shared_content::{exact_shared_content_cid, stated_post_size};
+#[path = "gateway_home_sleep.rs"]
+mod gateway_home_sleep;
 #[path = "gateway_home_system.rs"]
 mod gateway_home_system;
 #[path = "gateway_home_system_ai_provider.rs"]
@@ -108,16 +140,25 @@ mod gateway_home_system_ai_provider;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "gateway_home_system_www.rs"]
 mod gateway_home_system_www;
+#[path = "gateway_home_tab.rs"]
+pub(super) mod gateway_home_tab;
+pub(in crate::api) use gateway_home_tab::revision_in_tab;
 #[path = "gateway_home_token.rs"]
 mod gateway_home_token;
 #[path = "gateway_home_update.rs"]
 mod gateway_home_update;
 #[path = "gateway_home_wallet_connector.rs"]
 mod gateway_home_wallet_connector;
+#[path = "gateway_identity_key.rs"]
+mod gateway_identity_key;
 #[path = "gateway_inbox.rs"]
 mod gateway_inbox;
 #[path = "gateway_inbox_refusals.rs"]
 mod gateway_inbox_refusals;
+#[path = "gateway_inbox_service.rs"]
+mod gateway_inbox_service;
+#[path = "gateway_people_contacts.rs"]
+mod gateway_people_contacts;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "gateway_web_access.rs"]
 mod gateway_web_access;
@@ -128,7 +169,7 @@ pub(crate) use gateway_inbox::inbox_request_entries_for_test;
 pub use gateway_inbox::preview_inbox;
 pub(crate) use gateway_inbox_refusals::NO_ANSWER_NOW;
 pub use gateway_inbox_refusals::QUESTION_OVER;
-use gateway_inbox_refusals::{inbox_audit_refusal, inbox_error_response};
+use gateway_inbox_refusals::{inbox_audit_refusal, inbox_error, inbox_error_response};
 
 pub(crate) fn forget_plane_shell(api_url: &str) {
     gateway_inbox::forget_shell_url(api_url);
@@ -139,7 +180,6 @@ mod gateway_inspect_actions;
 pub(crate) use gateway_inspect_actions::agent_plan_approval_block;
 pub(crate) use gateway_inspect_actions::agent_plan_result_for_requester;
 pub(crate) use gateway_inspect_actions::close_agent_plans;
-pub(crate) use gateway_inspect_actions::close_home_plans;
 pub(crate) use gateway_inspect_actions::close_instance_plans;
 pub(crate) use gateway_inspect_actions::close_owner_open_plans;
 #[cfg(test)]
@@ -156,11 +196,15 @@ pub(crate) use gateway_inspect_actions::submit_signed_agent_plan;
 pub(in crate::api) use gateway_inspect_actions::{
     clear_plan_dispatch_wait_for_test, set_plan_dispatch_wait_for_test,
 };
+pub(crate) use gateway_inspect_actions::{close_home_plans, PlanFile};
 pub(crate) use gateway_inspect_actions::{
-    model_answer, note_refused_plan, plan_asks_model, plan_model, ASK_MODEL,
+    model_answer, note_refused_plan, open_named_owner_file, plan_asks_model, plan_model, ASK_MODEL,
 };
 #[cfg(test)]
 pub(crate) use gateway_tests::seams;
+#[cfg(unix)]
+#[path = "gateway_library_service.rs"]
+pub(in crate::api) mod gateway_library_service;
 #[path = "gateway_marketplace.rs"]
 mod gateway_marketplace;
 #[path = "gateway_marketplace_buy.rs"]
@@ -176,18 +220,37 @@ mod gateway_marketplace_directory;
 pub(crate) mod gateway_marketplace_listing;
 #[path = "gateway_marketplace_pass.rs"]
 mod gateway_marketplace_pass;
+use gateway_marketplace_pass::{app_pass, paid_apps, pass_channels, passes_on_sale, sell_pass};
 #[path = "gateway_model_remote.rs"]
 mod gateway_model_remote;
 #[path = "gateway_model_service.rs"]
 mod gateway_model_service;
+#[path = "gateway_owned_copies.rs"]
+mod gateway_owned_copies;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "gateway_paid_witness.rs"]
+mod gateway_paid_witness;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use gateway_paid_witness::answer as paid_witness_answer;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) use gateway_paid_witness::ask_for_bundle as ask_wallet_for_bundle;
+/// No Home of this system can be a witness yet.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn paid_witness_answer() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+#[path = "gateway_storage.rs"]
+mod gateway_storage;
 #[path = "gateway_update_notice.rs"]
 mod gateway_update_notice;
 pub(in crate::api) use gateway_model_service::deny_grant_and_settle as deny_model_grant_and_settle;
+#[cfg(all(test, unix))]
+pub(crate) use gateway_model_service::has_run_keeper;
 pub(crate) use gateway_model_service::run_result_is_terminal;
 pub(crate) use gateway_model_service::{
-    invoke as invoke_remote_model, model_grant_id, ModelServiceGrant, MODEL_AUTHORITY_TIMEOUT_CODE,
-    MODEL_GRANT_SCHEMA, MODEL_GRANT_SCOPE, MODEL_GRANT_TTL_SECS, MODEL_LOCAL_OFFER,
-    MODEL_OPERATIONS, MODEL_SERVICE_KIND, MODEL_SERVICE_URI,
+    invoke as invoke_remote_model, look_after_model_runs, model_grant_id, ModelServiceGrant,
+    MODEL_AUTHORITY_TIMEOUT_CODE, MODEL_GRANT_SCHEMA, MODEL_GRANT_SCOPE, MODEL_GRANT_TTL_SECS,
+    MODEL_LOCAL_OFFER, MODEL_OPERATIONS, MODEL_SERVICE_KIND, MODEL_SERVICE_URI,
 };
 #[path = "gateway_onchain_directory.rs"]
 mod gateway_onchain_directory;
@@ -195,6 +258,12 @@ mod gateway_onchain_directory;
 mod gateway_origin;
 #[path = "gateway_passkey_step_up.rs"]
 mod gateway_passkey_step_up;
+#[cfg(unix)]
+#[path = "gateway_person_move.rs"]
+mod gateway_person_move;
+#[cfg(unix)]
+#[path = "gateway_photos.rs"]
+mod gateway_photos;
 #[path = "gateway_provider_proxy.rs"]
 mod gateway_provider_proxy;
 #[cfg(all(test, unix))]
@@ -203,26 +272,45 @@ mod hosted_gate;
 pub(crate) use gateway_provider_proxy::{
     hosted_charge_still_approved, HOSTED_AGENT_RUN_REFUSED, HOSTED_AGENT_RUN_SENTENCE,
 };
+// Only `home_door` asks it, and that is Unix too.
+#[cfg(unix)]
+#[path = "gateway_chat_app.rs"]
+pub(crate) mod chat_app;
 #[path = "gateway_public_ipfs.rs"]
 mod gateway_public_ipfs;
 #[path = "gateway_public_web_viewer_backend.rs"]
 mod gateway_public_web_viewer_backend;
 #[cfg(test)]
 pub(crate) use gateway_public_web_viewer_backend::wallet_request_for_rights_for_test;
+#[path = "gateway_rights.rs"]
+mod gateway_rights;
 #[path = "gateway_room.rs"]
 mod gateway_room;
+#[path = "gateway_room_friends.rs"]
+mod gateway_room_friends;
+#[path = "gateway_screen.rs"]
+mod gateway_screen;
+#[path = "gateway_search.rs"]
+mod gateway_search;
 #[path = "gateway_server.rs"]
 mod gateway_server;
+#[path = "gateway_share_person.rs"]
+mod gateway_share_person;
 #[path = "gateway_sharing.rs"]
 mod gateway_sharing;
 #[path = "gateway_site.rs"]
 mod gateway_site;
+#[path = "gateway_system_app.rs"]
+mod gateway_system_app;
 #[path = "gateway_transaction_effects.rs"]
 mod gateway_transaction_effects;
 #[path = "gateway_wallet.rs"]
 pub(crate) mod gateway_wallet;
 #[path = "gateway_wallet_adapter.rs"]
 mod gateway_wallet_adapter;
+#[cfg(unix)]
+#[path = "gateway_wallet_service.rs"]
+pub(in crate::api) mod gateway_wallet_service;
 #[path = "gateway_wallet_signin.rs"]
 mod gateway_wallet_signin;
 #[path = "gateway_walletconnect.rs"]
@@ -234,6 +322,9 @@ pub(crate) mod http_hosted_agent;
 #[cfg(unix)]
 #[path = "gateway_people_app.rs"]
 pub(crate) mod people_app;
+#[cfg(unix)]
+#[path = "gateway_people_service.rs"]
+pub(crate) mod people_service;
 use gateway_agents::*;
 #[cfg(unix)]
 #[cfg(test)]
@@ -260,10 +351,13 @@ pub(in crate::api) use gateway_home_runtime::{
 pub(crate) use gateway_home_runtime::{is_wallet_connector_capsule_id, HOME_LAUNCH_LIMIT};
 use gateway_home_shared_content::*;
 use gateway_onchain_directory::*;
+use gateway_share_person::{
+    home_share_file_list, home_share_file_look, home_share_file_send, home_share_file_stop,
+};
 pub(crate) use gateway_walletconnect::cancel_principal_sockets as cancel_walletconnect_principal_sockets;
 pub(crate) use gateway_walletconnect::cancel_session_sockets as cancel_walletconnect_session_sockets;
 pub(crate) use gateway_walletconnect::clear_principal_storage as clear_walletconnect_principal_storage;
-pub(super) use gateway_walletconnect::connector_launch_authority as walletconnect_connector_launch_authority;
+pub(super) use gateway_walletconnect::page_launch_authority as walletconnect_connector_launch_authority;
 pub(crate) use gateway_walletconnect::retire_inactive_attempts as retire_inactive_walletconnect_attempts;
 
 pub(crate) fn principal_root_protected_object_inventory(
@@ -277,16 +371,18 @@ pub(crate) fn principal_root_protected_object_inventory(
     inventory.extend(
         gateway_transaction_effects::principal_root_protected_object_inventory(localhost_root),
     );
+    inventory.push(gateway_walletconnect::phone::protected_object(
+        localhost_root,
+    ));
     inventory
 }
 
 pub(in crate::api) use gateway_frontdoor::home_resident_owner_context;
 pub(in crate::api) use gateway_home_runtime::capsule_icon_variants;
 pub(super) use gateway_home_runtime::{gateway_attach_runtime_token, load_live_runtime_coords};
-pub(super) use gateway_home_runtime::{viewer_object_shell_description, viewer_object_shell_title};
+pub(crate) use gateway_home_runtime::{viewer_object_shell_description, viewer_object_shell_title};
 pub(in crate::api) use gateway_home_system::drop_frame_shells_for;
 pub(crate) use gateway_home_system::drop_frame_shells_served_to;
-
 /// Ends every stream this session opened: Browser page streams and wallet
 /// relays. Sign-out and session revoke call this once.
 pub(crate) async fn end_holds_of_session(
@@ -320,14 +416,14 @@ pub(crate) async fn end_ended_browser_holds_of_principal(state: &GatewayState, p
     super::home_door::retire_ended(&state.data_dir);
     gateway_browser_internet::cancel_ended_principal_instances(state, principal).await;
 }
-#[cfg(all(test, unix))]
-pub(in crate::api) use gateway_home_system::noting_extraction;
+#[cfg(unix)]
+pub(super) use gateway_app_services::release_app_title;
 pub(in crate::api) use gateway_home_system::profile_readiness_for_principal;
 use gateway_home_system::*;
 pub(crate) use gateway_home_system::{
     authorize_home_engine_preparation_cancellation, authorize_home_service_engine,
-    authorize_home_service_exit, carrier_sender_did_is_contact, carrier_sender_did_is_contact_of,
-    sync_runtime_services_mailboxes,
+    authorize_home_service_exit, carrier_contacts, carrier_sender_did_is_contact,
+    carrier_sender_may_read, sync_runtime_services_mailboxes,
 };
 #[cfg(test)]
 pub(super) use gateway_home_token::agent_launch_grants_minted_for_test;
@@ -357,6 +453,7 @@ pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
 #[cfg(all(test, unix))]
 pub(super) use gateway_home_token::sign_direct_launch_for_test;
 pub(super) use gateway_home_token::verify_frame_principal;
+pub(super) use gateway_home_token::verify_screen_launch;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
 pub(super) use gateway_home_token::{
     ensure_live_session_grant, ensure_live_stream_session, give_home_session_cookies,
@@ -372,11 +469,15 @@ pub(super) use gateway_home_token::{
     require_internal_shell_launch_grant_principal, require_internal_shell_projection_context,
     require_internal_shell_resident_principal, require_internal_shell_runtime_wallet_authority,
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
-    runtime_wallet_authority_for_system_grant, take_back_home_session_cookies, HomeLaunchContext,
-    RequiredHomeLaunchToken,
+    runtime_wallet_authority_for_system_grant, signed_in_person, take_back_home_session_cookies,
+    HomeLaunchContext, RequiredHomeLaunchToken,
 };
+#[cfg(unix)]
+pub(super) use gateway_home_token::{from_terminal, passkey_since_closed};
 pub(crate) use gateway_home_token::{RuntimeWalletAuthority, VerifiedLaunchGrant};
+pub(super) use gateway_home_update::home_unlocked;
 use gateway_home_update::*;
+use gateway_people_contacts::*;
 pub(super) use gateway_wallet::provision_default_evm_wallet_on_enrollment;
 #[cfg(unix)]
 pub(super) use gateway_wallet::provision_deferred_default_evm_wallet;
@@ -395,14 +496,19 @@ pub async fn request_app_change_grant(url: &str, change: &AppChange) -> anyhow::
     gateway_home_cli_mint::request_app_change_grant(url, change).await
 }
 
+/// The same for one command about Home's keys.
 #[cfg(unix)]
-pub async fn request_security_grant(url: &str) -> anyhow::Result<String> {
-    Ok(gateway_home_cli_mint::request_and_wait_for_exported_home_cli_grant(url).await?)
+pub async fn request_security_grant(url: &str, command: KeyCommand) -> anyhow::Result<String> {
+    request_app_change_grant(url, &AppChange::Keys(command)).await
 }
 use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
 };
+#[cfg(unix)]
+pub use gateway_home_key_command::KeyCommand;
+#[cfg(unix)]
+pub(super) use gateway_home_key_command::{covers_key_command, owner_of_key_command};
 #[cfg(test)]
 pub(crate) use gateway_home_token::issue_home_launch_token;
 #[cfg(test)]
@@ -434,8 +540,9 @@ pub(crate) use gateway_passkey_step_up::{
 };
 pub(super) use gateway_passkey_step_up::{
     consume_or_recover_passkey_step_up_effect, consume_passkey_step_up_for_effect,
-    consume_passkey_step_up_token, consume_passkey_step_up_token_with_approver,
-    passkey_step_up_token_approver_unchecked, require_hosted_step_up_launch,
+    consume_passkey_step_up_token, consume_passkey_step_up_token_after,
+    consume_passkey_step_up_token_with_approver, passkey_step_up_token_approver_unchecked,
+    require_hosted_step_up_launch,
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
@@ -454,7 +561,8 @@ pub(crate) use gateway_provider_proxy::{
 use gateway_public_ipfs::*;
 use gateway_room::*;
 pub(crate) use gateway_room::{
-    cookie_value_from_headers, request_uses_tls, set_browser_session_cookie_header,
+    cookie_value_from_headers, guest_cookie_header, request_uses_tls,
+    set_browser_session_cookie_header,
 };
 pub use gateway_server::start_gateway_server;
 pub(crate) use gateway_server::start_gateway_server_with_ready;
@@ -467,6 +575,9 @@ pub(in crate::api) use gateway_sharing::answer as answer_sharing;
 pub(crate) use gateway_sharing::SharingCall;
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
+pub(in crate::api) use gateway_system_app::answer_run as answer_system;
+pub(in crate::api) use gateway_system_app::PictureParts;
+pub(crate) use gateway_system_app::SystemCall;
 use gateway_transaction_effects::*;
 use gateway_wallet::*;
 pub(crate) use gateway_wallet::{
@@ -860,6 +971,8 @@ pub(crate) const SYSTEM_CAPSULE_ID: &str = "system";
 const SYSTEM_ROUTE: &str = "/apps/system/";
 const CHAT_ROOM_CAPSULE_ID: &str = "chat-room";
 pub(crate) const WALLET_METAMASK_CAPSULE_ID: &str = "wallet-metamask";
+pub(crate) const WALLET_ESC_RPC: &str = "https://api.elastos.io/esc";
+pub(crate) const WALLET_BASE_RPC: &str = "https://mainnet.base.org";
 pub(crate) const WALLET_CAPSULE_ID: &str = "wallet";
 pub(crate) const WALLET_UNISAT_CAPSULE_ID: &str = "wallet-unisat";
 pub(crate) const WALLET_WALLETCONNECT_CAPSULE_ID: &str = "wallet-walletconnect";
@@ -871,6 +984,8 @@ const WALLET_CONNECTOR_CAPSULE_IDS: &[&str] = &[
 pub(crate) const HOME_CAPSULE_ID: &str = "home";
 pub(crate) const HOME_GUI_SHELL_ID: &str = "home-gui";
 pub(crate) const HOME_CLI_SHELL_ID: &str = "home-cli";
+/// The desktop as a sealed view, beside the page of the same desktop.
+pub(crate) const HOME_DESK_SHELL_ID: &str = "home-desk";
 pub(super) const HOME_ROUTE: &str = "/home/";
 pub(crate) const WALLETCONNECT_CONFIG_SCHEMA: &str = "elastos.walletconnect.connector/v1";
 pub(crate) const WALLETCONNECT_CONFIG_PATH: &str =
@@ -887,14 +1002,6 @@ struct WalletConnectConnectorConfig {
     sdk_package: String,
     sdk_version: String,
     sdk_sha256: String,
-}
-
-static WALLET_PRICE_CACHE: OnceLock<tokio::sync::Mutex<Option<WalletPriceCache>>> = OnceLock::new();
-
-#[derive(Debug, Clone)]
-struct WalletPriceCache {
-    as_of: u64,
-    prices: BTreeMap<String, WalletPriceQuote>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -915,42 +1022,9 @@ struct WalletPricesResponse {
     note: Option<String>,
 }
 
-/// One channel a creator may mint on, as the directory reports it.
-///
-/// Everything here is display: a reader decides what to show, never what is
-/// permitted. `address` is the only field the mint itself uses, and it is
-/// checked on chain before anything is signed.
-#[derive(Debug, Clone, Serialize)]
-struct CreatorChannelEntry {
-    address: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    name: String,
-    /// True for the channel this Runtime is configured to mint on, which is
-    /// offered whether or not the directory knows about it.
-    configured: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct CreatorChannelsResponse {
-    #[serde(rename = "asOf")]
-    as_of: u64,
-    stale: bool,
-    /// The directory could not be read. The picker still works: it keeps the
-    /// configured channel and a typed address.
-    unavailable: bool,
-    /// The directory has not been approved for external HTTP yet, so the page
-    /// can offer the approval rather than reporting a failure.
-    #[serde(rename = "needsApproval")]
-    needs_approval: bool,
-    channels: Vec<CreatorChannelEntry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
-    /// Why there was nobody to ask the directory about, as a stable code the
-    /// page turns into the one step that fixes it. Approving the directory
-    /// fixes none of these, so `needs_approval` is never set with it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
-}
+#[path = "gateway_creator_channel_models.rs"]
+mod creator_channel_models;
+use creator_channel_models::{CreatorChannelEntry, CreatorChannelsResponse};
 
 #[derive(Clone)]
 pub struct GatewayState {
@@ -971,7 +1045,10 @@ pub struct GatewayState {
 }
 
 pub(crate) fn is_trusted_home_shell_id(name: &str) -> bool {
-    matches!(name, HOME_GUI_SHELL_ID | HOME_CLI_SHELL_ID)
+    matches!(
+        name,
+        HOME_GUI_SHELL_ID | HOME_CLI_SHELL_ID | HOME_DESK_SHELL_ID
+    )
 }
 
 impl GatewayState {
@@ -995,35 +1072,14 @@ impl GatewayState {
     }
 }
 
-/// Opens an app once before its install, in a worker of its own. Without one no
-/// app is installed.
-fn app_checker(dir: &FsPath) -> Option<Arc<elastos_compute::providers::ComponentProvider>> {
-    #[cfg(test)]
-    return Some(Arc::new({
-        let _ = dir;
-        elastos_compute::providers::ComponentProvider::new()
-    }));
-    #[cfg(all(unix, not(test)))]
-    return Some(Arc::new(crate::worker_load_home::app_provider(dir)));
-    #[cfg(all(not(unix), not(test)))]
-    {
-        let _ = dir;
-        None
-    }
-}
-
-pub(crate) async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::Runtime> {
-    use crate::runtime::Runtime;
-    let config: elastos_runtime::bootstrap::ConfigFile =
-        toml::Value::Table(crate::config_file::read(dir)?).try_into()?;
-    let storage = elastos_storage::providers::LocalFSProvider::new(dir).await?;
-    let runtime =
-        Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), app_checker(dir));
-    runtime
-        .configure_capsule_admission(dir, &config.trusted_keys.unwrap_or_default(), false)
-        .await?;
-    Ok(runtime)
-}
+#[path = "gateway_home_apps.rs"]
+mod home_apps;
+pub(crate) use home_apps::app_admission_runtime;
+use home_apps::{
+    app_checker, install_home_app, remove_home_app, remove_home_service, removed_app_answer,
+    serve_app_catalog,
+};
+pub(super) use home_apps::{refresh_catalog, CatalogRefreshRequest};
 
 /// Home knows who asks for this install, so it can check their pass for a paid app.
 async fn installs_for(
@@ -1034,40 +1090,10 @@ async fn installs_for(
     if let Some(registry) = &state.provider_registry {
         let home = home_launch_auth_data_dir(&state.data_dir);
         let gate = crate::provider_access_gate(registry.clone(), home).await;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let gate = gateway_paid_witness::asking(gate, state, context);
         runtime.installs_for(context.principal_id(), gate).await;
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CatalogRefreshRequest {
-    publisher_did: String,
-    source: Option<String>,
-}
-
-/// One refresh by this Home, for its page and for `elastos catalog refresh`.
-pub(super) async fn refresh_catalog(
-    data_dir: &FsPath,
-    carrier: Option<&iroh::Endpoint>,
-    request: &CatalogRefreshRequest,
-) -> anyhow::Result<u64> {
-    use crate::app_catalog_sync::{places_of, refresh_from, saved_places, Origin};
-    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
-    let did = &request.publisher_did;
-    let named = request.source.as_deref();
-    let sources = crate::sources::load_trusted_sources(&dir)?;
-    let source = sources.source_named(named);
-    let unknown = || anyhow::anyhow!("Unknown catalog source");
-    if named.is_some() {
-        source.ok_or_else(unknown)?;
-    }
-    let saved = saved_places(&dir, did, named)?;
-    let runtime = app_admission_runtime(&dir).await?;
-    let mut places = places_of(carrier, did, &saved).await;
-    if places.is_empty() {
-        places.push(Origin::Source(source.ok_or_else(unknown)?));
-    }
-    Box::pin(refresh_from(&runtime, &dir, did, places)).await
 }
 
 async fn refresh_home_catalog(
@@ -1117,165 +1143,6 @@ async fn refresh_home_catalog(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AppInstallRequest {
-    cid: String,
-    /// The number of the list the owner approved this for.
-    #[serde(default)]
-    number: Option<u64>,
-}
-
-async fn install_home_app(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<AppInstallRequest>,
-) -> Response {
-    use crate::app_install;
-    let change = request.number.map(|number| AppChange::Install {
-        cid: request.cid.clone(),
-        number,
-    });
-    let Ok(owner) = AppChange::owner(change.as_ref(), &state.data_dir, &headers) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
-    let result = async {
-        let runtime = app_admission_runtime(&dir).await?;
-        installs_for(&runtime, &state, &owner).await;
-        app_install::install_approved_app(&runtime, &dir, &request.cid, request.number).await
-    }
-    .await;
-    match result {
-        // The ledger kept the active version. Only Inbox can approve the new asks.
-        Ok(record) if record.active_cid != request.cid => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "code": "app_update_pending",
-                "error": "Review the new app permissions in Inbox."
-            })),
-        )
-            .into_response(),
-        Ok(record) => Json(record).into_response(),
-        Err(error) if error.to_string() == app_install::APPS_CHANGED => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "app_changed",
-                "error": "Your apps changed since you asked. Ask again."
-            })),
-        )
-            .into_response(),
-        Err(error)
-            if [
-                app_install::SAME_NAME,
-                app_install::NAME_TAKEN,
-                app_install::HOME_NAME,
-            ]
-            .contains(&error.to_string().as_str()) =>
-        {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "code": "app_name_taken",
-                    "error": error.to_string()
-                })),
-            )
-                .into_response()
-        }
-        Err(error) => {
-            tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
-            let refusal = error.downcast_ref::<crate::bundle_admission::BundleRefusal>();
-            let code = refusal.map_or("App update refused", |e| e.code());
-            // The terminal prints this, in the same words as Marketplace.
-            let told = app_install::told_to_owner(&error);
-            (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "code": code, "error": told.unwrap_or_else(|| code.into())
-                })),
-            )
-                .into_response()
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AppRemoveRequest {
-    publisher_did: String,
-    app_name: String,
-    /// The installation the owner means. A newer one is left alone.
-    install_number: u64,
-}
-
-/// What the owner reads after a removal. `ended` says that every copy stopped.
-fn removed_app_answer(name: &str, ended: bool) -> serde_json::Value {
-    let running = "A copy of it may still run. Home stops it when it starts next. ";
-    let message = format!(
-        "The app is removed. {}Your saved data stays on this computer. Installing the app again brings it back.",
-        if ended { "" } else { running }
-    );
-    serde_json::json!({"removed": name, "saved_data": "kept", "message": message})
-}
-
-async fn remove_home_app(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(app): Json<AppRemoveRequest>,
-) -> Response {
-    use crate::app_install::{Removal, APPS_CHANGED, NOT_INSTALLED};
-    let change = AppChange::Remove {
-        publisher_did: app.publisher_did.clone(),
-        app_name: app.app_name.clone(),
-        install_number: app.install_number,
-    };
-    if AppChange::owner(Some(&change), &state.data_dir, &headers).is_err() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let name = app.app_name.clone();
-    let removal = Removal {
-        publisher_did: app.publisher_did,
-        app_name: app.app_name,
-        install_number: app.install_number,
-    };
-    // The task finishes the removal even when the caller goes away.
-    let removed = tokio::spawn(async move {
-        gateway_home_runtime::remove_home_app(&state.data_dir, removal).await
-    })
-    .await
-    .unwrap_or_else(|error| Err(error.into()));
-    let refuse = |status: StatusCode, code: &str, error: &str| {
-        (
-            status,
-            Json(serde_json::json!({"code": code, "error": error})),
-        )
-            .into_response()
-    };
-    match removed {
-        Ok(ended) => Json(removed_app_answer(&name, ended)).into_response(),
-        Err(error) => match error.to_string().as_str() {
-            NOT_INSTALLED => refuse(
-                StatusCode::NOT_FOUND,
-                "app_not_installed",
-                "This app is not installed.",
-            ),
-            APPS_CHANGED => refuse(
-                StatusCode::CONFLICT,
-                "app_changed",
-                "This app was installed again since you asked. Look at it and ask again.",
-            ),
-            _ => {
-                tracing::warn!(%error, app = %name, "App removal did not finish");
-                refuse(
-                    StatusCode::CONFLICT,
-                    "app_not_removed",
-                    "The app was not removed. Close it and try again.",
-                )
-            }
-        },
-    }
-}
-
 async fn list_home_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
@@ -1284,7 +1151,7 @@ async fn list_home_apps(State(state): State<GatewayState>, headers: HeaderMap) -
         Ok(apps) => Json(serde_json::json!({"apps":apps})).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Cannot read installed apps",
+            say!("server.cannot_read_installed_apps"),
         )
             .into_response(),
     }
@@ -1292,47 +1159,6 @@ async fn list_home_apps(State(state): State<GatewayState>, headers: HeaderMap) -
 
 pub fn gateway_router(state: GatewayState) -> Router {
     gateway_router_with_api_url(state, "http://localhost".to_string())
-}
-
-async fn serve_app_catalog(
-    State(state): State<GatewayState>,
-    Extension(gate): Extension<ReleaseReadGate>,
-) -> Response {
-    let Ok(permit) = gate.blocking_reads.try_acquire_owned() else {
-        tracing::warn!("App catalog read limit reached");
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let bytes = crate::app_catalog::catalog_bytes(&state.data_dir)?;
-        if let Some(signed) = &bytes {
-            crate::app_catalog::verify_catalog_envelope(signed)?;
-        }
-        Ok::<_, anyhow::Error>(bytes)
-    })
-    .await
-    {
-        Ok(Ok(Some(bytes))) => (
-            [
-                (CONTENT_TYPE, "application/json"),
-                (CACHE_CONTROL, "no-store"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Err(err)) => {
-            tracing::error!("Cannot read app catalog: {err:#}");
-            if let Some(limit) = err.downcast_ref::<crate::app_catalog::CatalogLimit>() {
-                return (StatusCode::INTERNAL_SERVER_ERROR, limit.to_string()).into_response();
-            }
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-        Err(err) => {
-            tracing::error!("App catalog read task failed: {err}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
 }
 
 fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
@@ -1348,25 +1174,64 @@ fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
     );
 }
 
-fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
-    gateway_routes(
+/// Somebody who finished a move to another Home saves nothing here any more.
+async fn refuse_saves_after_a_move(
+    State(data_dir): State<PathBuf>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    #[cfg(unix)]
+    if let Some(refused) = gateway_person_move::refusal(&data_dir, &request) {
+        return refused;
+    }
+    let _ = data_dir;
+    next.run(request).await
+}
+
+pub(crate) fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
+    let (app, services) = gateway_routes(
         state,
         gateway_api_url,
         #[cfg(unix)]
         Default::default(),
-    )
+    );
+    #[cfg(unix)]
+    services.serve();
+    #[cfg(not(unix))]
+    let () = services;
+    app
 }
+
+/// What Home's page asks for the picture in the sealed Browser. The app itself
+/// asks through its door, which only Unix has.
+fn browser_app_routes() -> Router<GatewayState> {
+    let routes = Router::new();
+    #[cfg(unix)]
+    let routes = routes.route(
+        "/api/apps/browser/picture",
+        post(gateway_browser_app::picture_route),
+    );
+    routes
+}
+
+/// Who answers for Home's own services, for the door between Home's processes.
+#[cfg(unix)]
+type HomeServices = gateway_app_services::GatewayServices;
+#[cfg(not(unix))]
+type HomeServices = ();
 
 fn gateway_routes(
     mut state: GatewayState,
     gateway_api_url: String,
     #[cfg(unix)] key_tasks: super::home_lock_gateway::KeyTasks,
-) -> Router {
+) -> (Router, HomeServices) {
     // Identity opens the Home root without following links. Resolve a linked
     // root once for admission and all handlers, leaving Auth checks in place.
     if state.data_dir.is_symlink() {
         state.data_dir = crate::auth_state_files::home_key(&state.data_dir);
     }
+    #[cfg(unix)]
+    gateway_browser_app::note_home_address(&state.data_dir, &gateway_api_url);
     let public_viewer_config =
         crate::protected_content_config::load_public_web_viewer_config(&state.data_dir)
             .unwrap_or_else(|error| {
@@ -1415,6 +1280,7 @@ fn gateway_router_with_public_viewer(
         Default::default(),
         public_viewer,
     )
+    .0
 }
 
 fn gateway_routes_with_public_viewer(
@@ -1422,7 +1288,7 @@ fn gateway_routes_with_public_viewer(
     gateway_api_url: String,
     #[cfg(unix)] key_tasks: super::home_lock_gateway::KeyTasks,
     public_viewer: Router,
-) -> Router {
+) -> (Router, HomeServices) {
     let frontdoor = gateway_frontdoor::GatewayFrontDoor::load(&state.data_dir, &gateway_api_url)
         .unwrap_or_default();
     let admission_state = state.clone();
@@ -1484,22 +1350,65 @@ fn gateway_routes_with_public_viewer(
             post(keys::unlock).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/api/auth/home/later", post(keys::later))
+        .route("/api/auth/home/lock", post(keys::lock))
         .route(
             "/api/auth/home/change-passphrase",
-            post(keys::change_passphrase).layer(DefaultBodyLimit::max(40 * 1024)),
+            post(super::home_key_store_gateway::change_passphrase)
+                .layer(DefaultBodyLimit::max(40 * 1024)),
         )
-        .route("/api/auth/home/lock", post(keys::lock));
+        .route(
+            "/api/auth/home/key-store",
+            post(super::home_key_store_gateway::status),
+        )
+        .route(
+            "/api/auth/home/key-store/turn-on",
+            post(super::home_key_store_gateway::turn_on).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/auth/home/key-store/turn-off",
+            post(super::home_key_store_gateway::turn_off).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/auth/home/key-store/unlock",
+            post(super::home_key_store_gateway::unlock),
+        )
+        .merge(super::home_key_store_gateway::opening_routes());
     #[cfg(unix)]
     let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
+    #[cfg(unix)]
+    let photo_routes = Router::new()
+        .route(
+            "/api/apps/library/photos",
+            get(gateway_photos::photo_months),
+        )
+        .route(
+            "/api/apps/library/photos/part",
+            get(gateway_photos::photo_part),
+        )
+        .route(
+            "/api/apps/library/photos/picture",
+            get(gateway_photos::photo_picture),
+        )
+        .route(
+            "/api/apps/library/photos/place",
+            get(gateway_photos::photo_place),
+        )
+        .route(
+            "/api/apps/library/photos/turn",
+            post(gateway_photos::photo_turn).layer(DefaultBodyLimit::max(16 * 1024)),
+        );
+    #[cfg(unix)]
+    let routes = routes.merge(photo_routes);
     #[cfg(test)]
     let routes = routes.merge(gateway_sharing::over_http::routes());
+    let routes = routes.merge(gateway_home_connection::routes());
     // The System app still reads and saves through its original URL.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let save_www = post(gateway_home_system_www::save)
         .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let save_www = post(|| async { StatusCode::NOT_IMPLEMENTED });
-    let home_router = routes
+    let routes = routes
         .route(
             "/api/auth/sessions/refresh",
             post(super::auth_gateway::refresh_session),
@@ -1639,6 +1548,10 @@ fn gateway_routes_with_public_viewer(
         .route(
             "/api/home/apps/remove",
             post(remove_home_app).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/home/services/remove",
+            post(remove_home_service).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/api/home/publisher-trust/request",
@@ -1782,10 +1695,13 @@ fn gateway_routes_with_public_viewer(
         )
         .route(
             "/api/apps/system/summary",
-            get(system_summary)
+            get(system_summary_asked)
                 .post(system_update_apply)
                 .layer(DefaultBodyLimit::max(8 * 1024)),
         )
+        .route("/api/apps/system/speed", get(system_speed))
+        .route("/api/apps/system/storage", get(gateway_storage::read))
+        .route("/api/apps/system/storage/cache", get(gateway_storage::check).post(gateway_storage::clear).layer(DefaultBodyLimit::max(128)))
         .route(
             "/api/apps/system/update-background",
             post(gateway_update_notice::set_background).layer(DefaultBodyLimit::max(1024)),
@@ -1820,11 +1736,32 @@ fn gateway_routes_with_public_viewer(
         .route("/api/apps/system/agents/disable", post(agents_disable))
         .route("/api/apps/system/agents/create", post(agents_create))
         .route("/api/apps/system/agents/document", post(agents_document))
+        .route("/api/apps/system/agents/screen", post(agents_screen))
         .route("/api/apps/system/agents/retire", post(agents_retire))
         .route("/api/apps/system/agents/rename", post(agents_rename))
+        .route(
+            "/api/apps/system/agents/exchange-key",
+            post(agents_exchange_key),
+        )
         .route("/api/apps/system/agents/activate", post(agents_activate))
         .route("/api/apps/system/agents/launch", post(agents_launch))
         .route("/api/apps/system/agents/stop", post(agents_stop))
+        .route(
+            "/api/apps/system/rights",
+            get(gateway_rights::system_rights),
+        )
+        .route(
+            "/api/apps/system/rights/take-back",
+            post(gateway_rights::system_rights_take_back),
+        )
+        .route(
+            "/api/apps/system/rights/allow",
+            post(gateway_rights::system_rights_allow),
+        )
+        .route(
+            "/api/apps/system/rights/lasts",
+            post(gateway_rights::system_rights_lasts),
+        )
         .route(
             "/api/apps/system/community",
             get(system_community_membership_get).post(system_community_membership_update),
@@ -1868,15 +1805,51 @@ fn gateway_routes_with_public_viewer(
                 .post(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
+        .route("/api/apps/system/move", {
+            #[cfg(unix)]
+            let route = get(gateway_person_move::read);
+            #[cfg(not(unix))]
+            let route = get(|| async { StatusCode::NOT_FOUND });
+            route
+        })
+        .route("/api/apps/system/move/:step", {
+            #[cfg(unix)]
+            let route = post(gateway_person_move::step);
+            #[cfg(not(unix))]
+            let route = post(|| async { StatusCode::NOT_FOUND });
+            route.layer(DefaultBodyLimit::max(256 * 1024))
+        })
         .route(
-            "/api/apps/system/connection",
-            get(gateway_home_connection::read)
-                .post(gateway_home_connection::save)
+            "/api/apps/system/number",
+            get(gateway_home_number::read)
+                .post(gateway_home_number::change)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/apps/system/connections",
+            get(gateway_home_connections::read)
+                .post(gateway_home_connections::save)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
-            "/api/apps/system/connection/remove",
-            post(gateway_home_connection::remove).layer(DefaultBodyLimit::max(16 * 1024)),
+            "/api/apps/system/sleep",
+            get(gateway_home_sleep::read)
+                .post(gateway_home_sleep::save)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/apps/system/identity-key",
+            get(gateway_identity_key::read)
+                .post(gateway_identity_key::exchange)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/apps/system/identity-key/file",
+            post(gateway_identity_key::new_file).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/apps/system/identity-key/keep",
+            post(gateway_identity_key::keep_file).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/home/system/carrier-www", save_www.clone())
         .route("/api/apps/system/www-policy", {
@@ -1907,6 +1880,10 @@ fn gateway_routes_with_public_viewer(
         .route(
             "/api/apps/system/ai-provider/share",
             post(gateway_home_system_ai_provider::system_ai_provider_share),
+        )
+        .route(
+            "/api/apps/system/ai-provider/limit",
+            post(gateway_home_system_ai_provider::system_ai_provider_limit),
         )
         .route(
             "/api/apps/system/wallet/approvals",
@@ -1941,10 +1918,7 @@ fn gateway_routes_with_public_viewer(
             "/api/apps/wallet-walletconnect/relay",
             get(gateway_walletconnect::relay),
         )
-        .route(
-            "/api/apps/wallet-walletconnect/relay-admission",
-            post(gateway_walletconnect::admission),
-        )
+        .merge(gateway_walletconnect::phone::routes())
         .route("/api/creator/channels", get(creator_channels))
         .route(
             "/api/protected-content/default-pool/connect",
@@ -2011,6 +1985,7 @@ fn gateway_routes_with_public_viewer(
             "/api/apps/browser/open/:open_id",
             get(gateway_browser::browser_app_open_status),
         )
+        .merge(browser_app_routes())
         .route(
             "/api/apps/browser/profile/reset",
             post(gateway_browser::browser_app_profile_reset),
@@ -2128,6 +2103,20 @@ fn gateway_routes_with_public_viewer(
             "/api/apps/home/wallet-connector/approvals/:request_id/confirm",
             post(home_tx_review::<true>),
         )
+        .route("/api/apps/home/wallet-question", {
+            #[cfg(unix)]
+            let route = post(gateway_wallet_service::home_wallet_question);
+            #[cfg(not(unix))]
+            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route("/api/apps/home/wallet-question/answer", {
+            #[cfg(unix)]
+            let route = post(gateway_wallet_service::home_wallet_answer);
+            #[cfg(not(unix))]
+            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
         .route(
             "/api/apps/home/wallet-connector/approvals/:request_id/check",
             post(home_wallet_connector_approval_handoff::<true>),
@@ -2166,6 +2155,10 @@ fn gateway_routes_with_public_viewer(
         )
         .route("/api/apps/home/summary", get(home_summary))
         .route("/api/apps/home/frame", get(home_v2_frame))
+        .route(
+            "/api/apps/home/frame/shown",
+            post(home_v2_frame_shown).layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
         .route("/api/apps/home/press", post(home_v2_press))
         .route(
             "/api/apps/home/frame/change",
@@ -2185,11 +2178,42 @@ fn gateway_routes_with_public_viewer(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
+        // The larger screen of an app, for the person who opened it.
+        .route(
+            "/api/apps/:app/screen/:part",
+            axum::routing::any(gateway_screen::screen).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/apps/home/window-closed",
+            post(gateway_screen::window_closed).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/apps/home/screen-news",
+            post(gateway_screen::screen_news)
+                .layer(DefaultBodyLimit::max(crate::api::screen_routes::NEWS_LIMIT)),
+        )
+        .route(
+            "/api/apps/home/desk",
+            get(gateway_home_desk::home_desk_scene).post(gateway_home_desk::home_desk_tell),
+        )
+        .route("/api/apps/home/frame/question", get(home_app_question))
+        .route("/api/apps/home/frame/answer", post(home_app_answer))
+        .route("/api/apps/home/frame/picture", get(home_chooser_picture))
         .route("/api/apps/home/events", get(home_events))
         .route("/api/apps/home/events/stream", get(home_events_stream))
         .route(
             "/api/apps/home/state",
             get(home_browser_state_get).post(home_browser_state_update),
+        )
+        .route(
+            "/api/apps/home/search",
+            post(gateway_search::home_search)
+                .layer(DefaultBodyLimit::max(gateway_search::REQUEST_LIMIT)),
+        )
+        .route(
+            "/api/apps/library/search",
+            post(gateway_search::library_search)
+                .layer(DefaultBodyLimit::max(gateway_search::REQUEST_LIMIT)),
         )
         .route(
             "/api/apps/home/active-shell",
@@ -2199,12 +2223,28 @@ fn gateway_routes_with_public_viewer(
             "/api/apps/home/appearance/background-image",
             get(home_background_image),
         )
-        .route("/api/apps/home/runtime/ensure", post(home_runtime_ensure))
+        .route("/api/apps/home/film", {
+            #[cfg(unix)]
+            let route = post(gateway_library_service::home_film).layer(DefaultBodyLimit::max(4096));
+            #[cfg(not(unix))]
+            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route(
+            "/api/apps/home/runtime/ensure",
+            post(home_runtime_ensure).layer(axum::middleware::from_fn(crate::speed::timed)),
+        )
         .route(
             "/api/apps/home/launch",
             post(|state, headers, input| async move {
                 home_launch(state, headers, input, &crate::setup::detect_platform()).await
-            }),
+            })
+            .layer(axum::middleware::from_fn(crate::speed::timed)),
+        )
+        .route("/api/apps/home/tab", post(gateway_home_tab::home_tab))
+        .route(
+            "/api/apps/home/tab/copy",
+            get(gateway_home_tab::home_tab_copy),
         )
         .route("/api/apps/home/external-link", post(home_external_link))
         .route(
@@ -2215,6 +2255,10 @@ fn gateway_routes_with_public_viewer(
             "/api/apps/home/shared-content/get",
             post(home_shared_content_get),
         )
+        .route("/api/apps/home/share-file/look", post(home_share_file_look))
+        .route("/api/apps/home/share-file/send", post(home_share_file_send))
+        .route("/api/apps/home/share-file/stop", post(home_share_file_stop))
+        .route("/api/apps/home/share-file/list", post(home_share_file_list))
         .route(
             "/api/esp/initialize",
             get(esp_descriptor).post(esp_initialize),
@@ -2225,7 +2269,7 @@ fn gateway_routes_with_public_viewer(
         .route(
             "/api/capsules/interfaces/invoke",
             post(capsule_interface_invoke).layer(Extension(
-                gateway_capsule_catalog::ModelPreparationOwner::default(),
+                gateway_capsule_catalog::new_preparation_owner(&state.data_dir),
             )),
         )
         .route("/api/apps/marketplace/capsules", get(capsules))
@@ -2236,12 +2280,26 @@ fn gateway_routes_with_public_viewer(
         .route("/api/apps/marketplace/capsules/install", post(capsules))
         .route("/api/apps/marketplace/capsules/remove", post(capsules))
         .route(
-            "/api/apps/marketplace/capsules/pass",
-            post(gateway_marketplace_pass::app_pass),
+            "/api/apps/marketplace/capsules/remove-service",
+            post(capsules),
         )
         .route(
-            "/api/apps/marketplace/capsules/buy",
-            post(gateway_marketplace_pass::app_pass),
+            "/api/apps/marketplace/capsules/remove-webspace",
+            post(capsules),
+        )
+        .route(
+            "/api/apps/marketplace/copies",
+            get(gateway_owned_copies::owned_copies).post(gateway_owned_copies::owned_copies),
+        )
+        .route("/api/apps/marketplace/capsules/pass", post(app_pass))
+        .route("/api/apps/marketplace/capsules/buy", post(app_pass))
+        .route("/api/apps/marketplace/paid-apps", post(paid_apps))
+        .route("/api/apps/marketplace/passes", get(passes_on_sale))
+        .route("/api/apps/marketplace/passes/channels", post(pass_channels))
+        .route("/api/apps/marketplace/passes/sell", post(sell_pass))
+        .route(
+            "/api/paid-witness",
+            post(paid_witness_answer).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/apps/marketplace/channels", get(marketplace_channels))
         .route(
@@ -2391,6 +2449,43 @@ fn gateway_routes_with_public_viewer(
             post(chat_direct_message_send),
         )
         .route(
+            "/api/apps/chat-room/direct/overview",
+            get(gateway_room_friends::overview),
+        )
+        .route(
+            "/api/apps/chat-room/direct/quiet-hours",
+            post(gateway_room_friends::set_quiet_hours),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/details",
+            get(gateway_room_friends::details),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/search",
+            get(gateway_room_friends::search),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/mark",
+            post(gateway_room_friends::mark),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/send",
+            post(gateway_room_friends::send),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/files",
+            post(gateway_room_friends::keep_file)
+                .layer(DefaultBodyLimit::max(gateway_room_friends::MAX_FILE_BYTES)),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/files/from-library",
+            post(gateway_room_friends::keep_library_file),
+        )
+        .route(
+            "/api/apps/chat-room/direct/conversations/:conversation_id/messages/:message_id/files/:file_id",
+            get(gateway_room_friends::read_file),
+        )
+        .route(
             "/api/apps/chat-room/requests/:request_id/approve",
             post(chat_room_request_approve),
         )
@@ -2443,6 +2538,11 @@ fn gateway_routes_with_public_viewer(
             post(room_service_session_leave),
         )
         .route("/api/apps/chat-room/poll", post(room_service_poll))
+        .route(
+            "/api/apps/chat-room/find",
+            post(gateway_chat_find::chat_room_find)
+                .layer(DefaultBodyLimit::max(gateway_chat_find::REQUEST_LIMIT)),
+        )
         .route(
             "/api/apps/chat-room/objects/send",
             post(room_service_objects_send),
@@ -2500,6 +2600,14 @@ fn gateway_routes_with_public_viewer(
             get(super::browser_capsules::serve_launch_page),
         )
         .route(
+            "/api/viewers/:viewer/opened-file",
+            get(super::viewer_gateway::viewer_opened_file),
+        )
+        .route(
+            "/api/viewers/:viewer/opened-file/content",
+            get(super::viewer_gateway::viewer_opened_file_content),
+        )
+        .route(
             "/api/viewers/:viewer/library-object",
             get(super::viewer_gateway::viewer_library_object_get),
         )
@@ -2538,9 +2646,19 @@ fn gateway_routes_with_public_viewer(
         // Innermost, so each request already has the route it matched.
         .layer(axum::middleware::from_fn_with_state(
             state.data_dir.clone(),
+            refuse_saves_after_a_move,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.data_dir.clone(),
             gateway_guest_saves::refuse_guest_saves,
         ))
-        .layer(Extension(ReleaseReadGate::new()))
+        .layer(Extension(ReleaseReadGate::new()));
+    // Home's own services answer apps with the same functions as Home's pages.
+    #[cfg(unix)]
+    let services = HomeServices::new(routes.clone(), &state);
+    #[cfg(not(unix))]
+    let services = ();
+    let app = routes
         .layer(axum::middleware::from_fn(refuse_content_api_resources))
         .layer(axum::middleware::from_fn_with_state(
             admission_state,
@@ -2560,46 +2678,15 @@ fn gateway_routes_with_public_viewer(
             },
         ));
     // The public viewer has its own admission and never sees a Home session.
-    Router::new()
+    let app = Router::new()
         .nest("/public/viewer", public_viewer)
-        .merge(home_router)
+        .merge(app);
+    (app, services)
 }
 
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
-
-const LANDING_PAGE_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="light dark" />
-  <title>ElastOS Home</title>
-  <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; box-sizing: border-box; font-family: system-ui, sans-serif; line-height: 1.5; background: #ffffff; color: #1a1a1a; }
-    main { max-width: 32rem; }
-    h1 { font-size: 1.5rem; margin: 0 0 0.5rem; }
-    a { color: #0b57d0; }
-    @media (prefers-color-scheme: dark) {
-      body { background: #121212; color: #ececec; }
-      a { color: #8ab4f8; }
-    }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>ElastOS Home</h1>
-    <p>This is an ElastOS Home. No public website is available here.</p>
-    <p><a href="https://elastos.elacitylabs.com/">About ElastOS</a></p>
-  </main>
-</body>
-</html>
-"#;
-
-async fn landing_page() -> Html<String> {
-    Html(LANDING_PAGE_HTML.to_string())
-}
 
 include!("gateway_models.rs");
 
@@ -2619,9 +2706,8 @@ pub(in crate::api::gateway) fn load_existing_gateway_runtime_did(
         return Some(did);
     }
 
-    elastos_identity::load_existing_did(data_dir)
+    elastos_identity::existing_runtime_did(data_dir)
         .ok()
-        .map(|(_signing_key, did)| did)
         .filter(|did| !did.trim().is_empty())
 }
 
@@ -2642,94 +2728,20 @@ fn load_home_runtime_coords(data_dir: &std::path::Path) -> Option<GatewayRuntime
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The text a caller receives in place of an error text that names a local
-/// file path. The full error goes to the Runtime log.
-const GATEWAY_INTERNAL_ERROR_TEXT: &str =
-    "request failed on this Runtime; the Runtime log has the cause";
-
-/// An error's text for the caller: its own sentence, unless that names an
-/// absolute local path (`library::hides_a_local_path`), in which case the
-/// fixed sentence, and the full error goes to the Runtime log.
-pub(super) fn gateway_error_text(what: &str, err: &anyhow::Error) -> String {
-    gateway_shown_text(what, err.to_string(), err)
-}
-
-/// `text` as a caller may see it: unchanged, unless it names an absolute
-/// local path, in which case the fixed sentence (and `err` goes to the log).
-pub(super) fn gateway_shown_text(what: &str, text: String, err: &anyhow::Error) -> String {
-    if crate::library::hides_a_local_path(&text) || crate::library::is_raw_fault(err) {
-        gateway_private_error_text(what, err)
-    } else {
-        text
-    }
-}
-
-fn gateway_private_error_text(what: &str, err: &anyhow::Error) -> String {
-    tracing::warn!("{what} request failed: {err:#}");
-    format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
-}
-
-/// What a page hears when one of Home's helpers fails. One that has ended can
-/// answer nothing, so the person hears what helps.
-fn helper_failure_text(err: &elastos_runtime::provider::ProviderError) -> String {
-    if elastos_runtime::provider::is_bridge_transport_failure(err) {
-        "A part of Home has stopped. Stop Home and start it again.".into()
-    } else {
-        err.to_string()
-    }
-}
-
-fn gateway_internal_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": gateway_error_text("gateway", &err) })),
-    )
-}
-
-fn gateway_provider_error_response(scheme: &str, err: anyhow::Error) -> Response {
-    let (status, text) = gateway_provider_error_tuple(scheme, err);
-    (status, text).into_response()
-}
-
-fn gateway_provider_error_tuple(scheme: &str, err: anyhow::Error) -> (StatusCode, String) {
-    (
-        gateway_provider_error_status(scheme, &err),
-        gateway_error_text(scheme, &err),
-    )
-}
-
-fn gateway_provider_error_status(scheme: &str, err: &anyhow::Error) -> StatusCode {
-    let text = err.to_string();
-    let unavailable = format!("{scheme} provider unavailable");
-    let forbidden = text.contains("home launch token")
-        || text.contains("not allowlisted")
-        || text.contains("No Browser Exit backend allows host")
-        || text.contains("policy blocked")
-        || text.contains("private host blocked")
-        || text.contains("private IP blocked")
-        || text.contains("private network");
-    if forbidden {
-        StatusCode::FORBIDDEN
-    } else if text.contains(&unavailable) {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else if text.contains("not found") {
-        StatusCode::NOT_FOUND
-    } else if err.is::<crate::library::LibraryArchiveTooLarge>()
-        || text.contains("invalid")
-        || text.contains("empty")
-        || text.contains("must not")
-        || text.contains("missing")
-    {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    }
-}
+#[path = "gateway_error_text.rs"]
+mod error_text;
+#[cfg(test)]
+use error_text::gateway_provider_error_tuple;
+pub(super) use error_text::{gateway_error_text, gateway_shown_text};
+use error_text::{
+    gateway_internal_error, gateway_private_error_text, gateway_provider_error_response,
+    gateway_provider_error_status, helper_failure_text,
+};
 
 fn wallet_locked_conflict() -> (StatusCode, String) {
     (
         StatusCode::CONFLICT,
-        "Wallet is closed. Open Home keys to see why.".into(),
+        say!("server.wallet_is_closed_open_home_keys_to_see_why").into(),
     )
 }
 
@@ -2743,9 +2755,14 @@ pub(super) fn wallet_locked_response(err: &anyhow::Error) -> Option<Response> {
 /// protection for the object. `home_state_write_error` puts a path context on
 /// top of the refusal, so this looks through the whole cause chain.
 pub(super) fn protected_record_kept_elsewhere_response(err: &anyhow::Error) -> Option<Response> {
-    err.chain()
-        .find(|cause| cause.is::<crate::auth::ProtectedRecordKeptElsewhere>())
-        .map(|cause| (StatusCode::FORBIDDEN, cause.to_string()).into_response())
+    let kept = protected_record_kept_elsewhere(err)?;
+    Some((StatusCode::FORBIDDEN, kept).into_response())
+}
+
+fn protected_record_kept_elsewhere(err: &anyhow::Error) -> Option<String> {
+    let mut causes = err.chain();
+    let kept = causes.find(|cause| cause.is::<crate::auth::ProtectedRecordKeptElsewhere>());
+    kept.map(ToString::to_string)
 }
 
 fn system_error_response(err: anyhow::Error) -> Response {
@@ -2779,6 +2796,11 @@ fn system_error_response(err: anyhow::Error) -> Response {
         || text == CONFIRM_IN_HOME_FIRST
     {
         StatusCode::CONFLICT
+    } else if (text.contains("wallet") || text.contains("linked account"))
+        && text.contains("not found")
+    {
+        // Also what another person of this Home has: it is not there for this one.
+        StatusCode::NOT_FOUND
     } else if text.contains("nickname must")
         || text.contains("missing")
         || text.contains("background image")
@@ -3316,8 +3338,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let pin = crate::stage_cmd::bundle_cid(&provider)?;
     let mut m: Value =
         serde_json::from_str(&crate::runtime::tests::component_manifest_json("notes"))?;
-    m["bus_contract"] = json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-    m["wit_world_sha256"] = json!(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces_in(&mut m);
     m["asks"] = json!([{"resource":"elastos://acme-notes/*","actions":["read"]}]);
     let plain = m.to_string();
     m["requires"] = json!([{"name":"notes-service","kind":"capsule","cid":pin}]);
@@ -3329,7 +3350,10 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
         crate::marketplace_capsule_publish::publish_signed_third_party_bundle(a, holder, app)
     };
     let refused = publish(&app).err().unwrap().to_string();
-    assert_eq!(refused, crate::app_install::NEEDS_HELPER);
+    assert!(
+        refused.contains("Publish notes-service first. A helper program cannot come along"),
+        "{refused}"
+    );
     assert!(!app.join("record.json").exists());
     assert!(!a.join("marketplace-published-capsules.json").exists());
     // A publisher's Home without this rule offers it all the same.
@@ -3344,6 +3368,14 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let seal = slots.join(format!("{with_helper}.sig.json"));
     fs::copy(signed.signature_file, &seal)?;
     fs::write(slots.join(format!("{with_helper}.notice")), b"{}")?;
+    let helper = crate::publisher_key::sign_bundle(a, &provider, None)?;
+    assert_eq!(helper.cid, pin);
+    fs::create_dir_all(slots.join(&pin))?;
+    for file in ["capsule.json", "tool"] {
+        fs::copy(provider.join(file), slots.join(&pin).join(file))?;
+    }
+    fs::copy(helper.signature_file, slots.join(format!("{pin}.sig.json")))?;
+    fs::write(slots.join(format!("{pin}.notice")), b"{}")?;
     fs::write(app.join("capsule.json"), plain)?;
     // A developer publishes what the build made, or an app that they signed
     // before. Both are the same offer, and the folder stays as it is.
@@ -3424,6 +3456,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
         assert!(!left.starts_with('.'), "{left}");
     }
     crate::carrier::record_published_bundle(a, &with_helper)?;
+    crate::carrier::record_published_bundle(a, &pin)?;
     let cid = crate::stage_cmd::bundle_cid(&app)?;
     assert!(fs::read_to_string(a.join("marketplace-published-capsules.json"))?.contains(&cid));
     let sender = CarrierGossipProvider::new(first.gossip_state.clone());
@@ -3477,6 +3510,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     };
     let mut helped = published.clone();
     helped["payload"]["bundle_cid"] = json!(with_helper);
+    helped["payload"]["dependencies"] = json!([["notes-service", pin]]);
     let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
     helped["payload"]["detached_signature"] = seal["signature"].clone();
     let refused = call(&buyer, "/install", signed(helped)?, 400).await?;
@@ -3487,7 +3521,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     );
     // The publisher answers that this one is not offered any more.
     let mut ended = published.clone();
-    ended["payload"]["bundle_cid"] = json!(pin);
+    ended["payload"]["bundle_cid"] = json!(crate::bundle_admission::tests::CID_A);
     let refused = call(&buyer, "/install", signed(ended)?, 400).await?;
     assert_eq!(refused["code"], "offer_ended");
     for (field, value, code) in [
@@ -3631,3 +3665,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     tokio::join!(publisher.1.shutdown(), buyer.1.shutdown());
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[path = "gateway_method_examples_tests.rs"]
+mod gateway_method_examples_tests;

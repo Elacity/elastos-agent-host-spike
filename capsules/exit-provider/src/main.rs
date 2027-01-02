@@ -398,22 +398,13 @@ impl ExitProvider {
             }
             Err(RemoteExitReject::NoPolicyMatch) => {}
             Err(RemoteExitReject::PermissionDenied) => {
-                return Response::error(
-                    "exit_permission_denied",
-                    "Remote Carrier Exit is not permitted for this principal",
-                );
+                return Response::error("exit_permission_denied", REMOTE_EXIT_DENIED_MESSAGE);
             }
             Err(RemoteExitReject::QuotaExceeded) => {
-                return Response::error(
-                    "exit_quota_exceeded",
-                    "Remote Carrier Exit active stream quota is exhausted",
-                );
+                return Response::error("exit_quota_exceeded", REMOTE_EXIT_QUOTA_MESSAGE);
             }
             Err(RemoteExitReject::Expired) => {
-                return Response::error(
-                    "exit_permission_denied",
-                    "Remote Carrier Exit grant is expired",
-                );
+                return Response::error("exit_permission_denied", REMOTE_EXIT_EXPIRED_MESSAGE);
             }
         }
         if !self.backends.is_empty() || !self.remote_carrier_exits.is_empty() {
@@ -492,22 +483,13 @@ impl ExitProvider {
                     );
                 }
                 Err(RemoteExitReject::PermissionDenied) => {
-                    return Response::error(
-                        "exit_permission_denied",
-                        "Remote Carrier Exit is not permitted for this principal",
-                    );
+                    return Response::error("exit_permission_denied", REMOTE_EXIT_DENIED_MESSAGE);
                 }
                 Err(RemoteExitReject::QuotaExceeded) => {
-                    return Response::error(
-                        "exit_quota_exceeded",
-                        "Remote Carrier Exit active stream quota is exhausted",
-                    );
+                    return Response::error("exit_quota_exceeded", REMOTE_EXIT_QUOTA_MESSAGE);
                 }
                 Err(RemoteExitReject::Expired) => {
-                    return Response::error(
-                        "exit_permission_denied",
-                        "Remote Carrier Exit grant is expired",
-                    );
+                    return Response::error("exit_permission_denied", REMOTE_EXIT_EXPIRED_MESSAGE);
                 }
             }
         }
@@ -533,22 +515,13 @@ impl ExitProvider {
                 }
                 Err(RemoteExitReject::NoPolicyMatch) => {}
                 Err(RemoteExitReject::PermissionDenied) => {
-                    return Response::error(
-                        "exit_permission_denied",
-                        "Remote Carrier Exit is not permitted for this principal",
-                    );
+                    return Response::error("exit_permission_denied", REMOTE_EXIT_DENIED_MESSAGE);
                 }
                 Err(RemoteExitReject::QuotaExceeded) => {
-                    return Response::error(
-                        "exit_quota_exceeded",
-                        "Remote Carrier Exit active stream quota is exhausted",
-                    );
+                    return Response::error("exit_quota_exceeded", REMOTE_EXIT_QUOTA_MESSAGE);
                 }
                 Err(RemoteExitReject::Expired) => {
-                    return Response::error(
-                        "exit_permission_denied",
-                        "Remote Carrier Exit grant is expired",
-                    );
+                    return Response::error("exit_permission_denied", REMOTE_EXIT_EXPIRED_MESSAGE);
                 }
             }
             if self.backends.is_empty() && self.remote_carrier_exits.is_empty() {

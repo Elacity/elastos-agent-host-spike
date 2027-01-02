@@ -1,0 +1,64 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "file-viewer",
+  "version": "0.1.0",
+  "description": "Read PDFs and look at pictures, films, tables and office files",
+  "role": "viewer",
+  "window_policy": "multiple",
+  "type": "wasm",
+  "runtime_abi": "elastos.runtime-projection/v1",
+  "bus_contract": "elastos.runtime-projection/v1",
+  "execution": "web-projection",
+  "projections": ["web", "facts", "affordances", "gates"],
+  "author": "elastos",
+  "entrypoint": "browser/index.html",
+  "icon": "browser/icons",
+  "interfaces": [
+    {
+      "id": "elastos.file.viewer",
+      "version": "0.1.0",
+      "description": "Open one file to read, look or listen",
+      "methods": [
+        {
+          "id": "file.open",
+          "description": "Open the file that a person chose",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://file-viewer/file",
+          "operation": "open",
+          "input_schema": {
+            "schema": "elastos.file-viewer.open/v1",
+            "accepts": [
+              {
+                "kind": "library_object",
+                "extensions": [
+                  ".pdf", ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".avif",
+                  ".bmp", ".ico", ".svg", ".heic", ".heif", ".tif", ".tiff", ".mp4",
+                  ".m4v", ".mov", ".webm", ".ogv", ".mkv", ".mk3d", ".3gp", ".3g2",
+                  ".avi", ".mpg", ".mpeg", ".vob", ".m2t", ".m2ts", ".mts", ".wmv",
+                  ".asf", ".flv", ".f4v", ".mp3", ".mp2", ".m2a", ".mpa", ".m4a", ".m4b",
+                  ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus", ".mka", ".wma",
+                  ".aif", ".aiff", ".csv", ".tsv", ".xlsx", ".xlsm", ".ods", ".docx",
+                  ".docm", ".odt", ".pptx", ".pptm", ".ppsx", ".odp", ".json", ".log",
+                  ".xml", ".yaml", ".yml", ".toml", ".ini", ".srt", ".vtt", ".html",
+                  ".htm", ".css", ".js", ".mjs", ".rs", ".py", ".sh", ".sql"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "requires": [
+    {
+      "name": "object-provider",
+      "kind": "capsule"
+    }
+  ],
+  "resources": {
+    "memory_mb": 192,
+    "gpu": false
+  }
+}

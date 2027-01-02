@@ -4,10 +4,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
 use elastos_runtime::provider::ProviderRegistry;
 use tokio::net::TcpListener;
 
 use super::{gateway_routes, GatewayState, GATEWAY_VERSION};
+use crate::api::browser_door::BrowserDoor;
 
 #[derive(Clone, Default)]
 pub struct GatewayCollaborationContext {
@@ -85,7 +89,7 @@ pub(crate) async fn start_gateway_server_with_ready(
 ) -> anyhow::Result<()> {
     let shutdown = shutdown_signal()?;
     let mut bound = bind_direct_gateway(addr, on_ready, io::stderr()).await?;
-    // Only `elastos home --browser` asks to hear when Home is ready.
+    // Only `elastos home --browser` and a Home in a household ask to hear when Home is ready.
     bound.browser_home = on_ready.is_some();
     serve_gateway(
         bound,
@@ -120,6 +124,25 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         shutdown,
     )
     .await
+}
+
+/// Where Home takes the connections itself, it looks for the sign-in here.
+async fn know_the_browser(
+    State((door, data_dir)): State<(BrowserDoor, PathBuf)>,
+    ConnectInfo(browser): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let look = || {
+        let headers = headers.clone();
+        async move {
+            let look = move || super::signed_in_person(&data_dir, &headers);
+            tokio::task::spawn_blocking(look).await?
+        }
+    };
+    door.request(browser, headers, look).await;
+    next.run(request).await
 }
 
 pub(crate) struct GatewayListeners {
@@ -191,7 +214,8 @@ async fn bind_direct_gateway(
     output: impl io::Write,
 ) -> io::Result<GatewayListeners> {
     bind_gateway(addr).await.inspect_err(|error| {
-        if on_ready.is_some() {
+        // A household chose the port itself.
+        if on_ready.is_some() && !crate::household::is_home_of_one_person() {
             crate::update_controller::browser_home_port_hint(error, output);
         }
     })
@@ -309,7 +333,6 @@ pub(crate) async fn serve_gateway(
     crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
     crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     let local_control_registry = provider_registry.clone();
-    let contacts = collaboration.discovery_service.clone();
     let agent_providers = provider_registry.clone();
     let local_control_carrier = collaboration.carrier_endpoint.clone();
     let withdrawals_carrier = collaboration.carrier_endpoint.clone();
@@ -331,6 +354,13 @@ pub(crate) async fn serve_gateway(
         data_dir: data_dir.clone(),
     };
     super::install_custody_consent(&state);
+    // It ends with this function, on whichever way.
+    let mut passes = tokio::task::JoinSet::new();
+    passes.spawn(crate::connection_pass::watch(
+        super::gateway_inbox::module_chains(&state),
+        data_dir.clone(),
+    ));
+    let local_control_state = state.clone();
     // No upload outlives the process that took it. Older versions left some.
     super::end_library_uploads(&data_dir);
     let browser_lifecycle_reconciler =
@@ -381,16 +411,29 @@ pub(crate) async fn serve_gateway(
     #[cfg(unix)]
     let people = state.clone();
     let finality_state = state.clone();
-    let app = gateway_routes(
+    let last_word = super::gateway_home_sleep::LastWord::default();
+    let sleep = crate::computer_sleep::ComputerSleep::new(&addr);
+    let (app, services) = gateway_routes(
         state,
         gateway_api_url,
         #[cfg(unix)]
         key_tasks.clone(),
     );
+    let app = app
+        .layer(axum::middleware::from_fn_with_state(
+            (
+                sleep.clone(),
+                Arc::<std::path::Path>::from(data_dir.as_path()),
+            ),
+            super::gateway_home_sleep::note_looks_from_elsewhere,
+        ))
+        .layer(axum::Extension(last_word.clone()))
+        .layer(axum::Extension(sleep.clone()));
     #[cfg(unix)]
     if !another_live_gateway_owner(&data_dir) {
         crate::runtime_control::stop_earlier_home_runtime(&data_dir).await;
     }
+    crate::speed::start_step("routes");
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let mut gateway_local_control = {
@@ -400,16 +443,22 @@ pub(crate) async fn serve_gateway(
         match crate::api::gateway_local_control::start_gateway_local_control_with_home_url(
             &data_dir,
             registry,
-            contacts,
+            Some(local_control_state),
             home_url.clone(),
             local_control_carrier,
         )
         .await
         {
             Ok(control) => {
-                // The local control owns the door to the apps' process.
+                // The local control owns the door to the apps' process, and
+                // it is open only now.
                 #[cfg(unix)]
-                super::super::home_door::answer_people(&people);
+                {
+                    super::super::home_door::answer_people(&people);
+                    services.serve();
+                }
+                #[cfg(not(unix))]
+                let () = services;
                 Some(control)
             }
             Err(error) => {
@@ -453,34 +502,42 @@ pub(crate) async fn serve_gateway(
         crate::setup::start_browser_image_verification(&data_dir, &crate::setup::detect_platform());
     let managed_owner = crate::runtime_control::gateway_children::Owner::read(&data_dir).ok();
     let advertised = advertised_gateway_urls(&addr);
-    println!("ElastOS Gateway v{}", GATEWAY_VERSION);
-    println!("  Bind:      http://{}", addr);
+    tell!(
+        "server.elastos_gateway_v_gateway_version",
+        gateway_version = GATEWAY_VERSION
+    );
+    tell!("server.bind_http_addr", addr = addr);
     if let Some(primary) = advertised.first() {
-        println!("  Open:      {}", primary);
-        println!("  Room:      {}apps/chat-room/", primary);
-        println!("  Content:   {}s/<cid>/", primary);
+        tell!("server.open_primary", primary = primary);
+        tell!("server.room_primary_apps_chat_room", primary = primary);
+        tell!("server.content_primary_s", primary = primary);
         for extra in advertised.iter().skip(1) {
-            println!("  Also:      {}", extra);
+            tell!("server.also_extra", extra = extra);
         }
     } else {
-        println!("  Open:      http://{}", addr);
-        println!("  Room:      http://{}/apps/chat-room/", addr);
-        println!("  Content:   http://{}/s/<cid>/", addr);
+        tell!("server.open_http_addr", addr = addr);
+        tell!("server.room_http_addr_apps_chat_room", addr = addr);
+        tell!("server.content_http_addr_s", addr = addr);
     }
     println!();
-    println!("  Cache is unbounded (Tier 1) — delete cache dir to reclaim space");
+    tell!("server.cache_is_unbounded_tier_1_delete_cache_dir_to");
     let mut on_ready = on_ready;
     let connections = axum_server::Handle::new();
     #[cfg(unix)]
     let from_front = axum_server::Handle::new();
     let (stopping, _stop) = tokio::sync::watch::channel(false);
+    let look_in = data_dir.clone();
     // One handle tracks every connection and gives all sockets the same drain
     // deadline. A serve error drops the remaining accept loops together.
     let mut server: futures_util::future::BoxFuture<'static, anyhow::Result<()>> = if browser_home {
         #[cfg(unix)]
         {
             use super::super::browser_front::{this_program, FrontOffice};
-            let opened = async { FrontOffice::open(this_program()?, listeners, _stop).await }.await;
+            let look = move |headers: &_| super::signed_in_person(&look_in, headers);
+            let opened = async {
+                FrontOffice::open(this_program()?, listeners, _stop, Arc::new(look)).await
+            }
+            .await;
             match opened {
                 Ok(front) => {
                     let connections = from_front.clone();
@@ -500,11 +557,17 @@ pub(crate) async fn serve_gateway(
             Box::pin(async { anyhow::bail!("Home needs the browser front, which runs on Unix") })
         }
     } else {
-        let service = app.into_make_service_with_connect_info::<SocketAddr>();
+        let door = BrowserDoor::new();
+        let service = app
+            .layer(axum::middleware::from_fn_with_state(
+                (door.clone(), look_in),
+                know_the_browser,
+            ))
+            .into_make_service_with_connect_info::<SocketAddr>();
         let connections = connections.clone();
         Box::pin(async move {
             futures_util::future::try_join_all(listeners.into_iter().map(|listener| {
-                axum_server::Server::<SocketAddr>::from_listener(listener)
+                door.before(axum_server::Server::<SocketAddr>::from_listener(listener))
                     .handle(connections.clone())
                     .serve(service.clone())
             }))
@@ -512,9 +575,21 @@ pub(crate) async fn serve_gateway(
             Ok(())
         })
     };
+    #[cfg(unix)]
+    crate::recovery_kit_transfer::clear_unfinished(&data_dir);
+    // The first page finds Home open when its owner lets it open by itself. One
+    // that has to finish protecting files first goes on with that behind it.
+    #[cfg(unix)]
+    {
+        let opens = crate::home_opens_itself::open_at_start;
+        let opening = tokio::spawn(opens(data_dir.clone(), shutdown_registry.clone()));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), opening).await;
+    }
     if let Some(on_ready) = on_ready.filter(|_| !crate::stop_request::stop_asked()) {
         on_ready(&home_url);
     }
+    crate::speed::started("Home");
+    let speed_watch = crate::speed::watch(&data_dir);
     let update_notice = super::gateway_update_notice::start(data_dir.clone());
     #[cfg(unix)]
     let idle = tokio::spawn(crate::home_key_custody::watch_sessions(
@@ -526,13 +601,18 @@ pub(crate) async fn serve_gateway(
         tokio::spawn(crate::app_catalog_sync::watch_withdrawals(
             data_dir.clone(),
             withdrawals_carrier,
-            crate::app_catalog_sync::WITHDRAWALS_EVERY,
+            crate::app_catalog_sync::WITHDRAWALS,
         ))
     });
+    let doors = {
+        let (sleep, home) = (sleep.clone(), data_dir.clone());
+        tokio::spawn(async move { sleep.follow_the_choice(&home).await })
+    };
     let serve_result = tokio::select! {
         result = &mut server => result,
         _ = shutdown => {
-            println!("\nShutting down gateway...");
+            tell!("server.shutting_down_gateway");
+            last_word.say(crate::update_controller::why_home_leaves(&data_dir));
             // Bound stream draining, then cancel the owned HTTP connections.
             let drain = Some(std::time::Duration::from_secs(2));
             connections.graceful_shutdown(drain);
@@ -555,11 +635,14 @@ pub(crate) async fn serve_gateway(
             server.await
         }
     };
+    let _ = doors.await;
+    sleep.end().await;
     #[cfg(unix)]
     idle.abort();
     if let Some(task) = withdrawals {
         task.abort();
     }
+    speed_watch.abort();
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
@@ -793,28 +876,37 @@ pub(crate) fn shutdown_signal(
 #[cfg(test)]
 mod trusted_gateway_tests {
     use super::*;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use elastos_common::test_process::TestCommand as _;
+    #[cfg(unix)]
     use std::sync::Mutex;
     #[cfg(unix)]
     use std::time::Duration;
     #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(unix)]
     use tokio::sync::oneshot;
 
-    static READY_URL: Mutex<Option<oneshot::Sender<String>>> = Mutex::new(None);
+    // Each server owns its callback. Exit before readiness closes the channel.
+    #[cfg(unix)]
+    tokio::task_local! {
+        static READY_URL: std::cell::Cell<Option<oneshot::Sender<String>>>;
+    }
+
+    #[cfg(unix)]
+    fn control_ready(url: &str) {
+        READY_URL.with(|tx| tx.take().unwrap().send(url.into()).unwrap());
+    }
+
     #[cfg(unix)]
     static LIVE_OWNER_READY: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
 
+    #[cfg(unix)]
     fn record_ready(url: &str) {
         let parsed = url::Url::parse(url).unwrap();
         // The callback must run after a listener exists, even before HTTP is polled.
         std::net::TcpStream::connect((parsed.host_str().unwrap(), parsed.port().unwrap())).unwrap();
-        READY_URL
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
-            .send(url.to_string())
-            .unwrap();
+        control_ready(url);
     }
 
     fn unexpected_ready(_: &str) {
@@ -1052,7 +1144,7 @@ mod trusted_gateway_tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .status()
+                .test_status()
                 .unwrap();
             assert!(status.success());
             return;
@@ -1115,7 +1207,7 @@ mod trusted_gateway_tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .status()
+                .test_status()
                 .unwrap();
             assert!(status.success());
             return;
@@ -1435,7 +1527,9 @@ mod trusted_gateway_tests {
     #[cfg(unix)]
     fn gateway_term_ready(url: &str) {
         let root = PathBuf::from(std::env::var_os("ELASTOS_GATEWAY_TERM_FIXTURE_ROOT").unwrap());
-        std::fs::write(root.join("home-url"), url).unwrap();
+        // The journey reads it whole.
+        std::fs::write(root.join("home-url.pending"), url).unwrap();
+        std::fs::rename(root.join("home-url.pending"), root.join("home-url")).unwrap();
     }
 
     #[cfg(unix)]
@@ -1458,10 +1552,12 @@ mod trusted_gateway_tests {
         let managed = tokio::spawn(async move {
             let coords_path = crate::runtime_control::gateway_runtime_coord_path(&child_root);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            while !coords_path.exists() {
+            // Home says where it is only after it has written its coordinates.
+            let home_url = child_root.join("home-url");
+            while !coords_path.exists() || !home_url.exists() {
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "gateway fixture did not publish runtime coordinates at {} within 30s",
+                    "gateway fixture did not publish its address and runtime coordinates at {} within 30s",
                     coords_path.display()
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1502,12 +1598,12 @@ mod trusted_gateway_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn browser_home_ready_serves_router_and_shutdown_releases_resources() {
+        let _permit = crate::test_support::enter_heavy_test().await;
         let temp = tempfile::tempdir().unwrap();
         // The next gateway takes the same port, so it stays held until then.
         let (bound, _held) = own_gateway().await;
         let addr = bound.addr.clone();
         let (ready_tx, ready_rx) = oneshot::channel();
-        *READY_URL.lock().unwrap() = Some(ready_tx);
         let (stop_tx, stop_rx) = oneshot::channel();
         let data = temp.path().to_path_buf();
         let task_data = data.clone();
@@ -1522,7 +1618,8 @@ mod trusted_gateway_tests {
                 .into(),
         };
         let helper_pid = helper.child.id();
-        let server = tokio::spawn(async move {
+        let ready = std::cell::Cell::new(Some(ready_tx));
+        let server = tokio::spawn(READY_URL.scope(ready, async move {
             let _helper = helper;
             serve_gateway(
                 bound,
@@ -1536,7 +1633,7 @@ mod trusted_gateway_tests {
                 },
             )
             .await
-        });
+        }));
         let journey_data = data.clone();
         let journey_addr = addr.clone();
         // A joined task returns assertion failures so gateway cleanup still runs.
@@ -2413,24 +2510,15 @@ mod trusted_gateway_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn gateway_starts_local_control_when_provider_registry_is_none() {
+        let _permit = crate::test_support::enter_heavy_test().await;
         let temp = tempfile::tempdir().unwrap();
         let bound = own_gateway().await.0;
         let (ready_tx, ready_rx) = oneshot::channel();
-        static CONTROL_READY: Mutex<Option<oneshot::Sender<String>>> = Mutex::new(None);
-        fn control_ready(url: &str) {
-            CONTROL_READY
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap()
-                .send(url.into())
-                .unwrap();
-        }
-        *CONTROL_READY.lock().unwrap() = Some(ready_tx);
         let (stop_tx, stop_rx) = oneshot::channel();
         let data = temp.path().to_path_buf();
         let task_data = data.clone();
-        let server = tokio::spawn(async move {
+        let ready = std::cell::Cell::new(Some(ready_tx));
+        let server = tokio::spawn(READY_URL.scope(ready, async move {
             serve_gateway(
                 bound,
                 None,
@@ -2443,7 +2531,7 @@ mod trusted_gateway_tests {
                 },
             )
             .await
-        });
+        }));
         let home = tokio::time::timeout(Duration::from_secs(20), ready_rx)
             .await
             .unwrap()
@@ -2452,6 +2540,10 @@ mod trusted_gateway_tests {
         assert!(
             coords.is_file(),
             "GatewayLocalControl did not publish coordinates for {home}"
+        );
+        assert!(
+            crate::api::home_door::services_of(&data).is_some(),
+            "an app of this Home reaches no service of it"
         );
         let client = reqwest::Client::new();
         let health = client

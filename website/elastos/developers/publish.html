@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Publish an app | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html" aria-current="page">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Publish an app</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#what-people-see">What people see</a></li><li><a href="#get-ready">Get ready</a></li><li><a href="#your-publisher-key">Your publisher key</a></li><li><a href="#publish">Publish</a></li><li><a href="#what-happens-at-the-other-end">What happens at the other end</a></li><li><a href="#when-somebody-cannot-install-it">When somebody cannot install it</a></li></ul></nav>
+<p>You publish an app from your own Home. Other people find it in their Marketplace, and their Home fetches it from yours. There is no shop in between and nobody who has to allow it.</p>
+<h2 id="what-people-see"><a href="#what-people-see">What people see</a></h2>
+<ul><li>The name, the version and the description from <code>capsule.json</code></li><li>What the app may ask for, as sentences</li><li>Your publisher key, as a short row of digits and letters, the fingerprint</li></ul>
+<p>Before the first app of yours, a person approves your key in their Home. So tell people your fingerprint where they know that it is you: on your own page, or in person.</p>
+<h2 id="get-ready"><a href="#get-ready">Get ready</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init lists
+cd lists</code></pre></figure>
+<p>Copy an app into it, for example <a href="examples.html#shopping">the shopping list</a>, and say who you are and what it does:</p>
+<figure class="merge"><figcaption>In capsule.json</figcaption><pre tabindex="0"><code>{
+  "author": "Ada",
+  "description": "A shopping list for one screen",
+  "version": "1.0.0"
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed your app with your own key.
+  bundle_cid:     &lt;published-id&gt;</code></pre></figure>
+<p>Preview the shopping list in the same project folder.</p>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<p>Add milk to the list. When you see <strong>Got it</strong>, press Ctrl-C in the terminal to end the preview.</p>
+<p>To <a href="files.html#try-it">install it in your own Home</a>, start at <code>elastos stage-bundle</code> in the <code>lists</code> project. Use the <code>bundle_cid</code> from <code>elastos capsule sign</code> in place of <code>&lt;diary-id&gt;</code>.</p>
+<p>For a <a href="paid.html">paid app</a>, use a Home with a wallet that holds the pass. Turn on <strong>Paid apps</strong> in Marketplace. In your project folder, follow the <a href="files.html#try-it">installation steps</a> from <code>elastos capsule sign</code> onward. Use the ID of your signed app in place of <code>&lt;diary-id&gt;</code>. Open the app from Home to see the paid screen. The separate preview in <code>elastos capsule dev</code> cannot check a pass.</p>
+<h2 id="your-publisher-key"><a href="#your-publisher-key">Your publisher key</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos keys publisher</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>publisher key: &lt;publisher-key&gt;
+DID: &lt;your-key&gt;
+fingerprint: &lt;fingerprint&gt;</code></pre></figure>
+<p>The long name in the second line is your public name as a publisher. The file in the first line is your secret key.</p>
+<p><strong>Keep a private copy of the whole folder that holds the key, and make a new one after each app that you publish or withdraw.</strong> Your Recovery Kit does not contain it. Without the key you can never update or withdraw your apps. The folder also holds your list of apps, and other Homes refuse a list that does not go on from the last one they read. On another computer, put the folder back before you sign anything.</p>
+<h2 id="publish"><a href="#publish">Publish</a></h2>
+<p>Your Home has to have started once.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos publish dist/bundle --bundle --key "&lt;publisher-key&gt;"</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>Signed a copy of your app with your own key. Your folder is unchanged.
+  bundle_cid:     &lt;published-id&gt;
+  signer_did:     &lt;your-key&gt;
+Published. Other people see it while this Home is running.</code></pre></figure>
+<p>Home signs a copy. For this list, the published ID matches the ID from <code>elastos capsule sign</code>. Save the <code>bundle_cid</code> under “Signed a copy” for each version. You need it to <a href="withdraw.html">withdraw the app</a>.</p>
+<p>People see the app while your Home runs, and they get it from there. An offer counts for a day; your running Home renews it by itself.</p>
+<h2 id="what-happens-at-the-other-end"><a href="#what-happens-at-the-other-end">What happens at the other end</a></h2>
+<p>Your friend opens Marketplace, finds <code>lists</code> and reads what it may ask for. Install asks first about you. Your friend compares the fingerprint, approves it with their passkey, and presses Install again.</p>
+<p>Their Home checks everything again: your signature, the app's own signed record, each byte, and that the app asks for nothing that no app may have. Then it opens the app once in a closed box, and only then it is installed.</p>
+<h2 id="when-somebody-cannot-install-it"><a href="#when-somebody-cannot-install-it">When somebody cannot install it</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Marketplace says</th><th scope="col">What it means</th></tr></thead><tbody>
+<tr><td>Your Home was not reached</td><td>It is not running, or both computers cannot reach each other now.</td></tr>
+<tr><td>An app with this name is there already</td><td>Names are first come, first served in each Home. Choose one that says who you are.</td></tr>
+<tr><td>The app cannot open</td><td>It ended before its first screen. Try it in the preview.</td></tr>
+</tbody></table></div>
+<p><a href="refusals.html#installing-updating-and-removing">Every refusal</a> has the exact words.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="limits.html">Limits</a><a class="next" href="updates.html">Bring out an update</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

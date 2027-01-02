@@ -274,6 +274,10 @@ const server = createServer((req, res) => {
       send(res, 200, "text/html; charset=utf-8", childDocument());
       return;
     }
+    if (["/words.js", "/apps/home/words-client.js"].includes(url.pathname)) {
+      send(res, 200, "text/javascript; charset=utf-8", readFileSync(join(homeRoot, url.pathname.split("/").pop())));
+      return;
+    }
     if (["/home-clipboard-host.js", "/home-top-question.js", "/home-focus.js"].includes(url.pathname)) {
       send(
         res,

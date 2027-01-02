@@ -1,6 +1,7 @@
 //! CLI rows for the Component commands printed in the authoring guide.
 //! Each command gets its own Home; the signed row stages before it runs.
 
+use elastos_common::test_process::TestCommand as _;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -32,7 +33,7 @@ fn command(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
-        .output()
+        .test_output()
         .unwrap()
 }
 
@@ -164,12 +165,9 @@ mod app_catalog {
 
     /// An app of the present interface, as a build leaves it.
     fn present_app(home: &Path) -> anyhow::Result<(std::path::PathBuf, String)> {
-        let manifest = MANIFEST
-            .replace("elastos:bus@v1", elastos_common::ELASTOS_BUS_V2_CONTRACT)
-            .replace(
-                "7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2",
-                &elastos_common::elastos_bus_v2_wit_sha256(),
-            );
+        let mut manifest = serde_json::from_str(MANIFEST)?;
+        elastos_common::name_app_interfaces_in(&mut manifest);
+        let manifest = manifest.to_string();
         let app = folder(home, &manifest);
         let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
         fs::write(app.join("my-app.component.wasm"), wat::parse_str(wat)?)?;
@@ -512,7 +510,7 @@ fn documented_stage_then_run_and_explicit_development_commands() {
     let packaged = Command::new("mkdir")
         .arg("my-app-bundle")
         .current_dir(signed_home.path())
-        .output()
+        .test_output()
         .unwrap();
     assert!(packaged.status.success(), "{}", text(&packaged));
     let packaged = Command::new("cp")
@@ -522,7 +520,7 @@ fn documented_stage_then_run_and_explicit_development_commands() {
             "my-app-bundle/",
         ])
         .current_dir(signed_home.path())
-        .output()
+        .test_output()
         .unwrap();
     assert!(packaged.status.success(), "{}", text(&packaged));
     let key = SigningKey::from_bytes(&[91; 32]);
@@ -1045,7 +1043,7 @@ fn a_command_that_ends_takes_back_its_apps_open_question() {
             if home_locks {
                 *open.lock().unwrap() = Some(false);
             } else {
-                let told = Command::new("kill").arg(app.id().to_string()).status();
+                let told = Command::new("kill").arg(app.id().to_string()).test_status();
                 assert!(told.unwrap().success());
             }
             let taken_back = asked && hears("DELETE /api/capability/request ");
@@ -1453,13 +1451,17 @@ fn paid_bundle_cli_is_refused_before_load() {
     let key = SigningKey::from_bytes(&[71; 32]);
     let (home, _) = trusted_home(&key);
     let mut app: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
-    app["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
-    app["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+    elastos_common::name_app_interfaces_in(&mut app);
     app["access"] = serde_json::json!({
         "chain":"base-mainnet", "contract":format!("0x{}", "ab".repeat(20)), "item_id":"7"
     });
     let source = folder(home.path(), &app.to_string());
-    fs::write(source.join("my-app.component.wasm"), b"not-valid-wasm").unwrap();
+    // It has all that Home looks at before it compiles an app, and no compiler
+    // takes it.
+    let broken = r#"(component (core module (func (result i32))) (instance $life)
+        (export "elastos:core/lifecycle@0.1.0" (instance $life)))"#;
+    let broken = wat::parse_str(broken).unwrap();
+    fs::write(source.join("my-app.component.wasm"), broken).unwrap();
     let staged = stage_signed(home.path(), &source, &key);
     let cid = staged["cid"].as_str().unwrap();
     let result = command(home.path(), &["run", "--bundle", cid]);

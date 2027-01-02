@@ -41,25 +41,21 @@ for (const [name, manifest] of Object.entries(manifests)) {
   }
 }
 
-const witHash = createHash("sha256")
-  .update(read("elastos/wit/elastos-bus-v1.wit"))
-  .digest("hex");
+// The component names each interface package it uses, and its source finds them.
+const packages = { "elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2" };
+const digest = (folder) => createHash("sha256").update(read(`elastos/wit/packages/${folder}/package.wit`)).digest("hex");
 assert.equal(manifests.component.runtime_abi, "elastos.component/v1");
-assert.equal(manifests.component.bus_contract, "elastos:bus@v1");
-assert.equal(manifests.component.wit_world_sha256, witHash);
+assert.deepEqual(manifests.component.wit_interfaces,
+  Object.fromEntries(Object.entries(packages).map(([id, folder]) => [id, digest(folder)])));
 assert.equal(manifests.component.execution, "component");
-assert.ok(!("permissions" in manifests.component));
-assert.ok(!("authority" in manifests.component));
-assert.ok(!("capabilities" in manifests.component));
-assert.ok(!("interfaces" in manifests.component));
-assert.ok(read("templates/capsules/component-app/src/lib.rs").includes('world: "product-capsule-v1"'));
-// A copy belongs in capsules/<name>, so that is where its interface path starts.
-const witPath = /^\s*path: "([^"]+)",$/m.exec(read("templates/capsules/component-app/src/lib.rs"))?.[1];
-assert.equal(
-  resolve(root, "capsules/example-component-app", witPath || ""),
-  resolve(root, "elastos/wit"),
-  "a copied component template must find the Bus interface",
-);
+for (const field of ["bus_contract", "wit_world_sha256", "permissions", "authority", "capabilities", "interfaces"]) {
+  assert.ok(!(field in manifests.component), `the component template has no ${field}`);
+}
+// A copy belongs in capsules/<name>, so that is where its interface paths start.
+const witPaths = [...read("templates/capsules/component-app/src/lib.rs").matchAll(/^\s*"([^"]+\/wit\/packages\/[^"]+)",$/gm)]
+  .map((match) => resolve(root, "capsules/example-component-app", match[1]));
+assert.deepEqual(witPaths, Object.values(packages).map((folder) => resolve(root, "elastos/wit/packages", folder)),
+  "a copied component template must find its interface packages");
 
 assert.equal(manifests.web.execution, "web-projection");
 assert.equal(manifests.web.runtime_abi, "elastos.runtime-projection/v1");
@@ -92,4 +88,4 @@ assert.ok(manifests.provider.authority?.capabilities?.length > 0);
 assert.ok(manifests.provider.authority?.audit_events?.length > 0);
 assert.ok(exists("templates/capsules/provider-contract/README.md"));
 
-console.log(`PASS capsule templates wit_sha256=${witHash}`);
+console.log("PASS capsule templates");

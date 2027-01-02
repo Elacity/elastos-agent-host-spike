@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use capsule_v1_host_test::{validate_component_imports, Bridge, ALLOWED_BUS_IMPORTS};
+use capsule_v1_host_test::{core_imports_for, validate_component_imports_for_manifest, Bridge};
 use elastos_common::CapsuleManifest;
 use serde_json::{json, Value};
 
@@ -668,7 +668,7 @@ fn view(bridge: &Bridge) -> Value {
 }
 
 fn denied(err: &str) -> bool {
-    err.contains("Component capsule denied: BusError::Denied(")
+    err.starts_with("the app ended: denied: ")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1164,26 +1164,28 @@ fn component_imports_only_the_elastos_bus() {
     println!("imports: {imports:?}");
     println!("exports: {exports:?}");
     assert!(!imports.is_empty());
+    let core = core_imports_for(&manifest());
     for import in &imports {
         assert!(
-            ALLOWED_BUS_IMPORTS.contains(&import.as_str()),
-            "import {import} is outside elastos:bus@v1"
+            core.contains(import),
+            "import {import} is outside elastos:core@0.1"
         );
         assert!(!import.to_ascii_lowercase().contains("wasi"));
     }
-    assert_eq!(exports, vec!["elastos:bus/lifecycle@1.0.0".to_string()]);
+    assert_eq!(exports, vec!["elastos:core/lifecycle@0.1.0".to_string()]);
 }
 
 #[test]
 fn component_passes_the_runtime_admission_import_check() {
     let bytes = std::fs::read(component_path()).unwrap();
-    validate_component_imports(&bytes).expect("Runtime would admit these imports");
+    validate_component_imports_for_manifest(&bytes, &manifest())
+        .expect("Runtime would admit these imports");
 }
 
 #[test]
 fn the_runtime_admission_check_refuses_a_core_module() {
     // A plain core module (version 1, no component layer) is not admissible.
-    let err = validate_component_imports(b"\0asm\x01\0\0\0").unwrap_err();
+    let err = validate_component_imports_for_manifest(b"\0asm\x01\0\0\0", &manifest()).unwrap_err();
     assert!(err.contains("must be a WebAssembly component"), "{err}");
 }
 

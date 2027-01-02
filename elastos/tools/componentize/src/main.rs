@@ -305,6 +305,9 @@ fn split_module_dep(value: &str) -> anyhow::Result<(String, String)> {
 mod tests {
     use super::*;
 
+    /// What the build script passes for an app that names two packages.
+    const PACKAGES: &str = "elastos:core@0.1+elastos:ui@0.2";
+
     #[test]
     fn parse_args_accepts_the_documented_two_and_three_argument_forms() {
         let (input, output, contract) =
@@ -315,26 +318,19 @@ mod tests {
             ("a.wasm", "b.wasm", None)
         );
 
-        let (input, output, contract) = parse_args(
-            ["a.wasm", "b.wasm", encode::BUS_V2_CONTRACT]
-                .iter()
-                .map(|s| s.to_string()),
-        )
-        .expect("the three-argument form must keep working");
+        let (input, output, contract) =
+            parse_args(["a.wasm", "b.wasm", PACKAGES].iter().map(|s| s.to_string()))
+                .expect("the three-argument form must keep working");
         assert_eq!(
             (input.as_str(), output.as_str(), contract),
-            (
-                "a.wasm",
-                "b.wasm",
-                Some(encode::BUS_V2_CONTRACT.to_string())
-            )
+            ("a.wasm", "b.wasm", Some(PACKAGES.to_string()))
         );
     }
 
     #[test]
     fn parse_args_refuses_an_argument_after_the_contract() {
         let err = parse_args(
-            ["a.wasm", "b.wasm", encode::BUS_V2_CONTRACT, "extra.txt"]
+            ["a.wasm", "b.wasm", PACKAGES, "extra.txt"]
                 .iter()
                 .map(|s| s.to_string()),
         )
@@ -367,12 +363,12 @@ mod tests {
         assert!(command.sign.is_none());
 
         let command = parse_command(
-            ["a.wasm", "b.wasm", encode::BUS_V2_CONTRACT]
+            ["a.wasm", "b.wasm", PACKAGES]
                 .iter()
                 .map(|item| item.to_string()),
         )
         .expect("the three-argument form must keep working");
-        assert_eq!(command.contract.as_deref(), Some(encode::BUS_V2_CONTRACT));
+        assert_eq!(command.contract.as_deref(), Some(PACKAGES));
         assert!(command.sign.is_none());
     }
 

@@ -39,6 +39,9 @@ built-in `Elastos` mount has `content`, `peer`, `did`, and `ai` handles.
 Each resolves one typed identifier: `content/<cid>`, `peer/<peer-id>`,
 `did/<did>`, or `ai/<backend>`. Traversal beyond that endpoint fails closed.
 
+`localhost://WebSpaces/did/<person>/<file>`, or `did://<person>/<file>`, is a file
+that a person shares with whoever asks ([Sharing by address](SHARING_BY_ADDRESS.md)).
+
 Library's user-facing `Public` place is a projection under the active
 principal root, for example `localhost://Users/<principal-root>/Public`. That
 placement is separate from published content identity. A file has a local

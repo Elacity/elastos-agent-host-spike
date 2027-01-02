@@ -113,7 +113,7 @@ class CountTest(unittest.TestCase):
             self.assertEqual((totals["tests"], totals["code"]), (tests, code), source)
 
     def test_production_tokens_on_a_test_line_are_code(self):
-        cases = {  # source: (test lines, code lines); Codex's same-line inputs, and a string inside a test item
+        cases = {  # source: (test lines, code lines); same-line inputs, and a string inside a test item
             "#[cfg(test)] fn t() {} pub fn production() {}\n": (0, 1),
             "#[cfg(test)]\nfn t() {\n}  pub fn production() {}\n": (2, 1),
             "struct S {\n    #[cfg(test)] hook: u8, live: u8,\n}\n": (0, 3),
@@ -180,7 +180,7 @@ class CountTest(unittest.TestCase):
 
     def test_raw_identifiers_and_unplain_paths_are_refused(self):
         hidden = "pub fn production() {}\n"
-        cases = [  # (message, tree); Codex's round-3 inputs first
+        cases = [  # (message, tree); nested paths first
             ("src/lib.rs:1: raw identifier r#include",
              {"src/lib.rs": 'r#include!("hidden.inc");\n', "src/hidden.inc": hidden}),
             ("src/lib.rs:4: raw identifier r#hidden",
@@ -207,7 +207,7 @@ class CountTest(unittest.TestCase):
                 {"src/lib.rs": 'include!("production.inc");\n'},
             "src/lib.rs:1: include! of a path that is not one string literal":
                 {"src/lib.rs": 'include!(concat!(env!("OUT_DIR"), "/x.rs"));\n'},
-            # Codex: hidden.rs is also reached through a test module, so the orphan refusal does not catch it.
+            # hidden.rs is also reached through a test module, so the orphan refusal does not catch it.
             "src/lib.rs:5: module declared in a function body": {"src/lib.rs": "#[cfg(test)]\nmod hidden;\nfn f() {\n"
                                                                  '    #[path = "hidden.rs"]\n    mod hidden;\n}\n',
                                                                  "src/hidden.rs": "pub fn production() {}\n"},
@@ -298,7 +298,7 @@ class ModuleHelpersTest(unittest.TestCase):
                                                  'path = "src/lib.rs" # the library\n[[bin]]\npath = "src/t.rs"\n'
                                                  "[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n"),
                          ["src/lib.rs", "src/t.rs"])
-        cases = [  # (message, manifest); Codex's round-3 inputs first
+        cases = [  # (message, manifest); nested paths first
             ("Cargo.toml:2: target key written as path = 'tests/production.rs'",
              "[lib]\npath = 'tests/production.rs'\n"),
             ('Cargo.toml:2: target key written as "path" = ', '[lib]\n"path" = "tests/production.rs"\n'),

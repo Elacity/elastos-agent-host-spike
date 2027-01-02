@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { ElastosModelManagement, capacityText, parseRuntime, operationRuntime, failureText, catalogEntries, selectCatalogEntry, phaseOf, PHASE_TEXT, COMPACT_PHASE_TEXT, DISPATCH_UNAVAILABLE_TEXT } from "../capsules/_shared/model-management.js";
 
 const source = readFileSync(new URL("../capsules/_shared/model-management.js", import.meta.url), "utf8");
-for (const capsule of ["system", "marketplace"]) {
-  assert.equal(readFileSync(new URL(`../capsules/${capsule}/browser/model-management.js`, import.meta.url), "utf8"), source);
+for (const page of ["home/browser/settings", "../scripts/fixtures/former-pages/marketplace/browser"]) {
+  assert.equal(readFileSync(new URL(`../capsules/${page}/model-management.js`, import.meta.url), "utf8"), source);
 }
 const cid = `bafybei${"a".repeat(52)}`;
 const preparation = { operation_id: "fixture", cid, state: "failed", total_bytes: 1024,
@@ -106,7 +106,7 @@ assert.deepEqual(plain(COMPACT_PHASE_TEXT), { ...plain(PHASE_TEXT), absent: "Not
   reclaimed: "Removed from this Home", cancelled: "Stopped before finishing", expired: "Not finished in time" });
 assert.deepEqual(Object.keys(PHASE_TEXT).sort(), Object.keys(phases).filter(name => !["failed", "capacity"].includes(name)).sort(), "every phase except failed and capacity reads its copy from the table");
 assert.equal(capacityText({ total_bytes: 3e9, completed_bytes: 1e9 }),
-  "Waiting for free space. This model needs 2.00 GB on this Home, plus 2 GB kept free. Free some space and it continues.");
+  "Waiting for free space. The model has 2.00 GB left to download. Home needs extra space for setup and keeps 2 GiB free. Free up space on the computer that runs Home. Setup resumes when there is enough room.");
 assert.equal(capacityText({ total_bytes: 3e9, completed_bytes: 1e9, failure_class: "cache_budget_unavailable" }),
   "Waiting for room in the local cache budget. Remove an unneeded model or increase the budget and it continues.");
 console.log("PASS model preparation failure: safe classes, operation/catalog parity, unknown history, strict rejection, shared copies, explicit two-entry selection, phase copy tables");
@@ -120,6 +120,7 @@ class FixtureNode {
   setAttribute() {}
   addEventListener(type, listener) { this[`on${type}`] = listener; }
   contains() { return false; }
+  querySelector() { return null; }
   focus() {}
 }
 let nextTimer = 0, statusCalls = 0, absent = false, settled = false, catalogUpdated = false, activating = false, statusFails = false, clock = 0;
@@ -134,7 +135,7 @@ const fixtureRuntime = () => ({
     cancel_requested: false, admitted: settled, activation_pending: settled && activating },
 });
 const fixtureContext = {
-  window: { addEventListener() {}, removeEventListener() {} },
+  window: new EventTarget(),
   document: { hidden: false, activeElement: null, createElement: tag => new FixtureNode(tag),
     createTextNode: text => ({ textContent: text }), addEventListener() {}, removeEventListener() {} },
   AbortController, crypto: { randomUUID: () => `poll-${statusCalls}` }, Date: { now: () => clock },
@@ -182,6 +183,15 @@ await tickPoll();
 assert.equal(pendingPolls().length, 0, "terminal admission stops polling");
 const visibleText = node => [node.textContent || "", ...(node.children || []).map(visibleText)].join(" ");
 assert.match(visibleText(fixtureRoot), /Available on this Home/);
+globalThis.elastosWords.set("de");
+await control.refresh();
+assert.match(visibleText(fixtureRoot), /Passt in den Speicher/);
+assert.equal(PHASE_TEXT.preparing, "Lokale Dateien werden vorbereitet …");
+assert.equal(COMPACT_PHASE_TEXT.preparing, "Das Modell wird geholt …");
+assert.match(DISPATCH_UNAVAILABLE_TEXT.unsupported_host, /^Örtliche KI/);
+assert.equal(failureText({ failure_class: "download_interrupted" }), "Das Laden brach ab, bevor es fertig war. Versuche es erneut.");
+globalThis.elastosWords.set("en");
+assert.equal(failureText({ failure_class: "download_interrupted" }), "The download stopped before it finished. Retry.");
 settled = false;
 await control.refresh();
 assert.equal(pendingPolls().length, 1);
@@ -243,6 +253,14 @@ assert.match(visibleText(fixtureRoot), /Finishing setup…/);
 await fireTimer();
 assert.match(visibleText(fixtureRoot), /Model service unavailable/);
 assert.equal(controlButton("use")?.textContent, "Retry", "a setup past its deadline offers Retry");
+globalThis.elastosWords.set("de");
+window.dispatchEvent(new Event("elastos:language"));
+assert.equal(controlButton("use")?.textContent, "Erneut versuchen");
+assert.ok(visibleText(fixtureRoot).includes(globalThis.say("shared.available_on_this_home_model_service")));
+assert.doesNotMatch(visibleText(fixtureRoot), /Model service unavailable/);
+globalThis.elastosWords.set("en");
+window.dispatchEvent(new Event("elastos:language"));
+assert.equal(controlButton("use")?.textContent, "Retry");
 assert.equal(pendingPolls().length, 1, "status keeps polling so a late finish still becomes ready");
 activating = false;
 await fireTimer();

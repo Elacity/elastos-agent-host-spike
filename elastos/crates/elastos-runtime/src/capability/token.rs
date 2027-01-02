@@ -389,6 +389,9 @@ impl CapabilityToken {
     pub fn expiry(&self) -> Option<&SecureTimestamp> {
         self.expiry.as_ref()
     }
+    pub fn signature(&self) -> &[u8; 64] {
+        &self.signature
+    }
 
     /// Get the bytes to be signed (everything except signature)
     ///

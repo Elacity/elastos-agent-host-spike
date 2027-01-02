@@ -24,7 +24,8 @@ const SIZES = [
   { label: "phone-sideways", width: 844, height: 390, phone: true },
   { label: "desktop", width: 1280, height: 900, phone: false },
 ];
-const PEOPLE_SCREENS = ["first-run", "invite", "contacts", "many", "contact", "add", "add-this-person", "profile", "public"];
+const PEOPLE_SCREENS = ["first-run", "invite", "contacts", "many", "contact", "add", "add-this-person", "profile", "public",
+  "blocked", "blocked-person"];
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -32,7 +33,7 @@ function assert(condition, message, details = undefined) {
   }
 }
 
-function pageHtml(screen, copies) {
+function pageHtml(screen, refuses) {
   return `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
     <link rel="stylesheet" href="/style.css"><body><div class="home-host-shell">
     <section id="home-v2-frame" role="region" data-app="people" data-title="People">
@@ -44,7 +45,7 @@ function pageHtml(screen, copies) {
       window.sent = []; window.copied = [];
       const note = (kind) => async (body) => { window.sent.push([kind, body]); return { handled: true }; };
       paintFrame(document.querySelector("#home-v2-frame"), { revision: 7, nodes }, null, note("press"), () => true,
-        note("submit"), note("change"), undefined, ${copies ? "async (text) => { window.copied.push(text); }" : "undefined"}, ${copies ? "drawInvite" : "undefined"});
+        note("submit"), note("change"), undefined, async (text) => { window.copied.push(text); ${refuses ? 'throw new Error("no clipboard");' : ""} }, drawInvite);
       await Promise.all([...document.images].map((image) => image.decode()));
       window.ready = true;
     </script>`;
@@ -55,6 +56,7 @@ async function startServer() {
     "/style.css": ["capsules/home/browser/style.css", "text/css"],
     ...Object.fromEntries(["home-frame", "home-invite", "qr-picture", "qr-code"].map((name) =>
       [`/${name}.js`, [`capsules/home/browser/${name}.js`, "text/javascript"]])),
+    "/words.js": ["capsules/home/browser/words.js", "text/javascript"],
     "/screens.json": ["capsules/people/tests/screens.json", "application/json"],
   };
   const server = createServer(async (request, response) => {
@@ -62,7 +64,7 @@ async function startServer() {
       const url = new URL(request.url, "http://people.fixture");
       const [path, type] = files[url.pathname] || [];
       const body = path ? await readFile(join(repoRoot, path))
-        : url.pathname === "/" ? pageHtml(url.searchParams.get("screen"), true) : null;
+        : url.pathname === "/" ? pageHtml(url.searchParams.get("screen"), url.searchParams.has("refuses")) : null;
       response.writeHead(body === null ? 404 : 200, { "content-type": type || "text/html; charset=utf-8" });
       response.end(body ?? "");
     } catch (error) {
@@ -122,8 +124,8 @@ const LEAKS = [/\bdevice\b/i, /\bendpoint\b/i, /\bprovider\b/i, /\bdirect:/, /\b
   /\bInternet\b/i, /\bnetwork\b/i, /\bCarrier\b/i, /\bDID\b/];
 
 function assertNoIdentityLeak(screen, seen, label) {
-  // Only the screens that are about an ID show one.
-  const shown = ["add-this-person", "profile"].includes(screen) ? seen.text.replace(/did:key:\w+/, "") : seen.text;
+  // Only the screen that is about an ID shows one.
+  const shown = screen === "add-this-person" ? seen.text.replace(/did:key:\w+/, "") : seen.text;
   for (const leak of [...LEAKS, /did:key:/]) assert(!leak.test(shown), `${label} shows ${leak}`, seen.text);
 }
 
@@ -141,22 +143,27 @@ async function assertAnswers(page, port) {
   const sent = await page.evaluate(() => window.sent);
   assert(sent.length === 1 && sent[0][1].action === "remove.aaaaaaaaaaaaaaaaaaaaaaaa", "Confirm sent something else", sent);
 
-  // The person's own ID is copied whole.
-  await openScreen(page, port, "profile");
-  await page.getByRole("button", { name: "Copy" }).click();
-  const [copied, shown] = await page.evaluate(() => [window.copied, document.querySelector("pre").innerText]);
-  assert(copied.length === 1 && copied[0] === shown && shown.startsWith("did:key:"), "Copy copied something else", { copied, shown });
+  // The person's own ID is copied whole, and the screen shows a button in its place.
+  const own = await openScreen(page, port, "profile");
+  assert(!own.text.includes("did:key:"), "the ID stands on the screen", own.text);
+  await page.getByRole("button", { name: "Copy ID" }).click();
+  await page.getByText("Copied.").waitFor();
+  const [id, ...more] = await page.evaluate(() => window.copied);
+  assert(more.length === 0 && /^did:key:\w{48}$/.test(id), "Copy ID copied something else", { id, more });
 
-  // Selected by hand it is the same text, also on the narrow screen where it takes two lines.
+  // Where the browser cannot copy, the same ID stands there to be selected by
+  // hand, also on the narrow screen where it takes two lines.
   const { width, height } = SIZES[0];
   await page.setViewportSize({ width, height });
-  await openScreen(page, port, "profile");
-  const [selected, lines] = await page.evaluate(() => {
-    const id = document.querySelector("pre code");
-    getSelection().selectAllChildren(id);
-    return [getSelection().toString(), id.getClientRects().length];
+  await openScreen(page, port, "profile&refuses");
+  await page.getByRole("button", { name: "Copy ID" }).click();
+  await page.locator("#home-v2-frame code").waitFor();
+  const [selected, lines, whole] = await page.evaluate(() => {
+    const code = document.querySelector("#home-v2-frame code");
+    getSelection().selectAllChildren(code);
+    return [getSelection().toString(), code.getClientRects().length, code.getBoundingClientRect().right <= innerWidth];
   });
-  assert(selected === shown && lines === 2, "the ID by hand is another one", { selected, shown, lines });
+  assert(selected === id && lines === 2 && whole, "the ID by hand is another one", { selected, id, lines, whole });
 
   // The switch says what it is and sends what the person chose.
   await openScreen(page, port, "public");

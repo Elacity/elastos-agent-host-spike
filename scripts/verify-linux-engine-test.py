@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -65,6 +66,52 @@ class EngineDependencyTest(unittest.TestCase):
         self.fault = "glibc"
         with self.assertRaisesRegex(ValueError, "GLIBC_2.36"):
             self.verify()
+
+    def test_a_missing_or_unknown_processor_library_is_refused(self):
+        names = sorted(engine.PROCESSORS["amd64"])
+        for name in names:
+            (self.bundle / f"libggml-cpu-{name}.so").write_bytes(b"\x7fELFinert fixture")
+        with patch("builtins.print"):
+            engine.verify_processors(self.bundle, "amd64")
+            for name in names:
+                library = self.bundle / f"libggml-cpu-{name}.so"
+                library.rename(self.root / "away")
+                with self.assertRaisesRegex(ValueError, f"differ from the list: {name}$"):
+                    engine.verify_processors(self.bundle, "amd64")
+                (self.root / "away").rename(library)
+            (self.bundle / "libggml-cpu-newer.so").write_bytes(b"\x7fELFinert fixture")
+            with self.assertRaisesRegex(ValueError, "differ from the list: newer$"):
+                engine.verify_processors(self.bundle, "amd64")
+            # The ARM engine is built for one kind of processor, inside libggml-cpu.so.
+            with self.assertRaisesRegex(ValueError, "differ from the list"):
+                engine.verify_processors(self.bundle, "arm64")
+
+    def test_a_link_or_a_text_does_not_count_as_a_processor_library(self):
+        for name in engine.PROCESSORS["amd64"]:
+            (self.bundle / f"libggml-cpu-{name}.so").write_bytes(b"\x7fELFinert fixture")
+        library = self.bundle / "libggml-cpu-zen4.so"
+        for place in (lambda: library.write_text("not a program"), lambda: library.symlink_to("libggml-cpu-x64.so")):
+            library.unlink()
+            place()
+            with self.assertRaisesRegex(ValueError, "not a program file: libggml-cpu-zen4.so$"):
+                engine.verify_processors(self.bundle, "amd64")
+
+    def test_the_question_for_processors_holds_for_an_archive_too(self):
+        def ask():
+            archive = self.root / "engine.tar.gz"
+            with tarfile.open(archive, "w:gz", format=tarfile.GNU_FORMAT) as target:
+                target.add(self.bundle, arcname=self.bundle.name)
+            command = ["verify-linux-engine.py", "--platform", "linux-amd64", "--archive", str(archive), "--processors"]
+            with patch.object(engine.subprocess, "check_output", side_effect=self.inspect), patch("builtins.print"), \
+                 patch.object(engine.shutil, "which", return_value="/usr/bin/tool"), patch.object(sys, "argv", command):
+                engine.main()
+
+        for name in engine.PROCESSORS["amd64"]:
+            (self.bundle / f"libggml-cpu-{name}.so").write_bytes(b"\x7fELFinert fixture")
+        ask()
+        (self.bundle / "libggml-cpu-haswell.so").unlink()
+        with self.assertRaisesRegex(ValueError, "differ from the list: haswell$"):
+            ask()
 
     def test_archive_members_are_checked_with_the_same_gate(self):
         archive = self.root / "engine.tar.gz"

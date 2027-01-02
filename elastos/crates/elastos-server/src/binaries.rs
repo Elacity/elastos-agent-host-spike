@@ -20,23 +20,16 @@ pub(crate) fn signed_runtime_install(data_dir: &Path) -> anyhow::Result<Option<(
         return Ok(None);
     };
     let path = installed_program(&source)?;
-    let (release_bytes, _) =
-        crate::installed_release::read_signed_release(data_dir, &path, &source, false, true)?;
-    let release: serde_json::Value = serde_json::from_slice(&release_bytes)?;
-    let sha256 = release["payload"]["platforms"][crate::update::detect_release_platform()]
-        ["binary"]["sha256"]
-        .as_str()
-        .filter(|sha| sha.len() == 64)
-        .ok_or_else(|| anyhow::anyhow!("signed runtime digest is malformed"))?
-        .to_ascii_lowercase();
+    let sha256 = crate::installed_release::read_signed_program(data_dir, &path, &source)?;
     Ok(Some((path, sha256)))
 }
 
 pub(crate) fn installed_program(source: &crate::sources::TrustedSource) -> anyhow::Result<PathBuf> {
     std::fs::canonicalize(&source.install_path).map_err(|error| {
         anyhow::anyhow!(
-            "This Home's program is not at {} ({error}). If you brought this Home from another computer or account, run the ElastOS installer here once; your files stay",
-            source.install_path
+            say!("cli.this_homes_program_is_not_at_install_path"),
+            install_path = source.install_path,
+            error = error
         )
     })
 }
@@ -670,14 +663,87 @@ impl InstallableRuntime {
 /// The child is the only place a case may set `TMPDIR` or `ELASTOS_*`.
 #[cfg(all(test, unix))]
 pub(crate) fn run_isolated(test_name: &str) -> bool {
+    run_isolated_with(test_name, &[])
+}
+
+/// A program that a test in a child needs and only a compiler can make.
+#[cfg(all(test, unix))]
+pub(crate) enum Needs<'a> {
+    Worker,
+    /// Only a system that has a box for an app's own process builds it.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    StopTargetWorker,
+    /// The folder of the source of an app.
+    Guest(&'a Path),
+}
+
+#[cfg(all(test, unix))]
+impl Needs<'_> {
+    fn place(&self) -> PathBuf {
+        match self {
+            Needs::Worker => "worker".into(),
+            #[cfg(all(
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Needs::StopTargetWorker => "stop-target-worker".into(),
+            Needs::Guest(source) => {
+                let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+                let place = source.strip_prefix(repo);
+                place.expect("an app of this checkout").join("program")
+            }
+        }
+    }
+
+    /// In a child: what its test built before it began. The time of the child
+    /// is for the test, so it never waits for a compiler there.
+    pub(crate) fn handed_over(&self) -> Option<Vec<u8>> {
+        std::env::var_os("ELASTOS_TEST_ISOLATED")?;
+        let built = std::env::var_os("ELASTOS_TEST_BUILT").map(PathBuf::from);
+        let place = self.place();
+        let program = built.and_then(|built| std::fs::read(built.join(&place)).ok());
+        Some(program.unwrap_or_else(|| {
+            panic!("{place:?} was not built before this child began: name it in run_isolated_with")
+        }))
+    }
+}
+
+/// As `run_isolated`, for a test that needs a compiler. Everything it needs is
+/// built here, before the clock of the child runs.
+#[cfg(all(test, unix))]
+pub(crate) fn run_isolated_with(test_name: &str, needs: &[Needs]) -> bool {
+    use crate::worker_load_installed_tests as worker;
+    use elastos_common::test_process::TestCommand as _;
     if std::env::var_os("ELASTOS_TEST_ISOLATED").is_some() {
         return true;
+    }
+    let built = tempfile::tempdir().unwrap();
+    for need in needs {
+        let place = built.path().join(need.place());
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let program = match need {
+            Needs::Worker => worker::worker_binary().to_vec(),
+            #[cfg(all(
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Needs::StopTargetWorker => worker::stop_target_worker_binary().to_vec(),
+            Needs::Guest(source) => crate::runtime::tests::guest_program(source),
+        };
+        std::fs::write(place, program).unwrap();
     }
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .arg("--exact")
         .arg(test_name)
         .env("ELASTOS_TEST_ISOLATED", "1")
-        .output()
+        .env("ELASTOS_TEST_BUILT", built.path())
+        .test_output()
         .expect("isolated test process");
     let text = format!(
         "{}\n{}",
@@ -770,6 +836,49 @@ mod tests {
     use sha2::Digest;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// Linux runs no file that a program still has open for writing, and a child
+    /// that is just being started has everything open that Home has. A helper
+    /// with programs beside it runs from copies that are written for its start,
+    /// so no other helper may start meanwhile.
+    #[test]
+    fn a_helper_that_runs_from_written_copies_starts_alone() {
+        let start = include_str!("server_infra.rs");
+        let (before, after) = start.split_once("    tokio::join!(\n").unwrap();
+        let (side_by_side, after) = after.split_once("    );\n").unwrap();
+        assert!(side_by_side.contains("        object,\n"));
+        let mut alone = Vec::new();
+        for (helper, _) in PROVIDER_HOST_TOOLS {
+            // The tunnel helper is not started with the others.
+            let Some(at) = before.find(&format!("start_part(\"{helper}\"")) else {
+                continue;
+            };
+            let part = before[..at].rsplit_once("\n    let ").unwrap().1;
+            let part = part.split_once(" = ").unwrap().0;
+            assert!(!side_by_side.contains(&format!("{part},")), "{helper}");
+            assert!(
+                after.contains(&format!("\n    {part}.await;\n"))
+                    || after.starts_with(&format!("    {part}.await;\n")),
+                "{helper}"
+            );
+            alone.push(helper);
+        }
+        assert_eq!(alone, ["ipfs-provider"]);
+        // Nobody waits for the media helper. It waits for the end of all others,
+        // after it is prepared and before its copies are written.
+        let own = "    let (_others_start, others_started) = tokio::sync::oneshot::channel";
+        assert_eq!(before.matches(own).count(), 1);
+        assert!(!start.contains("drop(_others_start)") && !start.contains("_others_start.send("));
+        let media = start.split_once("async fn register_installed_home_media(");
+        let (media, _) = media.unwrap().1.split_once("\n}\n").unwrap();
+        let steps = [
+            "prepare_installed_home_media(",
+            "others_started.await;",
+            "::spawn_media(",
+        ];
+        let steps = steps.map(|step| media.find(step).unwrap_or_else(|| panic!("{step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+    }
 
     fn current_platform() -> &'static str {
         match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -1052,6 +1161,7 @@ mod tests {
     ))]
     #[test]
     fn harness_release_admits_records_and_refuses_a_resigned_pre_records_release() {
+        use elastos_common::test_process::TestCommand as _;
         use std::os::unix::fs::PermissionsExt;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
@@ -1109,7 +1219,7 @@ ns['main']()
                 .arg("--platform")
                 .arg(crate::update::detect_release_platform())
                 .args(["--version", "9.8.7"])
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -1901,6 +2011,28 @@ ns['main']()
         )
     }
 
+    /// The time of a child is for its test. One that would start a compiler in
+    /// it says at once what has to be built before.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_in_a_child_starts_no_compiler() {
+        let test = "binaries::tests::a_test_in_a_child_starts_no_compiler";
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        if !run_isolated(test) {
+            return;
+        }
+        let out = tempfile::tempdir().unwrap();
+        let build = || crate::runtime::tests::build_guest_component(&app, out.path());
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).unwrap_err();
+        let refused = refused.downcast_ref::<String>().unwrap();
+        assert!(refused.contains("capsules/documents"), "{refused}");
+        assert!(
+            refused.contains("name it in run_isolated_with"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn source_home_running_runtime_keeps_the_named_dev_opt_in() {
@@ -2076,6 +2208,7 @@ ns['main']()
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_child_of_private_copy_readmits() {
+        use elastos_common::test_process::TestCommand as _;
         if std::env::var_os("ELASTOS_S5A_READMIT").is_some() {
             let data = std::env::var("ELASTOS_S5A_DATA").unwrap();
             let install = std::env::var("ELASTOS_S5A_INSTALL").unwrap();
@@ -2113,7 +2246,7 @@ ns['main']()
             .env("ELASTOS_S5A_DATA", &fixture.data)
             .env("ELASTOS_S5A_INSTALL", &install.path)
             .env("ELASTOS_S5A_MARKER", &marker)
-            .output()
+            .test_output()
             .unwrap();
         assert!(
             output.status.success(),
@@ -2180,6 +2313,8 @@ ns['main']()
             "private copy path {}",
             exec_path.display()
         );
+        // A failed wait ends it and removes the copy, so macOS checks it first.
+        elastos_common::first_check::let_macos_check([exec_path.clone()]);
         let mut command = std::process::Command::new(&exec_path);
         command
             .arg("--exact")
@@ -2257,6 +2392,7 @@ ns['main']()
 
     #[cfg(target_os = "macos")]
     fn macos_detached_serve() {
+        use elastos_common::test_process::TestCommand as _;
         let data = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_DATA").unwrap());
         let ready = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_READY").unwrap());
         let go = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_GO").unwrap());
@@ -2285,7 +2421,7 @@ ns['main']()
                 .env("ELASTOS_S5A_GRANDCHILD", "1")
                 .env("ELASTOS_S5A_DATA", &data)
                 .env_remove("ELASTOS_S5A_DETACHED")
-                .status()
+                .test_status()
                 .unwrap();
             std::fs::write(
                 &grand,

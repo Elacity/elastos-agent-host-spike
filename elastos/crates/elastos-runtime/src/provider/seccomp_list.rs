@@ -36,6 +36,9 @@ pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll
 /// `restart_syscall`, with the arguments it kept. Refused, glibc ends the engine:
 /// "The futex facility returned an unexpected error code." The call has no
 /// arguments, and without an interrupted wait it does nothing.
+///
+/// `getcwd` names the working folder, which Runtime chose. The engine asks for it at
+/// every start before it looks for its processor library, and ends if it is refused.
 #[cfg(any(
     all(
         target_os = "linux",
@@ -44,7 +47,7 @@ pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll
     ),
     test
 ))]
-pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap restart_syscall rseq getpid readlink rt_sigprocmask shutdown";
+pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock getcwd geteuid munmap restart_syscall rseq getpid readlink rt_sigprocmask shutdown";
 
 /// Names the provider declares, before an unlisted name is dropped.
 ///
@@ -102,12 +105,6 @@ mod tests {
     // Normalization: only LAB_BASELINE is subtracted from the crate side. The pin set stays as derived.
     // A mismatch prints the symmetric difference. The baseline check does not apply that delta.
 
-    fn pin(path: &str) -> String {
-        let spec = format!("d0dd5693:{path}");
-        let out = crate::provider::rights::git_show(&spec);
-        assert!(out.status.success(), "pin {spec} missing: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).expect("pin d0dd5693")
-    }
     fn part<'a>(src: &'a str, marker: &str) -> &'a str {
         let at = src.find(marker).unwrap_or_else(|| panic!("pin d0dd5693 missing {marker}"));
         let rest = &src[at..];
@@ -203,10 +200,10 @@ mod tests {
         matches!((left, right), (AuditArch::X86_64, AuditArch::X86_64) | (AuditArch::Aarch64, AuditArch::Aarch64))
     }
     fn each_grant(mut body: impl FnMut(RuntimeProviderId, &str, AuditArch, &AdmittedRights, &str, &str)) {
-        let src = pin("capsules/wallet-provider/tests/confine.rs");
+        let src = crate::provider::rights::pinned("confine-tables.txt");
         for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model] {
             let name = slug(provider);
-            let profile = pin(&format!("capsules/{name}-provider/confine.sb"));
+            let profile = crate::provider::rights::pinned(&format!("{name}-confine.sb"));
             let admitted = crate::provider::rights::admit_committed(provider);
             for arch in [AuditArch::X86_64, AuditArch::Aarch64] { body(provider, name, arch, &admitted, &src, &profile); }
         }

@@ -8,11 +8,16 @@ use super::*;
 
 mod audit_check;
 mod cut_saves;
+mod protection_note;
+pub(super) use audit_check::has_no_folder;
 #[cfg(unix)]
 pub(crate) use audit_check::start_refusal;
 pub use audit_check::{check_home_audit, not_intact, HomeAuditRecord};
 pub(crate) use audit_check::{has_saved_state, saved_record};
-pub(crate) use cut_saves::remove_cut_saves;
+pub(crate) use cut_saves::{is_second_file, remove_cut_saves};
+pub(super) use protection_note::{
+    note_protection_finished, note_protection_started, protection_is_noted,
+};
 
 // The synchronous raw handler runs on one thread. Count attempted lookups
 // even if the caller discards a failed open. Debug providers run the same check.
@@ -25,59 +30,6 @@ thread_local! {
 pub(super) fn note_lookup(state: bool) {
     let (a, b) = AUTH_LOOKUPS.get();
     AUTH_LOOKUPS.set(if state { (a + 1, b) } else { (a, b + 1) });
-}
-
-/// Keep the original decrypted allocation through verification and dispatch.
-/// Moving an inline array could leave unowned copies on the stack.
-pub(crate) struct RootDataKey(crate::home_key_custody::SecretKey32);
-
-impl RootDataKey {
-    pub(crate) fn new(
-        bytes: zeroize::Zeroizing<Vec<u8>>,
-        error: &'static str,
-    ) -> anyhow::Result<Self> {
-        Ok(Self(crate::home_key_custody::SecretKey32::from_slice(
-            &bytes, error,
-        )?))
-    }
-
-    pub(crate) fn from_secret(key: crate::home_key_custody::SecretKey32) -> Self {
-        Self(key)
-    }
-
-    pub(crate) fn decode(encoded: &[u8]) -> Result<Self, hex::FromHexError> {
-        let mut key = Self(crate::home_key_custody::SecretKey32::default());
-        hex::decode_to_slice(encoded, key.0.as_mut_slice())?;
-        Ok(key)
-    }
-}
-
-impl std::ops::Deref for RootDataKey {
-    type Target = [u8; 32];
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for RootDataKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RootDataKey")
-    }
-}
-
-impl zeroize::Zeroize for RootDataKey {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-impl Drop for RootDataKey {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.0.zeroize();
-        #[cfg(all(test, unix))]
-        crate::library::context_tests::observe_wipe(self.0.as_slice());
-    }
 }
 
 /// Auth state that has already passed the audit-chain and activation checks.
@@ -132,14 +84,61 @@ impl Drop for AsSaved {
     }
 }
 
+tokio::task_local! {
+    static ONE_LOOK: std::cell::RefCell<Option<(PathBuf, AuthState)>>;
+}
+
+/// Answers all that `look` asks of the sign-in records from one read. Home's
+/// open page is looked at once a second, and one look asks about twenty times.
+///
+/// Only for a look that decides nothing: whoever uses its answer checks the
+/// session after it, outside, with a read of its own. A change that this task
+/// saves itself is seen at once, one of anybody else at the next look.
+pub(crate) async fn in_one_look<T>(look: impl std::future::Future<Output = T>) -> T {
+    ONE_LOOK.scope(Default::default(), look).await
+}
+
+/// A change was saved: what this look had read is over.
+pub(super) fn forget_look() {
+    let _ = ONE_LOOK.try_with(|seen| seen.take());
+}
+
+/// The records as this look read them, or read now.
+pub(super) fn seen_in_this_look(data_dir: &Path) -> anyhow::Result<AuthState> {
+    let key = super::auth_state_cache_key(data_dir);
+    let seen = ONE_LOOK.try_with(|seen| {
+        let seen = seen.borrow();
+        let (of, state) = seen.as_ref()?;
+        (*of == key).then(|| state.clone())
+    });
+    if let Ok(Some(state)) = seen {
+        return Ok(state);
+    }
+    // A look makes nothing. A computer can hold a maker's key and no Home, and a
+    // command that asks there whether Home has a passphrase leaves no folder behind.
+    if matches!(has_no_folder(data_dir), Ok(true)) {
+        return Ok(AuthState::default());
+    }
+    let (state, _) = super::load_auth_state_with_identity(data_dir)?;
+    let _ = ONE_LOOK.try_with(|seen| seen.replace(Some((key, state.clone()))));
+    Ok(state)
+}
+
 /// Read and check Auth once. The device key is read only when a chain or an
 /// activation record needs the Runtime DID, and a missing key is not created.
 pub(crate) fn verify_ready(data_dir: &Path) -> anyhow::Result<VerifiedAuth> {
     if let Some(state) = AsSaved::of(data_dir) {
         return Ok(VerifiedAuth { state });
     }
-    let (state, _) = super::load_auth_state_with_identity(data_dir)?;
+    let state = seen_in_this_look(data_dir)?;
     Ok(VerifiedAuth { state })
+}
+
+/// For a start of Home. A look makes nothing, but a Home that runs has its sign-in
+/// folder from the first moment: the fences of its helpers name what is there.
+pub(super) fn verify_ready_with_folder(data_dir: &Path) -> anyhow::Result<()> {
+    super::open_audit_chain_activation_lock(data_dir)?;
+    verify_ready(data_dir).map(|_| ())
 }
 
 /// Stored principals and guest policy from one verified Auth read.
@@ -216,12 +215,15 @@ pub fn guest_registration_enabled(data_dir: &Path) -> anyhow::Result<bool> {
 }
 
 /// Receiving belongs to the person, not to the passkey that was in use when it
-/// was set up: it goes on while any passkey of the same person is active.
+/// was set up: it goes on while any passkey of the same person is active. It
+/// ends when they finished a move to another Home.
 pub(crate) fn ensure_person_still_receives(
     data_dir: &Path,
     principal_id: &str,
     proof_binding_id: &str,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    crate::person_move::ensure_here(data_dir, principal_id)?;
     let holds = |proof_binding_id: &str| {
         let principal = load_principal_for_proof_binding(data_dir, proof_binding_id)?;
         ensure_proof_binding_not_revoked(&principal)?;
@@ -265,9 +267,9 @@ struct SessionGrantView {
 impl SessionGrantView {
     /// For the decision about one session.
     fn read(data_dir: &Path, session_id: &str) -> anyhow::Result<Self> {
-        let verified = verify_ready(data_dir)?;
+        let mut verified = verify_ready(data_dir)?;
         let wallet_sessions = if session_id.starts_with("auth:wallet:") {
-            wallet_signin::sessions(data_dir, verified.state())
+            wallet_signin::sessions_beside(data_dir, &mut verified)
                 .context("failed to read the wallet sign-in store")?
         } else {
             Vec::new()
@@ -281,9 +283,9 @@ impl SessionGrantView {
     /// Everybody who is signed in. A wallet store that cannot be read signs in
     /// nobody, and the passkey sessions count as before.
     fn read_all(data_dir: &Path) -> anyhow::Result<Self> {
-        let verified = verify_ready(data_dir)?;
+        let mut verified = verify_ready(data_dir)?;
         let wallet_sessions =
-            wallet_signin::sessions(data_dir, verified.state()).unwrap_or_default();
+            wallet_signin::sessions_beside(data_dir, &mut verified).unwrap_or_default();
         Ok(Self {
             verified,
             wallet_sessions,
@@ -301,6 +303,9 @@ impl SessionGrantView {
 
 /// Only a current Home owner can keep custody open. Wallet sign-in has
 /// already checked its method against this same verified Auth snapshot.
+/// Sign-in and person come from ONE reading: a Recovery Kit gives the owner another
+/// person and another sign-in in one step, and between two readings nobody
+/// would be there, so Home would lock in the middle of it.
 #[cfg(unix)]
 pub(crate) fn owner_session_remains(
     data_dir: &Path,
@@ -322,14 +327,16 @@ pub(crate) fn owner_session_remains(
             && within_idle(stored, now)
             && grant.apps.iter().any(|app| app == "home")
             && quarantine_reason(state, &grant.principal_id).is_none()
-            && state.principals.iter().any(|person| {
-                person.principal_id == grant.principal_id
-                    && (wallet || person.proof_binding_id == grant.proof_binding_id)
-                    && person.kind == PrincipalKind::Human
-                    && person.retired_at.is_none()
-                    && is_admin(person)
-                    && active_passkey(person)
-            })
+            && state
+                .principals
+                .iter()
+                .find(|person| {
+                    person.principal_id == grant.principal_id
+                        && (wallet || person.proof_binding_id == grant.proof_binding_id)
+                        && person.kind == PrincipalKind::Human
+                        && active_passkey(person)
+                })
+                .is_some_and(|person| person.retired_at.is_none() && is_admin(person))
     };
     now != 0
         && (state.sessions.iter().any(|s| live(s, false))
@@ -681,8 +688,8 @@ pub fn ensure_recovered_root_reassignable(
 }
 
 /// The root a principal owns. Human records retain their stored root, including
-/// a migrated root; Agent records use the root of their minted kind (A5-S3,
-/// rong-ruling-a5-s3-0025 C3). A legacy record with no kind field reads as
+/// a migrated root; Agent records use the root of their minted kind (A5-S3).
+/// A legacy record with no kind field reads as
 /// Human. A missing record or unreadable state refuses.
 pub(crate) fn principal_stored_localhost_root(
     data_dir: Option<&Path>,
@@ -760,7 +767,7 @@ pub(super) fn stored_principal_kind(
 }
 
 /// Binds an object URI to its stored kind and root, or this Runtime's device.
-pub(super) fn validate_principal_root_object_binding_in_state(
+pub(crate) fn validate_principal_root_object_binding_in_state(
     data_dir: &Path,
     principal_id: &str,
     localhost_root: &str,
@@ -862,7 +869,7 @@ struct StillReading;
 
 impl std::fmt::Display for StillReading {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Library is still reading your files. Try again when it has finished.")
+        f.write_str(say!("server.library_is_still_reading_your_files_try_again"))
     }
 }
 
@@ -1055,7 +1062,8 @@ pub(crate) fn configured_principal_roots_allow_update(
 pub(super) const PUT_BACK_BOTH: &str = "auth-state.json and audit-chain-required.json in ElastOS/System/Auth belong together. From a backup, put both back from the same copy";
 
 /// What a person reads who put saved files into a Home before it had an owner.
-pub(crate) const USERS_FOLDER_IS_FILLED: &str = "This Home has no owner yet, but there is something in its Users folder. Stop Home and move the Users folder out of Home's data folder. Start Home, then set up or recover your account. After that, stop Home and copy back what is missing.";
+pub(crate) const USERS_FOLDER_IS_FILLED: &str =
+    say!("server.this_home_has_no_owner_yet_but_there_is");
 
 /// A Home without an owner has nothing in its Users folder.
 pub(super) fn require_empty_users_folder(data_dir: &Path) -> anyhow::Result<()> {
@@ -1107,7 +1115,7 @@ pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeySta
 }
 
 #[cfg(unix)]
-pub(crate) const KEY_BROKEN: &str = "Home cannot use its wrapped key file ElastOS/System/Auth/recovery-archive.key.enc, so nothing was updated. After an update Home would not start. Put that file back from a backup, then try again.";
+pub(crate) const KEY_BROKEN: &str = say!("server.home_cannot_use_its_wrapped_key_file_elastos");
 
 /// The light question of an update and of Undo: is a passphrase set, and is Home
 /// closed? A broken file, a link or loose rights in the key's place is neither
@@ -1242,7 +1250,7 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
             );
             Ok(PrincipalRootScanMode::LockedReadiness)
         }
-        HomeKeyState::Unlocked(_) | HomeKeyState::NoPassphrase(_) => {
+        HomeKeyState::Unlocked(_) | HomeKeyState::NoPassphrase(_) | HomeKeyState::Kept { .. } => {
             Ok(PrincipalRootScanMode::Readiness)
         }
     }
@@ -1252,7 +1260,9 @@ fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode>
 #[cfg(unix)]
 pub(crate) fn explain_locked_home(error: anyhow::Error) -> anyhow::Error {
     if error.is::<super::PrincipalRootMigrationRequiredV1>() {
-        return anyhow!("This Home is locked and some of its files are not protected yet. Stop Home, start it again and unlock it. It protects them then. After that, try again.");
+        return anyhow!(say!(
+            "server.this_home_is_locked_and_some_of_its_files_are_2"
+        ));
     }
     error
 }
@@ -1283,12 +1293,13 @@ pub(super) fn roots_to_protect(
 
 /// What the owner of a Home with a passphrase reads after such a stop.
 #[cfg(unix)]
-pub(crate) const FINISHES_ON_UNLOCK: &str = "Home was stopped while it protected some of your files. Unlock Home, and it finishes that first.";
+pub(crate) const FINISHES_ON_UNLOCK: &str =
+    say!("server.home_was_stopped_while_it_protected_some_of");
 
 /// What the owner reads when files wait that somebody put into a folder.
 #[cfg(unix)]
 pub(crate) const PROTECTS_ON_UNLOCK: &str =
-    "Some files in your folders are not protected yet. Unlock Home, and it protects them first.";
+    say!("server.some_files_in_your_folders_are_not_protected");
 
 /// What stands in the note when no run was stopped.
 #[cfg(unix)]
@@ -1297,7 +1308,7 @@ const PUT_THERE_BY_HAND: &[u8] = b"put there by hand";
 /// The one sentence that is true while the protection waits for the unlock.
 #[cfg(unix)]
 pub(crate) fn what_unlock_protects(data_dir: &Path) -> &'static str {
-    let note = protection_note_path(data_dir).and_then(|path| Ok(std::fs::read(path)?));
+    let note = protection_note::path(data_dir).and_then(|path| Ok(std::fs::read(path)?));
     if note.is_ok_and(|note| note == PUT_THERE_BY_HAND) {
         PROTECTS_ON_UNLOCK
     } else {
@@ -1351,33 +1362,13 @@ pub(crate) fn plain_files_wait_for_unlock(
         }
         anyhow::ensure!(
             kept_by_home.is_empty(),
-            "{} file(s) that Home and its apps keep for you are not encrypted, including {}. Home is closed, so it cannot encrypt them. Move them out of your Home's data folder, keep them, and start Home again.",
-            kept_by_home.len(),
-            kept_by_home[..kept_by_home.len().min(3)].join(", ")
+            say!("server.kept_by_home_file_s_that_home_and_its_apps"),
+            kept_by_home = kept_by_home.len(),
+            kept_by_home_2 = kept_by_home[..kept_by_home.len().min(3)].join(", ")
         );
         super::require_principal_root_migration_capacity(data_dir, roots)?;
-        super::atomic_write(&protection_note_path(data_dir)?, PUT_THERE_BY_HAND)
+        super::atomic_write(&protection_note::path(data_dir)?, PUT_THERE_BY_HAND)
     })
-}
-
-/// Stands from before a root gets its protection until its last file has it.
-/// Without it a stop in between would leave files that a start must refuse, and
-/// a Home with a passphrase could then never be unlocked to protect them.
-fn protection_note_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
-    Ok(super::auth_state_path(data_dir)?.with_file_name("principal-root-protection-started"))
-}
-
-pub(super) fn note_protection_started(data_dir: &Path) -> anyhow::Result<()> {
-    super::atomic_write(&protection_note_path(data_dir)?, b"")
-}
-
-pub(super) fn note_protection_finished(data_dir: &Path) -> anyhow::Result<()> {
-    let path = protection_note_path(data_dir)?;
-    match std::fs::remove_file(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        removed => removed?,
-    }
-    super::sync_parent_directory(&path)
 }
 
 /// The note, or the journal of a run that stopped before there was a note. This
@@ -1385,7 +1376,7 @@ pub(super) fn note_protection_finished(data_dir: &Path) -> anyhow::Result<()> {
 #[cfg(unix)]
 pub(crate) fn protection_was_stopped(data_dir: &Path) -> anyhow::Result<bool> {
     let journal = super::principal_root_migration_journal_path(data_dir)?;
-    for path in [protection_note_path(data_dir)?, journal] {
+    for path in [protection_note::path(data_dir)?, journal] {
         match path.symlink_metadata() {
             Ok(file) if file.is_file() => return Ok(true),
             Ok(_) => anyhow::bail!("the record of a protection run is not a regular file"),
@@ -1631,8 +1622,8 @@ pub(super) fn take_empty_files(
         .into_iter()
         .partition(|uri| {
             super::rooted_localhost_fs_path(data_dir, uri)
-                .and_then(|path| std::fs::symlink_metadata(path).ok())
-                .is_some_and(|file| file.is_file() && file.len() == 0)
+                .and_then(|path| held_path::look(&path).ok())
+                .is_some_and(|found| found == (NameKind::File, 0))
         });
     scan.plaintext = other;
     empty
@@ -1759,6 +1750,50 @@ fn a_sign_in_file_from_a_backup_names_the_file_that_belongs_to_it() {
     refused("audit chain rollback detected");
     std::fs::write(&files[1], &backup[1]).unwrap();
     assert!(load_auth_state(dir).unwrap().guest_registration_enabled);
+}
+
+/// One look is answered from one read, a change of its own is seen in it, and
+/// one of somebody else at the next read outside.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn one_look_reads_the_sign_in_records_once() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let guests = || {
+        let state = verify_ready(dir).unwrap().state;
+        assert_eq!(
+            state.guest_registration_enabled,
+            load_auth_state(dir).unwrap().guest_registration_enabled
+        );
+        state.guest_registration_enabled
+    };
+    let by_another = |enabled| {
+        let set = || set_guest_registration_enabled(dir, enabled, 20).unwrap();
+        std::thread::scope(|scope| scope.spawn(set).join().unwrap());
+    };
+    by_another(true);
+    in_one_look(async {
+        assert!(guests());
+        let (reads, _) = AUTH_LOOKUPS.get();
+        by_another(false);
+        assert!(verify_ready(dir).unwrap().state.guest_registration_enabled);
+        assert_eq!(AUTH_LOOKUPS.get().0, reads, "the look read again");
+        assert!(guests());
+    })
+    .await;
+    assert!(
+        !guests(),
+        "a change of somebody else is seen after the look"
+    );
+    in_one_look(async {
+        assert!(!guests());
+        set_guest_registration_enabled(dir, true, 21).unwrap();
+        assert!(guests(), "its own change is seen");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = load_auth_state(elsewhere.path()).unwrap();
+        assert!(!other.guest_registration_enabled);
+    })
+    .await;
 }
 
 #[cfg(all(test, unix))]

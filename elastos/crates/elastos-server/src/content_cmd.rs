@@ -9,61 +9,61 @@ use serde_json::{json, Value};
 
 #[derive(Subcommand)]
 pub enum ContentCommand {
-    /// Publish an IPLD-compatible content object through the content provider
+    #[command(about = say!("cli.publish_an_ipld_compatible_content_object"))]
     #[command(name = "publish-object")]
     PublishObject {
-        /// File or directory to publish
+        #[arg(help = say!("cli.file_or_directory_to_publish"))]
         path: PathBuf,
 
-        /// Content object kind for _elastos_object.json
+        #[arg(help = say!("cli.content_object_kind_for_elastos_object_json"))]
         #[arg(long, default_value = "directory")]
         kind: String,
 
-        /// Entry name to use when PATH is a single file
+        #[arg(help = say!("cli.entry_name_to_use_when_path_is_a_single_file"))]
         #[arg(long)]
         entry_name: Option<String>,
 
-        /// Stable object identity, when known
+        #[arg(help = say!("cli.stable_object_identity_when_known"))]
         #[arg(long)]
         object_did: Option<String>,
 
-        /// Publisher identity, when known
+        #[arg(help = say!("cli.publisher_identity_when_known"))]
         #[arg(long)]
         publisher_did: Option<String>,
 
-        /// Link in rel=cid form; may be repeated
+        #[arg(help = say!("cli.link_in_rel_cid_form_may_be_repeated"))]
         #[arg(long = "link")]
         links: Vec<String>,
     },
 
-    /// Run the Runtime-provider-only content repair worker
+    #[command(about = say!("cli.run_the_runtime_provider_only_content_repair"))]
     #[command(name = "repair-worker")]
     RepairWorker {
-        /// Ignore next-check timers and retry eligible tasks immediately
+        #[arg(help = say!("cli.ignore_next_check_timers_and_retry_eligible"))]
         #[arg(long)]
         force: bool,
 
-        /// Also health-check currently healthy tasks
+        #[arg(help = say!("cli.also_health_check_currently_healthy_tasks"))]
         #[arg(long)]
         include_healthy_check: bool,
 
-        /// Maximum tasks to examine in one run
+        #[arg(help = say!("cli.maximum_tasks_to_examine_in_one_run"))]
         #[arg(long)]
         limit: Option<usize>,
 
-        /// Maximum retry attempts per CID before this run skips it
+        #[arg(help = say!("cli.maximum_retry_attempts_per_cid_before_this"))]
         #[arg(long)]
         max_attempts: Option<u32>,
 
-        /// Maximum failed repairs allowed before this run throttles remaining tasks
+        #[arg(help = say!("cli.maximum_failed_repairs_allowed_before_this"))]
         #[arg(long)]
         failure_budget: Option<u32>,
     },
 
-    /// Print content availability, storage-accounting, and repair status
+    #[command(about = say!("cli.print_content_availability_storage_accounting"))]
     #[command(name = "status")]
     Status {
-        /// Optional CID; omit for the provider-wide availability dashboard
+        #[arg(help = say!("cli.optional_cid_omit_for_the_provider_wide"))]
         #[arg(long)]
         cid: Option<String>,
     },
@@ -83,7 +83,7 @@ pub async fn run(cmd: ContentCommand) -> anyhow::Result<()> {
             let registry = crate::get_content_registry().await?;
             let cid = if path.is_dir() {
                 if entry_name.is_some() {
-                    anyhow::bail!("--entry-name is only valid when publishing a single file");
+                    anyhow::bail!(say!("cli.entry_name_is_only_valid_when_publishing_a"));
                 }
                 publish_object_dir(
                     &registry,

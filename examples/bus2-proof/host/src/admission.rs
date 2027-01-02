@@ -1,25 +1,31 @@
 //! Admission-like check, before anything is compiled or instantiated: a guest
-//! may import only `elastos:bus/<interface>@2.0.0` for the interfaces of the
-//! `product-capsule-v2` world. Anything else is refused with a named reason.
+//! may import only the interfaces of the packages that Home offers to apps, at
+//! their one version, and the proof's own credentials. Anything else is refused
+//! with a named reason.
 
 use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload};
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
-pub const BUS_V2: &str = "2.0.0";
-/// The interfaces a v2 guest may import (the world's imports, and `types`,
-/// which they use).
+/// The packages a guest may import from, and the version of each.
+pub const PACKAGES: [(&str, &str); 4] = [
+    ("elastos:core", "0.1.0"),
+    ("elastos:ui", "0.2.0"),
+    ("elastos:modules", "0.1.0"),
+    ("elastos:bus2-proof", "0.1.0"),
+];
+/// Their interfaces.
 pub const V2_INTERFACES: [&str; 10] = [
-    "types",
-    "runtime",
-    "identity",
-    "capabilities",
-    "providers",
-    "clock",
-    "random",
-    "ui",
-    "modules",
-    "credentials",
+    "elastos:core/types@0.1.0",
+    "elastos:core/runtime@0.1.0",
+    "elastos:core/identity@0.1.0",
+    "elastos:core/capabilities@0.1.0",
+    "elastos:core/providers@0.1.0",
+    "elastos:core/clock@0.1.0",
+    "elastos:core/random@0.1.0",
+    "elastos:ui/ui@0.2.0",
+    "elastos:modules/modules@0.1.0",
+    "elastos:bus2-proof/credentials@0.1.0",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,12 +38,12 @@ pub enum Refusal {
     CoreModuleImport(String),
     /// Any `wasi:*` import.
     WasiImport(String),
-    /// An import outside `elastos:bus/*@2.0.0` (another package, a plain
-    /// name, or another version of the bus).
+    /// An import of another package, a plain name, or another version of one of
+    /// the packages.
     OutsideBusV2(String),
     /// Imports from both Bus v1 and Bus v2.
     MixedBusVersions { v1: String, v2: String },
-    /// An `elastos:bus/*@2.0.0` interface that is not in the world.
+    /// An interface that its package does not have.
     UnknownBusInterface(String),
 }
 
@@ -74,7 +80,7 @@ impl std::fmt::Display for Refusal {
             Refusal::WasiImport(name) | Refusal::OutsideBusV2(name) => {
                 write!(
                     f,
-                    "{}: imports {name:?}; only elastos:bus/*@{BUS_V2} is allowed",
+                    "{}: imports {name:?}; only the interfaces of Home's packages are allowed",
                     self.code()
                 )
             }
@@ -88,7 +94,7 @@ impl std::fmt::Display for Refusal {
             Refusal::UnknownBusInterface(name) => {
                 write!(
                     f,
-                    "{}: {name:?} is not an interface of product-capsule-v2",
+                    "{}: {name:?} is not an interface of its package",
                     self.code()
                 )
             }
@@ -96,9 +102,15 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// `elastos:bus/<interface>@<version>`, split.
-fn bus_import(name: &str) -> Option<(&str, &str)> {
-    name.strip_prefix("elastos:bus/")?.split_once('@')
+/// Whether `<package>/<interface>@<version>` names one of the packages.
+fn of_a_package(name: &str) -> bool {
+    let Some((package, version)) = name
+        .split_once('/')
+        .and_then(|(package, rest)| Some((package, rest.split_once('@')?.1)))
+    else {
+        return false;
+    };
+    PACKAGES.contains(&(package, version))
 }
 
 /// The component's top-level import names, if every one is allowed.
@@ -129,10 +141,8 @@ pub fn check_imports(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
 
     let v1 = imports
         .iter()
-        .find(|name| bus_import(name).is_some_and(|(_, version)| version.starts_with("1.")));
-    let v2 = imports
-        .iter()
-        .find(|name| bus_import(name).is_some_and(|(_, version)| version == BUS_V2));
+        .find(|name| name.starts_with("elastos:bus/") && name.contains("@1."));
+    let v2 = imports.iter().find(|name| of_a_package(name));
     if let (Some(v1), Some(v2)) = (v1, v2) {
         return Err(Refusal::MixedBusVersions {
             v1: v1.clone(),
@@ -143,13 +153,11 @@ pub fn check_imports(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
         if name.starts_with("wasi:") {
             return Err(Refusal::WasiImport(name.clone()));
         }
-        match bus_import(name) {
-            Some((interface, BUS_V2)) => {
-                if !V2_INTERFACES.contains(&interface) {
-                    return Err(Refusal::UnknownBusInterface(name.clone()));
-                }
-            }
-            _ => return Err(Refusal::OutsideBusV2(name.clone())),
+        if !of_a_package(name) {
+            return Err(Refusal::OutsideBusV2(name.clone()));
+        }
+        if !V2_INTERFACES.contains(&name.as_str()) {
+            return Err(Refusal::UnknownBusInterface(name.clone()));
         }
     }
     Ok(imports)

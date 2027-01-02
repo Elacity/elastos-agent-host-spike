@@ -14,14 +14,15 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::marketplace_capsule_discovery::TOPIC;
+use elastos_identity::DidSigner;
 use elastos_runtime::provider::ProviderRegistry;
 
 use super::{
     browser_exit, content_availability_replicas_with_reputation, content_topics,
-    gossip_cursor_error, public_key_to_did, relay, same_home_identity, topic_hash, topic_store,
-    DidMessageRecord, GossipMessage, Market, GOSSIP_ACTOR_TIMEOUT, GOSSIP_SEND_TIMEOUT,
-    GOSSIP_SUBSCRIBE_TIMEOUT, GOSSIP_TOPIC_BUFFER_MAX_BYTES, GOSSIP_WIRE_MESSAGE_MAX_BYTES,
-    TOPIC_NEIGHBOUR_UP,
+    gossip_cursor_error, public_key_to_did, relay, same_home_identity, sealed_stream, topic_hash,
+    topic_store, DidMessageRecord, GossipMessage, Market, GOSSIP_ACTOR_TIMEOUT,
+    GOSSIP_SEND_TIMEOUT, GOSSIP_SUBSCRIBE_TIMEOUT, GOSSIP_TOPIC_BUFFER_MAX_BYTES,
+    GOSSIP_WIRE_MESSAGE_MAX_BYTES, TOPIC_NEIGHBOUR_UP,
 };
 
 pub(super) const MAX_BUFFER: usize = 10_000;
@@ -38,7 +39,10 @@ pub(crate) enum GossipLifecycle {
 }
 
 #[derive(Clone)]
-pub(crate) struct CarrierGossipSender(pub(super) iroh_gossip::api::GossipSender);
+pub(crate) struct CarrierGossipSender {
+    pub(super) topic: iroh_gossip::api::GossipSender,
+    pub(super) connection: iroh::EndpointId,
+}
 
 pub(super) async fn carrier_gossip_send(
     operation: &str,
@@ -51,12 +55,27 @@ pub(super) async fn carrier_gossip_send(
 }
 
 impl CarrierGossipSender {
+    /// A broadcast has no reader that it could be sealed for. A Home that
+    /// seals keeps what a person says or is called to itself.
     pub(super) async fn broadcast(&self, data: Vec<u8>) -> Result<()> {
-        carrier_gossip_send("broadcast", self.0.broadcast(data.into())).await
+        anyhow::ensure!(
+            !sealed_stream::seals(&self.connection),
+            "this Home seals what it hands over, and a broadcast has no reader to seal it for"
+        );
+        self.tell_everybody(data).await
+    }
+
+    /// Home's own signed notices, whose readers are everybody: which published
+    /// apps there are, and who holds published content. Nothing that a person
+    /// or an app hands in goes this way.
+    pub(super) async fn tell_everybody(&self, data: Vec<u8>) -> Result<()> {
+        #[cfg(test)]
+        sealed_stream::kept::broadcast(&self.connection, &data);
+        carrier_gossip_send("broadcast", self.topic.broadcast(data.into())).await
     }
 
     pub(super) async fn join_peers(&self, peers: Vec<iroh::EndpointId>) -> Result<()> {
-        carrier_gossip_send("join_peers", self.0.join_peers(peers)).await
+        carrier_gossip_send("join_peers", self.topic.join_peers(peers)).await
     }
 }
 
@@ -447,7 +466,7 @@ pub struct GossipState {
     pub(super) memory_lookup: MemoryLookup,
     pub(super) relay_lookups: Option<relay::LookupPolicy>,
     pub(super) mdns_lookup: Option<MdnsAddressLookup>,
-    pub(super) signing_key: Option<ed25519_dalek::SigningKey>,
+    pub(super) signing_key: Option<DidSigner>,
     pub(super) bootstrap_peers: Vec<iroh::EndpointId>,
     #[cfg(test)]
     pub(super) last_direct_join_peers: Option<Vec<iroh::EndpointId>>,
@@ -478,7 +497,7 @@ impl GossipState {
         endpoint: Endpoint,
         gossip: Gossip,
         memory_lookup: MemoryLookup,
-        signing_key: Option<ed25519_dalek::SigningKey>,
+        signing_key: Option<DidSigner>,
         did: Option<String>,
     ) -> Self {
         Self {
@@ -723,7 +742,10 @@ pub(super) async fn leave_and_rejoin_topic(
     state: &mut GossipState,
     topic_name: &str,
 ) -> Result<()> {
-    anyhow::ensure!(state.is_active(), "Carrier gossip is shut down");
+    anyhow::ensure!(
+        state.is_active(),
+        say!("server.carrier_gossip_is_shut_down")
+    );
     let join = state
         .topics
         .get(topic_name)
@@ -829,7 +851,10 @@ async fn subscribe_topic_on_actor(
     .await
     .context("gossip subscription timed out")??;
     let (iroh_sender, iroh_receiver) = joined.split();
-    let sender = CarrierGossipSender(iroh_sender);
+    let sender = CarrierGossipSender {
+        topic: iroh_sender,
+        connection: targets.publisher.0,
+    };
     let topic_key = topic_name.to_string();
     let sender_for_recv = sender.clone();
     let local_did = did.clone();
@@ -864,7 +889,10 @@ async fn subscribe_topic_on_actor(
 /// topics `Detached` if cancelled under `tokio::time::timeout`.
 /// Returns how many topics joined again.
 pub(super) async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<usize> {
-    anyhow::ensure!(state.is_active(), "Carrier gossip is shut down");
+    anyhow::ensure!(
+        state.is_active(),
+        say!("server.carrier_gossip_is_shut_down")
+    );
     let lookups = state.endpoint.address_lookup()?;
     // The Runtime-owned services plus the one lookup the current gossip
     // actor added. A node policy owns its relay, memory, peer-ticket and
@@ -882,7 +910,10 @@ pub(super) async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<us
     if let Some(registry) = state.provider_registry.as_ref().and_then(Weak::upgrade) {
         registry.reset_carrier_peer_cache().await;
     }
-    anyhow::ensure!(state.is_active(), "Carrier gossip is shut down");
+    anyhow::ensure!(
+        state.is_active(),
+        say!("server.carrier_gossip_is_shut_down")
+    );
 
     let approved_relay = state
         .relay_lookups
@@ -896,7 +927,10 @@ pub(super) async fn rebuild_carrier_gossip(state: &mut GossipState) -> Result<us
 
     let mut tp = state.topic_peers.lock().await;
     let mut ps = state.peers.lock().await;
-    anyhow::ensure!(state.is_active(), "Carrier gossip is shut down");
+    anyhow::ensure!(
+        state.is_active(),
+        say!("server.carrier_gossip_is_shut_down")
+    );
 
     // Atomic commit: adopt the replacement address lookup core into the live
     // registered slot (isolating the retired actor), swap `state.gossip`, detach
@@ -998,7 +1032,10 @@ pub(super) async fn join_gossip_topic_direct(
     topic_name: &str,
     bootstrap_peers: Vec<iroh::EndpointId>,
 ) -> Result<()> {
-    anyhow::ensure!(state.is_active(), "Carrier gossip is shut down");
+    anyhow::ensure!(
+        state.is_active(),
+        say!("server.carrier_gossip_is_shut_down")
+    );
     detach_and_wait_topic_left(state, topic_name).await?;
     clear_topic_peers_atomically(state, topic_name).await;
     #[cfg(test)]
@@ -1038,7 +1075,10 @@ pub(super) async fn join_gossip_topic_direct(
 }
 
 pub(super) async fn join_gossip_topic(state: &mut GossipState, topic_name: &str) -> Result<()> {
-    anyhow::ensure!(state.is_active(), "Carrier gossip is shut down");
+    anyhow::ensure!(
+        state.is_active(),
+        say!("server.carrier_gossip_is_shut_down")
+    );
     let bootstrap_peers = state.bootstrap_peers.clone();
     join_gossip_topic_direct(state, topic_name, bootstrap_peers).await
 }
@@ -1129,7 +1169,7 @@ async fn rebroadcast_local_content_availability_catchup(
     let Ok(bytes) = serialize_gossip_wire_message(&message) else {
         return;
     };
-    match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes)).await {
+    match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.tell_everybody(bytes)).await {
         Ok(Ok(())) => {
             tracing::debug!("Carrier availability catch-up broadcast on neighbor up");
         }

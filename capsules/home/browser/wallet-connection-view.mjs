@@ -11,19 +11,23 @@
  * Local stage inventory: scripts/fixtures/wallet-connection-view-states.json.
  * Provisional examples in that file are render-only and require foundation inputs.
  */
+import "./words.js";
 import { screens } from './wallet-connection-screens.mjs';
 
 const renderedViews = new WeakSet();
 const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
-const requestTitles={auth_challenge:'Review sign-in request',capability_grant:'Review access request',credential:'Sign a credential',publish_envelope:'Review publishing request',transaction_intent:'Send transaction',browser_account_access:'Share your wallet address with this site',browser_personal_sign:'Sign a message',browser_typed_data_sign:'Sign typed data',bitcoin_bip322_proof:'Confirm this Bitcoin account is yours',revocation:'Review request'};
-const requestTitleValues=[...Object.values(requestTitles),'Review request','Approval request'];
-const connectionNotices={'account-changed':'Your wallet is using a different account.','network-changed':'Your wallet is using a different network.','network-unsupported':'This network is not supported here.','network-unknown':'Your wallet\'s network could not be identified.','transport-unavailable':'The connection to your wallet was lost.','transport-reconnecting':'WalletConnect is reconnecting.','connection-removed':'Your wallet removed this connection.','connection-expired':'This wallet connection expired.','provider-unavailable':'The connection to your wallet is unavailable.'};
-const copyFeedbacks={'link-copied':'Link copied.','address-copied':'Address copied.','copy-failed':'Could not copy. Try again.'};
-const brands = { walletconnect: 'WalletConnect', metamask: 'MetaMask', unisat: 'UniSat', panel: 'Wallet' };
+/* The view keeps its texts in English, because it joins and compares them;
+ * `parts` puts each finished sentence into the person's language. */
+/* words: english */
+const requestTitles={auth_challenge:say.english("shared.review_sign_in_request"),capability_grant:say.english("shared.review_access_request"),credential:say.english("shared.sign_a_credential"),publish_envelope:say.english("shared.review_publishing_request"),transaction_intent:say.english("shared.send_transaction"),browser_account_access:say.english("shared.share_your_wallet_address_with_this_site"),browser_personal_sign:say.english("shared.sign_a_message"),browser_typed_data_sign:say.english("shared.sign_typed_data"),bitcoin_bip322_proof:say.english("shared.confirm_this_bitcoin_account_is_yours"),revocation:say.english("shared.review_request")};
+const requestTitleValues=[...Object.values(requestTitles),say.english("shared.review_request"),say.english("shared.approval_request")];
+const connectionNotices={'account-changed':say.english("shared.your_wallet_is_using_a_different_account"),'network-changed':say.english("shared.your_wallet_is_using_a_different_network"),'network-unsupported':say.english("shared.this_network_is_not_supported_here"),'network-unknown':say.english("shared.your_wallets_network_could_not_be_identified"),'transport-unavailable':say.english("shared.the_connection_to_your_wallet_was_lost"),'transport-reconnecting':say.english("shared.walletconnect_is_reconnecting"),'connection-removed':say.english("shared.your_wallet_removed_this_connection"),'connection-expired':say.english("shared.this_wallet_connection_expired"),'provider-unavailable':say.english("shared.the_connection_to_your_wallet_is_unavailable")};
+const copyFeedbacks={'link-copied':say.english("shared.link_copied"),'address-copied':say.english("shared.address_copied"),'copy-failed':say.english("shared.could_not_copy_try_again")};
+const brands = { walletconnect: 'WalletConnect', metamask: 'MetaMask', unisat: 'UniSat', panel: say.english("shared.wallet") };
 // H:754 (busy recovery), H:767-779 (unknown cross-window work).
 const unknownRecoveryStages = new Set(['extension-busy','link-busy','request-busy']);
 const approves = id => ['connect','restore-access','send-request','send-message','finish'].includes(id);
-const providerCopy = { 'io.metamask': 'MetaMask', 'com.brave.wallet': 'Brave Wallet', unisat: 'UniSat' };
+const providerCopy = { 'io.metamask': 'MetaMask', 'com.brave.wallet': say.english("shared.brave_wallet"), unisat: 'UniSat' };
 const providerKeys = ['providerId', 'alternatives', 'availability', 'firstAccount', 'requiredAccountAvailable', 'network', 'networkIssue', 'access', 'busy', 'paymentPending'];
 const providers = new Set(['io.metamask', 'com.brave.wallet', 'unisat', null]);
 const extensionRdns = (value) => typeof value === 'string' && value.length <= 128 && /^[a-z0-9]+(?:\.[a-z0-9-]+)+$/.test(value);
@@ -64,10 +68,10 @@ export function reduceSummary(summary, { connector, audience = connector } = {})
   if (!plain(summary) || !['wallet', 'inbox', connector].includes(audience) || !['wallet-metamask', 'wallet-unisat', 'wallet-walletconnect'].includes(connector) || summary.connector_id !== connector) return null;
   requireValue(bounded(summary.request_id, 256) && bounded(summary.capsule_id, 128), 'request identity');
   const transaction = summary.intent === 'transaction_intent';
-  const app = bounded(summary.requesting_app_name, 128) && summary.requesting_app_name ? summary.requesting_app_name : 'Requesting app';
+  const app = bounded(summary.requesting_app_name, 128) && summary.requesting_app_name ? summary.requesting_app_name : say.english("shared.requesting_app");
   return {
     id: summary.request_id, app, actor: summary.capsule_id,
-    title: Object.hasOwn(requestTitles,summary.intent)?requestTitles[summary.intent]:'Review request', transaction,
+    title: Object.hasOwn(requestTitles,summary.intent)?requestTitles[summary.intent]:say.english("shared.review_request"), transaction,
     detail: summary.capsule_id==='browser'&&/^(?:Browser page requests (?:personal_sign|eth_signTypedData(?:_v4)?|eth_sendTransaction)(?: on [a-z0-9-]+)?|Browser asks you to (?:sign a message|sign the displayed data|send (?:a payment|a transaction without an amount|an instruction to a contract) on [^.]+)\.)$/.test(summary.reason)?'':bounded(summary.reason, 2048) ? summary.reason : '',
     site: summary.capsule_id === 'browser' ? displayOrigin(summary.requesting_origin) : null,
     address: bounded(summary.address, 128) ? summary.address : null,
@@ -81,7 +85,7 @@ function summaryProjection(value) {
   requireValue(plain(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k)), 'closed reduced request');
   requireValue(bounded(value.id,256)&&bounded(value.app,128)&&bounded(value.actor,128)&&bounded(value.detail,2048)&&typeof value.transaction==='boolean'&&requestTitleValues.includes(value.title), 'reduced request fields');
   requireValue(value.site===null||value.actor==='browser'&&displayOrigin(value.site)===value.site, 'reduced site');
-  const result=clone(value);if(result.title==='Approval request')result.title='Review request';return result;
+  const result=clone(value);if(result.title===say.english("shared.approval_request"))result.title=say.english("shared.review_request");return result;
 }
 
 /** Derive contract-owned fields; presentation stage/context remains window-owned. */
@@ -131,7 +135,7 @@ export function reduceConnection(input, { message, safetyMessage, summary, other
   let account=input.account;
   if(!account && screens[input.window]?.[stage]?.selectedAccount && provider?.firstAccount){
     const networks={'eip155:1':'Ethereum','eip155:8453':'Base','eip155:20':'Elastos Smart Chain','eip155:11155111':'Sepolia','bip122:000000000019d6689c085ae165831e93':'Bitcoin'};
-    account={name:provider.displayName||providerCopy[provider.providerId]||'Your wallet',mark:provider.providerId==='unisat'?'unisat':provider.providerId==='io.metamask'?'metamask':'wallet',connection:null,accounts:[{address:provider.firstAccount,networks:[networks[provider.network]||'Selected network']}]};
+    account={name:provider.displayName||providerCopy[provider.providerId]||say.english("shared.your_wallet"),mark:provider.providerId==='unisat'?'unisat':provider.providerId==='io.metamask'?'metamask':'wallet',connection:null,accounts:[{address:provider.firstAccount,networks:[networks[provider.network]||say.english("shared.selected_network")]}]};
   }
   return connectionView({ ...input, stage, provider, summary: request, requestContext, account, waitSeconds, walletResult, alternativeAllowed: reduceAlternative(alternative),
     otherRequests: otherSummaries.map(s => reduceSummary(s, { connector, audience })).filter(Boolean) });
@@ -141,7 +145,7 @@ function accountDisplay(account, window, summary) {
   if (!account) return null;
   requireValue(plain(account) && Array.isArray(account.accounts) && account.accounts.length > 0 && account.accounts.length <= 100, 'account rows');
   const validName = bounded(account.name, 40) && new TextEncoder().encode(account.name).length <= 160 && account.name;
-  const name = validName ? account.name : 'Your wallet';
+  const name = validName ? account.name : say.english("shared.your_wallet");
   const mark = !validName || window === 'walletconnect' || account.connection === 'WalletConnect' ? 'wallet' : ['wallet', 'metamask', 'unisat'].includes(account.mark) ? account.mark : 'wallet';
   const accounts = account.accounts.map((row, index) => {
     requireValue(bounded(row.address, 128) && Array.isArray(row.networks) && row.networks.length <= 8 && row.networks.every(n => bounded(n, 80)), 'account address/network');
@@ -153,8 +157,8 @@ function accountDisplay(account, window, summary) {
 
 function windowManualClose(window) {
   return window === 'metamask'
-    ? "Close this window with Home's window controls, or close this tab if you opened it separately."
-    : "Close this window with Home's window controls.";
+    ? say.english("shared.close_this_window_with_homes_window_controls")
+    : say.english("shared.close_this_window_with_homes_window_controls_2");
 }
 
 function reduceWalletChoice(row) {
@@ -173,9 +177,9 @@ export function connectionView(input) {
   const baseScreen=screens[window][stage];
   const signinScreen=input.purpose==='home-signin';
   const screen=signinScreen?{request:true,account:true,wait:false,
-    status:stage==='request-waiting'?'':stage==='request-done'?input.signinComplete&&input.signinAction==='add'?'{{wallet}} can now sign in to this Home.':'Your wallet has answered.':stage==='request-cancelled'?'Request cancelled.':stage==='checking-response'?'Checking your wallet answer.':'Continue in {{wallet}}.',
-    ...(stage==='request-waiting'?{primary:{id:'send-request',label:'Continue in {{wallet}}'},secondary:[{id:'stop-waiting',label:'Cancel',quiet:true}]}:
-      {secondary:[{id:window==='walletconnect'&&!['request-done','request-cancelled'].includes(stage)?'stop-waiting':'close-window',label:stage==='request-done'&&window==='walletconnect'&&!input.signinComplete?'Stop waiting':stage==='request-done'||stage==='request-cancelled'?'Close window':window==='walletconnect'?'Stop waiting':'Cancel',quiet:true}]}),
+    status:stage==='request-waiting'?'':stage==='request-done'?input.signinComplete&&input.signinAction==='add'?say.english("shared.wallet_can_now_sign_in_to_this_home"):say.english("shared.your_wallet_has_answered"):stage==='request-cancelled'?say.english("shared.request_cancelled"):stage==='checking-response'?say.english("shared.checking_your_wallet_answer"):say.english("shared.continue_in_wallet_2"),
+    ...(stage==='request-waiting'?{primary:{id:'send-request',label:say.english("shared.continue_in_wallet")},secondary:[{id:'stop-waiting',label:say.english("shared.cancel"),quiet:true}]}:
+      {secondary:[{id:window==='walletconnect'&&!['request-done','request-cancelled'].includes(stage)?'stop-waiting':'close-window',label:stage==='request-done'&&window==='walletconnect'&&!input.signinComplete?say.english("shared.stop_waiting"):stage==='request-done'||stage==='request-cancelled'?say.english("shared.close_window"):window==='walletconnect'?say.english("shared.stop_waiting"):say.english("shared.cancel"),quiet:true}]}),
     afterAnswer:['request-done','request-cancelled'].includes(stage)}:baseScreen;
   const supported=input.supportedActions===undefined?null:input.supportedActions;
   requireValue(supported===null||Array.isArray(supported)&&supported.length<=connectionActionIds.length&&new Set(supported).size===supported.length&&supported.every(a=>connectionActionIds.includes(a)),'closed supported actions');
@@ -207,21 +211,23 @@ export function connectionView(input) {
   requireValue(boolOrNull(safety), 'payment safety');
   const providerName=provider?.availability==='found'?(provider.displayName||providerCopy[provider.providerId]||null):null;
   const extension=window==='metamask'||window==='unisat';
-  const name = signinScreen ? account?.name || brands[window] : extension ? providerName||(window==='metamask'?'your wallet':'UniSat') : account?.name || (window==='walletconnect'?'your wallet':brands[window]);
+  const name = signinScreen ? account?.name || brands[window] : extension ? providerName||(window==='metamask'?say.english("shared.your_wallet_2"):'UniSat') : account?.name || (window==='walletconnect'?say.english("shared.your_wallet_2"):brands[window]);
   const title=brands[window];
   const accountMark=extension?(providerName&&provider.providerId==='io.metamask'?'metamask':providerName&&provider.providerId==='unisat'?'unisat':'wallet'):account?.mark;
   const home = displayOrigin(input.homeOrigin);
   requireValue(input.targetNetwork===undefined||bounded(input.targetNetwork,80),'requested network label');
-  const values = { wallet: name, network: input.targetNetwork || account?.accounts[0].networks[0] || 'the requested network', alternative: providerCopy[provider?.alternatives[0]] || 'another wallet', app: !summary && !context || (summary?.app || context?.app) === 'Requesting app' ? 'the app' : summary?.app || context?.app || 'the app', site: summary?.site || context?.site || 'the requesting site', home: home ? new URL(home).host : 'this Home' };
+  const values = { wallet: name, network: input.targetNetwork || account?.accounts[0].networks[0] || say.english("shared.the_requested_network"), alternative: providerCopy[provider?.alternatives[0]] || say.english("shared.another_wallet"), app: !summary && !context || (summary?.app || context?.app) === say.english("shared.requesting_app") ? say.english("shared.the_app") : summary?.app || context?.app || say.english("shared.the_app"), site: summary?.site || context?.site || say.english("shared.the_requesting_site"), home: home ? new URL(home).host : say.english("shared.this_home") };
   const manualClose = supported !== null && !supported.includes('close-window');
-  const close = manualClose ? windowManualClose(window) : 'Close this window.';
-  values.close = manualClose ? close : '';
-  values.closeThen = manualClose ? close.slice(0,-1)+', then' : '';
-  const parts = text => (text || '').replace(/\{\{close\}\}\s*/g,match=>manualClose?match:'').replace(/\{\{closeThen\}\}\s*([a-z])/g,(match,letter)=>manualClose?match:letter.toUpperCase()).split(/(\{\{(?:wallet|alternative|app|site|home|network|close|closeThen)\}\})/).filter(Boolean).map((value,index) => {
+  const close = manualClose ? windowManualClose(window) : say.english("shared.close_this_window");
+  values.close = manualClose ? say.again(close) : '';
+  values.closeThen = manualClose ? say("shared.sentence_then", { sentence: say.again(close).slice(0,-1) }) : '';
+  // Home's own words in the place of a name; a name itself stays as it is.
+  const ownWords = new Set([say.english("shared.your_wallet_2"), say.english("shared.the_requested_network"), say.english("shared.another_wallet"), say.english("shared.the_app"), say.english("shared.the_requesting_site"), say.english("shared.this_home")]);
+  const parts = text => say.again(text || '').replace(/\{\{close\}\}\s*/g,match=>manualClose?match:'').replace(/\{\{closeThen\}\}\s*(\p{L})/gu,(match,letter)=>manualClose?match:letter.toUpperCase()).split(/(\{\{(?:wallet|alternative|app|site|home|network|close|closeThen)\}\})/).filter(Boolean).map((value,index) => {
     const key = value.match(/^\{\{(.+)\}\}$/)?.[1];
-    return key ? { kind: ['close','closeThen'].includes(key) ? 'copy' : key === 'alternative' ? 'wallet' : key, text: key==='wallet'&&index===0&&values[key]==='your wallet'?'Your wallet':values[key] } : { kind: 'copy', text: value };
+    return key ? { kind: ['close','closeThen'].includes(key) ? 'copy' : key === 'alternative' ? 'wallet' : key, text: key==='wallet'&&index===0&&values[key]===say.english("shared.your_wallet_2")?say.again(say.english("shared.your_wallet")):ownWords.has(values[key])?say.again(values[key]):values[key] } : { kind: 'copy', text: value };
   });
-  const requestHeading=signinScreen?parts(input.signinAction==='add'?'Add {{wallet}} as a way to sign in':input.signinAction==='signin'?'Sign in with {{wallet}}':'Review wallet request'):null;
+  const requestHeading=signinScreen?parts(input.signinAction==='add'?say.english("shared.add_wallet_as_a_way_to_sign_in"):input.signinAction==='signin'?say.english("shared.sign_in_with_wallet"):say.english("shared.review_wallet_request")):null;
   const action = a => ({ id: a.id, label: parts(a.label), primary: a === screen.primary || a === screen.requestAction, quiet: a.quiet });
   let notice = screen.notice || '';
   const result=input.walletResult?clone(input.walletResult):{disposition:null,receipt:null};
@@ -236,57 +242,60 @@ export function connectionView(input) {
   const walletChoices = screen.walletPicker ? (input.walletChoices || []).map(reduceWalletChoice) : [];
   let actions = screen.requestPicker ? [] : [screen.primary, ...(screen.secondary || []), screen.requestAction, screen.reviewAction].filter(Boolean).map(action);
   if (window !== 'metamask' || input.alternativeAllowed !== true || requestScreen || transactionRisk || stage !== 'extension-missing' && (screen.account || screen.selectedAccount || false)) actions = actions.filter(a => a.id !== 'use-walletconnect');
-  if (!screen.qr && !screen.requestPicker && !screen.walletPicker && !actions.length && !screen.afterAnswer && window !== 'panel') actions.push({id:'close-window',label:parts('Close window'),primary:true,quiet:false});
-  if(!['linked','linked-multiple'].includes(stage)&&actions.some(a=>a.primary&&a.id==='close-window')&&!notice.includes('{{close')&&!/close (this )?window/i.test(`${screen.status||''} ${notice}`))notice=`{{close}} ${notice}`.trim();
+  if (!screen.qr && !screen.requestPicker && !screen.walletPicker && !actions.length && !screen.afterAnswer && window !== 'panel') actions.push({id:'close-window',label:parts(say.english("shared.close_window")),primary:true,quiet:false});
+  if(!['linked','linked-multiple'].includes(stage)&&actions.some(a=>a.primary&&a.id==='close-window')&&!notice.includes('{{close')&&!/close (this )?window/i.test(`${screen.status||''} ${notice}`))notice=say.english("shared.close_notice", { notice }).trim();
   const unknownRecovery=safety===null && !knownNotSent && unknownRecoveryStages.has(stage);
   let safetyNotice=transactionRisk&&screen.paymentSafeNotice!==undefined?notice:null;
   if(unknownRecovery){
-    notice=summary?.transaction&&stage==='request-busy'?'{{close}} The transaction may still be waiting in {{wallet}}. Check {{wallet}} and Activity in Wallet before trying again.':'{{close}} A request may still be waiting in {{wallet}}. Home cannot tell whether another window has a transaction in progress. Check your wallet and Activity in Wallet before trying again.';
+    notice=summary?.transaction&&stage==='request-busy'?say.english("shared.close_the_transaction_may_still_be_waiting_in"):say.english("shared.close_a_request_may_still_be_waiting_in");
     safetyNotice=notice;
     actions=actions.filter(a=>!approves(a.id)&&a.id!=='start-over').map(a=>({...a,primary:a.id==='close-window',quiet:a.id==='close-window'?false:a.quiet}));
-    const close=actions.find(a=>a.id==='close-window')||{id:'close-window',label:parts('Close window'),primary:true,quiet:false};
+    const close=actions.find(a=>a.id==='close-window')||{id:'close-window',label:parts(say.english("shared.close_window")),primary:true,quiet:false};
     actions=[close,...actions.filter(a=>a.id!=='close-window')];
   }
-  if(screen.requiresSafeRetry&&safety!==false){notice='{{close}} Check {{wallet}} and Activity in Wallet before trying again.';safetyNotice=notice;actions=actions.filter(a=>!approves(a.id)&&a.id!=='start-over');}
+  if(screen.requiresSafeRetry&&safety!==false){notice=say.english("shared.close_check_wallet_and_activity_in_wallet");safetyNotice=notice;actions=actions.filter(a=>!approves(a.id)&&a.id!=='start-over');}
   const unknownLinkRecovery=safety===null&&stage==='link-error';
-  if(unknownLinkRecovery){notice=window==='metamask'?'{{close}} Before you try again, check your wallet, then open Wallet from Home and check Activity.':window==='unisat'?'{{close}} Before you try again, check UniSat and Activity in Wallet.':'{{close}} Check your wallet and Activity in Wallet before trying again.';safetyNotice=notice;actions=[{id:'close-window',label:parts('Close window'),primary:true,quiet:false}];}
-  if(stage==='disconnecting')notice=window==='walletconnect'&&supported&&!supported.includes('close-window')?'Keep this window open until disconnecting finishes.':'Disconnecting continues after you close this window.';
-  if(knownNotSent&&result.receipt==='recording_failed'){notice+=' Home cannot save that answer.';if(safetyNotice!==null)safetyNotice=notice;}
+  if(unknownLinkRecovery){notice=window==='metamask'?say.english("shared.close_before_you_try_again_check_your_wallet"):window==='unisat'?say.english("shared.close_before_you_try_again_check_unisat_and"):say.english("shared.close_check_your_wallet_and_activity_in");safetyNotice=notice;actions=[{id:'close-window',label:parts(say.english("shared.close_window")),primary:true,quiet:false}];}
+  if(stage==='disconnecting')notice=window==='walletconnect'&&supported&&!supported.includes('close-window')?say.english("shared.keep_this_window_open_until_disconnecting"):say.english("shared.disconnecting_continues_after_you_close_this");
+  if(knownNotSent&&result.receipt==='recording_failed'){notice+=` ${say.english("shared.home_cannot_save_that_answer")}`;if(safetyNotice!==null)safetyNotice=notice;}
   const answered = !!(screen.afterAnswer || summary?.transaction&&result.disposition!==null&&result.receipt!==null || summary && /^(request-(done|declined|access-error|wallet-error|expired|late-ignored|sent-wallet-removed|unavailable)|transaction-(done|declined|access-error|late-result))$/.test(stage));
   let outcome = parts(screen.status);
+  if (window === 'walletconnect' && stage === 'transaction-late-result' && summary?.status === 'dismissed') {
+    outcome = parts(say.english("wallet-walletconnect.request_dismissed_your_wallet_reported_this"));
+  }
   if(summary?.transaction&&result.disposition==='answered'&&result.receipt!=='recorded'){
-    outcome=parts('The wallet returned a transaction result. Home cannot save it.');
-    notice='Check {{wallet}} and Activity in Wallet before sending again.';
+    outcome=parts(say.english("shared.the_wallet_returned_a_transaction_result_home"));
+    notice=say.english("shared.check_wallet_and_activity_in_wallet_before");
     safetyNotice=notice;
     actions=actions.filter(a=>a.id!=='send-request'&&a.id!=='use-walletconnect');
   }
   const consumedSend = summary && summary.status !== 'pending' && actions.some(a=>a.id==='send-request');
-  if(consumedSend){actions=actions.filter(a=>!['send-request','open-wallet'].includes(a.id));actions.unshift({id:'open-wallet',label:parts('Review in Wallet'),primary:true,quiet:false});outcome=parts('Review this request in Wallet.');notice=summary.transaction?'Check {{wallet}} and Activity in Wallet before sending again.':'';}
-  if (screen.qr) actions = [{id:'copy-link',label:parts('Copy link'),primary:false,quiet:false},{id:'cancel',label:parts('Cancel'),primary:false,quiet:false}];
+  if(consumedSend){actions=actions.filter(a=>!['send-request','open-wallet'].includes(a.id));actions.unshift({id:'open-wallet',label:parts(say.english("shared.review_in_wallet")),primary:true,quiet:false});outcome=parts(say.english("shared.review_this_request_in_wallet"));notice=summary.transaction?say.english("shared.check_wallet_and_activity_in_wallet_before"):'';}
+  if (screen.qr) actions = [{id:'copy-link',label:parts(say.english("shared.copy_link")),primary:false,quiet:false},{id:'cancel',label:parts(say.english("shared.cancel")),primary:false,quiet:false}];
   if(screen.requiresSafeRetry&&safety!==false){const close=actions.find(a=>a.id==='close-window');if(close){close.primary=true;close.quiet=false;}}
   if(transactionHash)actions=actions.filter(a=>!approves(a.id)&&a.id!=='start-over'&&a.id!=='use-walletconnect');
-  if(input.linkedConnection)actions=actions.map(a=>['connect','start-over'].includes(a.id)?{...a,label:parts('Replace connection'),primary:false,quiet:true}:a);
+  if(input.linkedConnection)actions=actions.map(a=>['connect','start-over'].includes(a.id)?{...a,label:parts(say.english("shared.replace_connection")),primary:false,quiet:true}:a);
   const localNavigationAllowed=!screen.qr&&!actions.some(a=>['stop-waiting','cancel'].includes(a.id));
-  if(input.localReturn&&localNavigationAllowed)actions.push({id:'back-to-connection',label:parts('Back to connection'),primary:false,quiet:true});
+  if(input.localReturn&&localNavigationAllowed)actions.push({id:'back-to-connection',label:parts(say.english("shared.back_to_connection")),primary:false,quiet:true});
   if(supported){
     const removed=actions.filter(a=>!supported.includes(a.id));actions=actions.filter(a=>supported.includes(a.id));
     if(removed.some(a=>['check-access','check-status'].includes(a.id))){
-      notice=answered?'To try again, go back to {{app}} and start a new request.':screen.dispatched||/timeout|cancelled/.test(stage)?'A request may still be waiting in {{wallet}}. Closing this window does not cancel it. Home will ignore a later answer.':'Open {{wallet}} to check its account and connection.';
-      if(summary?.transaction&&!knownNotSent)notice='The transaction may still be waiting in {{wallet}}. Check {{wallet}} and Activity in Wallet before trying again.';
+      notice=answered?say.english("shared.to_try_again_go_back_to_app_and_start_a_new"):screen.dispatched||/timeout|cancelled/.test(stage)?say.english("shared.a_request_may_still_be_waiting_in_wallet"):say.english("shared.open_wallet_to_check_its_account_and");
+      if(summary?.transaction&&!knownNotSent)notice=say.english("shared.the_transaction_may_still_be_waiting_in_2");
     }
-    if(window==='unisat'&&stage==='request-network-testnet'&&removed.some(a=>['check-access','check-status'].includes(a.id)))notice='Select Bitcoin mainnet in UniSat.';
-    if(requestId&&removed.some(a=>['open-wallet','open-wallet-activity'].includes(a.id))&&!notice.includes('Open Wallet from Home'))notice+=window==='metamask'&&stage==='transaction-done'?' Open Wallet from Home and check Activity for this transaction.':' Open Wallet from Home to review this request.';
-    if(removed.some(a=>a.id==='open-request-app')&&stage!=='request-unavailable'&&!notice.includes('{{app}}'))notice+=' Return to {{app}}.';
-    if(!signinScreen&&!actions.some(a=>a.primary)&&!screen.qr&&!screen.walletPicker){let next=actions.find(a=>a.id==='close-window');if(!next&&!actions.length&&supported.includes('close-window')){next={id:'close-window',label:parts('Close window'),primary:true,quiet:false};actions.push(next);}if(next){next.primary=true;next.quiet=false;}}
+    if(window==='unisat'&&stage==='request-network-testnet'&&removed.some(a=>['check-access','check-status'].includes(a.id)))notice=say.english("shared.select_bitcoin_mainnet_in_unisat");
+    if(requestId&&removed.some(a=>['open-wallet','open-wallet-activity'].includes(a.id))&&!notice.includes(say.english("shared.open_wallet_from_home")))notice+=window==='metamask'&&stage==='transaction-done'?` ${say.english("shared.open_wallet_from_home_and_check_activity_for")}`:` ${say.english("shared.open_wallet_from_home_to_review_this_request")}`;
+    if(removed.some(a=>a.id==='open-request-app')&&stage!=='request-unavailable'&&!notice.includes('{{app}}'))notice+=` ${say.english("shared.return_to_app")}`;
+    if(!signinScreen&&!actions.some(a=>a.primary)&&!screen.qr&&!screen.walletPicker){let next=actions.find(a=>a.id==='close-window');if(!next&&!actions.length&&supported.includes('close-window')){next={id:'close-window',label:parts(say.english("shared.close_window")),primary:true,quiet:false};actions.push(next);}if(next){next.primary=true;next.quiet=false;}}
   }
   // A dispatched payment keeps its warning and a working route to resolution.
   const paymentRecovery=window==='walletconnect'&&summary?.transaction&&!knownNotSent&&!answered&&input.localSafety===true;
   if(paymentRecovery){
-    if(stage==='checking-response'){notice='The transaction may already have been sent; check {{wallet}} and Activity in Wallet before sending again.';safetyNotice=notice;}
+    if(stage==='checking-response'){notice=say.english("shared.the_transaction_may_already_have_been_sent");safetyNotice=notice;}
     if(!['transaction-phone','checking-response'].includes(stage)){
-      outcome=parts('The transaction may already have been sent.');
-      notice='Check {{wallet}} and Activity in Wallet, then choose Dismiss there to pair again.';
-      actions=[{id:'open-wallet',label:parts('Open Wallet'),primary:true,quiet:false},{id:'close-window',label:parts('Close window'),primary:false,quiet:true}].filter(a=>!supported||supported.includes(a.id));
+      outcome=parts(say.english("shared.the_transaction_may_already_have_been_sent_2"));
+      notice=say.english("shared.check_wallet_and_activity_in_wallet_then");
+      actions=[{id:'open-wallet',label:parts(say.english("shared.open_wallet")),primary:true,quiet:false},{id:'close-window',label:parts(say.english("shared.close_window")),primary:false,quiet:true}].filter(a=>!supported||supported.includes(a.id));
       safetyNotice=null;
     }
   }
@@ -295,7 +304,7 @@ export function connectionView(input) {
     if(!effectiveNotice.includes('{{close'))effectiveNotice+=' {{close}}';
   }
   const approvalSite = !screen.requestPicker && !screen.walletPicker && (summary?.site||context?.site) && actions.some(a=>approves(a.id));
-  if(approvalSite&&(!supported||supported.includes('close-window'))&&!actions.some(a=>a.id==='close-window'))actions.push({id:'close-window',label:parts('Cancel'),primary:false,quiet:true});
+  if(approvalSite&&(!supported||supported.includes('close-window'))&&!actions.some(a=>a.id==='close-window'))actions.push({id:'close-window',label:parts(say.english("shared.cancel")),primary:false,quiet:true});
   let focus = paymentRecovery&&!['transaction-phone','checking-response'].includes(stage)?'open-wallet':approvalSite || unknownRecovery || unknownLinkRecovery || screen.requiresSafeRetry&&safety!==false ? 'close-window' : screen.focusOutcome || answered ? 'outcome' : screen.returnFocus ? 'accounts' : screen.qr ? 'copy-link' : screen.walletPicker ? 'select-wallet' : screen.requestPicker ? 'select-request' : actions.some(a => a.id === screen.focus) ? screen.focus : screen.focus&&actions.find(a=>a.primary&&a.id==='close-window')?.id||null;
   if(consumedSend)focus='outcome';
   if(approvalSite&&supported&&!supported.includes('close-window'))focus='dismissal';
@@ -325,7 +334,7 @@ export function connectionView(input) {
     showAccount: !!screen.account, requiredAccount: !!screen.requiredAccount||!!(summary&&currentSelection&&(summary.address&&summary.address!==currentSelection.address||account?.accounts[0].networks[0]!==currentSelection.network)), disconnect: screen.disconnect !== false && window === 'walletconnect',
     request: requestScreen ? summary : null, transactionDisplay, choices, walletChoices, picker: !!(screen.requestPicker || screen.walletPicker),
     queueCount:queued.length, queuePendingCount, queueRecoveryCount, queueRejectedCount, queueDismissedCount, queueOtherCount:queued.length-queuePendingCount-queueRecoveryCount-queueRejectedCount-queueDismissedCount, queueOthers:!!(input.showNextRequests&&!screen.queueCount), status: outcome, notice: parts(effectiveNotice.trim()), afterNote: parts(screen.afterActionsNote),
-    wait: wait === null || wait > 30 ? null : `Time left: ${Math.floor(wait / 60)}:${String(wait % 60).padStart(2, '0')}`,
+    wait: wait === null || wait > 30 ? null : say("shared.time_left_minutes_seconds", { minutes: Math.floor(wait / 60), seconds: String(wait % 60).padStart(2, '0') }),
     actions, focus, focusKey, answered, walletResult:result, paymentRisk: transactionRisk, compact: input.compact === true,
     qrData: screen.qr ? input.qrData : null, panel: window === 'panel',
     walletconnectAvailable: screen.walletconnectAvailable !== false || !!account,
@@ -333,6 +342,7 @@ export function connectionView(input) {
   freeze(view); renderedViews.add(view); return view;
 }
 
+/* words: person */
 export const viewText = parts => parts.map(p => p.text).join('');
 
 /** Keyboard decisions only; the mounting window applies focus/preventDefault. */
@@ -405,16 +415,16 @@ export function renderConnection(document, view) {
       if (view.window === 'metamask') { if (view.walletIcon && matchesAction) { const img=el('img');img.src=view.walletIcon;img.alt='';h.append(img); } }
       else h.append(icon(view.accountMark));
     }
-    h.append(el('h2',selected ? (view.stage==='site-access-ended'?'Required account':'Account to confirm') : isolated(matchesAction ? account.name : 'Your wallet','wallet'),'connection-account-name'));
-    if(view.panel&&supports('open-wallet'))h.append(button({id:'open-wallet',label:isolated('Manage','copy'),quiet:true}));
+    h.append(el('h2',selected ? (view.stage==='site-access-ended'?say("shared.required_account"):say("shared.account_to_confirm")) : isolated(matchesAction ? account.name : say("shared.your_wallet"),'wallet'),'connection-account-name'));
+    if(view.panel&&supports('open-wallet'))h.append(button({id:'open-wallet',label:isolated(say("shared.manage"),'copy'),quiet:true}));
     if (selected || view.panel || view.window === 'walletconnect' || view.window === 'metamask' && account.name !== view.title) card.append(h);
     if(account.connection && (view.panel||view.window!=='walletconnect'))card.append(el('p','WalletConnect','connection-note connection-via'));
     for (const row of account.accounts) {
       const r=el('div',null,'connection-address-row');r.append(el('code',isolated(short(row.address),'address'),'connection-address'));
-      if(!selected&&supports('copy-address')){const copy=button({id:'copy-address',label:isolated('Copy','copy'),key:`copy-address:${row.address}`});copy.setAttribute('aria-label',`Copy address ${short(row.address)}`);r.append(copy);}
+      if(!selected&&supports('copy-address')){const copy=button({id:'copy-address',label:isolated(say("shared.copy"),'copy'),key:`copy-address:${row.address}`});copy.setAttribute('aria-label',say("shared.copy_address_address", { address: short(row.address) }));r.append(copy);}
       card.append(r,el('p',row.networks.flatMap((network,i)=>[...(i?[{kind:'copy',text:' · '}]:[]),...isolated(network,'network')]),'connection-network'));
     }
-    if(view.disconnect&&!selected&&supports('disconnect')){const foot=el('div',null,'connection-account-foot');foot.append(button({id:'disconnect',label:isolated('Disconnect','copy'),quiet:true}));card.append(foot);}
+    if(view.disconnect&&!selected&&supports('disconnect')){const foot=el('div',null,'connection-account-foot');foot.append(button({id:'disconnect',label:isolated(say("shared.disconnect"),'copy'),quiet:true}));card.append(foot);}
     return card;
   }
   function siteIdentity(origin) {
@@ -424,7 +434,7 @@ export function renderConnection(document, view) {
     const label=(value,parent,dot=false)=>{const part=el('span',null,'connection-host-label');part.append(document.createTextNode(value.slice(0,-1)),el('span',value.slice(-1)+(dot?'.':''),'connection-host-label-last'));parent.append(part);if(dot)parent.append(el('wbr'));};
     for(const value of labels)label(value,site,true);
     const end=el('span',null,'connection-host-end'),endText=el('span',null,'connection-host-end-text');
-    tail.forEach((value,i)=>label(value,endText,i<tail.length-1));endText.lastElementChild.lastElementChild.append(document.createTextNode(' in Browser'));end.append(endText);
+    tail.forEach((value,i)=>label(value,endText,i<tail.length-1));endText.lastElementChild.lastElementChild.append(document.createTextNode(` ${say("shared.in_browser")}`));end.append(endText);
     site.append(end);row.append(site);return row;
   }
   function requestIdentity(request, card, decision = false) {
@@ -435,24 +445,24 @@ export function renderConnection(document, view) {
     if(request.site&&!decision)context.append(siteIdentity(request.site));
     const detail=el('p',null,'connection-detail');detail.append(el('bdi',request.detail,'connection-app-content'));detail.lastChild.dir='auto';
     if(request.actor!=='home')identity.append(context);
-    identity.append(el('h2',request===view.request&&view.requestHeading?view.requestHeading:request.title));
+    identity.append(el('h2',request===view.request&&view.requestHeading?view.requestHeading:say.again(request.title)));
     if(view.transactionDisplay&&request===view.request){
       const d=view.transactionDisplay,p=el('p',null,'connection-computed-detail');
       const value=text=>{const bdi=el('bdi',text,'connection-computed-value');bdi.dir='auto';return bdi;};
-      if(d.amount!==null)p.append(value(d.amount),document.createTextNode(' '),value(d.asset),document.createTextNode(' to '));else p.append(document.createTextNode('To '));
-      p.append(value(d.destination),document.createTextNode(' · '),value(d.network));identity.append(p);
+      if(d.amount!==null)p.append(...say.parts("shared.amount_asset_to_destination_network",{amount:value(d.amount),asset:value(d.asset),destination:value(d.destination),network:value(d.network)}).map(part=>typeof part==='string'?document.createTextNode(part):part));
+      else p.append(...say.parts("shared.to_destination_network",{destination:value(d.destination),network:value(d.network)}).map(part=>typeof part==='string'?document.createTextNode(part):part));identity.append(p);
     }
     if(request.detail&&!view.signinScreen)identity.append(detail);
     if(view.signinScreen&&view.homeOrigin)identity.append(el('p',isolated(view.homeOrigin,'home'),'connection-note connection-home-origin'));
     card.append(identity);return identity;
   }
   if(view.panel){
-    const accounts=el('section',null,'connection-accounts');const h=el('h2','Addresses');h.dataset.focus='accounts';h.tabIndex=-1;accounts.append(h);
+    const accounts=el('section',null,'connection-accounts');const h=el('h2',say("shared.addresses"));h.dataset.focus='accounts';h.tabIndex=-1;accounts.append(h);
     if(view.account)accounts.append(accountCard(view.account));
-    const row=el('div',null,'connection-actions');if(supports('create'))row.append(button({id:'create',label:isolated('Create address','copy')}));if(supports('import'))row.append(button({id:'import',label:isolated('Import address','copy'),quiet:true}));accounts.append(row);content.append(accounts);
-    const options=el('section',null,'connection-wallet-options');options.append(el('h2',view.account?'Connect another wallet':'Connect a wallet'));
+    const row=el('div',null,'connection-actions');if(supports('create'))row.append(button({id:'create',label:isolated(say("shared.create_address"),'copy')}));if(supports('import'))row.append(button({id:'import',label:isolated(say("shared.import_address"),'copy'),quiet:true}));accounts.append(row);content.append(accounts);
+    const options=el('section',null,'connection-wallet-options');options.append(el('h2',view.account?say("shared.connect_another_wallet"):say("shared.connect_a_wallet")));
     const list=el('div',null,'connection-card connection-options-list');
-    for(const kind of ['walletconnect','metamask','unisat']){if(!supports(`use-${kind}`))continue;if(kind==='walletconnect'&&!view.walletconnectAvailable)continue;const b=button({id:`use-${kind}`,label:[]});b.className='connection-option';const label=el('span',null,'connection-option-text');label.append(el('span',brands[kind],'connection-option-label'),document.createTextNode(' '),el('span',kind==='walletconnect'?(view.account?.connection?'Add address':'Connect a wallet with a QR code'):kind==='unisat'?'Bitcoin extension':'Browser extension','connection-note'));b.append(icon(kind),label,document.createTextNode(' '),el('span','›'));list.append(b);}options.append(list);content.append(options);
+    for(const kind of ['walletconnect','metamask','unisat']){if(!supports(`use-${kind}`))continue;if(kind==='walletconnect'&&!view.walletconnectAvailable)continue;const b=button({id:`use-${kind}`,label:[]});b.className='connection-option';const label=el('span',null,'connection-option-text');label.append(el('span',brands[kind],'connection-option-label'),document.createTextNode(' '),el('span',kind==='walletconnect'?(view.account?.connection?say("shared.add_address"):say("shared.connect_a_wallet_with_a_qr_code")):kind==='unisat'?say("shared.bitcoin_extension"):say("shared.browser_extension"),'connection-note'));b.append(icon(kind),label,document.createTextNode(' '),el('span','›'));list.append(b);}options.append(list);content.append(options);
   }else{
     let destination=content;
     if(!view.panel&&!view.request&&!view.context&&!view.qrData){
@@ -462,26 +472,29 @@ export function renderConnection(document, view) {
     if(view.showAccount&&view.account&&!view.request){const card=accountCard(view.account);if(destination!==content&&card.nodeType!==11){destination.classList.add('connection-account');destination.append(...card.childNodes);}else destination.append(card);}
     if(view.selectedAccount&&view.account&&!view.request)destination.append(accountCard(view.account,true));
     if(view.request&&!view.picker){const card=el('article',null,'connection-card connection-request');const identity=requestIdentity(view.request,card,approvalSite);
-      if(view.account){const a=el('div',null,'connection-request-account');if(view.window==='metamask'&&view.walletIcon){const img=el('img');img.src=view.walletIcon;img.alt='';a.append(img);}else a.append(icon(view.account.mark));const parts=[];if(view.requiredAccount)parts.push({kind:'copy',text:'Required account · '});parts.push({kind:'wallet',text:view.account.name},{kind:'copy',text:' · '});parts.push({kind:'address',text:short(view.account.accounts[0].address)},{kind:'copy',text:' · '},...view.account.accounts[0].networks.flatMap((network,i)=>[...(i?[{kind:'copy',text:' · '}]:[]),{kind:'network',text:network}]));a.append(el('span',parts));identity.append(a);}content.append(card);destination=card;}
+      if(view.account){const a=el('div',null,'connection-request-account');if(view.window==='metamask'&&view.walletIcon){const img=el('img');img.src=view.walletIcon;img.alt='';a.append(img);}else a.append(icon(view.account.mark));const parts=[];if(view.requiredAccount)parts.push({kind:'copy',text:`${say("shared.required_account_2")} `});parts.push({kind:'wallet',text:view.account.name},{kind:'copy',text:' · '});parts.push({kind:'address',text:short(view.account.accounts[0].address)},{kind:'copy',text:' · '},...view.account.accounts[0].networks.flatMap((network,i)=>[...(i?[{kind:'copy',text:' · '}]:[]),{kind:'network',text:network}]));a.append(el('span',parts));identity.append(a);}content.append(card);destination=card;}
     if(view.context&&!view.request){const card=el('article',null,'connection-card connection-request');card.dataset.requestId=view.context.id;const identity=el('div',null,'connection-identity');identity.dataset.scrollKey='context:'+view.context.id;const context=el('div',null,'connection-context');if(!view.context.site){const app=el('bdi',view.context.app,'connection-isolated connection-app');app.dir='auto';context.append(app);}if(view.context.site&&!approvalSite)context.append(siteIdentity(view.context.site));identity.append(context);card.append(identity);content.append(card);destination=card;}
     const connectionNote=view.connectionNotice.length?el('p',view.connectionNotice,'connection-note connection-change'):null;
     if(connectionNote)destination.append(connectionNote);
-    if(view.currentSelection){const p=el('p',null,'connection-note connection-current-selection');p.append(el('bdi',view.account?.name || 'Your wallet','connection-isolated connection-wallet'),document.createTextNode(' now shows '),el('bdi',view.currentSelection.address,'connection-isolated connection-address'),document.createTextNode(' · '),el('bdi',view.currentSelection.network,'connection-isolated connection-network'));for(const bdi of p.querySelectorAll('bdi'))bdi.dir='auto';destination.append(p);}
-    if(view.transactionHash){const p=el('p',null,'connection-note connection-transaction-hash');const hash=el('bdi',view.transactionHash,'connection-hash');hash.dir='ltr';p.append(document.createTextNode('Transaction hash: '),hash);destination.append(p);}
+    if(view.currentSelection){const p=el('p',null,'connection-note connection-current-selection');p.append(el('bdi',view.account?.name || say("shared.your_wallet"),'connection-isolated connection-wallet'),document.createTextNode(` ${say("shared.now_shows")} `),el('bdi',view.currentSelection.address,'connection-isolated connection-address'),document.createTextNode(' · '),el('bdi',view.currentSelection.network,'connection-isolated connection-network'));for(const bdi of p.querySelectorAll('bdi'))bdi.dir='auto';destination.append(p);}
+    if(view.transactionHash){const p=el('p',null,'connection-note connection-transaction-hash');const hash=el('bdi',view.transactionHash,'connection-hash');hash.dir='ltr';p.append(document.createTextNode(`${say("shared.transaction_hash")} `),hash);destination.append(p);}
     if(view.copyFeedback.length){const p=el('p',view.copyFeedback,'connection-note connection-copy-feedback');p.setAttribute('role','status');p.setAttribute('aria-live','polite');destination.append(p);}
-    if(view.queueCount){const queue=el('div',null,'connection-queue');if(view.queuePendingCount)queue.append(el('h2',`${view.queuePendingCount} ${view.queueOthers?'other ':''}request${view.queuePendingCount===1?'':'s'} waiting`));if(view.queueRecoveryCount)queue.append(el('p',`${view.queueRecoveryCount} transaction${view.queueRecoveryCount===1?'':'s'} to review`));if(view.queueRejectedCount)queue.append(el('p',`${view.queueRejectedCount} rejected request${view.queueRejectedCount===1?'':'s'}`));if(view.queueDismissedCount)queue.append(el('p',`${view.queueDismissedCount} dismissed request${view.queueDismissedCount===1?'':'s'}`));if(view.queueOtherCount)queue.append(el('p',`${view.queueOtherCount} request${view.queueOtherCount===1?'':'s'} to review`));if(!view.picker&&supports('view-requests'))queue.append(button({id:'view-requests',label:isolated('View requests','copy'),quiet:true}));content.prepend(queue);}
+    if(view.queueCount){const queue=el('div',null,'connection-queue');if(view.queuePendingCount)queue.append(el('h2',(view.queueOthers ? say("shared.queue_pending_count_other_requests_waiting", { queuePendingCount: view.queuePendingCount }) : say("shared.queue_pending_count_requests_waiting", { queuePendingCount: view.queuePendingCount }))));if(view.queueRecoveryCount)queue.append(el('p',say("shared.queue_recovery_count_transactions_to_review", { queueRecoveryCount: view.queueRecoveryCount })));if(view.queueRejectedCount)queue.append(el('p',say("shared.queue_rejected_count_rejected_requests", { queueRejectedCount: view.queueRejectedCount })));if(view.queueDismissedCount)queue.append(el('p',say("shared.queue_dismissed_count_dismissed_requests", { queueDismissedCount: view.queueDismissedCount })));if(view.queueOtherCount)queue.append(el('p',say("shared.queue_other_count_requests_to_review", { queueOtherCount: view.queueOtherCount })));if(!view.picker&&supports('view-requests'))queue.append(button({id:'view-requests',label:isolated(say("shared.view_requests"),'copy'),quiet:true}));content.prepend(queue);}
+    if (view.window === 'metamask' && view.request?.transaction && view.actions.some(action => action.id === 'send-request')) {
+      destination.append(el('p', say("shared.your_wallet_uses_its_own_connection"), 'connection-note connection-payment-route'));
+    }
     if(approvalSite){
       if(view.status.length)destination.append(status);
       if(wait)destination.append(wait);if(notice)destination.append(notice);
       const unit=el('section',null,'connection-approval-unit');unit.append(siteIdentity(view.request?.site||view.context.site));
       const decisions=el('div',null,'connection-actions connection-approve-actions');
       for(const a of [...view.actions].sort((a,b)=>Number(b.primary)-Number(a.primary)))decisions.append(button(a));
-      if(!supports('close-window')){const manual=el('p',windowManualClose(view.window),'connection-note');manual.dataset.focus='dismissal';manual.tabIndex=-1;decisions.append(manual);}
+      if(!supports('close-window')){const manual=el('p',say.again(windowManualClose(view.window)),'connection-note');manual.dataset.focus='dismissal';manual.tabIndex=-1;decisions.append(manual);}
       unit.append(decisions);destination.append(unit);
     }else if(!view.compact){if(view.status.length&&!status.parentNode){destination.append(status);}if(wait)destination.append(wait);if(notice)destination.append(notice);destination.append(controls);}
     else{if(notice)destination.append(notice);if(view.status.length)feedback.append(status);if(wait)feedback.append(wait);feedback.append(controls);}
     if(connectionNote&&status.parentNode)status.after(connectionNote);
-    for(const request of view.choices){const card=el('article',null,'connection-card connection-request connection-request-choice');const text=el('div');requestIdentity(request,text);card.append(text);if(supports('select-request'))card.append(button({id:'select-request',label:isolated('View request','copy'),quiet:true,key:`select-request:${request.id}`}));if(approvalSite)content.insertBefore(card,destination);else content.append(card);}
+    for(const request of view.choices){const card=el('article',null,'connection-card connection-request connection-request-choice');const text=el('div');requestIdentity(request,text);card.append(text);if(supports('select-request'))card.append(button({id:'select-request',label:isolated(say("shared.view_request"),'copy'),quiet:true,key:`select-request:${request.id}`}));if(approvalSite)content.insertBefore(card,destination);else content.append(card);}
     for (const choice of view.walletChoices || []) {
       if (!supports('select-wallet')) continue;
       const row = button({id:'select-wallet',label:isolated(choice.name,'wallet'),key:`select-wallet:${choice.id}`});
@@ -493,7 +506,7 @@ export function renderConnection(document, view) {
   }
   root.append(content);
   if(view.compact&&!approvalSite)root.append(feedback);
-  if(view.qrData){heading.hidden=true;content.replaceChildren();const dialog=el('section',null,'connection-dialog');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.setAttribute('aria-label','WalletConnect');const title=el('h2','WalletConnect');title.prepend(icon('walletconnect'));dialog.append(title);const qr=el('img',null,'connection-qr');qr.src=view.qrData;qr.alt='Wallet connection QR code';dialog.append(qr,el('p','Scan with your wallet.'),el('p','Or paste the copied link into your wallet.'));if(view.copyFeedback.length){const p=el('p',view.copyFeedback,'connection-copy-feedback');p.setAttribute('role','status');p.setAttribute('aria-live','polite');dialog.append(p);}if(!view.compact)dialog.append(controls);content.append(dialog);}
+  if(view.qrData){heading.hidden=true;content.replaceChildren();const dialog=el('section',null,'connection-dialog');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.setAttribute('aria-label','WalletConnect');const title=el('h2','WalletConnect');title.prepend(icon('walletconnect'));dialog.append(title);const qr=el('img',null,'connection-qr');qr.src=view.qrData;qr.alt=say("shared.wallet_connection_qr_code");dialog.append(qr,el('p',say("shared.scan_with_your_wallet")),el('p',say("shared.or_paste_the_copied_link_into_your_wallet")));if(view.copyFeedback.length){const p=el('p',view.copyFeedback,'connection-copy-feedback');p.setAttribute('role','status');p.setAttribute('aria-live','polite');dialog.append(p);}if(!view.compact)dialog.append(controls);content.append(dialog);}
   return root;
 }
 

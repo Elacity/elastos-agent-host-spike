@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { requireProductSmokePlaywright } from './product-smoke-browser.mjs';
-import { fixture } from './lib/wallet-extension-window-fixture.mjs';
+import { fixture } from './lib/wallet-home-question-fixture.mjs';
 import { runtimeView } from './lib/wallet-runtime-browser.mjs';
 
 // Home hands a payment over to MetaMask. The table has every way in which that
@@ -18,69 +18,91 @@ const answer = (method, error) => async f => {
     if (error) entry.reject(error); else entry.resolve(entry.result);
   }, { method, error });
 };
-const press = f => f.action('send-request').click();
+const press = f => f.press();
+// Home cannot write down a result. A no still reaches it, so a false one would show.
+const cannotRecord = f => f.top.evaluate(() => {
+  const send = runtimeFetch;
+  testState.tried = [];
+  window.runtimeFetch = (url, init) => {
+    const body = JSON.parse(init.body);
+    if (!url.endsWith('/complete') || body.declined) return send(url, init);
+    testState.tried.push(body);
+    return Promise.reject(Error('fixture recording failed'));
+  };
+});
+const UNSURE = /^Home could not confirm the result\./;
+const NO = /^Your wallet said no\. Nothing was signed\./;
+const OTHER_ADDRESS = /^Your wallet uses another address now\./;
+const OTHER_CHAIN = /^Select this wallet address and chain, then try again\./;
+const NOT_ASKED = /^Your wallet was not asked, so nothing was signed\./;
+const NOT_OFFERED = /^No wallet in this browser offers this address now\. Unlock your wallet .* Nothing was signed\.$/;
+const again = async f => { await f.again(); await press(f); assert.deepEqual(await f.ended(), { done: true }); return { told: 'sent', asked: 1 }; };
+const stopWaiting = async f => {
+  await f.top.waitForFunction(() => testState.pending.length);
+  await f.leave();
+};
 
-// `told`: nothing, "not asked", "declined" or "sent". `state`: what Home still has.
+// `told`: nothing, "not asked", "declined" or "sent". `status`: what Home still has.
+// `says`: how Home's question ended.
 const ENDS = [
-  // Before the handover: the request waits as before, and the same press sends it.
+  // Before the handover: the request waits as before, and the next question sends it.
   { name: 'another address is chosen in MetaMask', before: set({ walletAddress: OTHER }),
-    window: 'request-unsendable', told: 'nothing', status: 'pending', asked: 0,
-    after: async f => {
-      await set({ walletAddress: null })(f);
-      await f.action('refresh-status').click(); await f.state('transaction-waiting');
-      await press(f); await f.state('transaction-done');
-      return { told: 'sent', asked: 1 };
-    } },
+    says: NOT_OFFERED, told: 'nothing', status: 'pending', asked: 0,
+    after: async f => { await set({ walletAddress: null })(f); return again(f); } },
   { name: 'MetaMask is slow to name its address', before: f => f.top.evaluate(() => { testState.wallets[0].probePending = true; }),
     pass: f => f.top.clock.runFor(1000),
-    window: 'request-unsendable', told: 'nothing', status: 'pending', asked: 0,
-    after: async f => {
-      await f.top.evaluate(() => { testState.wallets[0].probePending = false; });
-      await f.action('refresh-status').click(); await f.state('transaction-waiting');
-      await press(f); await f.state('transaction-done');
-      return { told: 'sent', asked: 1 };
-    } },
+    says: NOT_OFFERED, told: 'nothing', status: 'pending', asked: 0,
+    after: async f => { await f.top.evaluate(() => { testState.wallets[0].probePending = false; }); return again(f); } },
   { name: 'Home has no yes for it yet', before: set({ mode: 'unconfirmed' }),
-    window: 'home-wallet-required', told: 'nothing', status: 'pending', asked: 0, ownWords: true },
+    says: NOT_ASKED, told: 'nothing', status: 'pending', asked: 0 },
   // After the handover and before MetaMask is asked: surely nothing.
   { name: 'the address changes during the handover', before: set({ accountDuringHandoff: OTHER }),
-    window: 'request-consumed', told: 'not asked', status: 'rejected', asked: 0 },
+    says: OTHER_ADDRESS, told: 'not asked', status: 'rejected', asked: 0 },
   { name: 'MetaMask stays on another chain', before: set({ refuseSwitch: true }),
-    window: 'request-consumed', told: 'not asked', status: 'rejected', asked: 0 },
+    says: OTHER_CHAIN, told: 'not asked', status: 'rejected', asked: 0 },
   { name: 'MetaMask cannot change the chain', before: set({ refuseSwitch: 'reject', switchRejection: { code: -32002, message: 'Already pending' } }),
-    window: 'transaction-wallet-error', told: 'not asked', status: 'rejected', asked: 0,
-    says: /^Nothing was sent\. Home could not ask your wallet\./m },
+    says: NOT_ASKED, told: 'not asked', status: 'rejected', asked: 0 },
   { name: 'the person says no to the other chain', before: set({ refuseSwitch: 'reject', switchRejection: { code: 4001, message: 'User rejected the request.' } }),
-    window: 'transaction-declined', told: 'declined', status: 'rejected', asked: 0 },
-  { name: 'the window is closed before MetaMask is asked',
+    says: NO, told: 'declined', status: 'rejected', asked: 0 },
+  { name: 'the person cancels before MetaMask is asked',
     before: f => f.top.evaluate(() => { const send = runtimeFetch; window.runtimeFetch = async (url, init) => {
       const reply = await send(url, init);
-      if (url.endsWith('/handoff')) document.querySelector('iframe').remove();
+      if (url.endsWith('/handoff')) document.querySelector('dialog.home-question .home-question-buttons > button:not(.home-question-yes)').click();
       return reply;
     }; }),
-    window: null, told: 'not asked', status: 'rejected', asked: 0 },
+    says: /^You said no/, told: 'not asked', status: 'rejected', asked: 0 },
   // MetaMask was asked.
   { name: 'the person says no to the payment', before: set({ mode: 'decline' }),
-    window: 'transaction-declined', told: 'declined', status: 'rejected', asked: 1 },
+    says: NO, told: 'declined', status: 'rejected', asked: 1 },
   { name: 'MetaMask fails after it was asked', before: set({ requestError: { method: 'eth_sendTransaction', message: 'Internal JSON-RPC error.' } }),
-    window: 'transaction-wallet-error', told: 'nothing', status: 'approved', asked: 1, says: /may have been sent/ },
+    says: UNSURE, told: 'nothing', status: 'approved', asked: 1 },
   { name: 'MetaMask answers without a number', before: set({ mode: 'pending' }),
     pass: async f => { await f.top.waitForFunction(() => testState.pending.length); await f.top.evaluate(() => testState.pending.pop().resolve('0x12')); },
-    window: 'transaction-wallet-error', told: 'nothing', status: 'approved', asked: 1, says: /may have been sent/ },
+    says: UNSURE, told: 'nothing', status: 'approved', asked: 1 },
   { name: 'MetaMask does not answer', before: set({ mode: 'pending' }),
-    pass: f => f.top.clock.runFor(61000),
-    window: 'transaction-timeout', told: 'nothing', status: 'approved', asked: 1,
+    pass: async f => {
+      await f.top.waitForFunction(() => testState.pending.length);
+      await f.top.clock.runFor(61000);
+      assert.equal(await f.top.evaluate(() => window.ended), null, 'Home keeps waiting for the wallet');
+      await f.leave();
+    },
+    says: UNSURE, told: 'nothing', status: 'approved', asked: 1,
     // The late answer still counts, whichever it is.
     after: async f => { await answer('eth_sendTransaction')(f); await f.top.waitForFunction(() => testState.receipts.length); return { told: 'sent', asked: 1 }; } },
-  { name: 'the window is closed while MetaMask asks, and the answer is no', before: set({ mode: 'pending' }),
-    pass: async f => { await f.top.waitForFunction(() => testState.pending.length); await f.top.evaluate(() => document.querySelector('iframe').remove()); },
-    window: null, told: 'nothing', status: 'approved', asked: 1,
+  { name: 'the person stops waiting while MetaMask asks, and the answer is no', before: set({ mode: 'pending' }),
+    pass: stopWaiting, says: UNSURE, told: 'nothing', status: 'approved', asked: 1,
     after: async f => { await answer('eth_sendTransaction', { code: 4001 })(f); await f.top.waitForFunction(() => testState.declines?.length); return { told: 'declined', asked: 1 }; } },
-  { name: 'the window is closed while MetaMask asks, and the answer is yes', before: set({ mode: 'pending' }),
-    pass: async f => { await f.top.waitForFunction(() => testState.pending.length); await f.top.evaluate(() => document.querySelector('iframe').remove()); },
-    window: null, told: 'nothing', status: 'approved', asked: 1,
+  { name: 'the person stops waiting while MetaMask asks, and the answer is yes', before: set({ mode: 'pending' }),
+    pass: stopWaiting, says: UNSURE, told: 'nothing', status: 'approved', asked: 1,
     after: async f => { await answer('eth_sendTransaction')(f); await f.top.waitForFunction(() => testState.receipts.length); return { told: 'sent', asked: 1 }; } },
-  { name: 'the payment is made', before: async () => {}, window: 'transaction-done', told: 'sent', status: undefined, asked: 1 },
+  { name: 'Home cannot record the payment',
+    before: cannotRecord,
+    says: UNSURE, told: 'nothing', status: 'approved', asked: 1,
+    after: async f => {
+      assert.deepEqual(await f.top.evaluate(() => testState.tried.map(body => body.transaction_hash)), ['0x' + 'aa'.repeat(32)]);
+      return { told: 'nothing', asked: 1 };
+    } },
+  { name: 'the payment is made', before: async () => {}, says: null, told: 'sent', status: undefined, asked: 1 },
 ];
 
 async function known(f) {
@@ -97,21 +119,20 @@ async function known(f) {
 for (const end of ENDS) test(`a handover to MetaMask ends: ${end.name}`, { timeout: 30000 }, async () => {
   const browser = await playwright.chromium.launch({ headless: true });
   try {
-    const f = await fixture(browser, 'metamask', { saved: true, requests: 'transaction', pictures: false,
+    const f = await fixture(browser, 'metamask', { requests: 'transaction',
       wallets: [{ rdns: 'io.metamask', uuid: 'test', name: 'MetaMask', icon: null }] });
     try {
-      await f.state('transaction-waiting');
       await end.before(f);
       await press(f);
       await end.pass?.(f);
-      if (end.window) await f.state(end.window);
-      else await f.top.waitForFunction(asked => document.querySelector('iframe') === null && (asked || !homeWorks()), end.asked > 0);
+      const ended = await f.ended();
       // The last word to Home is spoken when Home's own work is over.
       if (end.told !== 'nothing') await f.top.waitForFunction(() => !homeWorks());
       assert.deepEqual(await known(f), { told: end.told, status: end.status, asked: end.asked });
-      if (end.window && !end.ownWords) await f.assertShared();
-      if (end.says) assert.match(await f.frame.locator('body').innerText(), end.says);
-      if (end.told === 'not asked' && end.window) assert.doesNotMatch(await f.frame.locator('body').innerText(), /may have been sent/);
+      if (end.says) {
+        assert.match(ended.says, end.says);
+        assert.equal(ended.unsure, end.says === UNSURE);
+      } else assert.deepEqual(ended, { done: true });
       if (end.after) {
         const { told, asked } = await end.after(f);
         const late = await known(f);
@@ -121,16 +142,59 @@ for (const end of ENDS) test(`a handover to MetaMask ends: ${end.name}`, { timeo
   } finally { await browser.close(); }
 });
 
+for (const kind of ['metamask', 'unisat']) {
+  test(`Home cannot record a successful ${kind} signature`, { timeout: 30000 }, async () => {
+    const browser = await playwright.chromium.launch({ headless: true });
+    try {
+      const f = await fixture(browser, kind, { requests: true });
+      try {
+        await cannotRecord(f);
+        await press(f);
+        const ended = await f.ended();
+        await f.top.waitForFunction(() => !homeWorks());
+        const method = kind === 'metamask' ? 'personal_sign' : 'signMessage';
+        assert.match(ended.says, UNSURE);
+        assert.equal(ended.unsure, true);
+        assert.equal(await f.top.evaluate((method) => testState.calls.filter((call) => call.method === method).length, method), 1);
+        assert.deepEqual(await f.top.evaluate((kind) => testState.tried.map((body) => body.signature === proofOf(kind, testState.address, 'Isolated app request')), kind), [true]);
+        assert.equal(await f.top.evaluate(() => (testState.declines || []).length), 0);
+        assert.equal(await f.top.evaluate(() => testState.receipts.length), 0);
+        assert.equal(await f.top.evaluate(() => testState.requests[0]?.status), 'approved');
+      } finally { await f.close(); }
+    } finally { await browser.close(); }
+  });
+}
+
 test('a wallet that was asked is never told as not asked, also when Home hears of its no late', { timeout: 30000 }, async () => {
   const browser = await playwright.chromium.launch({ headless: true });
   try {
-    const f = await fixture(browser, 'metamask', { saved: true, requests: 'transaction', pictures: false });
+    const f = await fixture(browser, 'metamask', { requests: 'transaction' });
     try {
       // Runtime took the handover, and its reply was lost: nothing is told, so it stays not known.
       await set({ lostHandoff: true })(f);
-      await press(f); await f.state('transaction-wallet-error');
+      await press(f);
+      const ended = await f.ended();
       assert.deepEqual(await known(f), { told: 'nothing', status: 'approved', asked: 0 });
-      assert.match(await f.frame.locator('body').innerText(), /may have been sent/);
+      assert.match(ended.says, UNSURE);
+      assert.equal(ended.unsure, true);
+    } finally { await f.close(); }
+  } finally { await browser.close(); }
+});
+
+test('UniSat on another chain than Bitcoin asks for Bitcoin and connects after that', { timeout: 30000 }, async () => {
+  const browser = await playwright.chromium.launch({ headless: true });
+  try {
+    const f = await fixture(browser, 'unisat');
+    try {
+      await set({ network: 'unknown' })(f);
+      await press(f);
+      await f.retry();
+      assert.equal(await f.status.textContent(), 'Switch UniSat to Bitcoin, then try again.');
+      assert.equal(await f.top.evaluate(() => testState.receipts.length), 0);
+      await set({ network: 'livenet' })(f);
+      await press(f);
+      assert.deepEqual(await f.ended(), { done: true });
+      assert.equal(await f.top.evaluate(() => testState.receipts.length), 1);
     } finally { await f.close(); }
   } finally { await browser.close(); }
 });
@@ -210,7 +274,13 @@ test('Activity says what nobody knows, looks at the chain, and lets only the per
   await end.click();
   await sheet.getByRole('button', { name: 'It was not sent', exact: true }).click();
   await frame.locator('#wallet-status').filter({ hasText: 'Ended as not sent. You can start it again in the app that asked for it.' }).waitFor();
-  await rows.filter({ hasText: 'You said this was not sent' }).waitFor();
+  const ended = rows.filter({ hasText: 'You said this was not sent' });
+  await ended.waitFor();
+  // The person's word is no proof: how much went to whom and the warning stay.
+  assert.match(await ended.innerText(), new RegExp(`1 ELA on Elastos Smart Chain to ${OTHER}`));
+  assert((await ended.innerText()).includes(WAITS));
+  assert.equal(await ended.locator('.wallet-activity-icon').textContent(), '!');
+  assert(!(await rows.filter({ hasText: 'but your wallet reported it as sent' }).innerText()).includes(WAITS), 'of that one it is known');
   assert.deepEqual(sent, [{ not_sent: true }, { not_sent: true }]);
   assert.equal(await frame.locator('[data-wallet-payment]').count(), 0);
 });

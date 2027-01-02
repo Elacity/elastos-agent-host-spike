@@ -2068,6 +2068,27 @@ async fn hosted_decisions_reach_only_the_owner_home_badge_and_events() {
     let owner_home = home_summary_notifications(&app, &owner.home_token).await;
     assert!(home_entries_of_kind(&owner_home, "hosted_route_decision").is_empty());
     assert_eq!(owner_home["attention_count"], 0, "{owner_home}");
+    // What a start of Home ended is asked for once more, and Home's own news say why.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use crate::api::model_provider_egress_decision as egress;
+        let proof = owner.proof_binding_id.as_str();
+        let scope = egress::EgressScope {
+            configuration_id: "c".repeat(64),
+            ..scope
+        };
+        let first = egress::request(dir.path(), &scope, Some(proof)).unwrap();
+        egress::approve(dir.path(), &first, proof).unwrap();
+        egress::home_starts(dir.path());
+        egress::request(dir.path(), &scope, Some(proof)).unwrap();
+        let owner_home = home_summary_notifications(&app, &owner.home_token).await;
+        let cards = home_entries_of_kind(&owner_home, "hosted_route_decision");
+        assert_eq!(cards.len(), 1, "{owner_home}");
+        assert_eq!(
+            cards[0]["body"],
+            "Home was started again. Allow it once more."
+        );
+    }
     // Owner decisions stay private: a guest's Home sees no change.
     assert!(!home_inbox_changed(&app, &guest.home_token, &mut guest_cursor).await);
 }
@@ -2320,6 +2341,7 @@ async fn owner_end_failed_save_preserves_admission_and_saved_connection() {
 #[tokio::test]
 async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send() {
     use crate::api::model_provider_egress::{fetch_validation, ValidationEndpoint};
+    use elastos_common::test_process::TestCommand as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     struct ImmutableDecision(std::path::PathBuf);
@@ -2328,7 +2350,7 @@ async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send()
             let _ = std::process::Command::new("/usr/bin/chflags")
                 .arg("nouchg")
                 .arg(&self.0)
-                .status();
+                .test_status();
         }
     }
 
@@ -2447,7 +2469,7 @@ async fn owner_end_commits_before_cancellation_and_failed_write_preserves_send()
                 assert!(std::process::Command::new("/usr/bin/chflags")
                     .arg("uchg")
                     .arg(&path)
-                    .status()
+                    .test_status()
                     .unwrap()
                     .success());
                 Some(cleanup)

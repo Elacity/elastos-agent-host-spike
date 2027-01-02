@@ -15,8 +15,8 @@
 //! use elastos_crosvm::{CrosvmProvider, CrosvmConfig};
 //!
 //! let config = CrosvmConfig::new()
-//!     .with_crosvm_bin("/home/alice/.local/share/elastos/bin/crosvm")
-//!     .with_kernel_path("/home/alice/.local/share/elastos/bin/vmlinux");
+//!     .with_crosvm_bin("/opt/elastos/bin/crosvm")
+//!     .with_kernel_path("/opt/elastos/bin/vmlinux");
 //!
 //! let provider = CrosvmProvider::new(config)?;
 //! ```

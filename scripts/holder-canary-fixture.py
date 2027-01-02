@@ -11,6 +11,7 @@ import platform
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -22,6 +23,13 @@ def fixture_records_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def record_installed_apps(data, helper):
+    """What an installation writes down about the app folders of a Home. A copy of a Home has no such record of its own."""
+    if (data / "capsules").is_dir():
+        subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("record-installed-apps.py")), str(data), str(helper)],
+                       check=True, timeout=600, stdout=sys.stderr)
 
 
 def sha(path):
@@ -409,6 +417,8 @@ def sign_install(home, data, runtime, environment, preserve_source=False, packag
                       if bundle_cid_bin is not None else fixture.bundle_helper())
             components = fixture.installed(data, component_platform(), helper)
             record_fields = fixture.release_fields(components, version, sign)
+            # The folders are as this Home will start them now, and stand at a place of their own.
+            record_installed_apps(data, helper)
         release = json.dumps(sign({**record_fields, "schema": "elastos.release/v1", "version": version, "channel": channel,
             "platforms": {release_platform(): {"binary": descriptor(runtime),
                                                "components": descriptor(data / "components.json")}}},

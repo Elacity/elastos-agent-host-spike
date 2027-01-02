@@ -5,9 +5,11 @@
 // Recovery Kit was made. `asked` lists every change that the page asked for.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import http from "node:http";
+import { VIEW, realDesktop as http } from "./home-desk-server.mjs";
 import { extname } from "node:path";
-import { makeAppearanceRecord } from "../system-uiux-fixture.mjs";
+import { inertSystemApiResponse, makeAppearanceRecord, makeSystemSummary } from "../system-uiux-fixture.mjs";
+import { answerScreens, createHome, plain } from "./app-screen-fixture.mjs";
+import { contentOf, openTarget, welcomeAway } from "./home-place.mjs";
 
 const capsules = new URL("../../capsules/", import.meta.url);
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
@@ -19,23 +21,19 @@ export const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, is
 export const PHRASE = "seven maple lanterns";
 // What Home answers to a passphrase that does not open it.
 export const REFUSED = "Home unlock failed. If the passphrase is lost, Home cannot reset it.";
-const app = (target, title) => ({ target, title, description: title, role: "app", target_kind: "app", attach_kind: "iframe",
+const app = (target, title) => ({ target, title, description: title, role: "app", target_kind: "app", attach_kind: "screen", route: "",
   icon: [64, 128, 256].map((size) => ({ size, route: `/apps/${target}/icons/icon-${size}.png` })) });
 const TARGETS = [app("assistant", "Assistant"), app("chat-room", "Chat"), app("people", "People"), app("browser", "Browser"),
   app("library", "Library"), app("wallet", "Wallet"), app("marketplace", "Marketplace"), app("system", "System")];
-// An app window that only says that it is there.
-const quiet = `<!doctype html><title>App</title><body style="margin:0;background:#0b0d10"><script>
-  const homeToken = new URLSearchParams(location.hash.slice(1)).get("home_token");
-  top.postMessage({ type: "home:app-ready", homeToken }, "*");
-</script>`;
-
 const fresh = () => ({ name: "", registered: false, session: "", signIns: 0, kek: "none", locked: false, phrase: "",
   kit: false, kitPassword: null, layout: null, windows: { browser_context_id: "", root_shell: "home-gui", windows: [] },
   targets: TARGETS, asked: [], launched: [], refuse: {}, hold: {}, guests: false,
   // Who signs in next, and whether another owner is signed in elsewhere, so that a sign-out here does not lock Home.
   person: PERSON, role: "admin", ownerElsewhere: false,
-  // The page in every app window, if the quiet one is not enough.
-  window: "" });
+  // What each app shows (app-screen-fixture.mjs), if its name is not enough, and its runs.
+  screens: {}, runs: {},
+  // What else the Runtime answers.
+  answers: {} });
 // A Home that somebody set up: signed out, with a passphrase, and locked after its computer started again.
 export const RESTARTED = { name: "Maya", registered: true, kek: "passphrase-argon2id", locked: true, phrase: PHRASE, kit: true };
 
@@ -51,8 +49,8 @@ function summary(home) {
       ? { signed_in: true, principal_id: home.person, session_id: home.session, proof_binding_id: "proof:one" } : { signed_in: false },
     browser_state: { schema: "elastos.home.browser-state/v1", principal_id: home.person, localhost_root: ROOT,
       layout: home.layout, recent_targets: [], session: home.windows },
-    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-gui", candidates: [{ name: "home-gui", title: "Desktop",
-      description: "Desktop", route: "/apps/home-gui/", role: "shell", trust_state: "trusted", launchable: true }] },
+    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-desk", candidates: [{ name: "home-desk", title: "Desktop",
+      description: "Desktop", route: "/apps/home/gui/", role: "shell", trust_state: "trusted", launchable: true }] },
     appearance: makeAppearanceRecord({ revision: 0, accent: "blue", dock_auto_hide: false, background_overlay_enabled: false }),
     runtime: { running: true, kind: "local", version: "3.0.0", running_capsules: [] },
     site: { staged: false }, room: { pending_requests: [], active_sessions: [] },
@@ -69,6 +67,9 @@ function summary(home) {
 
 function answersOf(home) {
   const status = () => ({ locked: home.locked, kek_backend: home.kek, legacy_plaintext_keys_present: home.kek === "legacy-plaintext", later: false,
+    opens_by_itself: home.itself === true,
+    ...(home.locked && home.stayedLocked ? { stayed_locked: home.stayedLocked } : {}),
+    ...(!home.locked && home.notCovered ? { not_covered: home.notCovered } : {}),
     ...(!home.locked && home.walletClosed ? { wallet_closed: home.walletClosed } : {}) });
   const signedIn = (schema) => {
     home.session = `auth:${home.signIns += 1}`;
@@ -112,8 +113,18 @@ function answersOf(home) {
       if (body.step_up_token !== "one-time") return [428, "Home needs your fingerprint, face or PIN again. Press the button once more."];
       if (body.passphrase !== home.phrase) return [401, "That is not the passphrase you have now. Nothing was changed."];
       home.phrase = body.new_passphrase;
-      return { note: home.note || null };
+      return { ...status(), note: home.note || null };
     },
+    "POST /api/auth/home/open-by-itself": (body) => {
+      home.asked.push(["itself", body]);
+      if (home.guest) return [403, ""];
+      if (body.step_up_token !== "one-time") return [428, "Home needs your fingerprint, face or PIN again. Press the button once more."];
+      if (body.passphrase !== home.phrase) return [401, "That is not the passphrase you have now. Nothing was changed."];
+      if (home.noPlace) return [503, "Home cannot write beside its data folder, so it cannot open by itself."];
+      home.itself = true;
+      return status();
+    },
+    "POST /api/auth/home/stay-locked": (body) => { home.asked.push(["stay-locked", body]); home.itself = false; return status(); },
     "GET /api/auth/recovery/status": () => ({ principal_id: PERSON, localhost_root: ROOT }),
     "POST /api/auth/passkey-step-up/begin": (body) => {
       home.asked.push(["finger", body.operation, body.request]);
@@ -150,10 +161,24 @@ function answersOf(home) {
     },
     "POST /api/apps/home/launch": ({ target, query }) => {
       if (!home.session) return [401, ""];
-      if (target !== "home-gui") home.launched.push([target, query || {}]);
-      const route = target === "home-gui" ? `/apps/home-gui/?${new URLSearchParams(query)}` : "/apps/quiet/";
-      return { target, title: home.targets.find((one) => one.target === target)?.title || target, attach_kind: "iframe", launch_status: "launched",
-        expires_at: Math.floor(Date.now() / 1000) + 3600, route: `${route}#home_token=${target}-${home.launches = (home.launches || 0) + 1}` };
+      home.launched.push([target, query || {}]);
+      const answer = { target, title: home.targets.find((one) => one.target === target)?.title || target, launch_status: "launched",
+        expires_at: Math.floor(Date.now() / 1000) + 3600 };
+      const token = `${target}-${home.launches = (home.launches || 0) + 1}`;
+      // Home's own page for System is the real one, drawn by Home.
+      if (target === "system") {
+        return { ...answer, attach_kind: "settings", route: "", app: target, window: 0, app_token: token, query: query || {} };
+      }
+      const run = home.runs[query?.run] ? query.run : `run-${home.launches}`;
+      const shown = home.runs[run] ||= createHome();
+      if (!shown.revision) shown.present(home.screens[target] || plain(answer.title));
+      shown.tokens.add(token);
+      return { ...answer, attach_kind: "screen", route: "", capsule_id: run, app: target, run, window: 0, app_token: token };
+    },
+    "GET /api/apps/system/summary": () => {
+      const said = makeSystemSummary(makeAppearanceRecord({}));
+      said.access.role = home.role;
+      return said;
     },
     "POST /api/home/cli-mint/waiting": () => ({ schema: "elastos.home.cli-mint.waiting.result/v1", requests: home.terminals || [] }),
     "POST /api/home/publisher-trust/waiting": () => ({ requests: [], trusted_publishers: [] }),
@@ -164,11 +189,14 @@ function answersOf(home) {
 // `state` is what is different from a new Home. A route in `refuse` answers
 // once with that [status, words]; a route in `hold` waits for that promise.
 export async function serveHome(t, state = {}) {
-  const home = { ...fresh(), ...state }, answers = answersOf(home);
+  const home = { ...fresh(), ...state }, answers = { ...answersOf(home), ...home.answers };
   const server = http.createServer(async (request, response) => {
-    const { pathname } = new URL(request.url, "http://localhost");
+    const url = new URL(request.url, "http://localhost"), { pathname } = url;
     if (request.method === "OPTIONS") return response.writeHead(204, open).end();
     if (pathname.startsWith("/api/")) {
+      const send = (status, body, type = "application/json") => response.writeHead(status, { ...open, "content-type": type })
+        .end(Buffer.isBuffer(body) || typeof body === "string" ? body : JSON.stringify(body));
+      if (await answerScreens(home, { request, response, url, send }) !== false) return undefined;
       const route = `${request.method} ${pathname}`, chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       if (pathname.endsWith("/events/stream")) return response.writeHead(404, open).end();
@@ -176,24 +204,30 @@ export async function serveHome(t, state = {}) {
       const refused = home.refuse[route];
       delete home.refuse[route];
       const locked = home.session && home.locked && pathname.startsWith("/api/apps/") && [423, JSON.stringify({ code: "home_locked" })];
-      const answer = refused || locked || (answers[route]?.(JSON.parse(Buffer.concat(chunks).toString() || "{}")) ?? {});
+      const answer = refused || locked || (answers[route]?.(JSON.parse(Buffer.concat(chunks).toString() || "{}"), home) ?? inertSystemApiResponse(pathname) ?? {});
       return Array.isArray(answer)
         ? response.writeHead(answer[0], { ...open, "content-type": "text/plain" }).end(answer[1])
         : response.writeHead(200, { ...open, "content-type": "application/json" }).end(JSON.stringify(answer));
     }
     await home.hold[`GET ${pathname}`];
-    if (pathname === "/apps/quiet/") return response.writeHead(200, { ...open, "content-type": "text/html" }).end(home.window || quiet);
     try {
       const [, name, path] = pathname.match(/^\/apps\/([a-z-]+)\/([\w./-]*)$/);
       const icon = /^icons\/icon-\d+\.png$/.test(path);
-      assert((icon || ["home", "home-gui"].includes(name)) && !path.includes(".."));
+      assert((icon || name === "home") && !path.includes(".."));
       const file = path || "index.html", at = (folder) => readFile(new URL(`${name}/${folder}${file}`, capsules));
       const body = await at("browser/").catch((error) => { if (!icon) throw error; return at(""); });
       response.writeHead(200, { ...open, "content-type": types[extname(file)] || "application/octet-stream" }).end(body);
     } catch {
       response.writeHead(404, open).end();
     }
-  });
+  }, { view: async () => {
+    // The start of the desktop, held and refused as any other answer.
+    const route = "POST /api/apps/home/launch";
+    await home.hold[route];
+    const refused = home.refuse[route];
+    delete home.refuse[route];
+    return refused || (home.session ? [200, VIEW] : [401, ""]);
+  } });
   await new Promise((ready, reject) => server.once("error", reject).listen(0, "127.0.0.1", ready));
   t.after(() => { server.closeAllConnections(); return new Promise((done) => server.close(done)); });
   return { home, address: `http://localhost:${server.address().port}/apps/home/` };
@@ -230,8 +264,19 @@ export async function openDoor(t, browser, state = {}, options = DESK) {
   page.on("pageerror", (error) => errors.push(error.message));
   page.setDefaultTimeout(10_000);
   await page.goto(address);
-  return { home, page, context, address, errors, desktop: page.frameLocator("#active-shell-frame") };
+  return { home, page, context, address, errors, desktop: page };
 }
+
+/** Opens an app, or a part of Home's own page for System, in a window of the desktop, and gives what stands in it. */
+export async function openApp({ page, desktop }, target, query = {}) {
+  await desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
+  await welcomeAway(desktop);
+  await openTarget(page, target, query);
+  const holder = desktop.locator(`section.window[data-target="${target}"] .window-frame`).last();
+  await holder.waitFor();
+  return target === "system" ? holder : contentOf(holder);
+}
+export const openSystem = (view, settings = "security") => openApp(view, "system", { settings, view: "page" });
 
 // Every word a person sees or hears on the page, without what is hidden.
 export const words = (page) => page.evaluate(() => {
@@ -253,7 +298,7 @@ export async function fits(page, locator) {
 
 // The mean brightness (0 to 255) of the picture on the screen: its middle and eight spots at its rim,
 // where no sheet lies, however large its letters are on this computer.
-export async function brightness(page) {
+export async function brightness(page, rows = [0.01, 0.5, 0.99]) {
   // What is there now. page.screenshot() waits until the page has all its pictures.
   const look = await page.context().newCDPSession(page);
   const { data: shot } = await look.send("Page.captureScreenshot", { format: "png" });
@@ -261,17 +306,17 @@ export async function brightness(page) {
   // In a window of its own: on a Mac a tab that comes back to the front has another size.
   const eye = await page.context().browser().newPage();
   try {
-    return await eye.evaluate(async (data) => {
+    return await eye.evaluate(async ([data, heights]) => {
       const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
       const canvas = new OffscreenCanvas(image.width, image.height), at = canvas.getContext("2d");
       at.drawImage(image, 0, 0);
       let sum = 0;
-      for (const x of [0.01, 0.5, 0.99]) for (const y of [0.01, 0.5, 0.99]) {
+      for (const x of [0.01, 0.5, 0.99]) for (const y of heights) {
         const [r, g, b] = at.getImageData(Math.floor(image.width * x), Math.floor(image.height * y), 1, 1).data;
         sum += (r + g + b) / 3;
       }
       return sum / 9;
-    }, shot);
+    }, [shot, rows]);
   } finally {
     await eye.close();
   }

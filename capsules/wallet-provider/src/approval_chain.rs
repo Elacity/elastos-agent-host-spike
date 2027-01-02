@@ -16,7 +16,9 @@ pub(super) fn validate_chain_outcome_target(
     {
         return Err("validated Chain outcome approval binding mismatch".to_string());
     }
-    if request.status != ApprovalStatus::Completed || request.intent != "transaction_intent" {
+    if !(request.status == ApprovalStatus::Completed || sent_after_given_up(request))
+        || request.intent != "transaction_intent"
+    {
         return Err(
             "validated Chain outcome requires a completed transaction approval".to_string(),
         );

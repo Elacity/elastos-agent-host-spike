@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readSigninChoice,saveSigninChoice} from '../capsules/home/browser/wallet-signin-options.mjs';
+import { spoken } from "./words.mjs";
 
 const oldKey='elastos.signin.choice.v1', newKey='elastos.home.signin-choice';
 const storage=()=>{const values=new Map();return {values,getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};};
@@ -33,7 +34,7 @@ test('stored sign-in choice rejects wallet addresses and malformed connector ids
 test('the rc.1 Undo witness keeps its pinned production implementation',async()=>{
   const {readFile}=await import('node:fs/promises');
   const {createHash}=await import('node:crypto');
-  const source=await readFile(new URL('../elastos/crates/elastos-server/tests/fixtures/wallet_signin_rc1.rs',import.meta.url),'utf8');
+  const source=spoken(await readFile(new URL('../elastos/crates/elastos-server/tests/fixtures/wallet_signin_rc1.rs',import.meta.url),'utf8'));
   const production=source.split('\n').slice(3).join('\n');
   // Upstream pins the whole rc.1 file (ac90eb6b...). This fork has no #[allow], so the
   // v2.0.2 sync dropped only the items Undo does not reach and named the unread
@@ -54,7 +55,7 @@ test('Home and System load the current sign-in module graph after an update',asy
   const modules=(await readdir(home)).filter(name=>/^wallet-signin.*\.mjs$/.test(name));
   const sources=await Promise.all([...modules.map(name=>new URL(name,home)),
     new URL('shell-auth.js',home),new URL('home-shell-host.js',home),
-    new URL('../capsules/system/browser/system.js',import.meta.url),
+    new URL('../capsules/home/browser/settings/system.js',import.meta.url),
     new URL('lib/wallet-signin-fixture.mjs',import.meta.url),
     new URL('../capsules/wallet/browser/wallet.js',import.meta.url)
   ].map(path=>readFile(path,'utf8')));
@@ -65,17 +66,19 @@ test('Home and System load the current sign-in module graph after an update',asy
   assert.ok(imports>10);
   const homePage=await readFile(new URL('index.html',home),'utf8');
   const host=await readFile(new URL('home-shell-host.js',home),'utf8');
-  const systemPage=await readFile(new URL('../capsules/system/browser/index.html',import.meta.url),'utf8');
-  const frameVersion = 'home-sixth-1';
+  const systemPage=spoken(await readFile(new URL('../capsules/home/browser/settings/index.html',import.meta.url),'utf8'));
+  const hostVersion = 'home-20261227b';
+  const frameVersion = 'home-31-2';
   const loadsFrame = (page, shell) =>
-    page.includes(`./home-shell-host.js?v=${frameVersion}"`) &&
+    page.includes(`./home-shell-host.js?v=${hostVersion}"`) &&
     shell.includes(`./home-frame.js?v=${frameVersion}"`);
-  const stale = (source) => source.replaceAll(frameVersion, 'home-frame-app-title-picker-media-4');
+  const stale = (source) => source.replaceAll(hostVersion, 'home-31-0')
+    .replaceAll(frameVersion, 'home-frame-app-title-picker-media-4');
   assert.equal(loadsFrame(homePage, host), true);
   assert.equal(loadsFrame(stale(homePage), host), false);
   assert.equal(loadsFrame(homePage, stale(host)), false);
   assert.match(host,/shell-auth\.js\?v=home-sixth-1/);
-  assert.match(systemPage,/system\.js\?v=no-server-1/);
+  assert.match(systemPage,/system\.js\?v=home-20261227b/);
 });
 
 test('the browser fixture replaces the current Home entry module',async()=>{

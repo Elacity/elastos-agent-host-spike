@@ -2,6 +2,7 @@
 // both plain zip files. Everything here runs on bytes an author chose, so every
 // field is checked before it is used and every read is bounded by the buffer.
 
+import "./words.js";
 export const MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 export const METHOD_STORED = 0;
 export const METHOD_DEFLATE = 8;
@@ -23,14 +24,14 @@ const FLAG_ENCRYPTED = 0x0001;
 const FLAG_STRONG_ENCRYPTION = 0x0040;
 const FLAG_MASKED_DIRECTORY = 0x2000;
 
-const NOT_AN_ARCHIVE = "This file is not a readable archive.";
-const DAMAGED = "This archive is damaged.";
-const ENCRYPTED = "This archive is password protected.";
-const UNSUPPORTED_FORMAT = "This archive uses a layout this reader cannot open.";
-const UNSUPPORTED_METHOD = "This archive uses a compression method this reader cannot open.";
-const UNSAFE_PATH = "This archive contains an unsafe file path.";
-const TOO_LARGE = "This archive contains an item that is too large to open.";
-const UNREADABLE_NAME = "This archive uses file names this reader cannot read.";
+const NOT_AN_ARCHIVE = say("elacity-reader.this_file_is_not_a_readable_archive");
+const DAMAGED = say("elacity-reader.this_archive_is_damaged");
+const ENCRYPTED = say("elacity-reader.this_archive_is_password_protected");
+const UNSUPPORTED_FORMAT = say("elacity-reader.this_archive_uses_a_layout_this_reader_cannot");
+const UNSUPPORTED_METHOD = say("elacity-reader.this_archive_uses_a_compression_method_this");
+const UNSAFE_PATH = say("elacity-reader.this_archive_contains_an_unsafe_file_path");
+const TOO_LARGE = say("elacity-reader.this_archive_contains_an_item_that_is_too");
+const UNREADABLE_NAME = say("elacity-reader.this_archive_uses_file_names_this_reader");
 
 function fail(message) {
   throw new Error(message);
@@ -66,7 +67,9 @@ function u32(view, at, message) {
 }
 
 function requireOpenableFlags(flags) {
-  if (flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION | FLAG_MASKED_DIRECTORY)) fail(ENCRYPTED);
+  if (flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION | FLAG_MASKED_DIRECTORY)) {
+    throw Object.assign(new Error(ENCRYPTED), { why: "locked" });
+  }
 }
 
 function requireOpenableMethod(method) {

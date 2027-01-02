@@ -11,6 +11,7 @@ use crate::{
     update::compare_release_versions,
 };
 use anyhow::{ensure, Context, Result};
+use elastos_runtime::signature::SignatureVerifier;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +29,9 @@ const FILE: &str = "ElastOS/System/Auth/publisher-catalog-cursors.json";
 const SCHEMA: &str = "elastos.apps.catalog-cursors/v1";
 const MAX_CURSORS: usize = 128;
 const MAX_CURSOR_BYTES: usize = 256 * 1024;
+pub(crate) const STALE: &str = "Stale catalog";
+pub(crate) const UNAPPROVED: &str = "Unapproved publisher";
+const NOBODY_TO_ASK: &str = "No trusted source for this publisher";
 /// After one place has given a catalog, the others have this long for theirs.
 const OTHERS_WAIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 60 });
 
@@ -113,7 +117,7 @@ async fn lock_cursor(dir: &Path, next: Cursor) -> Result<(FileLock, Store)> {
         {
             ensure!(
                 next.last_verified_sequence >= old.last_verified_sequence,
-                "Stale catalog"
+                STALE
             );
             ensure!(
                 next.last_verified_sequence != old.last_verified_sequence
@@ -187,7 +191,7 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()
     ensure!(bundle.cid().to_string() == entry.bundle_cid);
     let app = admission::admit_bundle_manifest(&bundle)?;
     ensure!(
-        app.kind == admission::BundleKind::Program
+        app.kind == entry.offers().bundle_kind()
             && app.manifest.name == entry.name
             && app.manifest.version == entry.version
             && app.pins.iter().map(|(_, cid)| cid).eq(&entry.requires_cids)
@@ -196,13 +200,33 @@ fn unpack(mut file: fs::File, root: &Path, entry: &CatalogAppEntry) -> Result<()
 }
 
 async fn trusted(runtime: &Runtime, did: &str) -> Result<()> {
+    let trust = runtime.signature_verifier().await;
+    approved(&trust, did)
+}
+
+/// Refuse the list of a publisher whom the owner does not approve now.
+pub(crate) fn approved(trust: &SignatureVerifier, did: &str) -> Result<()> {
     let key = crate::crypto::decode_did_key(did)?;
-    let verifier = runtime.signature_verifier().await;
     ensure!(
-        !key.is_weak() && admission::signer_fingerprint_is_approved(&verifier, did, &key),
-        "Unapproved publisher"
+        !key.is_weak() && admission::signer_fingerprint_is_approved(trust, did, &key),
+        UNAPPROVED
     );
     Ok(())
+}
+
+/// Whom this Home trusts, read now. Settings that cannot be read are an error:
+/// they do not say that nobody is trusted.
+#[cfg(unix)]
+pub(crate) fn trust_now(dir: &Path) -> Result<SignatureVerifier> {
+    if let Some(rows) = crate::config_file::read(dir)?.remove("trusted_publishers") {
+        rows.try_into::<Vec<elastos_runtime::bootstrap::TrustedPublisher>>()?;
+    }
+    Ok(crate::runtime::home_verifier(dir)?)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn trust_now(_: &Path) -> Result<SignatureVerifier> {
+    anyhow::bail!("Catalog storage unsupported")
 }
 
 async fn pin_already_staged(runtime: &Runtime, dir: &Path, cid_text: &str) -> Result<bool> {
@@ -318,6 +342,12 @@ async fn fetch_from(
     Ok(file)
 }
 
+/// Where Home asks for this publisher's catalog: the source that its owner
+/// added, or else the address that an installed app or service came from.
+pub fn publisher_catalog_source(dir: &Path, publisher_did: &str) -> Result<TrustedSource> {
+    app_install::refresh_source(dir, publisher_did)?.context("No trusted source for this publisher")
+}
+
 /// The publisher's catalog as this place has it, and its hash.
 async fn read_catalog(
     dir: &Path,
@@ -395,9 +425,7 @@ pub async fn refresh_by_running_home(data_dir: &Path, publisher_did: &str) -> Re
         .json(&serde_json::json!({"publisher_did": publisher_did}))
         .send()
         .await
-        .context(
-            "Home stopped before the refresh ended. Start Home, then run this command again.",
-        )?;
+        .context(say!("server.home_stopped_before_the_refresh_ended_start"))?;
     if !response.status().is_success() {
         anyhow::bail!(response.text().await?);
     }
@@ -405,7 +433,8 @@ pub async fn refresh_by_running_home(data_dir: &Path, publisher_did: &str) -> Re
 }
 
 /// What the command adds when no Home runs and the saved places do not answer.
-pub const HOME_FINDS_PUBLISHERS: &str = "The files of this publisher did not load from where Home saved them. Start Home, then run this command again. A running Home also finds a publisher who has a new address or a new computer.";
+pub const HOME_FINDS_PUBLISHERS: &str =
+    say!("server.the_files_of_this_publisher_did_not_load_from");
 
 /// The refresh of the command while no Home runs, from the saved places only.
 pub async fn refresh_publisher_catalog<'a>(
@@ -418,51 +447,149 @@ pub async fn refresh_publisher_catalog<'a>(
     Box::pin(refresh_from(runtime, data_dir, publisher_did, places)).await
 }
 
-/// How long a running Home waits before it asks for withdrawals again.
-pub(crate) const WITHDRAWALS_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How long a running Home waits before it asks for withdrawals again: `again`
+/// when somebody has to be asked again soon, twice as long each time after that, and never
+/// longer than `every`, the wait after an answer of all.
+#[derive(Clone, Copy)]
+pub(crate) struct Waits {
+    pub(crate) again: Duration,
+    pub(crate) every: Duration,
+}
+
+impl Waits {
+    /// The wait after this round, and the one after the next when that fails too.
+    pub(crate) fn after(self, settled: bool, next: Duration) -> (Duration, Duration) {
+        match settled {
+            true => (self.every, self.again),
+            false => (next, next.saturating_mul(2).min(self.every)),
+        }
+    }
+}
+
+/// The rounds of questions of a running Home, one after the other.
+pub(crate) struct Rounds {
+    waits: Waits,
+    /// Who was owed another question after the last round.
+    open: BTreeSet<String>,
+    next: Duration,
+}
+
+impl Rounds {
+    pub(crate) fn new(waits: Waits) -> Self {
+        Self {
+            waits,
+            open: BTreeSet::new(),
+            next: waits.again,
+        }
+    }
+
+    /// The wait after a round that left these publishers open. `None` is a round
+    /// that did not come so far. The wait grows for those who stay open. One of
+    /// them who is gone for good takes the short wait from nobody else.
+    pub(crate) fn after(&mut self, open: Option<BTreeSet<String>>) -> Duration {
+        let answered = open.as_ref().is_some_and(BTreeSet::is_empty);
+        if let Some(open) = open {
+            if !open.is_subset(&self.open) {
+                self.next = self.waits.again;
+            }
+            self.open = open;
+        }
+        let wait;
+        (wait, self.next) = self.waits.after(answered, self.next);
+        wait
+    }
+}
+
+/// A computer often starts Home before it can reach anybody. A withdrawn app
+/// would open for an hour more if Home had asked only then.
+pub(crate) const WITHDRAWALS: Waits = Waits {
+    again: Duration::from_secs(60),
+    every: Duration::from_secs(60 * 60),
+};
 /// How many publishers Home asks at the same time. One that is offline does not
 /// keep the news of the others back.
 const PUBLISHERS_AT_ONCE: usize = 8;
 
-/// Home learns by itself what the publishers of its installed apps withdrew:
-/// at once when it starts, and then after each wait. Nothing is updated here.
-/// A new version stays the owner's own step.
+/// Home learns by itself what the publishers of its apps and services withdrew:
+/// at once when it starts, and then after each wait. The same answer says which
+/// apps have a new version, and Inbox tells the owner (`app_update_news`).
+/// Nothing is updated here: a new version stays the owner's own step.
 pub(crate) async fn watch_withdrawals(
     data_dir: PathBuf,
     carrier: Option<iroh::Endpoint>,
-    every: Duration,
+    waits: Waits,
 ) {
+    let mut rounds = Rounds::new(waits);
     loop {
-        if let Err(error) = ask_for_withdrawals(&data_dir, carrier.as_ref()).await {
+        let open = ask_for_withdrawals(&data_dir, carrier.as_ref()).await;
+        if let Err(error) = &open {
             tracing::warn!("Home could not ask what publishers withdrew: {error:#}");
         }
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(rounds.after(open.ok())).await;
     }
 }
 
-async fn ask_for_withdrawals(data_dir: &Path, carrier: Option<&iroh::Endpoint>) -> Result<()> {
+/// Whether the same question can go well soon. One whom the owner does not
+/// trust, or who left no address, has nothing to say to a next question.
+pub(crate) fn soon_again(error: &anyhow::Error) -> bool {
+    ![NOBODY_TO_ASK, UNAPPROVED].contains(&error.to_string().as_str())
+}
+
+/// The publishers whom Home has to ask again soon: no answer came that it could
+/// take, or Home itself could not do what the answer says.
+pub(crate) async fn ask_for_withdrawals(
+    data_dir: &Path,
+    carrier: Option<&iroh::Endpoint>,
+) -> Result<BTreeSet<String>> {
     let dir = shared_home_bundle_and_trust_dir(data_dir);
     let apps = app_install::list_installed_apps(&dir)?;
-    let publishers: BTreeSet<_> = apps.into_iter().map(|app| app.publisher_did).collect();
+    let services = crate::outside_services::kept::here(&dir)?;
+    let webspaces = crate::built_webspaces::files::makers(&dir)?;
+    let publishers: BTreeSet<_> = (apps.into_iter().map(|app| app.publisher_did))
+        .chain(services.into_values().map(|it| it.publisher_did))
+        .chain(webspaces.into_iter().map(|(maker, _)| maker))
+        .collect();
     if publishers.is_empty() {
-        return Ok(());
+        crate::lasting::after_a_round(&dir, &[]);
+        return Ok(BTreeSet::new());
     }
     let runtime = &crate::api::gateway::app_admission_runtime(&dir).await?;
     let dir = &dir;
+    let round = &std::sync::Mutex::new((Vec::new(), BTreeSet::new()));
     futures_util::stream::iter(publishers)
         .for_each_concurrent(PUBLISHERS_AT_ONCE, |did| async move {
             let learned = async {
                 let saved = saved_places(dir, &did, None)?;
                 let mut places = places_of(carrier, &did, &saved).await;
-                ensure!(!places.is_empty(), "No trusted source for this publisher");
+                ensure!(!places.is_empty(), NOBODY_TO_ASK);
                 Box::pin(learn_withdrawals(runtime, dir, &did, &mut places)).await
             };
-            if let Err(error) = learned.await {
+            let learned = learned.await;
+            // Only an answer, or none, says something about the maker. When
+            // Home itself failed afterwards, the maker had answered.
+            let answered = match &learned {
+                Ok(_) => Some(true),
+                Err(error) => match error.downcast_ref::<RefreshError>() {
+                    Some(RefreshError::Unavailable) => Some(true),
+                    Some(RefreshError::Download) => Some(false),
+                    Some(RefreshError::Stage) | None => None,
+                },
+            };
+            let mut round = round.lock().unwrap_or_else(|held| held.into_inner());
+            let (answers, open) = &mut *round;
+            if let Err(error) = learned {
                 tracing::info!(publisher = %did, "Withdrawals not read, Home asks again later: {error:#}");
+                if soon_again(&error) {
+                    open.insert(did.clone());
+                }
             }
+            answers.push((did, answered));
         })
         .await;
-    Ok(())
+    let (answers, open) =
+        std::mem::take(&mut *round.lock().unwrap_or_else(|held| held.into_inner()));
+    crate::lasting::after_a_round(dir, &answers);
+    Ok(open)
 }
 
 /// Read the publisher's catalog from all these places, keep what any of them
@@ -475,9 +602,13 @@ async fn learn_withdrawals(
 ) -> Result<(AppCatalogPayload, Cursor)> {
     trusted(runtime, publisher_did).await?;
     let mut found = read_catalogs(dir, places, publisher_did).await?;
+    // Many places have the same list, and the store takes a bounded number at once.
+    let mut known = BTreeSet::new();
     let withdrawals: Vec<_> = found
         .iter()
-        .flat_map(|(_, catalog, _)| catalog.revocations.clone())
+        .flat_map(|(_, catalog, _)| &catalog.revocations)
+        .filter(|notice| known.insert(&notice.payload_b64))
+        .cloned()
         .collect();
     let (newest, catalog, sha256) = found.swap_remove(0);
     places.swap(0, newest);
@@ -500,6 +631,10 @@ async fn learn_withdrawals(
     local.context(RefreshError::Unavailable)?;
     custody::write_secret_json_atomic(&dir.join(FILE), &store)
         .context(RefreshError::Unavailable)?;
+    // The same list names the new versions. A fault here holds back no withdrawal.
+    if let Err(error) = crate::app_update_news::learned(dir, &catalog) {
+        tracing::warn!("Home could not note new versions of your apps: {error:#}");
+    }
     drop(lock);
     // This device has the publisher's newest catalog. The next refresh finds it.
     if let Origin::Home(endpoint, device) = &places[0] {
@@ -531,7 +666,8 @@ pub(crate) async fn refresh_from(
         .into_iter()
         .filter(|a| a.publisher_did == publisher_did)
     {
-        let Some(entry) = catalog.entries.iter().find(|e| e.name == app.app_name) else {
+        let mut apps = catalog.entries.iter().filter(|e| e.is_app());
+        let Some(entry) = apps.find(|e| e.name == app.app_name) else {
             continue;
         };
         if !compare_release_versions(&app.active_version, &entry.version)?.is_gt()
@@ -549,28 +685,10 @@ pub(crate) async fn refresh_from(
             held_back = Err(anyhow::anyhow!(app_install::NEEDS_HELPER));
             continue;
         }
-        let mut order = Vec::new();
-        stage_order(&dir, &catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
-        for item in order {
-            if item.bundle_cid != entry.bundle_cid
-                && pin_already_staged(runtime, &dir, &item.bundle_cid)
-                    .await
-                    .context(RefreshError::Stage)?
-            {
-                continue;
-            }
-            admission::check_bundle_not_revoked(&revoked, &item.bundle_cid, publisher_did)?;
-            let file = fetch(
-                &dir,
-                &places,
-                &item.archive_path,
-                carrier::FileSize::Exact(item.archive_size),
-            )
-            .await?;
-            Box::pin(stage(runtime, &dir, publisher_did, item, file))
-                .await
-                .context(RefreshError::Stage)?;
-        }
+        Box::pin(load_version(
+            runtime, &dir, &catalog, entry, &places, &revoked,
+        ))
+        .await?;
         // A newer refresh may have completed while this one downloaded.
         let (_lock, _) = lock_cursor(&dir, cursor.clone()).await?;
         let offered = Box::pin(app_install::offer_staged_update(
@@ -590,8 +708,134 @@ pub(crate) async fn refresh_from(
         }
         offered?;
     }
+    refresh_services(runtime, &dir, (publisher_did, &places), &catalog, &cursor).await?;
     held_back?;
     Ok(catalog.sequence)
+}
+
+/// Newer versions of this publisher's services that are here. One that asks for
+/// nothing more takes over by itself, and any other waits for the owner.
+async fn refresh_services(
+    runtime: &Runtime,
+    dir: &Path,
+    (publisher_did, places): (&str, &[Origin<'_>]),
+    catalog: &AppCatalogPayload,
+    cursor: &Cursor,
+) -> Result<()> {
+    use crate::outside_services::{self as services, kept};
+    let here = kept::here(dir).context(RefreshError::Unavailable)?;
+    let remembered = kept::remembered(dir).context(RefreshError::Unavailable)?;
+    for (name, bundles) in here {
+        // One that is changing to its new version now has the next refresh.
+        if bundles.publisher_did != publisher_did || bundles.is_changing() {
+            continue;
+        }
+        let word = services::told_name(&name).map(|(_, word)| word);
+        let mut offered = catalog.entries.iter().filter(|e| e.is_service());
+        let Some(entry) = offered.find(|e| Some(e.name.as_str()) == word) else {
+            continue;
+        };
+        let declined = remembered
+            .get(&name)
+            .and_then(|it| it.declined_cid.as_ref());
+        if bundles.all.contains(&entry.bundle_cid) || declined == Some(&entry.bundle_cid) {
+            continue;
+        }
+        let Some(newest) = bundles.waiting.as_ref().or(bundles.active.as_ref()) else {
+            continue;
+        };
+        let newest = services::stored(dir, newest, publisher_did).context(RefreshError::Stage)?;
+        let older = |version: &str| compare_release_versions(version, &entry.version);
+        if let Some(known) = newest {
+            if !older(&known.version)?.is_gt() {
+                continue;
+            }
+        }
+        ensure!(
+            entry.requires_cids.is_empty()
+                && entry.archive_size <= BUNDLE_WALK_BUDGET.max_total_bytes * 2
+                && entry.archive_path == format!("service-{}.tar.gz", entry.archive_sha256),
+            RefreshError::Stage
+        );
+        let size = carrier::FileSize::Exact(entry.archive_size);
+        let file = fetch(dir, places, &entry.archive_path, size).await?;
+        // A newer refresh may have completed while this one downloaded.
+        let (_lock, _) = lock_cursor(dir, cursor.clone()).await?;
+        Box::pin(stage(runtime, dir, publisher_did, entry, file))
+            .await
+            .context(RefreshError::Stage)?;
+    }
+    Ok(())
+}
+
+/// Load this version and what it needs of the catalog's apps. None of it runs or
+/// is installed by this.
+async fn load_version(
+    runtime: &Runtime,
+    dir: &Path,
+    catalog: &AppCatalogPayload,
+    entry: &CatalogAppEntry,
+    places: &[Origin<'_>],
+    revoked: &bundle_revocation::RevocationSet,
+) -> Result<()> {
+    let publisher_did = &catalog.publisher_did;
+    let mut order = Vec::new();
+    stage_order(dir, catalog, entry, &mut order, 1).context(RefreshError::Stage)?;
+    for item in order {
+        if item.bundle_cid != entry.bundle_cid
+            && pin_already_staged(runtime, dir, &item.bundle_cid)
+                .await
+                .context(RefreshError::Stage)?
+        {
+            continue;
+        }
+        admission::check_bundle_not_revoked(revoked, &item.bundle_cid, publisher_did)?;
+        let size = carrier::FileSize::Exact(item.archive_size);
+        let file = fetch(dir, places, &item.archive_path, size).await?;
+        Box::pin(stage(runtime, dir, publisher_did, item, file))
+            .await
+            .context(RefreshError::Stage)?;
+    }
+    Ok(())
+}
+
+/// An owner pressed Update for exactly this version of an installed app. Home
+/// reads the publisher's list again, and installs this version or nothing. One
+/// that wants more rights waits for the owner's second answer.
+pub(crate) async fn load_update(
+    runtime: &Runtime,
+    dir: &Path,
+    app: &app_install::InstalledAppRecord,
+    cid: &str,
+    mut places: Vec<Origin<'_>>,
+) -> Result<app_install::InstalledAppRecord> {
+    let did = &app.publisher_did;
+    let learned = Box::pin(learn_withdrawals(runtime, dir, did, &mut places));
+    let (catalog, cursor) = learned.await?;
+    let revoked = bundle_revocation::load_revocations(dir).context(RefreshError::Unavailable)?;
+    let withdrawn = revoked.contains_key(&(did.clone(), cid.into()));
+    ensure!(!withdrawn, app_install::VERSION_WITHDRAWN);
+    let mut apps = catalog.entries.iter().filter(|e| e.is_app());
+    let entry = apps.find(|e| e.name == app.app_name && e.bundle_cid == cid);
+    let entry = entry.context(app_install::OTHER_VERSION)?;
+    let elsewhere = pins_elsewhere(&catalog, entry);
+    ensure!(
+        app_install::only_apps(dir, &elsewhere, true)?,
+        app_install::NEEDS_HELPER
+    );
+    Box::pin(load_version(
+        runtime, dir, &catalog, entry, &places, &revoked,
+    ))
+    .await?;
+    // A newer list may have arrived while this one's app loaded.
+    let (_lock, _) = lock_cursor(dir, cursor).await?;
+    Box::pin(app_install::update_installed_app(
+        runtime,
+        dir,
+        cid,
+        app.install_number,
+    ))
+    .await
 }
 
 /// What this version and the catalog's apps it needs pin outside the catalog.

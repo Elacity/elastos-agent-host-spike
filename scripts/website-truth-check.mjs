@@ -110,7 +110,7 @@ check("the paused demo has no Home launch action", () => {
 
 check("isolation copy states the current boundary and proof scope", () => {
   for (const phrase of ["opaque sandboxed frames", "Home can currently obtain every app's capability",
-    "operating-system processes", "The identity, wallet and model providers run confined", "The other providers are not confined yet",
+    "operating-system processes", "The identity, wallet and model providers run confined", "The other providers start with a list of the files, programs and connections that each may use",
     "Keys are stored next to the data", "A Home passphrase locks the keys to your private files and Wallet",
     "Until the owner sets a Home passphrase, a complete data-folder copy contains the keys needed to read the protected data", "seed operator can read",
     "The Recovery Kit restores the same Profile signing seed and the same built-in Wallet private keys that were in the export",
@@ -145,6 +145,8 @@ check("assets have source parity", () => {
   const pairs = [
     ["elastos-logo.svg", "capsules/home/browser/elastos-logo.svg"],
     ["elastos-mark.svg", "capsules/home/browser/elastos-home-icon.svg"],
+    ["Inter-SOURCE.txt", "capsules/_shared/fonts/Inter-SOURCE.txt"],
+    ["OFL.txt", "capsules/_shared/fonts/OFL.txt"],
     ["Inter-latin-var.woff2", "capsules/home/browser/assets/fonts/Inter-latin-var.woff2"],
   ];
   for (const [asset, source] of pairs) assert.ok(readFileSync(resolve(site, "assets", asset)).equals(readFileSync(resolve(repo, source))), `asset differs from source: ${asset}`);

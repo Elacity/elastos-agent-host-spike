@@ -1,3 +1,4 @@
+import "./words.js";
 import { rememberFocus } from "./home-focus.js";
 import {
   HOME_CLIPBOARD_CANCEL_SCHEMA,
@@ -141,7 +142,7 @@ function randomGeneration(cryptoRef = globalThis.crypto) {
       (byte) => byte.toString(16).padStart(2, "0"),
     ).join("")}`;
   }
-  throw new Error("Home Clipboard requires browser crypto");
+  throw new Error(say.english("home.home_clipboard_requires_browser_crypto"));
 }
 
 export function createHomeClipboardFrameState() {
@@ -168,7 +169,7 @@ export function createHomeClipboardPrompt({
   otherSheetShown = () => false,
 } = {}) {
   if (!root || !title || !copy || !allowButton || !cancelButton) {
-    throw new TypeError("Home Clipboard prompt nodes are required");
+    throw new TypeError(say.english("home.home_clipboard_prompt_nodes_are_required"));
   }
   let active = null;
   let returnFocus = null;
@@ -176,9 +177,9 @@ export function createHomeClipboardPrompt({
   function hide() {
     root.hidden = true;
     root.setAttribute("aria-hidden", "true");
-    title.textContent = "Clipboard request";
+    title.textContent = say("home.clipboard_request");
     copy.textContent = "";
-    allowButton.textContent = "Continue";
+    allowButton.textContent = say("home.continue");
     returnFocus?.();
     returnFocus = null;
   }
@@ -208,93 +209,96 @@ export function createHomeClipboardPrompt({
   }
 
   const walletAddress = [
-    "Copy wallet address?",
-    "This copies the wallet address to this device's clipboard.",
-    "Copy",
+    say("home.copy_wallet_address_2"),
+    say("home.this_copies_the_wallet_address_to_this"),
+    say("home.copy"),
   ];
   const promptCopy = {
     "browser:browser.text:read": [
-      "Paste into Browser?",
-      "Continue to read plain text from this device clipboard and paste it into Browser.",
-      "Paste",
+      say("home.paste_into_browser"),
+      say("home.continue_to_read_plain_text_from_this_device"),
+      say("home.paste"),
     ],
     "browser:browser.text:write": [
-      "Copy from Browser?",
-      "Continue to copy the Browser-selected plain text to this device clipboard.",
-      "Copy",
+      say("home.copy_from_browser"),
+      say("home.continue_to_copy_the_browser_selected_plain"),
+      say("home.copy"),
     ],
     "wallet:wallet.address:write": [
-      "Copy Wallet address?",
-      "This copies the wallet address to this device's clipboard.",
-      "Copy",
+      say("home.copy_wallet_address"),
+      say("home.this_copies_the_wallet_address_to_this"),
+      say("home.copy"),
     ],
     "wallet:wallet.recovery-key:write": [
-      "Copy Wallet Recovery Key?",
-      "This is secret material. Continue only if you can store the Wallet Recovery Key privately and offline.",
-      "Copy secret",
+      say("home.copy_wallet_recovery_key"),
+      say("home.this_is_secret_material_continue_only_if_you"),
+      say("home.copy_secret"),
     ],
-    "wallet-metamask:wallet.address:write": walletAddress,
-    "wallet-unisat:wallet.address:write": walletAddress,
     "wallet-walletconnect:wallet.address:write": walletAddress,
     "wallet-walletconnect:wallet.connection-link:write": [
-      "Copy wallet connection link?",
-      "Copy the link, then paste it into a wallet app on this computer.",
-      "Copy link",
+      say("home.copy_wallet_connection_link"),
+      say("home.copy_the_link_then_paste_it_into_a_wallet_app"),
+      say("home.copy_link"),
     ],
     "library:resource.uri:write": [
-      "Copy Library resource link?",
-      "Continue to copy this resource URI to this device clipboard.",
-      "Copy",
+      say("home.copy_library_resource_link"),
+      say("home.continue_to_copy_this_resource_uri_to_this"),
+      say("home.copy"),
     ],
     "library:resource.identifier:write": [
-      "Copy Library identifier?",
-      "Continue to copy this bounded technical identifier to this device clipboard.",
-      "Copy identifier",
+      say("home.copy_library_identifier"),
+      say("home.continue_to_copy_this_bounded_technical"),
+      say("home.copy_identifier"),
     ],
     "assistant:transcript.markdown:write": [
-      "Copy Assistant transcript?",
-      "Continue to copy this Assistant conversation as Markdown to this device clipboard.",
-      "Copy",
+      say("home.copy_assistant_transcript"),
+      say("home.continue_to_copy_this_assistant_conversation"),
+      say("home.copy"),
     ],
     "assistant:message.text:write": [
-      "Copy from Assistant?",
-      "Continue to copy this text from an Assistant conversation to this device clipboard.",
-      "Copy",
+      say("home.copy_from_assistant"),
+      say("home.continue_to_copy_this_text_from_an_assistant"),
+      say("home.copy"),
     ],
     "system:identity.did:write": [
-      "Copy the ID of the computer that runs Home?",
-      "Continue to copy the ID of the computer that runs Home to this device clipboard.",
-      "Copy",
+      say("home.copy_the_id_of_the_computer_that_runs_home"),
+      say("home.continue_to_copy_the_id_of_the_computer_that"),
+      say("home.copy"),
+    ],
+    "system:connection.address:write": [
+      say("home.copy_this_address"),
+      say("home.continue_to_copy_the_address_to_this_device"),
+      say("home.copy"),
     ],
     "people:profile.id:write": [
-      "Copy your ID?",
-      "Continue to copy your ID to this device clipboard so people can add you.",
-      "Copy",
+      say("home.copy_your_id"),
+      say("home.continue_to_copy_your_id_to_this_device"),
+      say("home.copy"),
     ],
     "chat-room:profile.id:write": [
-      "Copy this person's ID?",
-      "Continue to copy this person's ID to this device clipboard.",
-      "Copy",
+      say("home.copy_this_persons_id"),
+      say("home.continue_to_copy_this_persons_id_to_this"),
+      say("home.copy"),
     ],
     "chat-room:conversation.invite:write": [
-      "Copy conversation invite?",
-      "Continue to copy this short-lived conversation invite to this device clipboard.",
-      "Copy invite",
+      say("home.copy_conversation_invite"),
+      say("home.continue_to_copy_this_short_lived"),
+      say("home.copy_invite"),
     ],
     "custody:custody.identifier:write": [
-      "Copy Custody identifier?",
-      "Continue to copy this bounded technical identifier to this device clipboard.",
-      "Copy identifier",
+      say("home.copy_custody_identifier"),
+      say("home.continue_to_copy_this_bounded_technical"),
+      say("home.copy_identifier"),
     ],
     "custody:custody.fingerprint:write": [
-      "Copy Custody fingerprint?",
-      "Continue to copy this fingerprint to this device clipboard.",
-      "Copy",
+      say("home.copy_custody_fingerprint"),
+      say("home.continue_to_copy_this_fingerprint_to_this"),
+      say("home.copy"),
     ],
     "custody:custody.pool_address:write": [
-      "Copy pool address?",
-      "Continue to copy this pool address to this device clipboard. A Home that adds it can buy and play the items this pool keeps.",
-      "Copy address",
+      say("home.copy_pool_address"),
+      say("home.continue_to_copy_this_pool_address_to_this"),
+      say("home.copy_address"),
     ],
   };
 
@@ -303,7 +307,7 @@ export function createHomeClipboardPrompt({
     busy: () => Boolean(active || otherSheetShown()),
     request({ requestId, targetId, operation, purpose }) {
       if (active || otherSheetShown()) {
-        const error = new Error("Home already has an active prompt");
+        const error = new Error(say.english("home.home_already_has_an_active_prompt"));
         error.code = "busy";
         return Promise.reject(error);
       }
@@ -312,7 +316,7 @@ export function createHomeClipboardPrompt({
         ? promptCopy[promptKey]
         : null;
       if (!presentation) {
-        const error = new Error("Home denied the Clipboard purpose");
+        const error = new Error(say.english("home.home_denied_the_clipboard_purpose"));
         error.code = "denied";
         return Promise.reject(error);
       }
@@ -332,7 +336,7 @@ export function createHomeClipboardPrompt({
       const request = active;
       active = null;
       hide();
-      const error = new Error("Home Clipboard prompt was cancelled");
+      const error = new Error(say.english("home.home_clipboard_prompt_was_cancelled"));
       error.code = code;
       request.reject(error);
       return true;
@@ -349,10 +353,17 @@ async function printOf(text) {
   return String(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 }
 
+/** The text of an app that Home draws, which a person has just copied there. */
+export async function noteCopied(text) {
+  try {
+    window.localStorage.setItem(COPIED_KEY, await printOf(text));
+  } catch (_) {}
+}
+
 async function put(clipboard, text, noted = true) {
   await clipboard.writeText(text);
+  if (noted && text) return noteCopied(text);
   try {
-    if (noted && text) return window.localStorage.setItem(COPIED_KEY, await printOf(text));
     // What was there is gone, and home-copied.js hears it.
     window.localStorage.removeItem(COPIED_KEY);
     window.dispatchEvent(new Event("storage"));
@@ -380,7 +391,7 @@ export async function copyShownText(text, {
   if (!windowRef || windowRef.top !== windowRef || typeof text !== "string" || !text ||
       new TextEncoder().encode(text).length > MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES ||
       typeof clipboard?.writeText !== "function") {
-    throw new Error("Home cannot copy this text");
+    throw new Error(say.english("home.home_cannot_copy_this_text"));
   }
   await put(clipboard, text, noted);
 }
@@ -388,7 +399,16 @@ export async function copyShownText(text, {
 // The Home sign-in dialog owns this user-initiated copy before an app exists.
 export async function copyHomeWalletConnectionLink(text, options) {
   if (!homeClipboardValidWriteText("wallet-walletconnect", "wallet.connection-link", text)) {
-    throw new Error("Home cannot copy this connection link");
+    throw new Error(say.english("home.home_cannot_copy_this_connection_link"));
+  }
+  await copyShownText(text, options);
+}
+
+// Home's own question about a recovery key owns this copy. No app is part of it.
+export async function copyHomeRecoveryKey(text, options) {
+  if (typeof text !== "string" || text.length > 4096
+      || JSON.parse(text)?.schema !== "elastos.wallet.recovery-key/v1") {
+    throw new Error(say.english("home.home_cannot_copy_this_recovery_key"));
   }
   await copyShownText(text, options);
 }
@@ -409,13 +429,13 @@ export function createHomeClipboardHost({
     typeof prompt.request !== "function" ||
     typeof prompt.cancel !== "function"
   ) {
-    throw new TypeError("Home Clipboard prompt is required");
+    throw new TypeError(say.english("home.home_clipboard_prompt_is_required"));
   }
   if (
     typeof setTimeoutFn !== "function" ||
     typeof clearTimeoutFn !== "function"
   ) {
-    throw new TypeError("Home Clipboard timers are required");
+    throw new TypeError(say.english("home.home_clipboard_timers_are_required"));
   }
 
   function pruneReplayIds(state) {

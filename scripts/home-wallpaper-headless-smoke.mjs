@@ -1,17 +1,20 @@
 #!/usr/bin/env node
-// Browser fixture, not installed Runtime proof. Real Home/System/GUI modules;
-// the server models the gateway's actor checks, SameSite and isolation headers.
-import { createServer } from "node:http";
+// The person's own picture behind the desktop. Browser fixture, not installed
+// Runtime proof: Home's page and the desktop are the product's; the server models
+// the gateway's actor checks, SameSite and isolation headers. home-desk-page.test.mjs
+// has the page's part for a picture that comes late or belongs to somebody else.
+import { realDesktop } from "./lib/home-desk-server.mjs";
 import { readFile } from "node:fs/promises";
 import { extname, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { productSmokeLaunchOptions, untilPageSays } from "./product-smoke-browser.mjs";
 import { chromium, makeSystemSummary, inertSystemApiResponse } from "./system-uiux-fixture.mjs";
 import assert from "node:assert/strict";
+import { pageFolder } from "./lib/app-page-folder.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const principalRoot = "localhost://Users/fixture";
-const TITLES = { "home-gui": "Desktop", system: "System", library: "Library" };
+const TITLES = { system: "System", library: "Library" };
 const records = new Map();
 const tokens = new Map();
 const reads = [];
@@ -24,8 +27,8 @@ const sessionIdentity = (actor) => ({
 });
 let delayRead = null;
 let completedReads = 0;
-let refuseNextRead = false;
-const original = process.env.WALLPAPER_ORIGINAL === "1";
+let summaries = 0;
+let refuseReads = false;
 const imageKey = (actor) => records.has(actor)
   ? `/api/apps/home/appearance/background-image?scope=${actor}&v=${records.get(actor).version}` : null;
 function homeSummary(actor) {
@@ -40,11 +43,11 @@ function homeSummary(actor) {
     authority: { signed_in: true, ...sessionIdentity(actor), wallet_connected: false },
     browser_state: {
       schema: "elastos.home.browser-state/v1", principal_id: actor, localhost_root: principalRoot, layout: null, recent_targets: [],
-      session: { browser_context_id: "browser:00112233445566778899aabbccddeeff", root_shell: "home-gui", windows: [] },
+      session: { browser_context_id: "browser:00112233445566778899aabbccddeeff", root_shell: "home-desk", windows: [] },
     },
     active_shell: {
-      schema: "elastos.home.active-shell/v1", active: "home-gui",
-      candidates: [{ name: "home-gui", title: "Desktop", description: "Fixture Desktop", route: "/apps/home-gui/", role: "shell", trust_state: "trusted", launchable: true }],
+      schema: "elastos.home.active-shell/v1", active: "home-desk",
+      candidates: [{ name: "home-desk", title: "Desktop", description: "Fixture Desktop", route: "/apps/home/gui/", role: "shell", trust_state: "trusted", launchable: true }],
     },
     appearance: {
       schema: "elastos.home.appearance/v1", revision: 0, theme: "dark", accent: "blue", accent_custom: "#4f7fff", dock_auto_hide: false, sounds: false,
@@ -76,7 +79,7 @@ function homeSummary(actor) {
     },
     // As the gateway lists them: Archive is launchable but not a Home target.
     targets: ["system", "library"].map((target) => ({
-      target, title: TITLES[target], description: "", role: "app", target_kind: "app", attach_kind: "iframe",
+      target, title: TITLES[target], description: "", role: "app", target_kind: "app", attach_kind: "screen", route: "",
     })),
   };
 }
@@ -96,7 +99,7 @@ async function body(req) {
   const chunks = []; for await (const chunk of req) chunks.push(chunk);
   return Buffer.concat(chunks);
 }
-const server = createServer(async (req, res) => {
+const server = realDesktop.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const cookieActor = /fixture-session=(admin|guest)/.exec(req.headers.cookie || "")?.[1];
@@ -111,7 +114,10 @@ const server = createServer(async (req, res) => {
       tokens.set(homeToken, { actor: cookieActor, target: "home", expires: now + 12 * hour });
       return json(req, res, { home_token: homeToken, ...sessionIdentity(cookieActor) });
     }
-    if (url.pathname === "/api/apps/home/summary") return json(req, res, homeSummary(actor));
+    if (url.pathname === "/api/apps/home/summary") {
+      res.on("finish", () => { summaries += 1; });
+      return json(req, res, homeSummary(actor));
+    }
     if (url.pathname === "/api/apps/home/runtime/ensure") return json(req, res, { ready: true });
     if (url.pathname === "/api/apps/home/events/stream") {
       res.writeHead(200, headers(req, { "content-type": "text/event-stream" })); res.write(": fixture\n\n"); return;
@@ -121,12 +127,11 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/apps/home/launch") {
       const { target, query = {} } = JSON.parse(await body(req));
       assert.equal(token?.target, "home");
-      assert.ok(TITLES[target]);
+      assert.equal(target, "system", "only System opens here");
       const launch = `${actor}-${target}-${++serial}`;
       tokens.set(launch, { actor, target });
-      const params = new URLSearchParams({ ...query, home_origin: url.origin });
-      return json(req, res, { target, title: TITLES[target], attach_kind: "iframe", launch_status: "launched",
-        route: `/apps/${target}/?${params}#home_token=${launch}` });
+      return json(req, res, { target, title: TITLES[target], attach_kind: "settings", launch_status: "launched",
+        route: "", app: target, window: 0, app_token: launch, query });
     }
     if (url.pathname === "/api/apps/home/appearance/background-image") {
       const allowed = (req.headers["x-elastos-home-token"]
@@ -136,8 +141,7 @@ const server = createServer(async (req, res) => {
         && (!req.headers.origin || req.headers.origin === url.origin)
         && (!req.headers.referer || new URL(req.headers.referer).origin === url.origin);
       const record = records.get(actor);
-      const status = !allowed || refuseNextRead ? 403 : record ? 200 : 404;
-      refuseNextRead = false;
+      const status = !allowed || refuseReads ? 403 : record ? 200 : 404;
       reads.push({ actor, status, target: token?.target || "cookie-or-none",
         site: req.headers["sec-fetch-site"], origin: req.headers.origin || "", cookie: !!cookieActor, cookieActor });
       const wait = delayRead; delayRead = null;
@@ -163,17 +167,12 @@ const server = createServer(async (req, res) => {
     const inert = inertSystemApiResponse(url.pathname);
     if (inert !== null) return json(req, res, inert);
     if (url.pathname.startsWith("/api/")) return json(req, res, { error: "fixture route missing" }, 404);
-    const match = url.pathname.match(/^\/apps\/(home|home-gui|system)\/(.*)$/);
+    const match = url.pathname.match(/^\/apps\/(home)\/(.*)$/);
     if (!match) return send(req, res, 404, "missing");
-    const root = resolve(repo, "capsules", match[1], "browser");
+    const root = resolve(repo, pageFolder(match[1]));
     const path = resolve(root, match[2] || "index.html");
     assert.ok(!relative(root, path).startsWith(".."));
-    let bytes = await readFile(path);
-    if (original && ["home-gui.js", "home-gui-shell.js", "system.js", "home-shell-host.js", "shell-core.js", "shell-auth.js", "home-wallet-connector-host.js"].includes(match[2])) {
-      // Read the preserved starting commit without another checkout or worktree.
-      const { execFileSync } = await import("node:child_process");
-      bytes = execFileSync("git", ["show", `3c654ebac11761b4f9acc4a176f88d6460fada2a:capsules/${match[1]}/browser/${match[2]}`], { cwd: repo });
-    }
+    const bytes = await readFile(path);
     const mime = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
       ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp", ".woff2": "font/woff2" }[extname(path)];
     send(req, res, 200, bytes, { "content-type": mime || "application/octet-stream", "cross-origin-resource-policy": "cross-origin" });
@@ -199,26 +198,23 @@ try {
     const page = await context.newPage();
     page.on("pageerror", (error) => console.error("PAGE", String(error)));
     await page.goto(`${origin}/apps/home/`);
-    await page.locator("#active-shell-frame").waitFor();
-    const gui = () => page.frames().find((f) => f.url().includes("/apps/home-gui/"));
-    await page.frameLocator("#active-shell-frame").locator(".desktop-backdrop").waitFor({ state: "attached" });
+    await stands(page);
+    // Home's own page for System, as a window of the desktop.
     async function system() {
       await page.evaluate(() => window.postMessage({ type: "home:open-target", target: "system", query: { settings: "personalization" } }, location.origin));
-      const frame = await waitFor(() => page.frames().find((f) => f.url().includes("/apps/system/")));
-      await frame.locator("#background-input").waitFor({ state: "attached" });
-      await frame.waitForFunction(() => !document.querySelector("#background-input").disabled);
-      return frame;
+      await page.locator('section.window[data-target="system"] #open-appearance:not(:disabled)').waitFor({ state: "attached" });
     }
-    return { page, context, gui, system };
+    return { page, context, actor, system };
   }
+  const stands = (page) => page.locator('body[data-home-status="ready"] #desktop').waitFor();
   async function waitFor(fn) {
     for (let i = 0; i < 200; i++) { const result = await fn(); if (result) return result; await new Promise((r) => setTimeout(r, 50)); }
     throw new Error(`Timed out; reads=${JSON.stringify(reads)} errors=${JSON.stringify(errors)}`);
   }
-  // A real PNG generated by Chromium, then uploaded through System's file input.
   const admin = await open("admin");
   const adminReadCount = () => reads.filter((read) => read.cookieActor === "admin").length;
-  let system = await admin.system();
+  await admin.system();
+  // A real PNG generated by Chromium, saved with System's right.
   async function png(color) {
     return Buffer.from(await admin.page.evaluate((fill) => {
       const c = document.createElement("canvas"); c.width = c.height = 8;
@@ -227,154 +223,121 @@ try {
     }, color), "base64");
   }
   const red = await png("#e02030"), blue = await png("#2050e0");
-  const choose = (frame, bytes) => frame.locator("#background-input").setInputFiles({ name: "background.png", mimeType: "image/png", buffer: bytes });
-  async function upload(frame, bytes) {
-    await choose(frame, bytes);
-    await frame.locator('[data-field="background-status"]').filter({ hasText: "Updated." }).waitFor();
+  const rightOf = (who, target) => [...tokens].reverse().find(([, value]) => value.actor === who.actor && value.target === target)[0];
+  // Home looks at its news, as when System says that something changed.
+  const look = ({ page }) => page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+  async function save(who, method, bytes) {
+    const status = await who.page.evaluate(async ({ homeToken, method, bytes }) => (await fetch("/api/apps/system/appearance/background-image", { method,
+      headers: { "x-elastos-home-token": homeToken, ...(bytes && { "content-type": "image/png" }) },
+      body: bytes && new Uint8Array(bytes) })).status, { homeToken: rightOf(who, "system"), method, bytes: bytes && [...bytes] });
+    assert.equal(status, 200);
+    await look(who);
   }
-  async function pixel(frame, selector, color) {
-    const expected = color[0] === 224 ? [...red] : [...blue];
-    await frame.waitForFunction(async ({ selector, expected }) => {
-      const css = getComputedStyle(document.querySelector(selector)).backgroundImage;
-      if (!css.includes("blob:") || window.imageUrls.size !== 1) return false;
-      const image = new Image(); image.src = css.match(/url\("?([^"\)]+)/)[1];
+  const upload = (who, bytes) => save(who, "POST", bytes);
+  const reset = (who) => save(who, "DELETE");
+  const pictures = ({ page }) => page.evaluate(() => getComputedStyle(document.querySelector(".desktop-backdrop")).backgroundImage.includes("blob:"));
+  async function shows({ page, actor }, picture) {
+    const address = await untilPageSays(`${actor}: the picture stands on the desktop`, () => page.evaluate(async (expected) => {
+      const css = getComputedStyle(document.querySelector(".desktop-backdrop")).backgroundImage;
+      if (!css.includes("blob:")) return false;
+      const image = new Image(); image.src = css.match(/url\("?(blob:[^"\)]+)/)[1];
       try {
         await image.decode();
         const bytes = new Uint8Array(await (await fetch(image.src)).arrayBuffer());
         return image.naturalWidth === 8 && image.naturalHeight === 8
-          && bytes.length === expected.length && bytes.every((v, i) => v === expected[i]);
+          && bytes.length === expected.length && bytes.every((v, i) => v === expected[i]) && image.src;
       } catch { return false; }
-    }, { selector, expected });
+    }, [...picture]));
+    const { live, css } = await page.evaluate(() => ({ live: [...window.imageUrls],
+      css: getComputedStyle(document.querySelector(".desktop-backdrop")).backgroundImage }));
+    assert.equal(live.length, 1, `${actor}: only the displayed picture stays live (${css})`);
+    assert.equal(live[0], address, "the decoded picture owns the remaining URL");
+    assert.ok(css.includes(address), "the picture is still on the desktop");
+    return address;
   }
-  await upload(system, red);
-  if (original) {
-    await admin.gui().waitForFunction(() => getComputedStyle(document.querySelector(".desktop-backdrop")).backgroundImage.includes("/api/apps/home/appearance/background-image"));
-    await waitFor(() => reads.filter((r) => r.status === 403).length >= 2);
-    console.log("Original browser reproduction: protected CSS image GET refused", JSON.stringify(reads));
-    assert.ok(reads.every((r) => r.status === 403));
-  } else {
-    await pixel(system, "#background-preview", [224, 32, 48, 255]);
-    await pixel(admin.gui(), ".desktop-backdrop", [224, 32, 48, 255]);
-    await upload(system, blue);
-    await pixel(system, "#background-preview", [32, 80, 224, 255]);
-    await pixel(admin.gui(), ".desktop-backdrop", [32, 80, 224, 255]);
-    // Renew Home before the original mint expires, then keep that Desktop
-    // alive past expiry. A fresh System upload must reach the existing reader.
-    await admin.gui().locator('.window[data-target="system"] [data-action="close"]').first().click();
-    await waitFor(() => !admin.page.frames().some((f) => f.url().includes("/apps/system/")));
-    const expiringHomeToken = [...tokens].reverse().find(([_, value]) => value.actor === "admin" && value.target === "home")[0];
-    now = 11 * hour;
-    await admin.page.evaluate(async () => (await import("/apps/home/shell-auth.js?v=home-sixth-1")).refreshHomeSession());
-    now = 12 * hour + 1;
-    assert.equal(await admin.page.evaluate(async (homeToken) => (await fetch("/api/apps/home/appearance/background-image", {
-      headers: { "x-elastos-home-token": homeToken },
-    })).status, expiringHomeToken), 403);
-    system = await admin.system();
-    await upload(system, red);
-    await pixel(system, "#background-preview", [224, 32, 48, 255]);
-    await pixel(admin.gui(), ".desktop-backdrop", [224, 32, 48, 255]);
-    await upload(system, blue);
-    await pixel(admin.gui(), ".desktop-backdrop", [32, 80, 224, 255]);
-    await admin.page.reload();
-    await admin.page.frameLocator("#active-shell-frame").locator(".desktop-backdrop").waitFor({ state: "attached" });
-    system = await admin.system();
-    await pixel(system, "#background-preview", [32, 80, 224, 255]);
-    await pixel(admin.gui(), ".desktop-backdrop", [32, 80, 224, 255]);
-    const guest = await open("guest");
-    const guestSystem = await guest.system();
-    assert.equal(await guest.gui().evaluate(() => window.imageUrls.size), 0);
-    await upload(guestSystem, red);
-    await pixel(guestSystem, "#background-preview", [224, 32, 48, 255]);
-    await pixel(guest.gui(), ".desktop-backdrop", [224, 32, 48, 255]);
-    await pixel(admin.gui(), ".desktop-backdrop", [32, 80, 224, 255]);
-    const guestRead = await guest.page.evaluate(async () => {
-      const response = await fetch("/api/apps/home/appearance/background-image?scope=admin&v=1");
-      return { status: response.status, bytes: [...new Uint8Array(await response.arrayBuffer())] };
-    });
-    assert.equal(guestRead.status, 200); assert.deepEqual(Buffer.from(guestRead.bytes), red);
-    // System can upload but its direct opaque-origin image GET stays refused.
-    const systemToken = [...tokens].reverse().find(([_, value]) => value.actor === "admin" && value.target === "system")[0];
-    const direct = await system.evaluate(async (homeToken) => {
-      const response = await fetch("/api/apps/home/appearance/background-image", { headers: { "x-elastos-home-token": homeToken } });
-      return response.status;
-    }, systemToken);
-    assert.equal(direct, 403);
-    // A different frame with the right System token still lacks the registered source.
-    const count = adminReadCount();
-    await admin.page.evaluate(async (homeToken) => {
-      const frame = document.createElement("iframe"); frame.sandbox = "allow-scripts";
-      frame.srcdoc = `<script>top.postMessage({type:"home:background-image",requestId:"wrong-frame",homeToken:${JSON.stringify(homeToken)}},"*")<\/script>`;
-      document.body.append(frame);
-      await new Promise((resolve) => { frame.onload = () => setTimeout(resolve, 100); });
-      frame.remove();
-    }, systemToken);
-    assert.equal(adminReadCount(), count);
-    assert.equal(await system.evaluate(() => {
-      try { return !!window.parent.document; } catch { return false; }
-    }), false);
-    if (process.env.WALLPAPER_PROOF_DIR) {
-      await admin.page.screenshot({ path: `${process.env.WALLPAPER_PROOF_DIR}/admin.png` });
-      await guest.page.screenshot({ path: `${process.env.WALLPAPER_PROOF_DIR}/guest.png` });
-    }
-    await system.locator("#background-reset").click();
-    await waitFor(async () => await system.evaluate(() => window.imageUrls.size === 0));
-    await waitFor(async () => await admin.gui().evaluate(() => window.imageUrls.size === 0));
-    await pixel(guest.gui(), ".desktop-backdrop", [224, 32, 48, 255]);
-    // Reset invalidates an in-flight handoff, so late bytes cannot restore it.
-    let releaseRead;
-    delayRead = new Promise((resolve) => { releaseRead = resolve; });
-    const beforeDelay = reads.length;
-    await upload(system, red);
-    await waitFor(() => reads.length > beforeDelay);
-    await system.locator("#background-reset").click();
-    await waitFor(async () => await system.evaluate(() => window.imageUrls.size === 0));
-    const completed = completedReads;
-    releaseRead();
-    await waitFor(() => completedReads > completed);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.equal(await system.evaluate(() => window.imageUrls.size), 0);
-    await waitFor(async () => await admin.gui().evaluate(() => window.imageUrls.size === 0));
-    // The actual System error gives a recovery action; reopening retries.
-    // It follows on "Updated." at once.
-    refuseNextRead = true;
-    await choose(system, blue);
-    await system.locator('[data-field="background-status"]').filter({ hasText: "Close System and open it to retry." }).waitFor();
-    assert.equal(await system.evaluate(() => window.imageUrls.size), 0);
-    await admin.gui().locator('.window[data-target="system"] [data-action="close"]').first().click();
-    await waitFor(() => !admin.page.frames().some((f) => f.url().includes("/apps/system/")));
-    system = await admin.system();
-    await pixel(system, "#background-preview", [32, 80, 224, 255]);
-    // A session change retires an existing frame's reader and late results.
-    const currentSystemToken = [...tokens].reverse().find(([_, value]) => value.actor === "admin" && value.target === "system")[0];
-    const readFromSystem = (requestId) => system.evaluate(([homeToken, requestId]) => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("handoff timed out")), 5000);
-      async function receive(event) {
-        if (event.source !== top || event.origin !== new URL(location.href).searchParams.get("home_origin")
-          || event.data?.type !== "home:background-image-result" || event.data.requestId !== requestId) return;
-        removeEventListener("message", receive); clearTimeout(timer);
-        resolve(event.data.blob ? [...new Uint8Array(await event.data.blob.arrayBuffer())] : null);
-      }
-      addEventListener("message", receive);
-      top.postMessage({ type: "home:background-image", requestId, homeToken }, new URL(location.href).searchParams.get("home_origin"));
-    }), [currentSystemToken, requestId]);
-    delayRead = new Promise((resolve) => { releaseRead = resolve; });
-    const beforeSignOut = reads.length;
-    const late = readFromSystem("session-change");
-    await waitFor(() => reads.length > beforeSignOut);
-    await admin.page.evaluate(async () => (await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b")).setHomeAuthorityToken("home-guest", {
-      principal_id: "guest", session_id: "fixture-session-guest", proof_binding_id: "fixture-proof-guest",
-    }));
-    releaseRead();
-    assert.equal(await late, null);
-    const afterSessionChange = adminReadCount();
-    assert.equal(await readFromSystem("retired-frame"), null);
-    assert.equal(adminReadCount(), afterSessionChange);
-    assert.ok(reads.filter((r) => r.status === 200).every((r) => r.site === "same-origin"));
-    assert.deepEqual(errors, []);
-    console.log("PASS browser fixture: upload, decoded preview/desktop bytes, replacement, reload, token renewal/expiry, guest isolation, wrong-frame rejection, session binding, delayed reset, retry and URL cleanup", JSON.stringify(reads));
-    await guest.context.close();
+  await upload(admin, red);
+  const first = await shows(admin, red);
+  // Home has heard of the next picture, but has yet to receive its bytes.
+  let releaseRead;
+  delayRead = new Promise((resolve) => { releaseRead = resolve; });
+  const beforeChange = adminReadCount();
+  await upload(admin, blue);
+  await waitFor(() => adminReadCount() > beforeChange);
+  assert.equal(await shows(admin, red), first, "the previous picture stays in place while the next one loads");
+  releaseRead();
+  assert.notEqual(await shows(admin, blue), first, "the old URL was released");
+  // Home renews its right before the first one ends, and the desktop stays open
+  // past that end. A picture saved then still reaches it.
+  const ending = rightOf(admin, "home");
+  now = 11 * hour;
+  await admin.page.evaluate(async (address) => (await import(address)).refreshHomeSession(),
+    await admin.page.evaluate(() => performance.getEntriesByType("resource").find(({ name }) => name.includes("/shell-auth.js")).name));
+  now = 12 * hour + 1;
+  const reads403 = (page, homeToken) => page.evaluate(async (homeToken) => (await fetch("/api/apps/home/appearance/background-image", {
+    headers: { "x-elastos-home-token": homeToken },
+  })).status, homeToken);
+  assert.equal(await reads403(admin.page, ending), 403);
+  await upload(admin, red);
+  await shows(admin, red);
+  await upload(admin, blue);
+  await shows(admin, blue);
+  await admin.page.reload();
+  await stands(admin.page);
+  await shows(admin, blue);
+  await admin.system();
+  const guest = await open("guest");
+  await guest.system();
+  assert.equal(await pictures(guest), false);
+  await upload(guest, red);
+  await shows(guest, red);
+  await shows(admin, blue);
+  const guestRead = await guest.page.evaluate(async () => {
+    const response = await fetch("/api/apps/home/appearance/background-image?scope=admin&v=1");
+    return { status: response.status, bytes: [...new Uint8Array(await response.arrayBuffer())] };
+  });
+  assert.equal(guestRead.status, 200); assert.deepEqual(Buffer.from(guestRead.bytes), red);
+  // System may save a picture. With its right nobody reads the one of the desktop.
+  assert.equal(await reads403(admin.page, rightOf(admin, "system")), 403);
+  if (process.env.WALLPAPER_PROOF_DIR) {
+    await admin.page.screenshot({ path: `${process.env.WALLPAPER_PROOF_DIR}/admin.png` });
+    await guest.page.screenshot({ path: `${process.env.WALLPAPER_PROOF_DIR}/guest.png` });
   }
-  await admin.context.close();
+  await reset(admin);
+  await waitFor(async () => !await pictures(admin));
+  assert.equal(await admin.page.evaluate(() => window.imageUrls.size), 0);
+  await shows(guest, red);
+  // Taken away while its bytes are still on the way: they do not bring it back.
+  delayRead = new Promise((resolve) => { releaseRead = resolve; });
+  const beforeDelay = reads.length;
+  await upload(admin, red);
+  await waitFor(() => reads.length > beforeDelay);
+  const told = summaries;
+  await reset(admin);
+  await waitFor(() => summaries > told);
+  await new Promise((resolve) => setTimeout(resolve, 200)); // The desktop hears the answer from Home.
+  const completed = completedReads;
+  releaseRead();
+  await waitFor(() => completedReads > completed);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await pictures(admin), false);
+  assert.equal(await admin.page.evaluate(() => window.imageUrls.size), 0);
+  // A refused read leaves the standard picture, and Home's next news tries again.
+  // That news can come by itself, so Home refuses until it is told otherwise.
+  const beforeRefusal = reads.length;
+  refuseReads = true;
+  await upload(admin, blue);
+  await waitFor(() => reads.length > beforeRefusal);
+  await look(admin);
+  await waitFor(() => reads.length > beforeRefusal + 1 && completedReads === reads.length);
+  assert.ok(reads.slice(beforeRefusal).every(({ status }) => status === 403));
+  assert.equal(await pictures(admin), false);
+  refuseReads = false;
+  await look(admin);
+  await shows(admin, blue);
+  assert.ok(adminReadCount() > 0 && reads.filter((r) => r.status === 200).every((r) => r.site === "same-origin"));
+  assert.deepEqual(errors, []);
+  console.log("PASS browser fixture: saved picture, decoded desktop bytes, replacement, reload, token renewal and end, guest isolation, delayed reset, refused read and retry");
+  // Both people leave with the browser below. Chromium 147 on a Mac crashes when one of two contexts with such pictures closes.
 } catch (error) {
   console.error("Fixture evidence", JSON.stringify({ reads, errors }));
   throw error;

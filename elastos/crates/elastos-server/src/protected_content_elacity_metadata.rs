@@ -466,9 +466,9 @@ fn contract_json(inputs: &ElacityMetadataInputs<'_>, title: &str) -> Value {
             // Stated either way rather than omitted when false: an absent flag
             // reads as unknown.
             { "trait_type": "Resell-Allowed", "value": elacity_resell_allowed(inputs.access_method) },
-            // The creator's resale royalty as a percentage, from the
-            // deci-percent the chain call carries. Zero when resale is not
-            // offered at all.
+            // The reseller's share of a resale as a percentage, from the
+            // deci-percent the chain call carries; the rest goes to the
+            // royalty holders. Zero when resale is not offered at all.
             { "trait_type": "RRL-Percent", "value": f64::from(inputs.reseller_cut.unwrap_or(0)) / 10.0 },
         ],
     })
@@ -919,6 +919,20 @@ mod tests {
         );
     }
 
+    /// The number of the chain call, as it stands there: the reseller's share, and
+    /// not what the maker earns.
+    #[test]
+    fn contract_states_the_share_of_the_reseller() {
+        for (cut, percent) in [(Some(900), 90.0), (Some(825), 82.5), (None, 0.0)] {
+            let mut sold = inputs();
+            sold.reseller_cut = cut;
+            let contract = contract_json(&sold, "A picture");
+            let mut traits = contract["attributes"].as_array().unwrap().iter();
+            let share = traits.find(|it| it["trait_type"] == "RRL-Percent").unwrap();
+            assert_eq!(share["value"], percent);
+        }
+    }
+
     #[test]
     fn contract_states_supply_and_price_in_base_units() {
         let files = elacity_metadata_files(None, &inputs()).unwrap();
@@ -968,6 +982,10 @@ mod tests {
             (
                 "api/gateway_marketplace_listing.rs",
                 include_str!("api/gateway_marketplace_listing.rs"),
+            ),
+            (
+                "api/gateway_marketplace_listing_card.rs",
+                include_str!("api/gateway_marketplace_listing_card.rs"),
             ),
         ] {
             // Only the inline test module of metadata may use the constant.

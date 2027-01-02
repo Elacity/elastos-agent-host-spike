@@ -47,13 +47,36 @@ pub(crate) fn write_idle_record(data_dir: &Path, record: &IdleRecord) -> bool {
 /// attempt is counted before Kubo is asked, whatever comes of it. While an old
 /// count can be neither replaced nor removed, Kubo is left for the next look.
 pub(crate) fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path, record: &mut IdleRecord) {
+    // A different provider may still be reading, even if this one is idle.
+    let Ok(_stop) = sharing::stopping(data_dir, Instant::now()) else {
+        return;
+    };
+    // A start or another use can have overtaken the watcher's observation.
+    let Ok(lock) = open_startup_lock(data_dir) else {
+        return;
+    };
+    let unchanged = || read_coord_file(data_dir).as_ref() == Some(coord);
+    if !try_flock_exclusive(&lock) || !unchanged() {
+        return;
+    }
     record.idle_stop_attempts += 1;
     if !write_idle_record(data_dir, record) {
         return;
     }
-    let holds_repo = || holds_repo_lock(coord.kubo_pid, &data_dir.join("ipfs-repo"));
-    ask_kubo_to_stop(coord.kubo_pid);
-    if holds_repo() {
+    let repo = data_dir.join("ipfs-repo");
+    let holds_repo = || holds_repo_lock(coord.kubo_pid, &repo);
+    // Only a live child has a number we can hold until the signal is sent.
+    // The activity guard keeps its parent from reaping it in the meantime.
+    #[cfg(unix)]
+    if coord.names_process(&repo)
+        && matches!(
+            elastos_common::process_identity::observe_exit(coord.kubo_pid),
+            Ok(None)
+        )
+    {
+        ask_kubo_to_stop(coord.kubo_pid);
+    }
+    if holds_repo() && coord.names_process(&repo) {
         stop_through_api(coord.api_port);
     }
     let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
@@ -63,7 +86,7 @@ pub(crate) fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path, record: &mut Id
         }
         std::thread::sleep(KUBO_STOP_POLL_INTERVAL);
     }
-    remove_coord_file(data_dir);
+    sharing::remove_matching(data_dir, coord);
 }
 
 pub(crate) fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRole) {

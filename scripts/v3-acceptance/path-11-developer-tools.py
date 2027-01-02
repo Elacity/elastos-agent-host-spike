@@ -3,8 +3,9 @@
 
 CC-1: A script takes a developer's steps from a new app to its preview in less than 10 minutes. The app library comes with
 each project and is not published yet.
-The script goes twice through the developer's commands: beside an installed Home, where the new app is also installed and
-used, and on a clean machine (clean_machine.py), where the ten minutes count from an empty crate cache."""
+The script exercises an active Home and two clean machines. One has the full release and one has only elastos.
+Each clean machine starts with Rust, the system build tools and an empty crate cache.
+A third computer has what `install.sh --install-only` leaves, before any setup."""
 import json
 import os
 import subprocess
@@ -38,9 +39,8 @@ def crates_io():
             raise Outside("service", f"not proven: {address} gives no answer: {error}") from error
 
 
-def on_a_clean_machine(home):
-    """The same commands where nothing of ours is but an installed release, which nobody starts: (seconds from an empty
-    folder to the end, whether a browser looked at the preview). The clock runs from before the first file is there."""
+def on_a_clean_machine(home, *, binary_only):
+    """Return the elapsed seconds and whether the browser saw the preview. Start the clock before the first copy."""
     seen, real = [], Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     away = (ROOT, Path(__file__), Path(os.environ["V3_BIN"]), home.folder, Path(home.env["CARGO_HOME"]) / "registry",
             real / ("Library/Application Support/elastos" if sys.platform == "darwin" else ".local/share/elastos"))
@@ -54,7 +54,8 @@ def on_a_clean_machine(home):
             program, project, signed, ROOT / "scripts/app-preview-browser.mjs")))
     crates_io()
     try:
-        took = app_journey.with_new_developer(journey, place=os.environ["V3_WORK"], clean=clean, used=home.record)
+        took = app_journey.with_new_developer(journey, place=os.environ["V3_WORK"], clean=clean, used=home.record,
+                                               binary_only=binary_only)
     except AssertionError:
         crates_io()  # when the registry went away in the middle, nobody can say whose fault it is
         raise
@@ -82,33 +83,41 @@ with Case("CC-1", "CC-2") as case:
         seen = app_journey.in_browser(program, project, signed, ROOT / "scripts/app-preview-browser.mjs")
         app_journey.refusals(program, project, home.folder / "someone-else")
         assert before == (sorted(store.rglob("*")), (home.data / "config.toml").read_bytes()), "the preview changed this Home"
-        # The same signed app in the installed Home.
+        # The same signed app, installed and opened from Home's launcher.
         home.trust_publisher(signed)
         accepted, cid = home.stage(bundle, signed["signature_file"])
         assert accepted, f"the new app was refused: {cid}"
-        launched = home.launch(cid)
-        assert launched.status == 200, f"the new app does not start: {launched}"
-        screen = home.frame(launched.json["id"], "Starter")
-        # The request that Home's own page sends for a press.
-        pressed = home.post("/api/apps/home/press", {"app": launched.json["id"], "action": "increment",
+        home.add_app(bundle, cid)
+        app = home.open_from_launcher("notes-demo", cid)
+        screen = home.frame(app, "Starter")
+        # The requests that Home's own page sends for a press and a note.
+        pressed = home.post("/api/apps/home/press", {"app": app, "action": "increment",
                                                      "revision": screen["revision"]})
         assert pressed.status == 204, f"the press was answered with {pressed}"
-        home.frame(launched.json["id"], "Presses: 1")
+        after_press = home.frame(app, "Presses: 1")
+        submitted = home.post("/api/apps/home/frame/submit", {"app": app, "action": "note",
+                                                              "revision": after_press["revision"],
+                                                              "text": app_journey.SHOWN})
+        assert submitted.status == 200, f"the note was answered with {submitted}"
+        home.frame(app, app_journey.SHOWN)
         app_journey.crash(program, project)
         app_journey.change(program, project)
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"
         tried = app_journey.record_refusal(program, project, home.data)
-        alone, seen_alone = on_a_clean_machine(home)
-        if not (seen and seen_alone):
+        app_journey.before_setup(case.home("before-setup"), home)
+        installed, seen_installed = on_a_clean_machine(home, binary_only=False)
+        alone, seen_alone = on_a_clean_machine(home, binary_only=True)
+        if not (seen and seen_installed and seen_alone):
             raise Outside("tool", "this machine has no browser for tests, so nobody looked at the preview's page")
         if not tried:
             raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
                                "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
-        proven("a script took a developer's steps: on a clean machine, with only an installed release and Rust, a new app "
-               f"was created, built from an empty crate cache, signed, previewed, seen in a browser and changed in {alone:.0f} s; beside an "
+        proven("With Rust and the system build tools, the script created, built, signed, previewed, used and changed a new app "
+               f"in a browser in {alone:.0f} s with elastos alone and {installed:.0f} s with the full release. "
+               "Both started with an empty crate cache. Beside an "
                f"installed Home the same, installed and used, took {took:.0f} s; the preview refused an unsigned app, a changed app, another "
-               "person's app and an app with a changed record")
+               "person's app and an app with a changed record. The first preview also works after an install without setup")
 
     with case.check("CC-2") as proven:
         tool, tools = ROOT / "scripts/cc2-cross-os-cid-check.sh", ROOT / "tools/capsule-builder"

@@ -94,7 +94,7 @@ no network allow, exactly one `process-exec` allow, the shared exec rule, only
 the `PROVIDER_EXECUTABLE`, `STORAGE_ROOT` and `STORAGE_PARENT` parameter
 tokens, and the three shared rules verbatim. An exec added later, such as a
 model engine's, is its own named rule with its own falsifier and removal
-condition, agreed with Sasha and Rong like the network grant, and never widens
+condition, agreed like the network grant, and never widens
 what `PROVIDER_EXECUTABLE` binds.
 If the profile cannot be applied, because the file is missing, does not parse
 or names a parameter the launch does not bind, `sandbox-exec` exits before the
@@ -124,7 +124,7 @@ field. Every top-level allow rule of the wallet profile traces to exactly one
 right the shared contract names, or to one platform-baseline rule. In the
 wallet profile, each allow rule is claimed by the one id the contract names for
 it, and no id or rule is declared twice. The profile rules are evidence for
-Anders to review and not accepted rights. Its status label says "Runtime
+a review and not accepted rights. Its status label says "Runtime
 platform baseline for the wallet-provider executable on macOS, not approved
 rights". The model provider's
 `capsules/model-provider/tests/fixtures/confine/declared-rights.json` uses the
@@ -231,8 +231,7 @@ The shared lab launcher is `lab/agent-conformance/standin-runtime/provider_launc
 ## M1 acceptance summary: C0 and B3
 
 This section records the lab evidence for M1 checks C0 and B3 for
-`wallet-provider`. It states what the evidence is and gives no verdict;
-cc-redteam judges C0 and B3.
+`wallet-provider`. It states what the evidence is and gives no verdict.
 
 The rule `m1_summary_problems`, which
 `every_m1_summary_names_its_journey_and_its_falsifiers` runs over this summary,
@@ -240,6 +239,9 @@ reads each part's `Journey test:` name and requires that name to be a `fn`
 declaration in `tests/confine.rs`, then reads the ids of that part's `CAUGHT
 falsifiers.` block and requires them to be exactly the ids `falsifiers.json`
 registers against that one test.
+
+The commits and pull requests that this section names belong to the history of the
+development. This repository does not hold all of them.
 
 Pins: `e31f0f517a3364c6067b1989c1c985c21f823312` is a fixed commit on this lane; every `confine.rs` line number in this section is read with `git show e31f0f517a3364c6067b1989c1c985c21f823312:capsules/wallet-provider/tests/confine.rs`, each wallet `falsifiers.json` entry line in this section is read with `git show e31f0f517a3364c6067b1989c1c985c21f823312:capsules/wallet-provider/falsifiers.json`, and each file pin below is a commit that holds the file, read with `git show <commit>:<path>`.
 
@@ -253,7 +255,7 @@ Written sentence: One C0 journey starts `did-provider`, `wallet-provider` and
 `model-provider` confined through the lab stand-in on macOS, or the stand-in refuses each host
 and process it cannot confine with its own reason and starts no provider.
 
-Counting rule, as `lab/redteam/acceptance/C8.md` words it: a complete journey, a
+Counting rule, the same for each check: a complete journey, a
 refusal with a reason, a CAUGHT falsifier, and reviews that pass.
 
 Journey test: `standin_c0_journey_starts_confined_or_refuses_each_unconfinable_host`
@@ -308,7 +310,7 @@ CAUGHT falsifiers. Each entry is in `capsules/wallet-provider/falsifiers.json`
 at `16c4997d20b332d5e5f82999a10a035fcee6a3ab`. The gate logs of PR #561, PR
 #607, PR #643, PR #692 and PR #710 are not part of this tree, so this summary
 quotes no raw `CAUGHT` line for those runs. One hand run of
-`examples/agent-host/falsify.py --from
+`capsules/agent-host/falsify.py --from
 capsules/wallet-provider/falsifiers.json WP132 WP135 WP136 WP137` at
 `606956b3dded92b183c56472b447b96fe0204a61` printed `CAUGHT` for all four; the
 other entries were not rerun. The evidence read for each entry is its `expect`
@@ -350,29 +352,9 @@ plant named on its line.
 - `WP137` (entry line 2198, PR #710, rerun at `606956b3d`): drops the `{name}
   start on {os} is refused: ` prefix, so the plan9 row lacks it.
 
-Reviews. Read with `gh pr view <number> --repo
-Elacity/elastos-agent-host-spike --json body,mergeCommit`; each merge commit is
-an ancestor of `16c4997d20b332d5e5f82999a10a035fcee6a3ab`. Each PASS line is
-the pull request body, which states the reviews as passed; no reviewed SHA is
-recorded in it.
-
-- PR #561, https://github.com/Elacity/elastos-agent-host-spike/pull/561, merge
-  `fc9cefc40a0d1ac29de5b985d53c54c96972b104`. Body line: `Gates passed on the
-  Mac; reviews PASS: claude,cursor.`
-- PR #607, https://github.com/Elacity/elastos-agent-host-spike/pull/607, merge
-  `aca346f10c47812aa8bbed616a7b1b1b7ac2accf`. Body line: `Gates passed on the
-  Mac; reviews PASS: claude,cursor.`
-- PR #643, https://github.com/Elacity/elastos-agent-host-spike/pull/643, merge
-  `5d8ba7997d598d952b432f7cd1adf9b0c38bb04e`. Body line: `Gates passed on the
-  Mac; reviews PASS: claude,cursor.`
-- PR #672 (task 102; WP127's records say where it fails), https://github.com/Elacity/elastos-agent-host-spike/pull/672, merge `652cf3bd5c41fd080508662550005ead562512d4`. Body line: `Gates passed on the Mac; reviews PASS: claude,cursor.`
-- PR #692, https://github.com/Elacity/elastos-agent-host-spike/pull/692, merge
-  `705e4fbbdfaef640a51f5c707069a4a5e7564c5b`. Body line: `Gates passed on the
-  Mac; reviews PASS: claude,cursor.`
-- PR #710, https://github.com/Elacity/elastos-agent-host-spike/pull/710, merge
-  `b7ade04219ceb5d5affc567bd745a3a1cbe73006`. Body line: `Gates passed on the
-  Mac; reviews PASS: claude,cursor.`
-- PR #725 (task 109), https://github.com/Elacity/elastos-agent-host-spike/pull/725, merge `606956b3dded92b183c56472b447b96fe0204a61`. Body line: `Gates passed on the Mac; reviews PASS: claude,cursor.`
+Reviews. The pull requests of the changes named above say that gates and reviews
+passed. Their records are not part of this repository, and no reviewed commit is
+recorded here.
 
 What this part is not: it is lab stand-in evidence, not the Runtime. The Linux
 rows are simulated host reports, not a Linux run. M1-R is not met by this lab journey; installed acceptance is a separate gate.
@@ -384,7 +366,7 @@ provider's declared rights through the one stand-in launcher. It compares the
 launched generated profile with that provider's committed `confine.sb`, then
 compares a permitted and denied case record from each profile.
 
-Counting rule, as `lab/redteam/acceptance/C8.md` words it: a complete journey, a
+Counting rule, the same for each check: a complete journey, a
 refusal with a reason, a CAUGHT falsifier, and reviews that pass.
 
 Journey test: `standin_b3_journey_matches_the_oracle_from_declared_rights_to_the_suite`
@@ -1731,9 +1713,9 @@ Run `cargo test --locked --manifest-path capsules/wallet-provider/Cargo.toml`
 from the repository root. The existing 102 unit tests remain part of this gate.
 
 The one runner applies and restores each registered falsifier with
-`python3 -I examples/agent-host/falsify.py --from capsules/wallet-provider/falsifiers.json`
+`python3 -I capsules/agent-host/falsify.py --from capsules/wallet-provider/falsifiers.json`
 from the repository root; the list's edit paths are relative to
-`examples/agent-host`, and the sandbox entries need `/usr/bin/sandbox-exec`.
+`capsules/agent-host`, and the sandbox entries need `/usr/bin/sandbox-exec`.
 
 A run of the list is evidence only where the sandbox tests run: the runner runs
 every chosen named test once on the unmutated tree before its first edit, so on

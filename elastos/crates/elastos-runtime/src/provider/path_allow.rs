@@ -891,6 +891,7 @@ mod tests {
         defines: &[(String, PathBuf)],
         file: &Path,
     ) -> std::process::Output {
+        use elastos_common::test_process::TestCommand as _;
         let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
         command.arg("-p").arg(&rendered.seatbelt);
         for (name, path) in defines {
@@ -899,7 +900,7 @@ mod tests {
         command
             .arg("/bin/cat")
             .arg(file)
-            .output()
+            .test_output()
             .expect("sandbox-exec")
     }
 

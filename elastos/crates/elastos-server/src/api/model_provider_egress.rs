@@ -7,6 +7,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -26,10 +27,9 @@ use super::model_provider_config::{
     read_hosted_job_bindings, read_hosted_secret, write_hosted_egress_grants,
     write_hosted_job_bindings,
 };
-use super::model_provider_egress_decision::configuration_id_with_fixture_ca;
 use super::model_provider_egress_decision::{
-    self, chat_url_for_offer, configuration_identity, offer_run_matches, ActiveDecision,
-    ConnectionScope, EgressScope,
+    self, chat_url_for_offer, configuration_id_with_fixture_ca, configuration_identity,
+    offer_run_matches, ActiveDecision, ConnectionScope, EgressScope,
 };
 
 #[derive(Clone, Copy)]
@@ -88,6 +88,7 @@ static EGRESS_GRANTS: OnceLock<Mutex<()>> = OnceLock::new();
 use super::hosted_egress_admission::admission_gate;
 #[cfg(test)]
 use super::hosted_egress_admission::begin_hosted_end;
+use super::hosted_limits::{spend, SpendRefusal};
 use crate::carrier_www as www;
 
 struct JobCreateReservation(JobCreateKey);
@@ -379,6 +380,93 @@ async fn fetch_validation_inner(
     Ok((status, bytes))
 }
 
+// The accept loop owns this record. A saved path alone cannot tell System
+// whether the listener and the confined child are still there.
+struct LiveBroker {
+    bridge: Arc<ProviderBridge>,
+    identity: (u32, u64),
+    socket: PathBuf,
+    file_id: (u64, u64),
+    paid: PaidRuns,
+}
+
+/// What System can say about the way out for online models.
+enum Broker {
+    Live(std::sync::Weak<LiveBroker>),
+    /// This computer gives the model provider no closed box, so it never started.
+    NoBox,
+}
+
+static BROKERS: LazyLock<Mutex<HashMap<PathBuf, Broker>>> = LazyLock::new(Mutex::default);
+
+fn set_broker(home: &Path, broker: Broker) {
+    let key = crate::auth_state_files::home_key(home);
+    let mut brokers = BROKERS.lock().unwrap_or_else(|e| e.into_inner());
+    brokers.retain(|_, broker| !matches!(broker, Broker::Live(live) if live.strong_count() == 0));
+    brokers.insert(key, broker);
+}
+
+/// Why no online model can be used on this Home now, or `Ok`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BrokerMissing {
+    NoBox,
+    NotRunning,
+}
+
+pub(super) fn broker_state(home: &Path) -> Result<(), BrokerMissing> {
+    let key = crate::auth_state_files::home_key(home);
+    let brokers = BROKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let broker = match brokers.get(&key) {
+        Some(Broker::NoBox) => return Err(BrokerMissing::NoBox),
+        Some(Broker::Live(broker)) => broker.upgrade(),
+        None => None,
+    };
+    drop(brokers);
+    let ready = broker.is_some_and(|broker| {
+        broker.bridge.confined_model_identity() == Some(broker.identity)
+            && std::fs::symlink_metadata(&broker.socket).is_ok_and(|file| {
+                file.file_type().is_socket() && (file.dev(), file.ino()) == broker.file_id
+            })
+    });
+    ready.then_some(()).ok_or(BrokerMissing::NotRunning)
+}
+
+/// Runtime refused to start the model provider. `reason` is that refusal. Only
+/// a computer without what the box is made of is remembered as one: then the
+/// answer is `true`, and another start would be refused as well.
+pub fn provider_refused(home: &Path, reason: &str) -> bool {
+    let no_box = [
+        "linux confinement refused",
+        "landlock install refused",
+        "seccomp install refused",
+        "confinement unavailable on this OS",
+        "this operating system has no confinement",
+        "the child is not confined",
+    ];
+    let refused = no_box.iter().any(|part| reason.contains(part));
+    if refused {
+        set_broker(home, Broker::NoBox);
+    }
+    refused
+}
+
+/// Runs whose one paid request Home has sent. The provider sends each run once.
+/// A second request for the same run would be paid twice, so it is refused.
+#[derive(Default)]
+struct PaidRuns(Mutex<HashSet<JobCreateKey>>);
+
+impl PaidRuns {
+    fn first(&self, request: &EffectRequest, live: impl Fn(&JobCreateKey) -> bool) -> bool {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        runs.retain(live);
+        runs.insert((
+            request.offer_id.clone(),
+            request.run_id.clone(),
+            request.request_id.clone(),
+        ))
+    }
+}
+
 pub fn start(
     listener: UnixListener,
     bridge: Arc<ProviderBridge>,
@@ -387,6 +475,20 @@ pub fn start(
     let identity = bridge
         .confined_model_identity()
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "model identity changed"))?;
+    let socket = listener
+        .local_addr()?
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("hosted socket unavailable"))?
+        .to_owned();
+    let file = std::fs::symlink_metadata(&socket)?;
+    let broker = Arc::new(LiveBroker {
+        bridge,
+        identity,
+        socket,
+        file_id: (file.dev(), file.ino()),
+        paid: PaidRuns::default(),
+    });
+    set_broker(&data_dir, Broker::Live(Arc::downgrade(&broker)));
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut monitor = tokio::time::interval(Duration::from_secs(1));
@@ -396,18 +498,18 @@ pub fn start(
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
-                    let bridge = bridge.clone();
+                    let broker = broker.clone();
                     let data_dir = data_dir.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         let _ = tokio::time::timeout(
                             STREAM_TIMEOUT,
-                            handle(stream, &bridge, identity, &data_dir),
+                            handle(stream, &broker.bridge, identity, &broker.paid, &data_dir),
                         ).await;
                     });
                 }
                 _ = monitor.tick() => {
-                    if bridge.confined_model_identity() != Some(identity) {
+                    if broker.bridge.confined_model_identity() != Some(identity) {
                         break;
                     }
                 }
@@ -416,6 +518,7 @@ pub fn start(
         }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        drop(broker);
     });
     Ok(())
 }
@@ -438,6 +541,7 @@ async fn handle(
     mut stream: UnixStream,
     bridge: &ProviderBridge,
     identity: (u32, u64),
+    paid: &PaidRuns,
     data_dir: &Path,
 ) -> io::Result<()> {
     if !model_client_matches(
@@ -481,15 +585,57 @@ async fn handle(
                 &request.request_id,
             )
     };
-    handle_effect(
+    let effect = handle_effect(
         stream,
         data_dir,
         &request,
         &destination,
         run_still_ours,
-        async |stream| forward(stream, data_dir, &request, &destination, run_still_ours).await,
-    )
-    .await
+        async |stream| {
+            let live =
+                |run: &JobCreateKey| bridge.confined_model_run_matches(&run.0, &run.1, &run.2);
+            if let Err(state) = admit_cost(data_dir, &request, paid, live) {
+                return deny_access(stream, state).await;
+            }
+            forward(stream, data_dir, &request, &destination, run_still_ours).await
+        },
+    );
+    // The provider ends a run at its own limit. This one holds outside its box.
+    tokio::time::timeout(effect_time_limit(data_dir, &request.offer_id), effect)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// Whether Home may pay for this request: the first one of its run, and within
+/// what the owner allows this connection in a day. A job is created once by its
+/// own record.
+fn admit_cost(
+    data_dir: &Path,
+    request: &EffectRequest,
+    paid: &PaidRuns,
+    live: impl Fn(&JobCreateKey) -> bool,
+) -> Result<(), Option<&'static str>> {
+    match request.effect.as_str() {
+        "text" | "responses" | "decisions" if !paid.first(request, &live) => return Err(None),
+        "text" | "responses" | "decisions" | "job_create" => {}
+        _ => return Ok(()),
+    }
+    spend(data_dir, &request.offer_id).map_err(|refusal| match refusal {
+        SpendRefusal::UsedUp => Some("limit"),
+        SpendRefusal::Unreadable => None,
+    })
+}
+
+/// How long one request of this offer may take, with room for its last bytes.
+fn effect_time_limit(data_dir: &Path, offer_id: &str) -> Duration {
+    let offers = load_model_provider_operator_offers(data_dir).unwrap_or_default();
+    offers
+        .iter()
+        .find(|offer| offer["id"] == offer_id)
+        .and_then(|offer| offer["policy"]["runtime_ms_limit"].as_u64())
+        .map_or(STREAM_TIMEOUT, |limit| {
+            STREAM_TIMEOUT.min(Duration::from_millis(limit) + Duration::from_secs(5))
+        })
 }
 
 /// Apply the Inbox and stream checks to an authenticated effect.
@@ -738,7 +884,7 @@ fn resolve_effect(data_dir: &Path, request: &EffectRequest) -> anyhow::Result<De
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("job URL unavailable"))?
                 .to_string();
-            let credential = adapter["bearer_token"].as_str().map(ToOwned::to_owned);
+            let credential = super::model_provider_config::job_bearer(data_dir, offer)?;
             let routes = ["create_url", "status_url", "cancel_url"]
                 .map(|field| adapter[field].as_str())
                 .into_iter()
@@ -1152,229 +1298,8 @@ fn current_grant_for(
     Ok(())
 }
 
-fn job_creates() -> std::sync::MutexGuard<'static, HashSet<JobCreateKey>> {
-    let creates = JOB_CREATES.get_or_init(|| Mutex::new(HashSet::new()));
-    creates.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-fn job_bindings(data_dir: &Path) -> anyhow::Result<JobBindingsFile> {
-    let Some(bytes) = read_hosted_job_bindings(data_dir)? else {
-        return Ok(JobBindingsFile {
-            schema: "elastos.model.egress-job-bindings/v1".into(),
-            bindings: Vec::new(),
-        });
-    };
-    let file: JobBindingsFile = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        file.schema == "elastos.model.egress-job-bindings/v1"
-            && file.bindings.len() <= MAX_JOB_BINDINGS
-            && file.bindings.iter().all(|binding| {
-                binding.job_id.as_deref().is_none_or(valid_job_id)
-                    && binding.backend_id.len() == 64
-                    && binding
-                        .backend_id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit())
-            }),
-        "invalid hosted job bindings"
-    );
-    let mut seen = HashSet::new();
-    anyhow::ensure!(
-        file.bindings.iter().all(|binding| {
-            seen.insert((
-                binding.offer_id.as_str(),
-                binding.run_id.as_str(),
-                binding.request_id.as_str(),
-            ))
-        }),
-        "duplicate hosted job binding"
-    );
-    Ok(file)
-}
-
-fn job_binding_time_ms() -> anyhow::Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64)
-}
-
-fn job_binding_id(request: &EffectRequest) -> anyhow::Result<String> {
-    match request.effect.as_str() {
-        "job_status" => request
-            .job_id
-            .as_deref()
-            .map(str::to_string)
-            .ok_or_else(|| anyhow::anyhow!("job id unavailable")),
-        "job_cancel" => {
-            let body: serde_json::Value = serde_json::from_slice(&request.body)?;
-            body.get("job_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("job id unavailable"))
-        }
-        _ => anyhow::bail!("job binding unavailable"),
-    }
-}
-
-fn is_job_of(binding: &JobBinding, request: &EffectRequest) -> bool {
-    binding.offer_id == request.offer_id
-        && binding.run_id == request.run_id
-        && binding.request_id == request.request_id
-}
-
-fn current_job_binding(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-) -> anyhow::Result<()> {
-    let job_id = job_binding_id(request)?;
-    anyhow::ensure!(valid_job_id(&job_id), "invalid hosted job id");
-    let now = job_binding_time_ms()?;
-    let file = job_bindings(data_dir)?;
-    anyhow::ensure!(
-        file.bindings.iter().any(|binding| {
-            is_job_of(binding, request)
-                && binding.job_id.as_deref() == Some(job_id.as_str())
-                && binding.backend_id == backend_id
-                && binding.recorded_at_ms <= now
-                && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS
-        }),
-        "hosted job result unavailable"
-    );
-    Ok(())
-}
-
-fn recorded_job_create(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-) -> anyhow::Result<Option<String>> {
-    let now = job_binding_time_ms()?;
-    let file = job_bindings(data_dir)?;
-    let Some(binding) = file.bindings.iter().find(|one| is_job_of(one, request)) else {
-        return Ok(None);
-    };
-    let job_id = binding
-        .job_id
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("hosted job create settlement unknown"))?;
-    anyhow::ensure!(
-        binding.recorded_at_ms <= now
-            && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS
-            && binding.backend_id == backend_id,
-        "hosted job result expired or backend changed"
-    );
-    Ok(Some(job_id.to_string()))
-}
-
-fn job_create_has_capacity(
-    data_dir: &Path,
-    request: &EffectRequest,
-    pending: usize,
-) -> anyhow::Result<JobBindingsFile> {
-    let now = job_binding_time_ms()?;
-    let mut file = job_bindings(data_dir)?;
-    anyhow::ensure!(
-        !file.bindings.iter().any(|one| is_job_of(one, request)),
-        "hosted job create already recorded"
-    );
-    // Unknown attempts stay until upstream settlement can be reconciled. The
-    // bounded journal fails closed rather than allowing a duplicate create.
-    file.bindings.retain(|binding| {
-        binding.job_id.is_none()
-            || (binding.recorded_at_ms <= now
-                && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS)
-    });
-    anyhow::ensure!(
-        file.bindings.len().saturating_add(pending) < MAX_JOB_BINDINGS,
-        "hosted job bindings full"
-    );
-    // All incoming identifiers are bounded to 256 bytes and job IDs to 512.
-    anyhow::ensure!(
-        serde_json::to_vec(&file)?
-            .len()
-            .saturating_add(1600usize.saturating_mul(pending.saturating_add(1)))
-            <= MAX_JOB_BINDINGS_BYTES,
-        "hosted job bindings full"
-    );
-    Ok(file)
-}
-
-fn reserve_job_create(
-    data_dir: &Path,
-    request: &EffectRequest,
-) -> anyhow::Result<JobCreateReservation> {
-    let key = (
-        request.offer_id.clone(),
-        request.run_id.clone(),
-        request.request_id.clone(),
-    );
-    let mut pending = job_creates();
-    anyhow::ensure!(
-        !pending.contains(&key),
-        "hosted job create already in flight"
-    );
-    job_create_has_capacity(data_dir, request, pending.len())?;
-    pending.insert(key.clone());
-    Ok(JobCreateReservation(key))
-}
-
-fn mark_job_create_attempt(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(backend_id.len() == 64, "invalid hosted job backend");
-    let _pending = job_creates();
-    let mut file = job_create_has_capacity(data_dir, request, 0)?;
-    let now = job_binding_time_ms()?;
-    file.bindings.push(JobBinding {
-        offer_id: request.offer_id.clone(),
-        run_id: request.run_id.clone(),
-        request_id: request.request_id.clone(),
-        job_id: None,
-        backend_id: backend_id.to_string(),
-        recorded_at_ms: now,
-    });
-    write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
-}
-
-/// For an attempt that reached nobody: the same request may be made again.
-fn forget_job_create_attempt(data_dir: &Path, request: &EffectRequest) -> anyhow::Result<()> {
-    let _pending = job_creates();
-    let mut file = job_bindings(data_dir)?;
-    file.bindings
-        .retain(|one| one.job_id.is_some() || !is_job_of(one, request));
-    write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
-}
-
-fn record_job_create(
-    data_dir: &Path,
-    request: &EffectRequest,
-    backend_id: &str,
-    body: &[u8],
-) -> anyhow::Result<()> {
-    let response: serde_json::Value = serde_json::from_slice(body)?;
-    let job_id = response
-        .get("job_id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("hosted create result has no job id"))?;
-    anyhow::ensure!(valid_job_id(job_id), "invalid hosted create job id");
-    anyhow::ensure!(backend_id.len() == 64, "invalid hosted job backend");
-    let _pending = job_creates();
-    let mut file = job_bindings(data_dir)?;
-    let now = job_binding_time_ms()?;
-    let binding = file
-        .bindings
-        .iter_mut()
-        .find(|one| is_job_of(one, request))
-        .ok_or_else(|| anyhow::anyhow!("hosted job create attempt unavailable"))?;
-    anyhow::ensure!(
-        binding.job_id.is_none() && binding.backend_id == backend_id,
-        "hosted job create attempt changed"
-    );
-    binding.job_id = Some(job_id.to_string());
-    binding.recorded_at_ms = now;
-    write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
-}
+mod jobs;
+use jobs::*;
 
 // One request per connection. Drain trailing bytes until EOF or a read error.
 // Tokio waits for fresh readiness on WouldBlock.
@@ -1956,6 +1881,7 @@ async fn deny_access(stream: &mut UnixStream, state: Option<&str>) -> io::Result
         Some("pending") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: pending\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
         Some("denied") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
         Some("ended") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: ended\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+        Some("limit") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: limit\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
         _ => return deny(stream).await,
     };
     stream.write_all(response).await
@@ -1977,12 +1903,72 @@ fn probe_authority() -> elastos_common::ProviderAuthority {
     manifest.authority.unwrap()
 }
 
+/// A stand-in for the model provider that sends one hosted request per line.
+#[cfg(test)]
+fn compile_hosted_probe(base: &Path) -> anyhow::Result<PathBuf> {
+    let source = base.join("hosted-effect-probe.c");
+    std::fs::write(
+        &source,
+        include_str!("../../tests/fixtures/hosted_effect_probe.c"),
+    )?;
+    let binary = base.join("hosted-effect-probe");
+    let compiler = ["cc", "/usr/bin/clang"][usize::from(cfg!(target_os = "macos"))];
+    let status = std::process::Command::new(compiler)
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .status()?;
+    anyhow::ensure!(status.success(), "hosted-effect probe did not compile");
+    Ok(binary)
+}
+
+/// Starts that stand-in in its box, as a Home starts the real one: with its
+/// sockets in the registry. Nothing serves the hosted listener yet.
+#[cfg(test)]
+pub(super) async fn spawn_hosted_probe(
+    dir: &Arc<tempfile::TempDir>,
+    heavy: &crate::test_support::HeavyTestPermit,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+) -> (Arc<ProviderBridge>, UnixListener, String) {
+    let base = dir.path().canonicalize().unwrap();
+    let binary = compile_hosted_probe(&base).unwrap();
+    let config = elastos_runtime::provider::bridge::ProviderConfig {
+        base_path: base.to_string_lossy().into_owned(),
+        extra: serde_json::json!({
+            "offers": [],
+            "journal_dir": base.join("providers/model-provider/journal"),
+            "runtime_provider_authority": probe_authority(),
+        }),
+        ..Default::default()
+    };
+    let (bridge, sockets, vacant, config, listener) =
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
+            &crate::test_support::fixture_executable(&binary),
+            config,
+        ))
+        .await
+        .unwrap();
+    let hosted = config.extra["runtime_hosted_socket"].as_str().unwrap();
+    let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    heavy.keep_until_released(dir.clone());
+    heavy.on_release(async move {
+        settling.shutdown().await.expect("test provider cleanup");
+    });
+    if let Some(registry) = registry {
+        registry.set_local_model_sockets(sockets, vacant).await;
+        bridge.register_local_model_ownership(registry).await;
+        registry.set_hosted_model_socket(hosted.to_owned()).await;
+    }
+    (bridge, listener, hosted.to_owned())
+}
+
 #[cfg(test)]
 #[path = "model_provider_egress_tests/hosted_forward.rs"]
 pub(crate) mod hosted_forward;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::api::gateway::gateway_tests::timeout_on_a_still_clock;
     use serde_json::json;
@@ -2100,7 +2086,7 @@ mod tests {
         options.open(path).unwrap().write_all(bytes).unwrap();
     }
 
-    fn admin_proof(dir: &Path) -> String {
+    pub(in crate::api) fn admin_proof(dir: &Path) -> String {
         www::set_policy(dir, true, None).unwrap();
         let mut identity = elastos_identity::IdentityManager::new(dir.to_path_buf()).unwrap();
         let secret = crate::auth::random_secret_hex();
@@ -4040,7 +4026,7 @@ mod tests {
             for expected in [std::process::id(), child_pid] {
                 let (stream, _) = listener.accept().await.unwrap();
                 assert_eq!(peer_pid(&stream).unwrap(), child_pid);
-                let err = handle(stream, &bridge, (expected, 1), home)
+                let err = handle(stream, &bridge, (expected, 1), &PaidRuns::default(), home)
                     .await
                     .unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -4402,6 +4388,7 @@ Connection: close\r\n\
             // chunk. A 500-byte `write_all` can block with hundreds of bytes
             // still free, and End would then write the End line into that gap.
             let line = "data: x\n\n";
+            let long = line.repeat(1_000);
             let mut streaming_tx = Some(streaming_tx);
             let mut blocked_tx = Some(blocked_tx);
             loop {
@@ -4410,10 +4397,14 @@ Connection: close\r\n\
                 // yield. A sample after the write would already include
                 // them, and the wait would never see unread grow.
                 let before = sink_unread.load(Ordering::SeqCst);
-                // Upstream keeps streaming until Runtime drops the response.
+                let has_room = pipe_capacity.saturating_sub(before) >= STALLED_END_CHUNK.len();
+                // Upstream keeps streaming until Runtime drops the response. What
+                // is left to fill then is the TCP buffer, hundreds of kilobytes.
+                // Short lines would need much of the 30 s on a busy computer.
+                let text = if has_room { line } else { long.as_str() };
                 if !write_upstream_line_until_blocked_or_closed(
                     &mut socket,
-                    line.as_bytes(),
+                    text.as_bytes(),
                     &mut streaming_tx,
                     &mut blocked_tx,
                 )
@@ -4429,7 +4420,7 @@ Connection: close\r\n\
                 // Wait until that line reaches the Unix pair, but only while
                 // the pair still has room. After it is full, keep writing so
                 // the TCP send buffer can fill and report `WouldBlock`.
-                if pipe_capacity.saturating_sub(before) >= STALLED_END_CHUNK.len() {
+                if has_room {
                     // 30_000 waits of 1 ms match the 30 s hang guard.
                     let mut waits = 0usize;
                     loop {
@@ -4896,6 +4887,67 @@ Connection: close\r\n\
         assert!(current_grant(dir.path(), &other, &destination).is_err());
     }
 
+    #[test]
+    fn home_pays_once_for_a_run_and_only_within_the_daily_limit() {
+        use crate::api::hosted_limits::set;
+        const OFFER: &str = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let request = |run: &str, effect: &str| EffectRequest {
+            offer_id: OFFER.into(),
+            effect: effect.into(),
+            run_id: run.into(),
+            request_id: format!("request-{run}"),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: Vec::new(),
+        };
+        let paid = PaidRuns::default();
+        let cost = |run, effect| admit_cost(home, &request(run, effect), &paid, |_| true);
+        for effect in ["text", "responses", "decisions"] {
+            assert_eq!(cost(effect, effect), Ok(()));
+            assert_eq!(cost(effect, effect), Err(None), "{effect}: paid twice");
+        }
+        // Runs that ended are forgotten; they are refused before this question.
+        let next = request("next", "text");
+        assert_eq!(
+            admit_cost(home, &next, &paid, |run| run.1 == "text"),
+            Ok(())
+        );
+        assert_eq!(paid.0.lock().unwrap().len(), 2);
+
+        set(home, OFFER, Some(2)).unwrap();
+        assert_eq!(cost("a", "text"), Ok(()));
+        assert_eq!(cost("job", "job_create"), Ok(()));
+        for (run, effect) in [("b", "text"), ("other-job", "job_create")] {
+            assert_eq!(cost(run, effect), Err(Some("limit")), "{effect}");
+        }
+        // Asking about a job and ending it stay possible.
+        assert_eq!(cost("job", "job_status"), Ok(()));
+        assert_eq!(cost("job", "job_cancel"), Ok(()));
+    }
+
+    #[test]
+    fn a_request_ends_soon_after_the_limit_of_its_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = |id: &str, limit: u64| {
+            json!({"id": id, "policy": {"runtime_ms_limit": limit},
+                "adapter": {"kind": "open_ai_compatible_text"}})
+        };
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![offer("usual", 120_000), offer("endless", u64::MAX)],
+        )
+        .unwrap();
+        for (id, limit) in [
+            ("usual", Duration::from_secs(125)),
+            ("endless", STREAM_TIMEOUT),
+            ("gone", STREAM_TIMEOUT),
+        ] {
+            assert_eq!(effect_time_limit(dir.path(), id), limit, "{id}");
+        }
+    }
+
     enum BrokerCase {
         TextV1,
         TextV2,
@@ -4926,30 +4978,13 @@ Connection: close\r\n\
         confined_broker_text_fixture(BrokerCase::TextV1).await;
     }
 
-    /// The probe in the box of this system, started as Home starts the model provider.
-    async fn start_probe(
-        script: &Path,
-        config: elastos_runtime::provider::bridge::ProviderConfig,
-    ) -> elastos_runtime::provider::bridge::ConfinedModel {
-        let program = crate::test_support::fixture_executable(script);
-        #[cfg(target_os = "macos")]
-        let started = ProviderBridge::spawn_confined_model(&program, config);
-        #[cfg(target_os = "linux")]
-        let started = ProviderBridge::spawn_confined_model_linux(&program, config);
-        crate::test_support::on_provider_runtime(started)
-            .await
-            .unwrap()
-    }
-
     async fn confined_broker_text_fixture(case: BrokerCase) {
         let v2 = matches!(case, BrokerCase::TextV2);
         let heavy = crate::test_support::enter_heavy_test().await;
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
         };
-        use elastos_runtime::provider::bridge::{
-            ProviderConfig, ProviderRequest, ProviderResponse,
-        };
+        use elastos_runtime::provider::bridge::{ProviderRequest, ProviderResponse};
 
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let proof = admin_proof(dir.path());
@@ -5030,43 +5065,8 @@ Connection: close\r\n\
             .unwrap(),
         };
         let destination = resolve_effect(dir.path(), &altered).unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let source = base.join("hosted-effect-probe.c");
-        fs::write(
-            &source,
-            include_str!("../../tests/fixtures/hosted_effect_probe.c"),
-        )
-        .unwrap();
-        let script = base.join("hosted-effect-probe");
-        let compiler = if cfg!(target_os = "macos") {
-            "/usr/bin/clang"
-        } else {
-            "cc"
-        };
-        assert!(std::process::Command::new(compiler)
-            .args(["-O2", "-Wall", "-Wextra", "-o"])
-            .arg(&script)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
-        let config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": probe_authority()}),
-            ..Default::default()
-        };
-        let (bridge, _, _, confined_config, hosted_listener) = start_probe(&script, config).await;
-        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
-            .as_str()
-            .unwrap();
-        let bridge = Arc::new(bridge);
-        let settling = bridge.clone();
-        let dir_hold = dir.clone();
-        heavy.keep_until_released(dir_hold);
-        heavy.on_release(async move {
-            settling.shutdown().await.expect("test provider cleanup");
-        });
+        let (bridge, hosted_listener, socket) = spawn_hosted_probe(&dir, &heavy, None).await;
+        let hosted_socket = socket.as_str();
         #[cfg(target_os = "linux")]
         if matches!(case, BrokerCase::OtherPid) {
             let identity = bridge.confined_model_identity().unwrap();
@@ -5080,7 +5080,8 @@ Connection: close\r\n\
             let peer = peer_pid(&stream).unwrap();
             assert_eq!(Some(peer), client.id());
             assert!(peer != identity.0 && peer != std::process::id());
-            let result = handle(stream, &bridge, identity, dir.path());
+            let paid = PaidRuns::default();
+            let result = handle(stream, &bridge, identity, &paid, dir.path());
             let error = tokio::time::timeout(Duration::from_secs(2), result)
                 .await
                 .expect("the broker waited for request bytes")
@@ -5094,12 +5095,14 @@ Connection: close\r\n\
         }
         // Shutdown removes the socket's folder. A second name still shows whether anybody listens.
         #[cfg(target_os = "linux")]
-        let kept_socket = base.join("kept.sock");
+        let kept_socket = dir.path().join("kept.sock");
         #[cfg(target_os = "linux")]
         fs::hard_link(hosted_socket, &kept_socket).unwrap();
         #[cfg(target_os = "linux")]
         let owners_before_start = Arc::strong_count(&bridge);
+        assert_eq!(broker_state(dir.path()), Err(BrokerMissing::NotRunning));
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
+        assert_eq!(broker_state(dir.path()), Ok(()));
         bridge
             .send_raw(&json!({"op":"runs_create","offer_id":offer_id,
             "operation":"text.generate","input":input,"runtime_binding":binding}))
@@ -5189,6 +5192,32 @@ Connection: close\r\n\
             Some((&run_id, request_id)),
         );
 
+        // The provider itself reaches neither the key nor the service.
+        use crate::api::hosted_limits::{allowance, set};
+        set(dir.path(), offer_id, Some(2)).unwrap();
+        let secrets = root.canonicalize().unwrap().join("secrets");
+        let key = fs::read_dir(&secrets).unwrap().next().unwrap().unwrap();
+        assert!(!fs::read(key.path()).unwrap().is_empty());
+        for reach in [
+            format!("open:{}", key.path().display()),
+            format!(
+                "open:{}",
+                secrets.with_file_name("hosted-limits.json").display()
+            ),
+            format!("dial:{port}"),
+        ] {
+            let asked = ProviderRequest::Exists {
+                path: reach.clone(),
+                token: String::new(),
+            };
+            let ProviderResponse::Ok { data: Some(told) } = bridge.request(asked).await.unwrap()
+            else {
+                panic!("no answer from inside the box")
+            };
+            let refused = [libc::EACCES, libc::EPERM].map(|errno| json!(errno));
+            assert!(refused.contains(&told["errno"]), "{reach}: {told}");
+        }
+
         let changed = bridge.request(probe("altered")).await.unwrap();
         let ProviderResponse::Ok {
             data: Some(changed),
@@ -5227,11 +5256,15 @@ Connection: close\r\n\
                     .is_err()
             );
         }
+        // Nothing of this was sent, and nothing was counted.
+        let used = || allowance(dir.path(), offer_id).unwrap().unwrap().used;
+        assert_eq!(used(), 0);
         let valid = bridge.request(probe("authorized")).await.unwrap();
         let ProviderResponse::Ok { data: Some(valid) } = valid else {
             panic!("missing valid response")
         };
         assert_eq!(valid["http_status"], "HTTP/1.1 200 OK");
+        assert_eq!(used(), 1);
         let bytes = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
             .await
             .unwrap()
@@ -5240,10 +5273,23 @@ Connection: close\r\n\
         let body: serde_json::Value =
             serde_json::from_str(captured.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["messages"], messages);
+        // The same run is not paid for twice, though its day has room.
+        let again = bridge.request(probe("authorized")).await.unwrap();
+        let ProviderResponse::Ok { data: Some(again) } = again else {
+            panic!("missing second response")
+        };
+        assert_eq!(again["http_status"], "HTTP/1.1 403 Forbidden");
+        assert_eq!(used(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), observed_rx.recv())
+                .await
+                .is_err()
+        );
         sink_task.abort();
         #[cfg(target_os = "linux")]
         assert!(Arc::strong_count(&bridge) > owners_before_start);
         bridge.shutdown().await.unwrap();
+        assert_eq!(broker_state(dir.path()), Err(BrokerMissing::NotRunning));
         #[cfg(target_os = "linux")]
         {
             assert_eq!(bridge.confined_model_identity(), None);
@@ -5254,6 +5300,8 @@ Connection: close\r\n\
             })
             .await
             .expect("broker still holds the bridge after shutdown");
+            // The folder of the socket goes with the provider.
+            assert!(!Path::new(hosted_socket).exists());
             assert_eq!(
                 UnixStream::connect(kept_socket).await.unwrap_err().kind(),
                 io::ErrorKind::ConnectionRefused
@@ -5284,9 +5332,7 @@ Connection: close\r\n\
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
         };
-        use elastos_runtime::provider::bridge::{
-            ProviderConfig, ProviderRequest, ProviderResponse,
-        };
+        use elastos_runtime::provider::bridge::{ProviderRequest, ProviderResponse};
 
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let proof = admin_proof(dir.path());
@@ -5350,35 +5396,7 @@ Connection: close\r\n\
         );
         assert_eq!(grant_count(dir.path()), 1);
 
-        let base = dir.path().canonicalize().unwrap();
-        let source = base.join("hosted-effect-probe.c");
-        fs::write(
-            &source,
-            include_str!("../../tests/fixtures/hosted_effect_probe.c"),
-        )
-        .unwrap();
-        let script = base.join("hosted-effect-probe");
-        assert!(std::process::Command::new("cc")
-            .args(["-O2", "-Wall", "-Wextra", "-o"])
-            .arg(&script)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
-        let config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": probe_authority()}),
-            ..Default::default()
-        };
-        let (bridge, _, _, confined_config, hosted_listener) = start_probe(&script, config).await;
-        let bridge = Arc::new(bridge);
-        let settling = bridge.clone();
-        let dir_hold = dir.clone();
-        heavy.keep_until_released(dir_hold);
-        heavy.on_release(async move {
-            settling.shutdown().await.expect("test provider cleanup");
-        });
+        let (bridge, hosted_listener, hosted_socket) = spawn_hosted_probe(&dir, &heavy, None).await;
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
         let sink_task = tokio::spawn(async move {
             loop {
@@ -5411,10 +5429,6 @@ Connection: close\r\n\
                 });
             }
         });
-        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
-            .as_str()
-            .unwrap()
-            .to_string();
         let data_dir = dir.path().to_path_buf();
         let run_once = |index: usize| {
             let bridge = bridge.clone();

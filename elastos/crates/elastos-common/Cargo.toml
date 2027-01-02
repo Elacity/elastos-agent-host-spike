@@ -12,6 +12,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 hex = "0.4"
+tempfile = { version = "3.27.0", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Exact pins at the locked versions (rust-dkms rule 4); rustix makes the process calls safe (ADV-04).
@@ -29,6 +30,8 @@ errno = "=0.3.14"
 [features]
 # Fixtures for tests in other crates and workspaces; never enabled in builds.
 test-fixtures = []
+# Direct-launch fixtures for Runtime and Server tests.
+test-programs = ["dep:tempfile"]
 # Chunk hook so another crate's tests can pause inside admission hashing.
 # Product builds leave it off, and the hash loop then has no hook call.
 test-hooks = []

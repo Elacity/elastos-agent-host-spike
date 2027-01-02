@@ -34,7 +34,7 @@ impl<'a> PreparedPoolMint<'a> {
         draft: &RuntimeMintDraft,
         descriptor: Option<&'a SignedPoolDescriptorAnyV1>,
         policy: &RightsPolicyBodyV1,
-        device_key: &elastos_runtime::signature::SigningKey,
+        device_key: &elastos_identity::DidSigner,
         request_id: Digest32,
     ) -> anyhow::Result<Option<Self>> {
         let Some(descriptor) = descriptor else {

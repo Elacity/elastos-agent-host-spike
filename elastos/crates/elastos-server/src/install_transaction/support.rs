@@ -1,6 +1,8 @@
 //! Hash-bound support trees share the release journal and its recovery owner.
 use super::*;
 use crate::capsule_record::Admission;
+#[cfg(unix)]
+use crate::crypto::FileHash;
 use elastos_common::durable_file::step;
 
 pub(super) const SCRATCH: &str = ".elastos.update-support";
@@ -9,11 +11,11 @@ pub(super) const SCRATCH: &str = ".elastos.update-support";
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     pub path: PathBuf,
-    original: Option<String>,
-    candidate: Option<String>,
+    pub(super) original: Option<String>,
+    pub(super) candidate: Option<String>,
 }
 
-fn scratch(tx: &InstallTransaction, index: usize, candidate: bool) -> PathBuf {
+pub(super) fn scratch(tx: &InstallTransaction, index: usize, candidate: bool) -> PathBuf {
     tx.data_dir.join(SCRATCH).join(format!(
         "{}-{index}",
         if candidate { "stage" } else { "rollback" }
@@ -22,7 +24,7 @@ fn scratch(tx: &InstallTransaction, index: usize, candidate: bool) -> PathBuf {
 
 // Delivery copies are consumed by atomic renames. stage/rollback remain the
 // immutable, journal-bound recovery sources until the transaction is retired.
-fn delivery(tx: &InstallTransaction, index: usize, candidate: bool) -> PathBuf {
+pub(super) fn delivery(tx: &InstallTransaction, index: usize, candidate: bool) -> PathBuf {
     tx.data_dir.join(SCRATCH).join(format!(
         "{}-{index}",
         if candidate { "activate" } else { "restore" }
@@ -75,7 +77,7 @@ pub(super) fn validate_entries(tx: &InstallTransaction, entries: &[Entry]) -> an
 // The digest frames names, types, modes, lengths and link targets, independent of
 // the tree's stage/live/rollback location. Open regular files without following links.
 #[cfg(unix)]
-fn state(path: &Path) -> anyhow::Result<Option<String>> {
+pub(super) fn state(path: &Path) -> anyhow::Result<Option<String>> {
     state_with(path, 0)
 }
 
@@ -87,12 +89,15 @@ fn state_with(path: &Path, opened: u32) -> anyhow::Result<Option<String>> {
         Err(error) => return Err(error.into()),
         Ok(meta) => meta.mode() & 0o777 & !opened,
     };
-    fn visit(path: &Path, top: Option<u32>, hash: &mut Sha256) -> anyhow::Result<()> {
+    fn visit(path: &Path, top: Option<u32>, hash: &mut FileHash) -> anyhow::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if meta.uid() != unsafe { libc::geteuid() }
             || meta.mode() & 0o7022 != 0 && !meta.file_type().is_symlink()
         {
-            bail!(concat!("unsafe release support ownership or mode at {}. Keep the recovery files and ask for help at ", help_address!(), "."), path.display());
+            bail!(
+                say!("cli.unsafe_release_support_ownership_or_mode_at"),
+                path = path.display()
+            );
         }
         hash.update(top.unwrap_or(meta.mode() & 0o777).to_le_bytes());
         if meta.file_type().is_symlink() {
@@ -124,7 +129,7 @@ fn state_with(path: &Path, opened: u32) -> anyhow::Result<Option<String>> {
         }
         Ok(())
     }
-    let mut digest = Sha256::new();
+    let mut digest = FileHash::new();
     visit(path, Some(top), &mut digest)?;
     Ok(Some(hex::encode(digest.finalize())))
 }
@@ -137,7 +142,7 @@ fn state(_path: &Path) -> anyhow::Result<Option<String>> {
 }
 
 #[cfg(unix)]
-struct HashWriter<'a>(&'a mut Sha256);
+struct HashWriter<'a>(&'a mut FileHash);
 #[cfg(unix)]
 impl Write for HashWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -150,20 +155,109 @@ impl Write for HashWriter<'_> {
 }
 
 /// A copy that keeps the shared free space.
-pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    copy_tree_with(source, dest, &|parent, count| {
-        let (total, available) = disk_space(parent)?;
-        require_update_space(total, available, count as u128)
-    })
+pub(crate) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    copy_tree_with(source, dest, None, &require_controller_update_space)
+}
+
+/// Only the old terminal updater needs a copy beside it. `goes_on` is asked before each
+/// file and each block of one: a slow copy of a large part ends with whoever wanted it.
+#[cfg(unix)]
+pub(crate) fn copy_support_tree(
+    source: &Path,
+    dest: &Path,
+    goes_on: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    copy_tree_with(
+        source,
+        dest,
+        Some(goes_on),
+        &require_controller_update_space,
+    )
+}
+
+#[cfg(unix)]
+fn recovery_file(
+    source: &Path,
+    dest: &Path,
+    meta: &fs::Metadata,
+) -> anyhow::Result<(File, File, bool)> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use std::os::fd::AsRawFd as _;
+
+    // A legacy helper can have several names or have been installed under
+    // umask 002. Check the opened source and give the copy its own safe mode.
+    let input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)?;
+    let opened = input.metadata()?;
+    anyhow::ensure!(
+        opened.is_file()
+            && opened.uid() == unsafe { libc::geteuid() }
+            && opened.nlink() > 0
+            && opened.mode() & 0o6000 == 0
+            && (opened.dev(), opened.ino()) == (meta.dev(), meta.ino()),
+        "unsafe recovery source"
+    );
+    require_controller_update_space(dest.parent().unwrap(), opened.len())?;
+    #[cfg(target_os = "macos")]
+    {
+        let name = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())?;
+        // SAFETY: input stays open and name is terminated. A clone creates a new inode.
+        if unsafe { libc::fclonefileat(input.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } == 0 {
+            let output = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dest)?;
+            return Ok((input, output, true));
+        }
+    }
+    let output = open_new(dest, 0o600)?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: both descriptors remain open throughout this file-to-file clone.
+    let cloned = unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } == 0;
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+    Ok((input, output, cloned))
+}
+
+#[cfg(unix)]
+fn sync_copy(file: &File, recovery: bool) -> anyhow::Result<()> {
+    if recovery {
+        // Linux flushes the whole copy with syncfs. On macOS push each file
+        // to the device and pay for one hardware flush at the end of the tree.
+        #[cfg(target_os = "linux")]
+        return Ok(());
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: the borrowed file holds the descriptor open.
+            return match unsafe { libc::fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error().into()),
+            };
+        }
+    }
+    Ok(file.sync_all()?)
 }
 
 #[cfg(unix)]
 fn copy_tree_with(
     source: &Path,
     dest: &Path,
-    room: &dyn Fn(&Path, usize) -> anyhow::Result<()>,
+    recovery: Option<&dyn Fn() -> bool>,
+    room: &dyn Fn(&Path, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let check = || {
+        anyhow::ensure!(
+            recovery.is_none_or(|goes_on| goes_on()),
+            "the updater has ended"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    check()?;
     let meta = fs::symlink_metadata(source)?;
+    let mode = meta.mode() & if recovery.is_some() { 0o755 } else { 0o777 };
     if meta.file_type().is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(source)?, dest)?;
         let name = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())?;
@@ -190,35 +284,45 @@ fn copy_tree_with(
         }
     } else if meta.is_dir() {
         // Open for the copy: the source can be a folder that Home sealed.
-        fs::DirBuilder::new()
-            .mode((meta.mode() & 0o777) | 0o700)
-            .create(dest)?;
+        fs::DirBuilder::new().mode(mode | 0o700).create(dest)?;
         for child in fs::read_dir(source)? {
             let child = child?;
-            copy_tree_with(&child.path(), &dest.join(child.file_name()), room)?;
+            copy_tree_with(&child.path(), &dest.join(child.file_name()), recovery, room)?;
         }
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dest)?;
-        directory.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        directory.set_permissions(fs::Permissions::from_mode(mode))?;
         directory.set_times(fs::FileTimes::new().set_modified(meta.modified()?))?;
-        sync_directory(dest)?;
+        sync_copy(&directory, recovery.is_some())?;
     } else if meta.is_file() {
-        let mut input = open_read(source)?;
-        let mut output = open_new(dest, meta.mode() & 0o777)?;
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = input.read(&mut buffer)?;
-            if count == 0 {
-                break;
+        let (mut input, mut output, cloned) = match recovery {
+            Some(_) => recovery_file(source, dest, &meta)?,
+            None => (open_read(source)?, open_new(dest, mode)?, false),
+        };
+        if !cloned {
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                check()?;
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                room(dest.parent().unwrap(), count as u64)?;
+                output.write_all(&buffer[..count])?;
             }
-            room(dest.parent().unwrap(), count)?;
-            output.write_all(&buffer[..count])?;
         }
-        output.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
         output.set_times(fs::FileTimes::new().set_modified(meta.modified()?))?;
-        output.sync_all()?;
+        if recovery.is_some() {
+            check_file(&output, dest, false)?;
+            anyhow::ensure!(
+                output.metadata()?.len() == meta.len(),
+                "incomplete recovery copy"
+            );
+        }
+        sync_copy(&output, recovery.is_some())?;
     } else {
         bail!("unsupported release support file type");
     }
@@ -229,12 +333,13 @@ fn copy_tree_with(
 fn copy_tree_with(
     _source: &Path,
     _dest: &Path,
-    _room: &dyn Fn(&Path, usize) -> anyhow::Result<()>,
+    _recovery: Option<&dyn Fn() -> bool>,
+    _room: &dyn Fn(&Path, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     Err(unsupported_windows("installation support tree copy"))
 }
 
-fn remove(path: &Path) -> anyhow::Result<()> {
+pub(super) fn remove(path: &Path) -> anyhow::Result<()> {
     crate::setup::local_model_engine_receipt::remove_protected_tree(path)
 }
 
@@ -543,9 +648,9 @@ pub(super) fn require_installed(
                 } else {
                     entry.candidate.clone()
                 },
-            "installed release support changed at {}. Keep recovery files. {}",
-            tx.data_dir.join(&entry.path).display(),
-            super::recovery_instruction(&tx.binary).unwrap_or_default()
+            say!("cli.installed_release_support_changed_at_path"),
+            path = tx.data_dir.join(&entry.path).display(),
+            binary = super::recovery_instruction(&tx.binary).unwrap_or_default()
         );
     }
     Ok(())
@@ -560,7 +665,7 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                 None if journal.phase == Phase::Recovering => true,
                 Some(RestartPhase::CandidateReady) => false,
                 Some(RestartPhase::PreviousReady) => true,
-                _ => bail!("support scratch missing; retain recovery journal"),
+                _ => bail!(say!("cli.support_scratch_missing_retain_recovery")),
             };
             require_installed(tx, &journal.support, previous)?;
         }
@@ -588,14 +693,16 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                             && journal.phase == Phase::Recovering
                             && item.path() == delivery(tx, index, true);
                         anyhow::ensure!(
-                            discarded || state(&item.path())?
-                                == if candidate {
-                                    entry.candidate.clone()
-                                } else {
-                                    entry.original.clone()
-                                }
+                            discarded
+                                || state(&item.path())?
+                                    == if candidate {
+                                        entry.candidate.clone()
+                                    } else {
+                                        entry.original.clone()
+                                    }
                                 || parked && is_saved(tx, index, entry)?,
-                            concat!("release support scratch changed at {}. Keep the recovery files and ask for help at ", help_address!(), "."), item.path().display()
+                            say!("cli.release_support_scratch_changed_at_path_keep"),
+                            path = item.path().display()
                         );
                     }
                     found = true;
@@ -746,14 +853,14 @@ pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> an
                 || current == entry.candidate
                 || allow_missing && current.is_none()
                 || has_recorded_cache_repair(tx, index, entry)?,
-            concat!("Release support at {} changed. This path needs its verified release before Home starts again. Keep the recovery files and ask for help at ", help_address!(), "."),
-            tx.data_dir.join(&entry.path).display()
+            say!("cli.release_support_at_path_changed_this_path"),
+            path = tx.data_dir.join(&entry.path).display()
         );
         if current != entry.original {
             anyhow::ensure!(
                 is_saved(tx, index, entry)?,
-                concat!("release support rollback changed at {}. Keep the recovery files and ask for help at ", help_address!(), "."),
-                scratch(tx, index, false).display()
+                say!("cli.release_support_rollback_changed_at_the_false"),
+                the_false = scratch(tx, index, false).display()
             );
         }
     }
@@ -839,12 +946,8 @@ fn repair_cache_tree(current: &Path, recorded: &Path) -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         cache_drift_only(current, recorded)?,
-        concat!(
-            "Release support changed at {}. Keep the recovery files and ask for help at ",
-            help_address!(),
-            "."
-        ),
-        current.display()
+        say!("cli.release_support_changed_at_current_keep_the"),
+        current = current.display()
     );
     if current
         .file_name()
@@ -853,7 +956,7 @@ fn repair_cache_tree(current: &Path, recorded: &Path) -> anyhow::Result<()> {
         remove(current)?;
         if recorded.exists() {
             // These files take the room of those that just went.
-            copy_tree_with(recorded, current, &|_, _| Ok(()))?;
+            copy_tree_with(recorded, current, None, &|_, _| Ok(()))?;
         }
         return sync_directory(current.parent().unwrap());
     }
@@ -888,9 +991,13 @@ pub(super) fn repair_installed(
             continue;
         }
         let source = scratch(tx, index, !previous);
-        anyhow::ensure!(expected.is_some() && state(&source)? == *expected
-            && cache_drift_only(&destination, &source)?,
-            concat!("Release support at {} needs repair. This path needs its verified release before Home starts again. Keep the recovery files and ask for help at ", help_address!(), "."), destination.display());
+        anyhow::ensure!(
+            expected.is_some()
+                && state(&source)? == *expected
+                && cache_drift_only(&destination, &source)?,
+            say!("cli.release_support_at_destination_needs_repair"),
+            destination = destination.display()
+        );
         repairs.push((source, destination));
     }
     // Refused above, nothing has changed.

@@ -119,7 +119,7 @@ try {
   check("Home's page is served", front.ok(), front.status());
   await home.locator("#home-unlock-name").waitFor({ state: "visible", timeout: 60000 });
   await home.locator("#home-unlock-name").fill("Photo journey");
-  // The sign-in click has timed out on the Linux ROG after the button had resolved. Wait on the condition
+  // The sign-in click has timed out on a Linux computer after the button had resolved. Wait on the condition
   // first, with one 60 s deadline, and name the condition that was not met, with the button as read.
   let signInState = null;
   const signInDeadline = Date.now() + 60000;

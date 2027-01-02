@@ -7,7 +7,7 @@ import {
   capsuleFrameVisible,
   postShellLayout,
   shellLayout,
-} from "../capsules/home-gui/browser/shell-capsule-layout.js";
+} from "../capsules/home/browser/gui/shell-capsule-layout.js";
 
 class FakeFrame {
   constructor(left = 0) {
@@ -98,14 +98,14 @@ test("bindCapsuleLayout posts to existing frames, to each frame as it loads, and
   const late = new FakeFrame(200);
   frames.push(late);
   doc.load(late);
-  assert.deepEqual(late.messages.map((entry) => entry.message.layout), [{ formFactor: "phone", pointer: "coarse", visible: true }]);
+  assert.deepEqual(late.messages.map((entry) => entry.message.layout), [{ formFactor: "phone", pointer: "coarse", visible: true, front: true }]);
 
   doc.load({ tagName: "IMG" });
   view.resize(400, 850);
   assert.equal(existing.messages.length, 1, "a resize inside the same size class posts nothing");
 
   view.resize(820, 1180);
-  assert.deepEqual(existing.messages.at(-1).message.layout, { formFactor: "tablet", pointer: "coarse", visible: true });
+  assert.deepEqual(existing.messages.at(-1).message.layout, { formFactor: "tablet", pointer: "coarse", visible: true, front: true });
   assert.equal(late.messages.length, 2, "a size-class change reaches every frame");
 
   const beforeRequest = existing.messages.length;

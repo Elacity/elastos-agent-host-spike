@@ -1,7 +1,6 @@
 //! Versioned signatures over exact payload bytes. Callers own signer trust and
 //! parse the returned payload only after verification.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ed25519_dalek::Signer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -12,10 +11,10 @@ pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 pub const REVIEW_DOMAIN: &str = "elastos.security-audit.v1";
 /// The most bytes of a signed security review. One that names every file of the scope, with
 /// all six families and 60 findings in the longest words of SECURITY.md and SCOPE.json,
-/// takes about 84,800 bytes; the limit is that and a quarter more, for files to come.
+/// takes about 108,500 bytes; the limit is that and a quarter more, for files to come.
 /// Only a file that a person names on the command line is this large. What arrives from
 /// other Homes, such as an app catalog, keeps the smaller limit above.
-pub const MAX_REVIEW_BYTES: usize = 104 * 1024;
+pub const MAX_REVIEW_BYTES: usize = 133 * 1024;
 
 fn max_bytes(domain: &str) -> usize {
     if domain == REVIEW_DOMAIN {
@@ -54,40 +53,26 @@ pub fn key_id(public_key: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(multihash)
 }
 
-/// SHA-256("elastos.sig.v1" || NUL || domain || NUL || u32be(len) || bytes).
-fn digest(payload: &[u8], domain: &str) -> anyhow::Result<[u8; 32]> {
-    anyhow::ensure!(
-        !domain.is_empty() && domain.len() <= 64 && domain.is_ascii() && !domain.contains('\0'),
-        "invalid signature domain"
-    );
-    let length = u32::try_from(payload.len())?;
-    let mut hash = Sha256::new();
-    hash.update(b"elastos.sig.v1\0");
-    hash.update(domain.as_bytes());
-    hash.update([0]);
-    hash.update(length.to_be_bytes());
-    hash.update(payload);
-    Ok(hash.finalize().into())
-}
-
 pub fn sign_envelope(
-    key: &ed25519_dalek::SigningKey,
+    key: &impl crate::crypto::DomainSigner,
     payload: &[u8],
     domain: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let max_bytes = max_bytes(domain);
     let encoded = base64::encoded_len(payload.len(), false);
     anyhow::ensure!(encoded.is_some_and(|n| n <= max_bytes), "oversize payload");
-    let signature = key.sign(&digest(payload, domain)?);
+    let signature = key.sign_what(elastos_identity::Signable::Envelope { domain, payload })?;
+    let signer_did = key.signer_did();
+    let public_key = elastos_identity::decode_did_key(&signer_did)?;
     let envelope = EnvelopeV1 {
         v: 1,
         payload_b64: URL_SAFE_NO_PAD.encode(payload),
         signatures: vec![EnvelopeSignature {
             alg: "ed25519".into(),
-            kid: key_id(key.verifying_key().as_bytes()),
-            sig: hex::encode(signature.to_bytes()),
+            kid: key_id(public_key.as_bytes()),
+            sig: hex::encode(signature),
         }],
-        signer_did: elastos_identity::encode_signing_key_did(key),
+        signer_did,
     };
     let bytes = serde_json::to_vec(&envelope)?;
     anyhow::ensure!(bytes.len() <= max_bytes, "oversize envelope");
@@ -111,7 +96,7 @@ pub fn verify_envelope(
         URL_SAFE_NO_PAD.encode(&payload) == envelope.payload_b64,
         "noncanonical payload encoding"
     );
-    let digest = digest(&payload, domain)?;
+    let digest = elastos_identity::envelope_digest(domain, &payload)?;
     let mut algorithms = HashSet::new();
     let mut kids = HashSet::new();
     let mut verified = HashSet::new();
@@ -200,7 +185,10 @@ mod tests {
         preimage.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         preimage.extend_from_slice(&payload);
         let expected: [u8; 32] = Sha256::digest(preimage).into();
-        assert_eq!(digest(&payload, DOMAIN).unwrap(), expected);
+        assert_eq!(
+            elastos_identity::envelope_digest(DOMAIN, &payload).unwrap(),
+            expected
+        );
         assert_eq!(
             hex::encode(expected),
             "22e29c85ada5c26c47bcf29eea1f6f056b9b7e6ba6cc7d3eb4fea5941d25b93f"

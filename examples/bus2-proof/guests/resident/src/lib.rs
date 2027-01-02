@@ -12,14 +12,24 @@
 //! `stop-requested` is ignored: closing the stream is the one way to stop.
 //! The loop and its cleanup are the capsule kit's (`v2::resident`).
 
-wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
+wit_bindgen::generate!({
+    path: [
+        "../../../../elastos/wit/packages-earlier/core-0.1",
+        "../../../../elastos/wit/packages-earlier/ui-0.2",
+        "../../../../elastos/wit/packages-earlier/modules-0.1",
+        "../../wit",
+    ],
+    world: "elastos:bus2-proof/proof",
+    generate_all,
+});
 
 use capsule_kit_guest::v2::resident::{self, Ended, Flow};
 use capsule_kit_guest::v2::Transport;
 
-use elastos::bus::types::{BusError, Event};
-use elastos::bus::ui::{Block, Span};
-use elastos::bus::{capabilities, clock, ui};
+use elastos::core::types::{BusError, Event};
+use elastos::core::{capabilities, clock};
+use elastos::ui::ui;
+use elastos::ui::ui::{Block, Span};
 
 capsule_kit_guest::v2_error_conversions!(BusError);
 
@@ -101,7 +111,7 @@ impl resident::Resident for Session {
     }
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Resident {
+impl exports::elastos::core::lifecycle::Guest for Resident {
     async fn run(events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let mut session = Session::default();
         if resident::run(Stream(events), &mut session).await? == Ended::Returned {

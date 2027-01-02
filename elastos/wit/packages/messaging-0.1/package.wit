@@ -1,13 +1,25 @@
-// Messaging service verbs. Apps name a person, never a device or endpoint.
-// Attachments are WebSpace references. Events arrive through next-event.
-// Reserved later names, not in this package: voicecall, videocall, email, streaming.
+// Messages between two people. An app names a person by a handle of
+// elastos:core, never by a text. Home knows who that is, finds the way and says
+// who the sender is.
+//
+// Three rights, each asked for by itself with handles.request, action `message`:
+//   elastos://messaging/inbox/send        to send in this person's name
+//   elastos://messaging/inbox/next_event  to receive, and to hear what became of
+//                                         the app's own messages
+//   elastos://messaging/inbox/shown       to tell a sender that this person was
+//                                         shown a message
+//
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
 
 package elastos:messaging@0.1.0;
 
 interface types {
-  type person = string;
+  use elastos:core/handles@0.1.0.{person};
+
   type message-id = string;
   type webspace-ref = string;
+
   variant messaging-error {
     unreachable(string),
     busy(string),
@@ -17,20 +29,66 @@ interface types {
     timeout(string),
     payload-too-large(string),
   }
+
+  // What Home knows about a message that this app sent. The answer of `send`
+  // is the first step: this Home has stored the message.
+  variant delivery {
+    // This Home goes on trying, also after it was started again.
+    waiting,
+    // The other person's Home has stored it on its disk. It is there after a
+    // restart of that Home. Nobody has to have seen it.
+    delivered,
+    // An app of the other person says that its screen showed it, and that
+    // person allowed it to tell. Without that it stays at `delivered`, and
+    // nobody is told why.
+    shown,
+    // This Home has stopped trying. The text says why. It can still have
+    // arrived, when only the answer was lost.
+    failed(string),
+    // The same, because its seven days are over.
+    expired,
+  }
+
+  record message {
+    id: message-id,
+    // Home says who it is, not the app that sent it.
+    sender: person,
+    body: string,
+    // Names of files. No right to them comes along.
+    attachments: list<webspace-ref>,
+  }
+
   variant inbox-event {
-    received(tuple<message-id, person, string, list<webspace-ref>>),
-    // The message reached the other person's Home.
-    delivered(message-id),
-    // One of their apps is finished with the message. It does not mean that
-    // the person saw it, and no app may show it as such.
-    read(message-id),
+    received(message),
+    changed(tuple<message-id, delivery>),
   }
 }
 
+interface people {
+  use elastos:core/handles@0.1.0.{person};
+  use types.{messaging-error};
+
+  // Home shows this person their contacts, and they choose one, or nobody.
+  choose: async func(reason: string) -> result<person, messaging-error>;
+  // The person of a conversation that this app had before. Rights do not come
+  // back with it. `rejected`: nobody this app knows, or no contact any more.
+  again: async func(conversation: string) -> result<person, messaging-error>;
+}
+
 interface inbox {
-  use types.{person, message-id, webspace-ref, messaging-error, inbox-event};
-  send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
+  use elastos:core/handles@0.1.0.{grant, person};
+  use types.{message-id, webspace-ref, messaging-error, inbox-event, delivery};
+
+  // An ID means that this Home has stored the message and takes care of it. An
+  // error means that it does not, except `timeout`: then its text is the ID,
+  // and `look-up` says later whether Home has it.
+  send: async func(to: borrow<person>, permission: borrow<grant>, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
+  // What became of a message of this app, also of one from an earlier session.
+  look-up: async func(permission: borrow<grant>, message: message-id) -> result<delivery, messaging-error>;
   // Asking for the next event says that the app is finished with the last one.
   // An app that ends before that gets the last one again when it is opened.
-  next-event: async func() -> result<inbox-event, messaging-error>;
+  next-event: async func(permission: borrow<grant>) -> result<inbox-event, messaging-error>;
+  // This person has the message in front of them now. Home passes it on only
+  // while they look at this app.
+  shown: async func(permission: borrow<grant>, message: message-id) -> result<_, messaging-error>;
 }

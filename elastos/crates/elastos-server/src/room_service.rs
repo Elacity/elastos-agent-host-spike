@@ -9,7 +9,6 @@ use base64::engine::general_purpose::{
 };
 use base64::Engine as _;
 use elastos_common::localhost::rooted_localhost_fs_path;
-use elastos_runtime::signature::SigningKey;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -17,7 +16,11 @@ use url::Url;
 
 use crate::host_lock::FileLock;
 
+mod authority;
 mod lifecycle;
+mod people_here;
+use authority::*;
+pub(crate) use people_here::{access_of_person_here, admit_person_of_this_home, profiles_here};
 
 const STATE_SCHEMA: &str = "elastos.room.state.v1";
 const ROOM_SLUG: &str = "chat-room";
@@ -36,6 +39,7 @@ const ROOM_UPLOADS_FILE: &str = "uploads.json";
 const ROOM_ATTACHMENTS_DIR: &str = "attachments";
 const ROOM_UPLOADS_DIR: &str = "uploads";
 const ROOM_LOCK_FILE: &str = "state.lock";
+const WEB_DOOR_FILE: &str = "web-door.json";
 #[allow(dead_code)]
 const ROOM_INVITE_ENVELOPE_SCHEMA: &str = "elastos.room.invite.v1";
 #[allow(dead_code)]
@@ -52,10 +56,17 @@ const UPLOAD_TTL_SECS: u64 = 15 * 60;
 const MAX_OPEN_UPLOADS: usize = 16;
 const INVITE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_OBJECTS: usize = 500;
+/// Requests of web guests that wait for the owner's answer at the same time.
+const MAX_WAITING_GUESTS: usize = 32;
+/// How many ended questions of guests stay, so that all who waited at once still
+/// hear their answer.
+const MAX_ENDED_REQUESTS: usize = MAX_WAITING_GUESTS;
 pub(crate) const MAX_OBJECT_BODY_LEN: usize = 2_000;
 const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 /// What Chat says when someone tries to send an empty file.
-pub(crate) const EMPTY_FILE_REFUSAL: &str = "Empty files can't be sent.";
+pub(crate) const EMPTY_FILE_REFUSAL: &str = say!("server.empty_files_cant_be_sent");
+pub(crate) const TOO_MANY_GUESTS_WAIT: &str =
+    say!("server.too_many_people_wait_for_an_answer_try_again");
 pub const ATTACHMENT_UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 pub const ROOM_ACCESS_CAPABILITY: &str = "room.access";
 
@@ -654,6 +665,11 @@ struct RoomControlRecord {
     allow_member_invites: bool,
     #[serde(default = "room_access_policy_enabled_default")]
     allow_members_to_host_guests: bool,
+    /// Members whose last coming or going was a join. Kept apart from the
+    /// 500-message history so a dropped join notice does not look like a
+    /// first visit.
+    #[serde(default)]
+    joined_members: Vec<String>,
 }
 
 impl Default for RoomControlRecord {
@@ -669,6 +685,7 @@ impl Default for RoomControlRecord {
             allow_guest_invites: true,
             allow_member_invites: true,
             allow_members_to_host_guests: true,
+            joined_members: Vec::new(),
         }
     }
 }
@@ -813,6 +830,8 @@ pub struct RoomSessionAuthorization {
     pub proof_binding_id: Option<String>,
     pub grant_id: String,
     pub authority_actor: String,
+    #[serde(default)]
+    pub launch_id: String,
     pub expires_at: u64,
 }
 
@@ -823,6 +842,7 @@ impl RoomSessionAuthorization {
             && self.proof_binding_id == other.proof_binding_id
             && self.grant_id == other.grant_id
             && self.authority_actor == other.authority_actor
+            && self.launch_id == other.launch_id
     }
 
     fn validate(&self, data_dir: &Path, actor_id: &str) -> anyhow::Result<u64> {
@@ -857,6 +877,8 @@ impl RoomSessionAuthorization {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConversationObjectRecord {
     seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_request: Option<(String, String)>,
     #[serde(default)]
     event_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1005,7 +1027,8 @@ pub fn local_runtime_access(
         _ => None,
     };
     with_expired_read_state(data_dir, |state| {
-        Ok(local_runtime_access_from_state(
+        Ok(people_here::access_of_this_home(
+            data_dir,
             state,
             normalized_did.as_deref(),
         ))
@@ -1257,7 +1280,7 @@ pub(crate) fn accept_room_invite_for_test(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn export_room_invite_envelope(
     data_dir: &Path,
     input: RoomInviteInput,
@@ -1266,7 +1289,7 @@ pub(crate) fn export_room_invite_envelope(
     export_room_invite_envelope_with_claim(data_dir, input, inviter_profile, None)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn export_room_invite_envelope_with_claim(
     data_dir: &Path,
     input: RoomInviteInput,
@@ -1310,11 +1333,11 @@ fn export_room_invite_envelope_with_claim(
         })
     })?;
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &signing_key,
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
+        &signing_key.for_person(&payload.invited_by_profile_did),
         ROOM_INVITE_ENVELOPE_DOMAIN,
         canonical.as_bytes(),
-    );
+    )?;
 
     let envelope = SignedRoomInviteEnvelope {
         payload,
@@ -1376,11 +1399,11 @@ pub fn export_room_join_invite(
         })
     })?;
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &signing_key,
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
+        &signing_key.for_person(&payload.invited_by_profile_did),
         ROOM_JOIN_INVITE_DOMAIN,
         canonical.as_bytes(),
-    );
+    )?;
     let envelope = SignedRoomJoinInviteEnvelope {
         payload: payload.clone(),
         signature,
@@ -1396,34 +1419,32 @@ pub fn export_room_join_invite(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn claim_room_join_invite(
     data_dir: &Path,
     token_or_url: &str,
     invited_profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
 ) -> anyhow::Result<SignedRoomInviteEnvelope> {
-    let invite = validate_room_join_invite_token(token_or_url)?;
+    let (envelope, _, inviter) = validate_room_join_invite_token(token_or_url)?;
+    require_known_identity_key(data_dir, &inviter)?;
+    let hash = room_envelope_sha256(&envelope)?;
     export_room_invite_envelope_with_claim(
         data_dir,
         RoomInviteInput {
             invited_profile_did: invited_profile.document().profile_did.clone(),
-            role: invite.payload.role,
+            role: envelope.payload.role,
         },
-        &invite.inviter_profile,
-        Some(&invite.envelope_sha256),
+        &inviter,
+        Some(&hash),
     )
 }
 
-#[allow(dead_code)]
-struct ValidatedRoomJoinInvite {
-    envelope: SignedRoomJoinInviteEnvelope,
-    envelope_sha256: String,
-    payload: SignedRoomJoinInvitePayload,
-    signer_did: String,
-    inviter_profile: crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
-}
+type ValidatedRoomJoinInvite = (
+    SignedRoomJoinInviteEnvelope,
+    String,
+    crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
+);
 
-#[allow(dead_code)]
 fn validate_room_join_invite_token(token_or_url: &str) -> anyhow::Result<ValidatedRoomJoinInvite> {
     let token = room_join_invite_token_from_input(token_or_url)?;
     let bytes = BASE64_URL_SAFE_NO_PAD
@@ -1432,8 +1453,7 @@ fn validate_room_join_invite_token(token_or_url: &str) -> anyhow::Result<Validat
     let (envelope_value, signer_did) =
         crate::crypto::verify_self_signed_json_envelope(&bytes, ROOM_JOIN_INVITE_DOMAIN)?;
     let envelope: SignedRoomJoinInviteEnvelope = serde_json::from_value(envelope_value)?;
-    let envelope_sha256 = room_envelope_sha256(&envelope)?;
-    let payload = envelope.payload.clone();
+    let payload = &envelope.payload;
     if payload.schema != ROOM_JOIN_INVITE_SCHEMA {
         anyhow::bail!(
             "unsupported conversation join invite schema: {}",
@@ -1459,21 +1479,14 @@ fn validate_room_join_invite_token(token_or_url: &str) -> anyhow::Result<Validat
         &signer_did,
         ROOM_JOIN_INVITE_SCHEMA,
     )?;
-    Ok(ValidatedRoomJoinInvite {
-        envelope,
-        envelope_sha256,
-        payload,
-        signer_did,
-        inviter_profile,
-    })
+    Ok((envelope, signer_did, inviter_profile))
 }
 
-#[allow(dead_code)]
 pub fn decode_room_join_invite_token(
     token: &str,
 ) -> anyhow::Result<(SignedRoomJoinInviteEnvelope, String)> {
-    let invite = validate_room_join_invite_token(token)?;
-    Ok((invite.envelope, invite.signer_did))
+    let (envelope, signer, _) = validate_room_join_invite_token(token)?;
+    Ok((envelope, signer))
 }
 
 pub fn room_join_invite_token_from_input(input: &str) -> anyhow::Result<String> {
@@ -1507,6 +1520,7 @@ pub(crate) fn import_room_invite_envelope(
     local_profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
 ) -> anyhow::Result<RoomInviteView> {
     let invite = validate_room_invite_envelope(envelope_bytes, local_profile)?;
+    require_known_identity_key(data_dir, &invite.inviter_profile)?;
     with_locked_state(data_dir, |_, state| {
         import_room_invite_into_state(state, &invite)
     })
@@ -1519,6 +1533,7 @@ pub(crate) fn adopt_room_invite_envelope(
     local_profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
 ) -> anyhow::Result<(RoomInviteView, RoomMemberView)> {
     let invite = validate_room_invite_envelope(envelope_bytes, local_profile)?;
+    require_known_identity_key(data_dir, &invite.inviter_profile)?;
     let actor_did = normalize_member_did(&local_profile.document().profile_did)?;
     if actor_did != invite.local_profile_did {
         anyhow::bail!("invite actor does not match the local signed Profile");
@@ -1740,11 +1755,11 @@ pub(crate) fn export_room_acceptance_envelope(
         })
     })?;
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &signing_key,
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
+        &signing_key.for_person(&payload.member_profile_did),
         ROOM_ACCEPT_ENVELOPE_DOMAIN,
         canonical.as_bytes(),
-    );
+    )?;
 
     Ok(SignedRoomAcceptEnvelope {
         payload,
@@ -1783,6 +1798,7 @@ pub fn import_room_acceptance_envelope(
         &signer_did,
         ROOM_ACCEPT_ENVELOPE_SCHEMA,
     )?;
+    require_known_identity_key(data_dir, &member_profile)?;
     let member_did = normalize_member_did(&member_profile.document().profile_did)?;
 
     with_locked_state(data_dir, |_, state| {
@@ -1971,6 +1987,7 @@ pub fn remove_room_member(
         member.removed_at = Some(now);
         member.removed_by = Some(actor_did.clone());
         let out = room_member_view_from_record(member);
+        forget_joined(state, &member_did);
         lifecycle::cascade_revoke_member(state, &actor_did, &member_did, now);
         lifecycle::rotate_key_epoch_with_transition(
             state,
@@ -2025,6 +2042,7 @@ pub fn reset_room(data_dir: &Path) -> anyhow::Result<RoomResetOutput> {
             .objects
             .retain(|object| object.collaboration_scope.is_some());
         state.uploads.clear();
+        state.control.joined_members.clear();
         state.next_seq = state
             .objects
             .iter()
@@ -2045,6 +2063,115 @@ pub fn reset_room(data_dir: &Path) -> anyhow::Result<RoomResetOutput> {
     })
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct WebDoor {
+    open: bool,
+    /// The person of this Home whose guests they are, by their Profile.
+    #[serde(default)]
+    host: Option<String>,
+    /// Their account. It can be looked up while Home is locked, too.
+    #[serde(default)]
+    account: Option<String>,
+}
+
+fn web_door(data_dir: &Path) -> anyhow::Result<Option<WebDoor>> {
+    let path = storage_paths(data_dir)?.local_dir.join(WEB_DOOR_FILE);
+    let door: WebDoor = read_json_or_default(&path)?;
+    Ok(door.open.then_some(door))
+}
+
+/// Whether people without a Home may ask to join the room with its link. An
+/// admin of this Home opens the door; until then it is closed.
+pub(crate) fn web_door_is_open(data_dir: &Path) -> bool {
+    web_door_host(data_dir).is_some()
+}
+
+/// Whose guest somebody is who asks at the open door.
+pub(crate) fn web_door_host(data_dir: &Path) -> Option<String> {
+    // Strangers knock at a closed door too: they cost no look at the room.
+    let host = web_door(data_dir).ok()??.host?;
+    with_expired_read_state(data_dir, |state| {
+        let open = people_here::guest_may_be_here(data_dir, state, &host)?;
+        Ok(open.then_some(host))
+    })
+    .ok()?
+}
+
+/// `opener` is the Profile and the account of the admin who opens the door:
+/// guests come to them and to nobody else. A door that is open stays as it is.
+/// The answer is why nobody can come to `opener`; then the door stays closed.
+pub(crate) fn set_web_door(
+    data_dir: &Path,
+    opener: Option<(&str, &str)>,
+) -> anyhow::Result<Option<String>> {
+    // The look at the door, the decision and the write are one step under the
+    // lock of the room, so of two who press at once the second finds it open.
+    with_locked_state(data_dir, |paths, state| {
+        if let Some((host, _)) = opener {
+            // A door that cannot be read is closed.
+            let door = web_door(data_dir).unwrap_or_default();
+            if let Some(at_door) = door.and_then(|door| door.host) {
+                if people_here::guest_may_be_here(data_dir, state, &at_door)? {
+                    return Ok(None);
+                }
+            }
+            let access = local_runtime_access_from_state(state, Some(host));
+            if access.block_reason.is_some() {
+                return Ok(access.block_reason);
+            }
+        }
+        // The door closes first, also before it opens. Then everybody who came
+        // through it goes off the disk, so nobody comes back with a yes from
+        // before.
+        let path = paths.local_dir.join(WEB_DOOR_FILE);
+        write_json_atomic(&path, &WebDoor::default())?;
+        prune_state(data_dir, state);
+        if let Some((host, account)) = opener {
+            lifecycle::save_state_ordered(paths, state, true)?;
+            let door = WebDoor {
+                open: true,
+                host: Some(host.to_string()),
+                account: Some(account.to_string()),
+            };
+            write_json_atomic(&path, &door)?;
+        }
+        Ok(None)
+    })
+}
+
+/// Whether `token` is the session of a web guest whom somebody let in: not
+/// expired, not removed, and not the session of a person of this Home.
+pub(crate) fn is_web_guest(data_dir: &Path, token: &str) -> bool {
+    with_read_state(data_dir, |state| {
+        let session = validate_session_for_read(data_dir, state, token)?;
+        Ok(is_guest_session(session))
+    })
+    .unwrap_or(false)
+}
+
+/// Those of `tokens` whose session is over. An error: nobody can say.
+pub(crate) fn ended_sessions(
+    data_dir: &Path,
+    mut tokens: Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+    if tokens.is_empty() {
+        return Ok(tokens);
+    }
+    with_read_state(data_dir, |state| {
+        let now = now_ts();
+        let goes_on = |token: &String| {
+            let mut all = state.sessions.iter();
+            all.any(|session| &session.token == token && session.expires_at > now)
+        };
+        tokens.retain(|token| !goes_on(token));
+        Ok(tokens)
+    })
+}
+
+fn is_guest_session(session: &SessionRecord) -> bool {
+    session.authorization.is_none() && !session.actor_id.starts_with("principal:")
+}
+
 pub fn request_browser_access(
     data_dir: &Path,
     input: BrowserAccessRequestInput,
@@ -2060,8 +2187,14 @@ pub fn request_browser_access(
         .transpose()?;
 
     with_locked_state(data_dir, |_, state| {
-        ensure_browser_access_allowed_for_member(state, host_member_did.as_deref())?;
+        ensure_browser_access_allowed_for_member(data_dir, state, host_member_did.as_deref())?;
         let now = now_ts();
+        let waits = |request: &&BrowserAccessRequestRecord| {
+            request.status == BrowserAccessStatus::Pending && request.expires_at > now
+        };
+        if state.pending_requests.iter().filter(waits).count() >= MAX_WAITING_GUESTS {
+            anyhow::bail!("{TOO_MANY_GUESTS_WAIT}");
+        }
         let status_secret = random_hex(32);
         let request = BrowserAccessRequestRecord {
             request_id: random_hex(16),
@@ -2169,6 +2302,31 @@ pub fn start_local_runtime_session_with_transport(
         device_label,
         None,
     )
+}
+
+/// Close this Chat window's room session when it already has one. A close
+/// that finds none writes nothing into the conversation.
+pub(crate) fn close_local_principal_runtime_session(
+    data_dir: &Path,
+    principal_id: &str,
+    authorization: &RoomSessionAuthorization,
+) -> anyhow::Result<()> {
+    let actor_id = local_principal_room_actor_id(principal_id)?;
+    authorization.validate(data_dir, &actor_id)?;
+    let token = with_read_state(data_dir, |state| {
+        Ok(state.sessions.iter().find_map(|session| {
+            (session.actor_id == actor_id
+                && session
+                    .authorization
+                    .as_ref()
+                    .is_some_and(|saved| saved.same_grant(authorization)))
+            .then(|| session.token.clone())
+        }))
+    })?;
+    if let Some(token) = token {
+        close_session(data_dir, &token)?;
+    }
+    Ok(())
 }
 
 pub fn start_local_principal_runtime_session(
@@ -2380,6 +2538,9 @@ fn start_local_runtime_session_for_actor(
     let device_label = normalize_device_label(device_label);
 
     with_locked_state(data_dir, |paths, state| {
+        if authorization.is_some() {
+            people_here::admit(data_dir, state, &member_did);
+        }
         let local_access = local_runtime_access_from_state(state, Some(&member_did));
         if local_access.member_role.is_none() && !local_access.browser_access_allowed {
             anyhow::bail!(
@@ -2509,7 +2670,11 @@ fn start_local_runtime_session_for_actor(
         };
         state.sessions.push(session);
         let mut transport_envelope = None;
+        let person = actor_id.as_deref().is_some_and(is_principal_actor);
         match session_member_did.as_deref() {
+            // A person of this Home joins once. A window that opens again is
+            // no news in the conversation.
+            Some(member_did) if person && is_joined(state, member_did) => {}
             Some(member_did) if !had_existing_session => {
                 let object = push_member_system_object_for_actor(
                     state,
@@ -2519,6 +2684,9 @@ fn start_local_runtime_session_for_actor(
                     "joined the room".to_string(),
                     now,
                 );
+                if person {
+                    remember_joined(state, member_did);
+                }
                 transport_envelope = transport_envelope_from_record(paths, state, &object);
             }
             None => {
@@ -2531,6 +2699,68 @@ fn start_local_runtime_session_for_actor(
             transport_envelope,
         })
     })
+}
+
+/// Somebody who is here with an account of this Home, and not a web guest or
+/// another Home.
+fn is_principal_actor(actor_id: &str) -> bool {
+    actor_id.trim().starts_with("principal:")
+}
+
+/// Whether the last thing that the conversation tells of this member's coming
+/// and going is that they joined. The saved list is kept when the join notice
+/// has left the 500-message history.
+fn is_joined(state: &RoomState, member_did: &str) -> bool {
+    if state
+        .control
+        .joined_members
+        .iter()
+        .any(|did| did == member_did)
+    {
+        return true;
+    }
+    last_join_or_leave(state, member_did).is_some_and(|body| body == "joined the room")
+}
+
+fn last_join_or_leave<'a>(state: &'a RoomState, member_did: &str) -> Option<&'a str> {
+    last_join_or_leave_object(state, member_did).and_then(|object| object.body.as_deref())
+}
+
+fn last_join_or_leave_object<'a>(
+    state: &'a RoomState,
+    member_did: &str,
+) -> Option<&'a ConversationObjectRecord> {
+    state.objects.iter().rev().find(|object| {
+        object.kind == ConversationObjectKind::System
+            && object.collaboration_scope.is_none()
+            && object.sender_member_did.as_deref() == Some(member_did)
+            && matches!(
+                object.body.as_deref(),
+                Some("joined the room" | "left the room")
+            )
+    })
+}
+
+fn last_principal_join(state: &RoomState, member_did: &str) -> bool {
+    last_join_or_leave_object(state, member_did).is_some_and(|object| {
+        object.body.as_deref() == Some("joined the room")
+            && is_principal_actor(&object.sender_actor_id)
+    })
+}
+
+fn remember_joined(state: &mut RoomState, member_did: &str) {
+    if !state
+        .control
+        .joined_members
+        .iter()
+        .any(|did| did == member_did)
+    {
+        state.control.joined_members.push(member_did.to_string());
+    }
+}
+
+fn forget_joined(state: &mut RoomState, member_did: &str) {
+    state.control.joined_members.retain(|did| did != member_did);
 }
 
 fn local_principal_room_actor_id(principal_id: &str) -> anyhow::Result<String> {
@@ -2552,7 +2782,7 @@ pub fn approve_next_request(data_dir: &Path) -> anyhow::Result<Option<ApprovalOu
             return Ok(None);
         };
 
-        Ok(Some(approve_request_at_index(state, request_index)?))
+        approve_request_at_index(data_dir, state, request_index).map(Some)
     })
 }
 
@@ -2567,11 +2797,12 @@ pub fn approve_request(
             return Ok(None);
         };
 
-        Ok(Some(approve_request_at_index(state, request_index)?))
+        approve_request_at_index(data_dir, state, request_index).map(Some)
     })
 }
 
 fn approve_request_at_index(
+    data_dir: &Path,
     state: &mut RoomState,
     request_index: usize,
 ) -> anyhow::Result<ApprovalOutcome> {
@@ -2583,7 +2814,7 @@ fn approve_request_at_index(
         let member_did = host_member_did.as_deref().ok_or_else(|| {
             anyhow::anyhow!("web guest request is not bound to a host ElastOS identity")
         })?;
-        if active_member_record(state, member_did).is_none() {
+        if !people_here::guest_may_be_here(data_dir, state, member_did)? {
             anyhow::bail!("web guest request host is no longer part of this conversation");
         }
     }
@@ -2908,6 +3139,42 @@ pub fn leave_session(data_dir: &Path, token: &str) -> anyhow::Result<Conversatio
     Ok(leave_session_with_transport(data_dir, token)?.object)
 }
 
+/// The window of Chat was closed. A person of this Home stays in the
+/// conversation, so nothing is written into it. A web guest is gone with the
+/// window: the conversation says that they left.
+pub fn close_session(
+    data_dir: &Path,
+    token: &str,
+) -> anyhow::Result<Option<ConversationObjectView>> {
+    let stays = with_locked_state(data_dir, |_, state| {
+        validate_session(data_dir, state, token)?;
+        let stays = state
+            .sessions
+            .iter()
+            .any(|session| session.token == token && is_principal_actor(&session.actor_id));
+        if stays {
+            take_session(state, token)?;
+        }
+        Ok(stays)
+    })?;
+    match stays {
+        true => Ok(None),
+        false => leave_session(data_dir, token).map(Some),
+    }
+}
+
+fn take_session(state: &mut RoomState, token: &str) -> anyhow::Result<SessionRecord> {
+    let session_index = state
+        .sessions
+        .iter()
+        .position(|session| session.token == token)
+        .ok_or_else(|| anyhow::anyhow!("invalid or expired session"))?;
+    let session = state.sessions.remove(session_index);
+    invalidate_approved_requests(state, std::slice::from_ref(&session.token));
+    remove_uploads_for_tokens(state, std::slice::from_ref(&session.token));
+    Ok(session)
+}
+
 pub fn leave_session_with_transport(
     data_dir: &Path,
     token: &str,
@@ -2915,14 +3182,7 @@ pub fn leave_session_with_transport(
     with_locked_state(data_dir, |paths, state| {
         validate_session(data_dir, state, token)?;
         let now = now_ts();
-        let session_index = state
-            .sessions
-            .iter()
-            .position(|session| session.token == token)
-            .ok_or_else(|| anyhow::anyhow!("invalid or expired session"))?;
-        let session = state.sessions.remove(session_index);
-        invalidate_approved_requests(state, std::slice::from_ref(&session.token));
-        remove_uploads_for_tokens(state, std::slice::from_ref(&session.token));
+        let session = take_session(state, token)?;
         let sender_member_did = session.member_did.clone();
         let object = match session.member_did.as_deref() {
             Some(member_did)
@@ -2931,6 +3191,7 @@ pub fn leave_session_with_transport(
                     .iter()
                     .any(|active| active.member_did.as_deref() == Some(member_did)) =>
             {
+                forget_joined(state, member_did);
                 push_member_system_object(
                     state,
                     member_did,
@@ -3013,510 +3274,12 @@ pub fn room_poll(data_dir: &Path, token: &str, since: u64) -> anyhow::Result<Roo
     })
 }
 
-pub fn append_object(
-    data_dir: &Path,
-    token: &str,
-    body: &str,
-) -> anyhow::Result<ConversationObjectView> {
-    Ok(append_object_with_transport(data_dir, token, body)?.object)
-}
+mod append;
+pub(crate) use append::append_requested;
+pub use append::{append_object, append_object_with_transport};
 
-pub fn append_object_with_transport(
-    data_dir: &Path,
-    token: &str,
-    body: &str,
-) -> anyhow::Result<AppendedConversationObject> {
-    let draft = classify_object_body(body)?;
-    with_locked_state(data_dir, |paths, state| {
-        let (sender, sender_member_did, sender_actor_id, current_session) = {
-            let session = validate_session(data_dir, state, token)?;
-            session.last_seen_at = now_ts();
-            (
-                session.display_name.clone(),
-                session.member_did.clone(),
-                session.actor_id.clone(),
-                current_session_identity(session),
-            )
-        };
-        let created_at = now_ts();
-        let object = push_object(
-            state,
-            ConversationObjectRecord {
-                delivery_state: None,
-                seq: 0,
-                event_id: new_object_event_id(),
-                collaboration_scope: None,
-                sender,
-                sender_member_did: sender_member_did.clone(),
-                sender_profile: None,
-                sender_actor_id,
-                kind: draft.kind,
-                body: draft.body,
-                emoji: draft.emoji,
-                link: draft.link,
-                attachment: None,
-                created_at,
-            },
-        );
-        let transport_envelope = transport_envelope_from_record(paths, state, &object);
-        Ok(AppendedConversationObject {
-            object: object_view_from_record(object, Some(&current_session)),
-            sender_member_did,
-            transport_envelope,
-        })
-    })
-}
-
-/// Product direction is durable; the local session supplies only UI attribution.
-pub(crate) enum CollaborationTextOrigin<'a> {
-    Incoming,
-    Outgoing {
-        local_session_token: Option<&'a str>,
-    },
-}
-
-/// Outgoing rows keep delivery state independently of a local Chat session.
-pub(crate) fn project_collaboration_text(
-    data_dir: &Path,
-    scope: (&str, &str),
-    envelope_sha256: &str,
-    sender_profile: &RoomProfileCardView,
-    body: &str,
-    issued_at: u64,
-    origin: CollaborationTextOrigin<'_>,
-) -> anyhow::Result<ConversationObjectView> {
-    let (outgoing, local_session_token) = match origin {
-        CollaborationTextOrigin::Incoming => (false, None),
-        CollaborationTextOrigin::Outgoing {
-            local_session_token,
-        } => (true, local_session_token),
-    };
-    let CollaborationTextProjection {
-        scope,
-        event_id,
-        sender_member_did,
-        sender,
-        sender_profile,
-        body,
-    } = collaboration_text_projection(scope, envelope_sha256, sender_profile, body)?;
-    let object = with_locked_state(data_dir, |_, state| {
-        let current_session = match local_session_token {
-            Some(token) => {
-                let session = validate_session_for_collaboration(data_dir, state, token)?;
-                if session.member_did.as_deref() != Some(sender_member_did.as_str()) {
-                    anyhow::bail!(
-                        "room session does not match the collaboration sender Profile DID"
-                    );
-                }
-                Some(current_session_identity(session))
-            }
-            None => None,
-        };
-
-        if let Some(existing) = state
-            .objects
-            .iter_mut()
-            .find(|object| object.event_id == event_id)
-        {
-            if existing.collaboration_scope.as_ref() != Some(&scope)
-                || existing.sender != sender
-                || existing.sender_member_did.as_deref() != Some(sender_member_did.as_str())
-                || existing.sender_profile.as_ref() != Some(&sender_profile)
-                || existing.kind != ConversationObjectKind::Text
-                || existing.body.as_deref() != Some(body.as_str())
-                || existing.emoji.is_some()
-                || existing.link.is_some()
-                || existing.attachment.is_some()
-                || existing.created_at != issued_at
-            {
-                anyhow::bail!("collaboration projection event conflicts with stored Chat object");
-            }
-            if outgoing && existing.delivery_state.is_none() {
-                existing.delivery_state = Some(CommunityDeliveryState::Sending);
-            }
-            return Ok(object_view_from_record(
-                existing.clone(),
-                current_session.as_ref(),
-            ));
-        }
-
-        let object = push_object(
-            state,
-            ConversationObjectRecord {
-                delivery_state: outgoing.then_some(CommunityDeliveryState::Sending),
-                seq: 0,
-                event_id,
-                collaboration_scope: Some(scope),
-                sender,
-                sender_member_did: Some(sender_member_did),
-                sender_profile: Some(sender_profile),
-                sender_actor_id: current_session
-                    .as_ref()
-                    .map(|session| session.actor_id.clone())
-                    .unwrap_or_default(),
-                kind: ConversationObjectKind::Text,
-                body: Some(body),
-                emoji: None,
-                link: None,
-                attachment: None,
-                created_at: issued_at,
-            },
-        );
-        Ok(object_view_from_record(object, current_session.as_ref()))
-    })?;
-    // Persist newly created Room ancestors before history or Core ACK advances.
-    // Retry also checks this boundary when the exact row already exists.
-    let paths = storage_paths(data_dir)?;
-    #[cfg(test)]
-    check_collaboration_projection_write_fault(
-        &paths.objects_path,
-        CollaborationProjectionWriteFault::BeforeAncestorSync,
-    )?;
-    let mut directory = paths.root_dir;
-    loop {
-        anyhow::ensure!(
-            directory.starts_with(data_dir),
-            "Room directory escaped its data root"
-        );
-        fs::File::open(&directory)?.sync_all()?;
-        if directory == data_dir {
-            break;
-        }
-        directory = directory
-            .parent()
-            .context("Room directory has no owned parent")?
-            .to_path_buf();
-    }
-    Ok(object)
-}
-
-struct CollaborationTextProjection {
-    scope: CollaborationObjectScope,
-    event_id: String,
-    sender_member_did: String,
-    sender: String,
-    sender_profile: RoomProfileCardView,
-    body: String,
-}
-
-/// Admission and projection share every deterministic Room input check.
-pub(crate) fn validate_collaboration_text(
-    scope: (&str, &str),
-    envelope_sha256: &str,
-    sender_profile: &RoomProfileCardView,
-    body: &str,
-) -> anyhow::Result<()> {
-    collaboration_text_projection(scope, envelope_sha256, sender_profile, body).map(|_| ())
-}
-
-fn collaboration_text_projection(
-    scope: (&str, &str),
-    envelope_sha256: &str,
-    sender_profile: &RoomProfileCardView,
-    body: &str,
-) -> anyhow::Result<CollaborationTextProjection> {
-    let scope = collaboration_object_scope(scope.0, scope.1)?;
-    let event_id = normalize_collaboration_envelope_sha256(envelope_sha256)?;
-    let sender_member_did = normalize_member_did(&sender_profile.profile_id)?;
-    if sender_profile.profile_id != sender_member_did {
-        anyhow::bail!("collaboration sender Profile DID is not canonical");
-    }
-    let sender = normalize_display_name(&sender_profile.display_name)?;
-    let sender_profile = RoomProfileCardView {
-        schema: sender_profile.schema.clone(),
-        profile_id: sender_member_did.clone(),
-        display_name: sender.clone(),
-        handle: sender_profile.handle.clone(),
-        updated_at: sender_profile.updated_at,
-    };
-    let normalized_body = normalize_object_body(body)?;
-    if normalized_body != body {
-        anyhow::bail!("collaboration Chat body is not canonical");
-    }
-    Ok(CollaborationTextProjection {
-        scope,
-        event_id,
-        sender_member_did,
-        sender,
-        sender_profile,
-        body: normalized_body,
-    })
-}
-
-/// Internal metadata reads use the exact Runtime-owned collaboration scope
-/// and verified Profile attribution. They leave the account's read state alone.
-pub(crate) fn collaboration_latest_remote_message_seq(
-    data_dir: &Path,
-    network_id: &str,
-    conversation_id: &str,
-    reader_profile_did: &str,
-) -> anyhow::Result<u64> {
-    let scope = collaboration_object_scope(network_id, conversation_id)?;
-    let reader = normalize_member_did(reader_profile_did)?;
-    with_expired_read_state(data_dir, |state| {
-        Ok(state
-            .objects
-            .iter()
-            .filter(|item| {
-                item.collaboration_scope.as_ref() == Some(&scope)
-                    && item.sender_member_did.as_deref() != Some(reader.as_str())
-                    && verified_collaboration_sender_profile(item).is_some()
-            })
-            .map(|item| item.seq)
-            .max()
-            .unwrap_or(0))
-    })
-}
-
-/// The verified people a configured Community poll lists, without a session,
-/// as (Profile DID, signed Profile display name): the people a Chat profile
-/// card can act on, named as the card names them.
-pub(crate) fn collaboration_verified_members(
-    data_dir: &Path,
-    network_id: &str,
-    conversation_id: &str,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let scope = collaboration_object_scope(network_id, conversation_id)?;
-    with_expired_read_state(data_dir, |state| {
-        Ok(participant_views_from_state(state, None, Some(&scope))
-            .into_iter()
-            .filter_map(|participant| Some((participant.member_did?, participant.display_name)))
-            .collect())
-    })
-}
-
-/// One verified Community text row, found by its envelope id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CollaborationTextRow {
-    pub(crate) sender_profile_did: String,
-    pub(crate) sender_display_name: String,
-    pub(crate) body: String,
-}
-
-/// The verified Community text row `message_id` in this scope, when one exists
-/// and its sender's Profile attribution verifies.
-pub(crate) fn collaboration_text_row(
-    data_dir: &Path,
-    network_id: &str,
-    conversation_id: &str,
-    message_id: &str,
-) -> anyhow::Result<Option<CollaborationTextRow>> {
-    let scope = collaboration_object_scope(network_id, conversation_id)?;
-    with_expired_read_state(data_dir, |state| {
-        Ok(state
-            .objects
-            .iter()
-            .filter(|item| {
-                item.collaboration_scope.as_ref() == Some(&scope)
-                    && item.event_id == message_id
-                    && item.kind == ConversationObjectKind::Text
-            })
-            .find_map(|item| {
-                let profile = verified_collaboration_sender_profile(item)?;
-                Some(CollaborationTextRow {
-                    sender_profile_did: item.sender_member_did.clone()?,
-                    sender_display_name: profile.display_name.clone(),
-                    body: item.body.clone()?,
-                })
-            }))
-    })
-}
-
-pub(crate) fn collaboration_room_poll(
-    data_dir: &Path,
-    token: &str,
-    network_id: &str,
-    conversation_id: &str,
-    since: u64,
-) -> anyhow::Result<RoomPollView> {
-    let scope = collaboration_object_scope(network_id, conversation_id)?;
-    with_expired_read_state(data_dir, |state| {
-        collaboration_poll_from_state(data_dir, state, token, &scope, since)
-    })
-}
-
-/// Core records terminal outcomes before it prunes their signed evidence.
-/// Existing Chat rows keep those outcomes while Chat is closed or restarted.
-/// Matching Core originals also repair legacy rows with an empty delivery state.
-pub(crate) fn persist_collaboration_delivery(
-    data_dir: &Path,
-    scope: (&str, &str),
-    sender_profile_did: &str,
-    delivery: &[crate::collaboration_core::OutgoingChatDeliveryEvidence],
-    now: u64,
-) -> anyhow::Result<()> {
-    let scope = collaboration_object_scope(scope.0, scope.1)?;
-    let sender = normalize_member_did(sender_profile_did)?;
-    let paths = storage_paths(data_dir)?;
-    let lockfile = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&paths.lock_path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
-    };
-    let lock = lock_state_file(lockfile)?;
-    let result = (|| {
-        let mut state = load_state(&paths)?;
-        let evidence = delivery
-            .iter()
-            .map(|entry| (entry.envelope_sha256.as_str(), entry))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut needs_sync = false;
-        for object in &mut state.objects {
-            if object.collaboration_scope.as_ref() != Some(&scope)
-                || object.sender_member_did.as_deref() != Some(sender.as_str())
-                || verified_collaboration_sender_profile(object).is_none()
-            {
-                continue;
-            }
-            let next = match evidence.get(object.event_id.as_str()) {
-                Some(entry) if entry.accepted => CommunityDeliveryState::Accepted,
-                Some(entry) if entry.expires_at <= now => match object.delivery_state {
-                    Some(CommunityDeliveryState::Accepted) => CommunityDeliveryState::Accepted,
-                    _ => CommunityDeliveryState::Expired,
-                },
-                _ => continue,
-            };
-            object.delivery_state = Some(next);
-            // A prior poll may have written this outcome without syncing it.
-            // Its matching snapshot still needs durability before Core prune.
-            needs_sync = true;
-        }
-        if needs_sync {
-            write_json_atomic_with_sync(&paths.objects_path, &state.objects)?;
-        }
-        Ok(())
-    })();
-    unlock_state_file(lock)?;
-    result
-}
-
-/// Refresh only this authenticated Profile's original rows. The snapshot is
-/// independent of the feed cursor, so receipt/expiry changes preserve seq.
-pub(crate) fn collaboration_room_poll_with_delivery(
-    data_dir: &Path,
-    token: &str,
-    scope: (&str, &str),
-    since: u64,
-    reader_profile_did: &str,
-    delivery: &[crate::collaboration_core::OutgoingChatDeliveryEvidence],
-    now: u64,
-) -> anyhow::Result<RoomPollView> {
-    let scope = collaboration_object_scope(scope.0, scope.1)?;
-    let reader = normalize_member_did(reader_profile_did)?;
-    let paths = storage_paths(data_dir)?;
-    let lockfile = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&paths.lock_path)?;
-    let lock = lock_state_file(lockfile)?;
-    let result = (|| {
-        let mut state = load_state(&paths)?;
-        let _ = expire_state_in_place(&mut state);
-        let session = validate_session_for_collaboration_read(data_dir, &state, token)?;
-        if session.member_did.as_deref() != Some(reader.as_str()) {
-            anyhow::bail!("Chat delivery reader does not match the room Profile");
-        }
-        let evidence = delivery
-            .iter()
-            .map(|entry| (entry.envelope_sha256.as_str(), entry))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut changed = false;
-        for object in &mut state.objects {
-            if object.collaboration_scope.as_ref() != Some(&scope)
-                || object.sender_member_did.as_deref() != Some(reader.as_str())
-                || verified_collaboration_sender_profile(object).is_none()
-            {
-                continue;
-            }
-            let next = match evidence.get(object.event_id.as_str()) {
-                Some(entry) if entry.accepted => Some(CommunityDeliveryState::Accepted),
-                // Core evidence was read before this Room lock. Preserve the
-                // terminal outcome already saved by another poll or prune.
-                Some(_)
-                    if matches!(
-                        object.delivery_state,
-                        Some(CommunityDeliveryState::Accepted | CommunityDeliveryState::Expired)
-                    ) =>
-                {
-                    object.delivery_state
-                }
-                Some(entry) if entry.expires_at <= now => Some(CommunityDeliveryState::Expired),
-                Some(_) => Some(CommunityDeliveryState::Sending),
-                // An empty Core snapshot may precede this row's prepare or
-                // projection ACK. Only old, genuinely missing evidence can
-                // downgrade Sending after the signed Chat lifetime plus skew.
-                None
-                    if object.delivery_state == Some(CommunityDeliveryState::Sending)
-                        && object
-                            .created_at
-                            .saturating_add(crate::collaboration_product::CHAT_MESSAGE_TTL_SECS)
-                            .saturating_add(
-                                elastos_common::collaboration_protocol::MAX_COLLABORATION_CLOCK_SKEW_SECS,
-                            )
-                            < now =>
-                {
-                    Some(CommunityDeliveryState::Unknown)
-                }
-                None => object.delivery_state,
-            };
-            if object.delivery_state != next {
-                object.delivery_state = next;
-                changed = true;
-            }
-        }
-        if changed {
-            write_json_atomic_with_sync(&paths.objects_path, &state.objects)?;
-        }
-        collaboration_poll_from_state(data_dir, &state, token, &scope, since)
-    })();
-    unlock_state_file(lock)?;
-    result
-}
-
-fn collaboration_poll_from_state(
-    data_dir: &Path,
-    state: &RoomState,
-    token: &str,
-    scope: &CollaborationObjectScope,
-    since: u64,
-) -> anyhow::Result<RoomPollView> {
-    let session = validate_session_for_collaboration_read(data_dir, state, token)?;
-    let current_session = current_session_identity(session);
-    let participants = participant_views_from_state(state, Some(&current_session), Some(scope));
-    let scoped = state.objects.iter().filter(|item| {
-        item.collaboration_scope.as_ref() == Some(scope)
-            && verified_collaboration_sender_profile(item).is_some()
-    });
-    let own_delivery = scoped
-        .clone()
-        .filter(|item| item.sender_member_did.as_deref() == current_session.member_did.as_deref())
-        .filter_map(|item| {
-            item.delivery_state.map(|delivery| CommunityDeliveryView {
-                seq: item.seq,
-                state: delivery,
-            })
-        })
-        .collect();
-    let objects = scoped
-        .filter(|item| item.seq > since)
-        .cloned()
-        .map(|item| object_view_from_record(item, Some(&current_session)))
-        .collect::<Vec<_>>();
-    Ok(RoomPollView {
-        room_slug: state.room_slug.clone(),
-        display_name: session.display_name.clone(),
-        expires_at: session.expires_at,
-        latest_seq: objects.last().map(|item| item.seq).unwrap_or(since),
-        participants,
-        objects,
-        transport: RoomTransportView::default(),
-        own_delivery,
-    })
-}
+mod collaboration;
+pub(crate) use collaboration::*;
 
 pub fn ingest_room_object_envelope(
     data_dir: &Path,
@@ -3563,6 +3326,7 @@ pub fn ingest_room_object_envelope(
         let object = push_object(
             state,
             ConversationObjectRecord {
+                local_request: None,
                 delivery_state: None,
                 seq: 0,
                 event_id,
@@ -3692,6 +3456,19 @@ pub fn start_attachment_upload(
     mime_type: &str,
     size_bytes: u64,
 ) -> anyhow::Result<AttachmentUploadStartOutput> {
+    start_upload_with_policy(data_dir, token, file_name, mime_type, size_bytes, false)
+}
+
+/// `for_community` says that the file goes to Community, where the person's own
+/// sign-in counts and not the member list of this Home's room.
+pub(crate) fn start_upload_with_policy(
+    data_dir: &Path,
+    token: &str,
+    file_name: &str,
+    mime_type: &str,
+    size_bytes: u64,
+    for_community: bool,
+) -> anyhow::Result<AttachmentUploadStartOutput> {
     let file_name = normalize_file_name(file_name);
     let mime_type = normalize_mime_type(mime_type);
     if size_bytes == 0 {
@@ -3702,12 +3479,14 @@ pub fn start_attachment_upload(
     }
 
     with_locked_state(data_dir, |paths, state| {
-        let session = validate_session(data_dir, state, token)?;
+        let session =
+            lifecycle::validate_session_with_policy(data_dir, state, token, for_community)?;
         session.last_seen_at = now_ts();
 
         let now = now_ts();
         let expires_at = now.saturating_add(UPLOAD_TTL_SECS).min(session.expires_at);
-        require_space_for_upload(data_dir, size_bytes)?;
+        // At the end the parts and the file they make lie side by side for a moment.
+        require_space_for_upload(data_dir, size_bytes.saturating_mul(2))?;
         // The list keeps the order in which the uploads began.
         let own = state.uploads.iter().filter(|upload| upload.token == token);
         let mut over = (own.count() + 1).saturating_sub(MAX_OPEN_UPLOADS);
@@ -3748,6 +3527,18 @@ pub fn append_attachment_upload_chunk(
     offset: u64,
     bytes: &[u8],
 ) -> anyhow::Result<AttachmentUploadChunkOutput> {
+    append_upload_chunk_with_policy(data_dir, token, upload_id, offset, bytes, false)
+}
+
+/// `for_community` as in [`start_upload_with_policy`].
+pub(crate) fn append_upload_chunk_with_policy(
+    data_dir: &Path,
+    token: &str,
+    upload_id: &str,
+    offset: u64,
+    bytes: &[u8],
+    for_community: bool,
+) -> anyhow::Result<AttachmentUploadChunkOutput> {
     if bytes.is_empty() {
         anyhow::bail!("upload chunk must not be empty");
     }
@@ -3759,7 +3550,8 @@ pub fn append_attachment_upload_chunk(
     }
 
     with_locked_state(data_dir, |paths, state| {
-        let session = validate_session(data_dir, state, token)?;
+        let session =
+            lifecycle::validate_session_with_policy(data_dir, state, token, for_community)?;
         session.last_seen_at = now_ts();
 
         let upload = find_upload_mut(state, token, upload_id)?;
@@ -3859,6 +3651,71 @@ pub fn finish_attachment_upload(
     Ok(output)
 }
 
+/// A file that was brought in parts and does not go into the room.
+#[cfg(unix)]
+pub(crate) struct TakenUpload {
+    pub name: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Takes a complete upload for Community out of the room. It can be taken once.
+#[cfg(unix)]
+pub(crate) fn take_attachment_upload(
+    data_dir: &Path,
+    token: &str,
+    upload_id: &str,
+) -> anyhow::Result<TakenUpload> {
+    let (upload, bytes) = with_locked_state(data_dir, |paths, state| {
+        validate_session_for_collaboration(data_dir, state, token)?.last_seen_at = now_ts();
+        let upload = find_upload_mut(state, token, upload_id)?.clone();
+        if upload.received_bytes != upload.size_bytes {
+            anyhow::bail!(
+                "upload incomplete: received {} of {} bytes",
+                upload.received_bytes,
+                upload.size_bytes
+            );
+        }
+        // It is read before the room forgets it: what no upload names is deleted.
+        let staged = upload_staging_path(paths, upload_id);
+        let bytes = lifecycle::read_validated_staged_upload(&staged, upload_id, upload.size_bytes)?;
+        state.uploads.retain(|kept| kept.upload_id != upload_id);
+        Ok((upload, bytes))
+    })?;
+    Ok(TakenUpload {
+        name: upload.file_name,
+        media_type: upload.mime_type,
+        bytes,
+    })
+}
+
+/// How large an attachment is, and at most `max` bytes of it from `from`.
+pub(crate) fn read_attachment_part(
+    data_dir: &Path,
+    token: &str,
+    attachment_id: &str,
+    from: u64,
+    max: usize,
+) -> anyhow::Result<(u64, Vec<u8>)> {
+    use std::io::{Read as _, Seek as _};
+    let path = with_locked_state(data_dir, |paths, state| {
+        validate_session(data_dir, state, token)?.last_seen_at = now_ts();
+        let attachments = state.objects.iter().filter_map(|it| it.attachment.as_ref());
+        attachments
+            .into_iter()
+            .find(|attachment| attachment.attachment_id == attachment_id)
+            .map(|attachment| paths.attachments_dir.join(&attachment.attachment_id))
+            .ok_or_else(|| anyhow::anyhow!("attachment not found"))
+    })?;
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to read attachment {attachment_id}"))?;
+    let size = file.metadata()?.len();
+    file.seek(std::io::SeekFrom::Start(from.min(size)))?;
+    let mut part = Vec::new();
+    file.take(max as u64).read_to_end(&mut part)?;
+    Ok((size, part))
+}
+
 pub fn read_attachment(
     data_dir: &Path,
     token: &str,
@@ -3911,7 +3768,6 @@ fn validate_session_for_collaboration<'a>(
     lifecycle::validate_session_with_policy(data_dir, state, token, true)
 }
 
-#[cfg(test)]
 fn validate_session_for_read<'a>(
     data_dir: &Path,
     state: &'a RoomState,
@@ -3961,6 +3817,7 @@ fn participant_views_from_state(
         role: Option<RoomRole>,
         local_session_count: usize,
         active_in_room: bool,
+        by_session: bool,
         is_current_session: bool,
     }
 
@@ -3980,6 +3837,15 @@ fn participant_views_from_state(
             continue;
         };
 
+        if collaboration_scope.is_none()
+            && matches!(
+                lifecycle::member_status_in_state(state, member_did),
+                Some(lifecycle::MemberStatus::Removed)
+            )
+        {
+            continue;
+        }
+
         let participant_key = participant_member_key(member_did);
         let room_role = if collaboration_scope.is_none() {
             active_member_record(state, member_did).map(|member| member.role.clone())
@@ -3997,6 +3863,7 @@ fn participant_views_from_state(
                 role: room_role,
                 local_session_count: 0,
                 active_in_room: false,
+                by_session: false,
                 is_current_session: current_session
                     .map(|session| {
                         if !object.sender_actor_id.trim().is_empty() {
@@ -4015,6 +3882,17 @@ fn participant_views_from_state(
         } else if collaboration_scope.is_none() && !object.sender.trim().is_empty() {
             participant.display_name = object.sender.clone();
         }
+        if collaboration_scope.is_none()
+            && state
+                .control
+                .joined_members
+                .iter()
+                .any(|did| did == member_did)
+        {
+            // A person of this Home is there while a window of theirs is,
+            // even after the join notice has left the history.
+            participant.by_session = true;
+        }
         match object.kind {
             ConversationObjectKind::System => {
                 if matches!(
@@ -4022,14 +3900,19 @@ fn participant_views_from_state(
                     Some("left the room") | Some("was removed from the room in Home")
                 ) {
                     participant.active_in_room = false;
+                    participant.by_session = false;
                 } else if matches!(object.body.as_deref(), Some("joined the room")) {
-                    participant.active_in_room = true;
+                    // A person of this Home joins once. From then on they are
+                    // there while a window of theirs is, as the sessions below
+                    // say. What they write does not.
+                    participant.by_session = is_principal_actor(&object.sender_actor_id);
+                    participant.active_in_room = !participant.by_session;
                 }
             }
             ConversationObjectKind::Text
             | ConversationObjectKind::Emoji
             | ConversationObjectKind::Link => {
-                participant.active_in_room = true;
+                participant.active_in_room |= !participant.by_session;
             }
             ConversationObjectKind::Attachment => {}
         }
@@ -4081,6 +3964,7 @@ fn participant_views_from_state(
                     role: active_member_record(state, member_did).map(|member| member.role.clone()),
                     local_session_count: 0,
                     active_in_room: false,
+                    by_session: false,
                     is_current_session: current_session
                         .map(|current| current.actor_id == session.actor_id)
                         .unwrap_or(false),
@@ -4163,7 +4047,9 @@ fn default_member_display_name(member_did: &str, role: Option<&RoomRole>) -> Str
 fn default_member_device_label(role: Option<&RoomRole>) -> String {
     match role {
         Some(RoomRole::Owner) => "primary ElastOS device".to_string(),
-        Some(RoomRole::Admin) | Some(RoomRole::Member) | None => "ElastOS device".to_string(),
+        Some(RoomRole::Admin) | Some(RoomRole::Member) | None => {
+            say!("server.elastos_device").to_string()
+        }
     }
 }
 
@@ -4225,7 +4111,8 @@ fn active_session_views_from_state(state: &RoomState) -> Vec<ActiveSessionView> 
     items
 }
 
-fn session_public_id(token: &str) -> String {
+/// What a page or an admin may know of a session. It opens nothing.
+pub(crate) fn session_public_id(token: &str) -> String {
     let digest = sha2::Sha256::digest(format!("elastos.room.session.v1:{token}").as_bytes());
     hex::encode(digest)[..32].to_string()
 }
@@ -4249,7 +4136,9 @@ fn local_runtime_access_from_state(
                 .and_then(|did| active_member_record(state, did))
                 .map(|member| member.role.clone()),
             browser_access_allowed: false,
-            block_reason: Some("Hosted guest access is disabled for this room.".to_string()),
+            block_reason: Some(
+                say!("server.hosted_guest_access_is_disabled_for_this_room").to_string(),
+            ),
         };
     }
 
@@ -4268,7 +4157,7 @@ fn local_runtime_access_from_state(
             member_role: None,
             browser_access_allowed: false,
             block_reason: Some(
-                "This runtime has no active room member DID available for pairing.".to_string(),
+                say!("server.this_runtime_has_no_active_room_member_did").to_string(),
             ),
         };
     };
@@ -4281,7 +4170,7 @@ fn local_runtime_access_from_state(
                 member_role: Some(role),
                 browser_access_allowed: false,
                 block_reason: Some(
-                    "This conversation only lets managers approve web guests.".to_string(),
+                    say!("server.this_conversation_only_lets_managers_approve").to_string(),
                 ),
             };
         }
@@ -4296,7 +4185,9 @@ fn local_runtime_access_from_state(
             runtime_did: Some(runtime_did.to_string()),
             member_role: None,
             browser_access_allowed: false,
-            block_reason: Some("This device is not part of this conversation yet.".to_string()),
+            block_reason: Some(
+                say!("server.this_device_is_not_part_of_this_conversation").to_string(),
+            ),
         }
     }
 }
@@ -4305,12 +4196,16 @@ fn room_requires_active_membership(state: &RoomState) -> bool {
     state.control.owner_did.is_some() || state.members.iter().any(|member| member.active)
 }
 
+/// Whether a guest of `member_did` may ask. The door may have closed since the
+/// front door looked, and one that cannot be read is closed.
 fn ensure_browser_access_allowed_for_member(
+    data_dir: &Path,
     state: &RoomState,
     member_did: Option<&str>,
 ) -> anyhow::Result<()> {
     let access = local_runtime_access_from_state(state, member_did);
-    if access.browser_access_allowed {
+    let open = |host| people_here::guest_may_be_here(data_dir, state, host).unwrap_or(false);
+    if access.browser_access_allowed && member_did.is_none_or(open) {
         Ok(())
     } else {
         anyhow::bail!(
@@ -4505,38 +4400,6 @@ fn invite_record_matches_imported_envelope(
         && record.created_at == payload.created_at
         && record.expires_at == payload.expires_at
         && local_owner_did == Some(payload.owner_profile_did.as_str())
-}
-
-fn load_local_room_signing_authority(
-    data_dir: &Path,
-    local_profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
-    object_type: &str,
-) -> anyhow::Result<(SigningKey, String)> {
-    let (signing_key, signer_did) =
-        crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
-            .ok_or_else(|| anyhow::anyhow!("local device signing key is unavailable"))?;
-    if !local_profile.authorizes_signer(&signer_did, "chat", object_type) {
-        anyhow::bail!("local signed Profile does not authorize the room signer");
-    }
-    Ok((signing_key, signer_did))
-}
-
-fn verify_room_authority_profile(
-    signed_profile: &crate::collaboration_profile_authority::SignedCollaborationProfileDocument,
-    expected_profile_did: &str,
-    signer_did: &str,
-    object_type: &str,
-) -> anyhow::Result<crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument> {
-    let verified =
-        crate::collaboration_profile_authority::verify_signed_profile_document(signed_profile)?;
-    let expected_profile_did = normalize_member_did(expected_profile_did)?;
-    if verified.document().profile_did != expected_profile_did {
-        anyhow::bail!("room authority Profile does not match the claimed member DID");
-    }
-    if !verified.authorizes_signer(signer_did, "chat", object_type) {
-        anyhow::bail!("room signer is not authorized by the signed Profile");
-    }
-    Ok(verified)
 }
 
 fn room_key_epoch_view_from_record(record: RoomKeyEpochRecord) -> RoomKeyEpochView {
@@ -4777,6 +4640,7 @@ fn append_attachment_record(
     let object = push_object(
         state,
         ConversationObjectRecord {
+            local_request: None,
             delivery_state: None,
             seq: 0,
             event_id: new_object_event_id(),
@@ -4805,6 +4669,7 @@ fn push_system_object(
     push_object(
         state,
         ConversationObjectRecord {
+            local_request: None,
             delivery_state: None,
             seq: 0,
             event_id: new_object_event_id(),
@@ -4844,6 +4709,7 @@ fn push_member_system_object_for_actor(
     push_object(
         state,
         ConversationObjectRecord {
+            local_request: None,
             delivery_state: None,
             seq: 0,
             event_id: new_object_event_id(),
@@ -5015,7 +4881,7 @@ fn with_expired_read_state<T>(
     };
     let lock = lockfile.map(lock_state_file).transpose()?;
     let mut state = load_state(&paths)?;
-    let _ = expire_state_in_place(&mut state);
+    let _ = expire_state_in_place(data_dir, &mut state);
     let result = f(&state);
     if let Some(lock) = lock {
         unlock_state_file(lock)?;
@@ -5092,15 +4958,15 @@ fn save_state(paths: &RoomPaths, state: &RoomState) -> anyhow::Result<()> {
     lifecycle::save_state_ordered(paths, state, has_inactive)
 }
 
-fn prune_state(state: &mut RoomState) -> bool {
-    lifecycle::expire_state_in_place_with_dirty(state, now_ts()).1
+fn prune_state(data_dir: &Path, state: &mut RoomState) -> bool {
+    lifecycle::expire_state_in_place_with_dirty(data_dir, state, now_ts()).1
 }
 
 /// Applies expiry to an in-memory state and reports the uploads whose staging
 /// files are no longer referenced. Read paths use this directly so a summary
 /// never materializes or rewrites the shared-room store.
-fn expire_state_in_place(state: &mut RoomState) -> Vec<String> {
-    lifecycle::expire_state_in_place_impl(state, now_ts())
+fn expire_state_in_place(data_dir: &Path, state: &mut RoomState) -> Vec<String> {
+    lifecycle::expire_state_in_place_with_dirty(data_dir, state, now_ts()).0
 }
 
 fn storage_paths(data_dir: &Path) -> anyhow::Result<RoomPaths> {
@@ -5195,23 +5061,37 @@ fn normalize_state_defaults(state: &mut RoomState) {
         }
     }
     lifecycle::hydrate_session_hosts(state);
+    if state.control.joined_members.is_empty() {
+        let mut seen = BTreeSet::new();
+        for object in &state.objects {
+            let Some(member_did) = object.sender_member_did.as_deref() else {
+                continue;
+            };
+            if object.collaboration_scope.is_some() || !seen.insert(member_did.to_string()) {
+                continue;
+            }
+            if last_principal_join(state, member_did) {
+                state.control.joined_members.push(member_did.to_string());
+            }
+        }
+    }
 }
 
 fn upload_staging_path(paths: &RoomPaths, upload_id: &str) -> PathBuf {
     paths.uploads_dir.join(upload_id)
 }
 
+/// Only a file that was never written stands for the default. An empty one lost
+/// what it held, so it is refused like any other damaged file.
 fn read_json_or_default<T>(path: &Path) -> anyhow::Result<T>
 where
     T: serde::de::DeserializeOwned + Default,
 {
-    if !path.exists() {
-        return Ok(T::default());
-    }
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    if bytes.is_empty() {
-        return Ok(T::default());
-    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
     serde_json::from_slice(&bytes).with_context(|| format!("invalid {}", path.display()))
 }
 
@@ -5322,15 +5202,7 @@ fn write_bytes_atomic(path: &Path, value: &[u8]) -> anyhow::Result<()> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("path missing parent"))?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("blob")
-    ));
-    fs::write(&tmp, value)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(elastos_common::durable_file::replace(path, value, None)?)
 }
 
 fn now_ts() -> u64 {
@@ -5842,6 +5714,7 @@ fn unlock_state_file(lock: FileLock) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastos_runtime::signature::SigningKey;
 
     fn test_room_authorization(principal: &str) -> RoomSessionAuthorization {
         RoomSessionAuthorization {
@@ -5850,8 +5723,18 @@ mod tests {
             proof_binding_id: None,
             grant_id: "grant:local:fixture".into(),
             authority_actor: "chat-room".into(),
+            launch_id: "launch:fixture".into(),
             expires_at: now_ts() + 24 * 60 * 60,
         }
+    }
+
+    fn test_room_authorization_for_launch(
+        principal: &str,
+        launch_id: &str,
+    ) -> RoomSessionAuthorization {
+        let mut authorization = test_room_authorization(principal);
+        authorization.launch_id = launch_id.into();
+        authorization
     }
 
     fn grant_room_authorization(data: &Path) -> RoomSessionAuthorization {
@@ -5862,6 +5745,7 @@ mod tests {
             proof_binding_id: Some("proof:room".into()),
             grant_id: "grant:room".into(),
             authority_actor: "home".into(),
+            launch_id: "launch:room".into(),
             expires_at: now.saturating_add(300),
         };
         crate::auth::store_session_grant(
@@ -6003,9 +5887,11 @@ mod tests {
                     "{error:#}"
                 )
             };
-            let full = hold(1);
-            refused(start().err().unwrap());
-            drop(full);
+            // Chat does not begin what it could not finish either.
+            for free in [1, 3] {
+                let _full = hold(free);
+                refused(start().err().unwrap());
+            }
             let full = hold(0);
             refused(part(&ids[1], 1).err().unwrap());
             // Who is not signed in to Chat learns nothing about the space here.
@@ -6262,6 +6148,35 @@ mod tests {
             profile_did: profile.document().profile_did.clone(),
             profile,
         }
+    }
+
+    fn account_of(name: &str) -> String {
+        format!("person:local:{name}")
+    }
+
+    /// Somebody with an account on this Home.
+    fn person_here(data_dir: &Path, name: &str) -> RoomTestActor {
+        use crate::collaboration_profile_authority::{load_profile_authority, tests};
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let id = account_of(name);
+        tests::write_test_profile(data_dir, &id, name);
+        let root = crate::auth::principal_localhost_root(&id);
+        let profile = load_profile_authority(data_dir, &id, &root).unwrap();
+        let profile = profile.unwrap();
+        let profile_did = profile.document().profile_did.clone();
+        RoomTestActor {
+            profile,
+            profile_did,
+        }
+    }
+
+    /// The owner of the room, whose door for web guests is open.
+    fn owner_at_the_door(data_dir: &Path) -> RoomTestActor {
+        let owner = person_here(data_dir, "owner");
+        seed_room_owner_for_test(data_dir, &owner.profile, "Exec Room");
+        set_web_door(data_dir, Some((&owner.profile_did, &account_of("owner")))).unwrap();
+        owner
     }
 
     fn seed_room_owner_for_test(
@@ -6822,7 +6737,7 @@ mod tests {
         payload_value["legacy_actor_did"] = serde_json::Value::String("did:key:z6legacy".into());
         let canonical = serde_json::to_string(&payload_value).unwrap();
         let (signature, _) = crate::crypto::domain_separated_sign(
-            &signing_key,
+            signing_key.key_here().unwrap(),
             ROOM_INVITE_ENVELOPE_DOMAIN,
             canonical.as_bytes(),
         );
@@ -7182,6 +7097,11 @@ mod tests {
             owner.path(),
             &join.token,
             |data_dir, local_actor, _| {
+                let host = &local_actor.profile_did;
+                person_here(data_dir, "guest");
+                set_web_door(data_dir, Some((host, &account_of("guest")))).unwrap();
+                // The question is what counts, not the open door.
+                assert!(unused_local_conversation_available(data_dir, host).unwrap());
                 request_browser_access(
                     data_dir,
                     browser_request("Guest", "Browser", Some(&local_actor.profile_did)),
@@ -7327,14 +7247,13 @@ mod tests {
     #[test]
     fn seeded_room_requires_active_member_did_for_browser_access() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 105, "Owner", Some("owner"));
-        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let owner = owner_at_the_door(tmp.path());
 
         let missing = request_browser_access(tmp.path(), browser_request("Alice", "Phone", None))
             .unwrap_err();
         assert!(missing
             .to_string()
-            .contains("no active room member DID available"));
+            .contains("no active room member available"));
 
         let non_member = request_browser_access(
             tmp.path(),
@@ -7530,6 +7449,75 @@ mod tests {
         .unwrap();
         assert_eq!(poll.objects.len(), 1);
         assert_eq!(poll.objects[0].seq, projected.seq);
+
+        // It brings a file for Community the same way. The room itself keeps
+        // to its member list.
+        let token = &scoped_session.token;
+        let start = |for_community| {
+            start_upload_with_policy(tmp.path(), token, "cat.png", "image/png", 1, for_community)
+        };
+        let upload = start(true).unwrap().upload_id;
+        let part = |for_community| {
+            append_upload_chunk_with_policy(tmp.path(), token, &upload, 0, b"x", for_community)
+        };
+        let refusals = [
+            start(false).unwrap_err(),
+            start_attachment_upload(tmp.path(), token, "cat.png", "image/png", 1).unwrap_err(),
+            part(false).unwrap_err(),
+            append_attachment_upload_chunk(tmp.path(), token, &upload, 0, b"x").unwrap_err(),
+        ];
+        for refusal in refusals {
+            assert_eq!(
+                refusal.to_string(),
+                "member is no longer active in this room"
+            );
+        }
+        assert!(part(true).unwrap().complete);
+    }
+
+    /// A file of the room that lost what it held is damage and not an empty
+    /// room: nothing is read from it, and nothing is written over any file.
+    #[test]
+    fn an_emptied_room_file_is_refused_and_every_file_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 225, "Owner", Some("owner"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let session =
+            start_local_runtime_session(tmp.path(), &owner.profile_did, "Owner", "Desktop")
+                .unwrap();
+        append_object(tmp.path(), &session.token, "hello").unwrap();
+        let files = room_state_file_metadata(tmp.path());
+        assert_eq!(files.len(), 9);
+        for (path, _, _) in files {
+            let whole = fs::read(&path).unwrap();
+            fs::write(&path, b"").unwrap();
+            let before = room_state_snapshot(tmp.path());
+            let damage = format!("invalid {}", path.display());
+            for refusal in [
+                load_summary(tmp.path()).err(),
+                append_object(tmp.path(), &session.token, "again").err(),
+            ] {
+                let refusal = refusal.unwrap_or_else(|| panic!("{} was read", path.display()));
+                assert_eq!(refusal.to_string(), damage);
+            }
+            assert_eq!(room_state_snapshot(tmp.path()), before, "{damage}");
+            fs::write(&path, whole).unwrap();
+        }
+        append_object(tmp.path(), &session.token, "again").unwrap();
+    }
+
+    /// Only a file that is not there was never written. One that this computer
+    /// cannot open is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_room_file_that_cannot_be_opened_is_not_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("objects.json");
+        assert!(read_json_or_default::<Vec<String>>(&path)
+            .unwrap()
+            .is_empty());
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(read_json_or_default::<Vec<String>>(&path).is_err());
     }
 
     #[test]
@@ -7620,6 +7608,79 @@ mod tests {
     }
 
     #[test]
+    fn closing_one_chat_window_keeps_the_other_window_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = start_configured_collaboration_principal_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization_for_launch("principal-one", "launch:one"),
+        )
+        .unwrap();
+        let second = start_configured_collaboration_principal_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization_for_launch("principal-one", "launch:two"),
+        )
+        .unwrap();
+        assert_ne!(first.token, second.token);
+        leave_configured_collaboration_principal_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            &test_room_authorization_for_launch("principal-one", "launch:one"),
+        )
+        .unwrap();
+        let kept = resolve_configured_collaboration_principal_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            &test_room_authorization_for_launch("principal-one", "launch:two"),
+        )
+        .unwrap();
+        assert_eq!(kept.token, second.token);
+        assert!(collaboration_room_poll(
+            tmp.path(),
+            &second.token,
+            "network-one",
+            "conversation-one",
+            0,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn closing_one_local_chat_window_keeps_the_other_window_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = start_local_principal_runtime_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization_for_launch("principal-one", "launch:one"),
+        )
+        .unwrap();
+        let second = start_local_principal_runtime_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization_for_launch("principal-one", "launch:two"),
+        )
+        .unwrap();
+        assert_ne!(first.token, second.token);
+        close_session(tmp.path(), &first.token).unwrap();
+        assert!(room_poll(tmp.path(), &second.token, 0).is_ok());
+    }
+
+    #[test]
     fn members_can_be_blocked_from_hosting_guest_browsers() {
         let tmp = tempfile::tempdir().unwrap();
         let owner = room_test_profile(tmp.path(), 107, "Owner", Some("owner"));
@@ -7647,6 +7708,44 @@ mod tests {
         assert!(err
             .to_string()
             .contains("only lets managers approve web guests"));
+    }
+
+    #[test]
+    fn guest_retry_uses_the_request_saved_with_the_room_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let guest = |name| {
+            let request =
+                request_browser_access(dir, browser_request(name, "Phone", None)).unwrap();
+            approve_next_request(dir).unwrap().unwrap();
+            browser_access_status(dir, &request.request_id, &request.status_secret)
+                .unwrap()
+                .token
+                .unwrap()
+        };
+        let ann = guest("Ann");
+        let ben = guest("Ben");
+        let send = |token: &str, text: &str| append_requested(dir, token, text, "guest:one");
+        let first = send(&ann, "hello").unwrap();
+        // A fresh read of the same room files, without the gateway's memory.
+        let saved = load_state(&storage_paths(dir).unwrap()).unwrap();
+        let row = saved
+            .objects
+            .iter()
+            .find(|row| row.seq == first.seq)
+            .unwrap();
+        assert!(row.local_request.is_some());
+        assert_eq!(send(&ann, "hello").unwrap().seq, first.seq);
+        assert!(send(&ann, "hello ").is_err());
+        let feed = room_poll(dir, &ann, 0).unwrap();
+        let hello = feed
+            .objects
+            .iter()
+            .filter(|m| m.body.as_deref() == Some("hello"));
+        assert_eq!(hello.count(), 1);
+        assert_ne!(send(&ben, "hello").unwrap().seq, first.seq);
+        leave_session(dir, &ann).unwrap();
+        assert!(send(&ann, "hello").is_err());
     }
 
     #[test]
@@ -7854,6 +7953,7 @@ mod tests {
                 removed_by: None,
             });
             state.objects.push(ConversationObjectRecord {
+                local_request: None,
                 delivery_state: None,
                 seq: 1,
                 event_id: "evt-admin".to_string(),
@@ -7870,6 +7970,7 @@ mod tests {
                 created_at: 10,
             });
             state.objects.push(ConversationObjectRecord {
+                local_request: None,
                 delivery_state: None,
                 seq: 2,
                 event_id: "evt-guest".to_string(),
@@ -7953,8 +8054,7 @@ mod tests {
     #[test]
     fn member_browser_access_does_not_emit_duplicate_join_system_object() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 109, "Owner", Some("owner"));
-        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let owner = owner_at_the_door(tmp.path());
         let request = request_browser_access(
             tmp.path(),
             browser_request("Alice", "Laptop", Some(&owner.profile_did)),
@@ -7977,8 +8077,7 @@ mod tests {
     #[test]
     fn hosted_browser_guest_does_not_inherit_host_member_identity() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 110, "Owner", Some("owner"));
-        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let owner = owner_at_the_door(tmp.path());
         let request = request_browser_access(
             tmp.path(),
             browser_request("Guest", "Browser", Some(&owner.profile_did)),
@@ -8195,6 +8294,46 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_before_an_attachment_reaches_the_disk_keeps_the_staged_copy() {
+        use elastos_common::durable_file::stop_after;
+        let tmp = tempfile::tempdir().unwrap();
+        let request =
+            request_browser_access(tmp.path(), browser_request("Alice", "iPhone", None)).unwrap();
+        let _approved = approve_next_request(tmp.path()).unwrap().unwrap();
+        let token = browser_access_status(tmp.path(), &request.request_id, &request.status_secret)
+            .unwrap()
+            .token
+            .unwrap();
+        let upload =
+            start_attachment_upload(tmp.path(), &token, "note.txt", "text/plain", 5).unwrap();
+        append_attachment_upload_chunk(tmp.path(), &token, &upload.upload_id, 0, b"hello").unwrap();
+        let paths = storage_paths(tmp.path()).unwrap();
+        let staged = paths.uploads_dir.join(&upload.upload_id);
+        let stopped = stop_after(0, || {
+            finish_attachment_upload(tmp.path(), &token, &upload.upload_id)
+        });
+        assert!(stopped.is_none(), "the attachment write reaches the disk");
+        assert!(
+            staged.exists(),
+            "the staged copy stays until the file is durable"
+        );
+        let named = fs::read_dir(&paths.attachments_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| !name.starts_with('.'))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(named, 0, "no attachment is named before it is durable");
+    }
+
+    #[test]
     fn attachment_upload_finish_preserves_retry_state_when_staged_file_is_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let request =
@@ -8333,6 +8472,255 @@ mod tests {
         let attachment_id = &finished.object.attachment.as_ref().unwrap().attachment_id;
         let (_meta, bytes) = read_attachment(tmp.path(), &token, attachment_id).unwrap();
         assert_eq!(bytes, b"data");
+    }
+
+    /// A message that leaves the history of 500 takes its file along, but only
+    /// after the history without it is on the disk.
+    #[test]
+    fn the_file_of_a_message_that_leaves_the_history_goes_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let asked =
+            request_browser_access(tmp.path(), browser_request("Alice", "iPhone", None)).unwrap();
+        approve_next_request(tmp.path()).unwrap().unwrap();
+        let status =
+            browser_access_status(tmp.path(), &asked.request_id, &asked.status_secret).unwrap();
+        let token = status.token.unwrap();
+        let send = |name: &str| {
+            let sent = append_attachment_object(tmp.path(), &token, name, "text/plain", b"data");
+            sent.unwrap().attachment.unwrap().attachment_id
+        };
+        let dir = storage_paths(tmp.path()).unwrap().attachments_dir;
+        let files = || {
+            let mut names: Vec<_> = (fs::read_dir(&dir).unwrap())
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let first = send("first.txt");
+        let left_by_an_earlier_home = "0123456789abcdef0123456789abcdef".to_string();
+        fs::write(dir.join(&left_by_an_earlier_home), b"data").unwrap();
+        fs::write(dir.join("notes"), b"no file of a message").unwrap();
+        let fill = || {
+            with_locked_state(tmp.path(), |_, state| {
+                for _ in 0..MAX_OBJECTS {
+                    push_system_object(state, "Alice".to_string(), "waves".to_string(), 1);
+                }
+                Ok(())
+            })
+        };
+        inject_collaboration_projection_write_fault(
+            tmp.path(),
+            CollaborationProjectionWriteFault::BeforeFileSync,
+        )
+        .unwrap();
+        fill().unwrap_err();
+        assert_eq!(files().len(), 3, "the message is still there");
+        let (_, bytes) = read_attachment(tmp.path(), &token, &first).unwrap();
+        assert_eq!(bytes, b"data");
+
+        fill().unwrap();
+        assert_eq!(files(), ["notes"]);
+        let last = send("last.txt");
+        assert_eq!(files().len(), 2);
+        let (_, bytes) = read_attachment(tmp.path(), &token, &last).unwrap();
+        assert_eq!(bytes, b"data");
+    }
+
+    /// Whoever has the link can ask again and again. What has ended does not
+    /// pile up, those who asked last still hear their answer, and a guest who
+    /// is in stays in.
+    #[test]
+    fn ended_questions_of_guests_do_not_pile_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ask = || {
+            request_browser_access(tmp.path(), browser_request("Alice", "iPhone", None)).unwrap()
+        };
+        let status = |asked: &BrowserAccessRequestOutput| {
+            browser_access_status(tmp.path(), &asked.request_id, &asked.status_secret)
+        };
+        let guest = ask();
+        approve_request(tmp.path(), &guest.request_id)
+            .unwrap()
+            .unwrap();
+        let mut asked = Vec::new();
+        for _round in 0..3 {
+            asked = (0..MAX_WAITING_GUESTS).map(|_| ask()).collect();
+            with_locked_state(tmp.path(), |_, state| {
+                for request in &mut state.pending_requests {
+                    if request.status == BrowserAccessStatus::Pending {
+                        request.expires_at = 1;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        for request in &asked {
+            assert_eq!(status(request).unwrap().status, "expired");
+        }
+        let kept: Vec<BrowserAccessRequestRecord> =
+            read_json_or_default(&storage_paths(tmp.path()).unwrap().pair_requests_path).unwrap();
+        assert_eq!(kept.len(), 1 + MAX_ENDED_REQUESTS);
+        let token = status(&guest).unwrap().token.unwrap();
+        assert!(room_poll(tmp.path(), &token, 0).is_ok());
+    }
+
+    /// A guest of `host` asks and is let in. The answer is their session.
+    fn guest_of(data_dir: &Path, host: &RoomTestActor) -> String {
+        let asks = browser_request("Alice", "Phone", Some(&host.profile_did));
+        let asked = request_browser_access(data_dir, asks).unwrap();
+        approve_request(data_dir, &asked.request_id).unwrap();
+        let status = browser_access_status(data_dir, &asked.request_id, &asked.status_secret);
+        status.unwrap().token.unwrap()
+    }
+
+    /// A door that cannot be read is closed: nobody asks there. A press opens it
+    /// again, and who came in or asked before is not there any more.
+    #[test]
+    fn a_door_that_cannot_be_read_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = owner_at_the_door(tmp.path());
+        let ann = guest_of(tmp.path(), &owner);
+        let asks = || browser_request("Bob", "Safari", Some(&owner.profile_did));
+        let bob = request_browser_access(tmp.path(), asks()).unwrap();
+        let door = storage_paths(tmp.path()).unwrap().local_dir;
+        fs::write(door.join(WEB_DOOR_FILE), b"{damaged").unwrap();
+        let refused = request_browser_access(tmp.path(), asks()).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("web guest access is not allowed"));
+
+        let account = account_of("owner");
+        let opened = set_web_door(tmp.path(), Some((&owner.profile_did, &account))).unwrap();
+        assert_eq!(opened, None);
+        assert_eq!(web_door_host(tmp.path()), Some(owner.profile_did.clone()));
+        assert!(!is_web_guest(tmp.path(), &ann), "a yes from before");
+        let yes = approve_request(tmp.path(), &bob.request_id).unwrap();
+        assert!(yes.is_none(), "a question from before");
+        assert!(is_web_guest(tmp.path(), &guest_of(tmp.path(), &owner)));
+    }
+
+    /// Where nobody can tell whether the host still has an account here, a press
+    /// changes nothing: neither the door nor who is in.
+    #[test]
+    fn a_press_changes_nothing_while_nobody_can_tell_who_has_an_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = owner_at_the_door(tmp.path());
+        let ann = guest_of(tmp.path(), &owner);
+        let accounts = crate::auth::auth_state_path(tmp.path()).unwrap();
+        let kept = fs::read(&accounts).unwrap();
+        fs::write(&accounts, b"{damaged").unwrap();
+        let account = account_of("owner");
+        assert!(set_web_door(tmp.path(), Some((&owner.profile_did, &account))).is_err());
+        fs::write(&accounts, kept).unwrap();
+        assert_eq!(web_door_host(tmp.path()), Some(owner.profile_did));
+        assert!(is_web_guest(tmp.path(), &ann));
+    }
+
+    /// The front door looks before the question is written down. A door that
+    /// closes in between takes no question, and its guests are off the disk.
+    #[test]
+    fn a_closed_door_takes_no_question_and_keeps_no_guest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = owner_at_the_door(tmp.path());
+        guest_of(tmp.path(), &owner);
+        let asks = || browser_request("Bob", "Safari", Some(&owner.profile_did));
+        request_browser_access(tmp.path(), asks()).unwrap();
+        set_web_door(tmp.path(), None).unwrap();
+
+        let paths = storage_paths(tmp.path()).unwrap();
+        let sessions: Vec<SessionRecord> = read_json_or_default(&paths.sessions_path).unwrap();
+        assert!(sessions.is_empty());
+        let waits = || {
+            let asked = read_json_or_default(&paths.pair_requests_path);
+            let asked: Vec<BrowserAccessRequestRecord> = asked.unwrap();
+            let waits = |one: &&BrowserAccessRequestRecord| {
+                one.status == BrowserAccessStatus::Pending || one.session_token.is_some()
+            };
+            asked.iter().filter(waits).count()
+        };
+        assert_eq!(waits(), 0);
+        let refused = request_browser_access(tmp.path(), asks()).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("web guest access is not allowed"));
+        assert_eq!(waits(), 0);
+    }
+
+    /// Two press at once: the second finds the door open and leaves it.
+    #[test]
+    fn a_press_at_the_same_moment_takes_no_door_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = owner_at_the_door(tmp.path());
+        set_web_door(tmp.path(), None).unwrap();
+        let other = person_here(tmp.path(), "other");
+        let invite =
+            invite_room_member_for_test(tmp.path(), &owner, &other.profile_did, RoomRole::Admin);
+        let _ = accept_room_invite_for_test(tmp.path(), &other, &invite.invite_id);
+
+        let paths = storage_paths(tmp.path()).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.lock_path);
+        let lock = lock_state_file(lock.unwrap()).unwrap();
+        std::thread::scope(|scope| {
+            let (dir, host, account) = (tmp.path(), &owner.profile_did, account_of("owner"));
+            let press = scope.spawn(move || set_web_door(dir, Some((host, &account))));
+            // Time for a look that does not wait for the lock. A press that comes
+            // later finds the open door too.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let door = WebDoor {
+                open: true,
+                host: Some(other.profile_did.clone()),
+                account: Some(account_of("other")),
+            };
+            let wrote = write_json_atomic(&paths.local_dir.join(WEB_DOOR_FILE), &door);
+            unlock_state_file(lock).unwrap();
+            wrote.unwrap();
+            assert_eq!(press.join().unwrap().unwrap(), None);
+        });
+        assert_eq!(web_door_host(tmp.path()), Some(other.profile_did));
+    }
+
+    /// A door does not open before those of an earlier time are off the disk.
+    #[test]
+    fn a_door_stays_closed_when_the_room_cannot_be_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = owner_at_the_door(tmp.path());
+        set_web_door(tmp.path(), None).unwrap();
+        let objects = storage_paths(tmp.path()).unwrap().objects_path;
+        let in_the_way = objects.with_file_name(".objects.json.tmp");
+        fs::create_dir(&in_the_way).unwrap();
+        let account = account_of("owner");
+        let press = || set_web_door(tmp.path(), Some((&owner.profile_did, &account)));
+        assert!(press().is_err());
+        assert!(!web_door_is_open(tmp.path()));
+        fs::remove_dir(&in_the_way).unwrap();
+        assert_eq!(press().unwrap(), None);
+        assert!(web_door_is_open(tmp.path()));
+    }
+
+    /// An earlier Home closed its door and kept the guests. They do not come in
+    /// again when it opens.
+    #[test]
+    fn a_door_opens_without_the_guests_of_an_earlier_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = owner_at_the_door(tmp.path());
+        let come_in = || guest_of(tmp.path(), &owner);
+        let earlier = come_in();
+        assert!(is_web_guest(tmp.path(), &earlier));
+        let door = storage_paths(tmp.path()).unwrap().local_dir;
+        fs::write(door.join(WEB_DOOR_FILE), br#"{"open":false}"#).unwrap();
+        let account = account_of("owner");
+        let owner = Some((owner.profile_did.as_str(), account.as_str()));
+        set_web_door(tmp.path(), owner).unwrap();
+        assert!(!is_web_guest(tmp.path(), &earlier));
+
+        let guest = come_in();
+        set_web_door(tmp.path(), owner).unwrap();
+        assert!(is_web_guest(tmp.path(), &guest), "the door was open");
     }
 
     #[test]
@@ -8494,9 +8882,8 @@ mod tests {
     #[test]
     fn reset_room_clears_live_state_but_preserves_governance() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 116, "Owner", Some("owner"));
+        let owner = owner_at_the_door(tmp.path());
         let member = room_test_profile(tmp.path(), 117, "Member", Some("member"));
-        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
         let invite =
             invite_room_member_for_test(tmp.path(), &owner, &member.profile_did, RoomRole::Member);
         let request = request_browser_access(
@@ -8590,6 +8977,7 @@ mod tests {
                 push_object(
                     state,
                     ConversationObjectRecord {
+                        local_request: None,
                         delivery_state: None,
                         seq: 0,
                         event_id: format!("sha256:{index:064x}"),
@@ -9152,6 +9540,7 @@ mod tests {
         let scope = collaboration_object_scope("network-one", "conversation-one").unwrap();
         with_locked_state(tmp.path(), |_, state| {
             state.objects.push(ConversationObjectRecord {
+                local_request: None,
                 delivery_state: None,
                 seq: 2,
                 event_id: "evt-mismatch".to_string(),
@@ -9196,6 +9585,7 @@ mod tests {
             scope: Option<CollaborationObjectScope>,
         ) -> ConversationObjectRecord {
             ConversationObjectRecord {
+                local_request: None,
                 delivery_state: None,
                 seq: 0,
                 event_id,
@@ -9544,11 +9934,12 @@ mod tests {
     fn removed_host_revokes_hosted_guest_session_and_pending_request() {
         let tmp = tempfile::tempdir().unwrap();
         let owner = room_test_profile(tmp.path(), 204, "Owner", Some("owner"));
-        let host = room_test_profile(tmp.path(), 205, "Host", Some("host"));
+        let host = person_here(tmp.path(), "host");
         seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
         let host_invite =
             invite_room_member_for_test(tmp.path(), &owner, &host.profile_did, RoomRole::Member);
         let _ = accept_room_invite_for_test(tmp.path(), &host, &host_invite.invite_id);
+        set_web_door(tmp.path(), Some((&host.profile_did, &account_of("host")))).unwrap();
 
         let approved_req = request_browser_access(
             tmp.path(),
@@ -9624,8 +10015,7 @@ mod tests {
     #[test]
     fn expired_browser_request_clears_session_expires_at() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 206, "Owner", Some("owner"));
-        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let owner = owner_at_the_door(tmp.path());
         let req = request_browser_access(
             tmp.path(),
             browser_request("Guest", "Browser", Some(&owner.profile_did)),
@@ -9922,9 +10312,8 @@ mod tests {
     #[test]
     fn local_session_never_adopts_hosted_guest_and_orphan_staging_files_are_collected() {
         let tmp = tempfile::tempdir().unwrap();
-        let owner = room_test_profile(tmp.path(), 222, "Owner", Some("owner"));
+        let owner = owner_at_the_door(tmp.path());
         let member = room_test_profile(tmp.path(), 223, "Member", Some("member"));
-        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
         let invite = invite_room_member(
             tmp.path(),
             RoomInviteInput {
@@ -10654,6 +11043,116 @@ mod tests {
         assert!(
             err_future.to_string().contains("superseded"),
             "future timestamp on old Admin invite must not bypass superseded check: {err_future}"
+        );
+    }
+
+    #[test]
+    fn removed_member_who_posted_is_not_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 130, "Owner", Some("owner"));
+        let member = room_test_profile(tmp.path(), 131, "Member", Some("member"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+        let invite =
+            invite_room_member_for_test(tmp.path(), &owner, &member.profile_did, RoomRole::Member);
+        let _ = accept_room_invite_for_test(tmp.path(), &member, &invite.invite_id);
+        let session =
+            start_local_runtime_session(tmp.path(), &member.profile_did, "Member", "laptop")
+                .unwrap();
+        append_object(tmp.path(), &session.token, "hello from member").unwrap();
+        remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: member.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let summary = load_summary(tmp.path()).unwrap();
+        assert!(
+            summary.active_participants.iter().all(|participant| {
+                participant.member_did.as_deref() != Some(member.profile_did.as_str())
+            }),
+            "a removed member stayed listed from old messages: {:?}",
+            summary.active_participants
+        );
+    }
+
+    #[test]
+    fn closed_chat_stays_gone_after_join_leaves_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = start_local_principal_runtime_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization("principal-one"),
+        )
+        .unwrap();
+        append_object(tmp.path(), &session.token, "hello from Alice").unwrap();
+        let actor_id = local_principal_room_actor_id("principal-one").unwrap();
+        with_locked_state(tmp.path(), |_, state| {
+            for index in 0..MAX_OBJECTS {
+                push_object(
+                    state,
+                    ConversationObjectRecord {
+                        local_request: None,
+                        delivery_state: None,
+                        seq: 0,
+                        event_id: format!("fill-{index}"),
+                        collaboration_scope: None,
+                        sender: "Alice".to_string(),
+                        sender_member_did: Some("did:key:z6device-one".to_string()),
+                        sender_profile: None,
+                        sender_actor_id: actor_id.clone(),
+                        kind: ConversationObjectKind::Text,
+                        body: Some(format!("fill {index}")),
+                        emoji: None,
+                        link: None,
+                        attachment: None,
+                        created_at: now_ts(),
+                    },
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !load_state(&storage_paths(tmp.path()).unwrap())
+                .unwrap()
+                .objects
+                .iter()
+                .any(|object| object.body.as_deref() == Some("joined the room")),
+            "the join notice should have left the 500-message history"
+        );
+        close_session(tmp.path(), &session.token).unwrap();
+        let summary = load_summary(tmp.path()).unwrap();
+        assert!(
+            summary.active_participants.iter().all(|participant| {
+                participant.member_did.as_deref() != Some("did:key:z6device-one")
+            }),
+            "closed Chat stayed present after the join notice left history: {:?}",
+            summary.active_participants
+        );
+        let again = start_local_principal_runtime_session(
+            tmp.path(),
+            "did:key:z6device-one",
+            "principal-one",
+            "Alice",
+            "ElastOS shell",
+            &test_room_authorization("principal-one"),
+        )
+        .unwrap();
+        let feed = conversation_feed(tmp.path(), &again.token, 0).unwrap();
+        let joins = feed
+            .objects
+            .iter()
+            .filter(|object| object.body.as_deref() == Some("joined the room"))
+            .count();
+        assert_eq!(
+            joins, 0,
+            "reopening Chat wrote another join notice after the first left history"
         );
     }
 }

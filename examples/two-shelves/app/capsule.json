@@ -1,0 +1,39 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "two-shelves",
+  "version": "0.1.0",
+  "description": "Your book shelf, and what it has in common with a friend's",
+  "author": "elastos",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3",
+    "elastos:messaging@0.1": "95b70ca8b4bc26821d362387f04cfa4b7862f15611c51d0638b6d78fdf340f07",
+    "elastos:modules@0.1": "513b9e697283a1ee0cfbf210febb00de0278f545ec51d914059b458cd3f5c421",
+    "elastos:ui@0.2": "0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7"
+  },
+  "execution": "component",
+  "projections": [
+    "facts"
+  ],
+  "entrypoint": "two-shelves.component.wasm",
+  "asks": [
+    {
+      "resource": "localhost://Users/self/Documents/Two-Shelves/*",
+      "actions": ["read", "write"]
+    },
+    {
+      "resource": "elastos://messaging/inbox/send",
+      "actions": ["message"]
+    },
+    {
+      "resource": "elastos://messaging/inbox/next_event",
+      "actions": ["message"]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "gpu": false
+  }
+}

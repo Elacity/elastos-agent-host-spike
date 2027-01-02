@@ -80,6 +80,7 @@ import {
   validLabel,
   verifyFailure,
 } from "./custody.js";
+import { spoken } from "../../../scripts/words.mjs";
 
 const THRESHOLD = { required: 2, total: 3 };
 
@@ -116,8 +117,8 @@ test("refusalLine names an unknown code without guessing a reason", () => {
 
 test("checkLine builds the Location failure from the names the Runtime sent", () => {
   assert.equal(
-    checkLine({ id: "location", result: "fail", names: ["Hetzner box", "home-paris"], detail: "fsn1" }, THRESHOLD),
-    "Hetzner box and home-paris both run in fsn1. Pools need different places.",
+    checkLine({ id: "location", result: "fail", names: ["Rented box", "home-paris"], detail: "north-1" }, THRESHOLD),
+    "Rented box and home-paris both run in north-1. Pools need different places.",
   );
 });
 
@@ -130,10 +131,10 @@ test("checkLine words every failed rule from states.md", () => {
   );
   assert.equal(fail("homes", ["Alice", "Bob"]), "Alice and Bob are the same Home. A Home holds one share in a pool.");
   assert.equal(
-    fail("run_by", ["home-antananarivo", "hetzner-fsn1"], "Iz."),
-    "home-antananarivo and hetzner-fsn1 are both run by Iz. Swap one of them.",
+    fail("run_by", ["home-south", "rented-north-1"], "Jo."),
+    "home-south and rented-north-1 are both run by Jo. Swap one of them.",
   );
-  assert.equal(fail("this_home", ["Iz.", "Iz."]), "Only one slot can be this Home.");
+  assert.equal(fail("this_home", ["Jo.", "Jo."]), "Only one slot can be this Home.");
   assert.equal(
     fail("roles", ["Ter"], "chain"),
     "Ter does not provide chain. Ask Ter to set up the node with custody and chain.",
@@ -221,7 +222,7 @@ test("Review lists the members full width, then the checks beside term and sign"
   const state = hostileState({
     step: "review",
     slots: [
-      { kind: "home", runBy: "Iz.", location: "home-antananarivo", restart: false },
+      { kind: "home", runBy: "Jo.", location: "home-south", restart: false },
       { kind: "card", text: "elastos-node-card:v1:aa", card: card("McKaya", "home-lisbon") },
       { kind: "card", text: "elastos-node-card:v1:bb", card: card("Ter", "home-paris") },
     ],
@@ -235,7 +236,7 @@ test("Review lists the members full width, then the checks beside term and sign"
   assert.equal((html.match(/class="cp-row" role="listitem"/g) || []).length, 3);
   assert.doesNotMatch(html, /cp-quorum-slots|data-action="remove"/);
   // Before install, slots are nodes: the epoch numbers shares by node key.
-  assert.match(html, /<h4 class="cp-row-title">This Home<\/h4>.*>Node 1<.*>Run by Iz\.<.*>home-antananarivo<.*>This Home</s);
+  assert.match(html, /<h4 class="cp-row-title">This Home<\/h4>.*>Node 1<.*>Run by Jo\.<.*>home-south<.*>This Home</s);
   assert.match(html, /<h4 class="cp-row-title">McKaya<\/h4>.*>Node 2<.*>home-lisbon<.*>Custody and chain<.*>Card read</s);
   assert.doesNotMatch(html, />Share \d</);
   assert.match(html, /<code>did:key:z6Mk…8x6KxT<\/code>/);
@@ -244,11 +245,11 @@ test("Review lists the members full width, then the checks beside term and sign"
 });
 
 test("validLabel accepts 1 to 64 UTF-8 bytes without surrounding whitespace", () => {
-  assert.equal(validLabel("Iz."), true);
+  assert.equal(validLabel("Jo."), true);
   assert.equal(validLabel("x".repeat(64)), true);
   assert.equal(validLabel(""), false);
-  assert.equal(validLabel(" Iz."), false);
-  assert.equal(validLabel("Iz.\n"), false);
+  assert.equal(validLabel(" Jo."), false);
+  assert.equal(validLabel("Jo.\n"), false);
   assert.equal(validLabel("x".repeat(65)), false);
   // 22 three-byte characters are 66 bytes.
   assert.equal(validLabel("€".repeat(22)), false);
@@ -460,7 +461,7 @@ test("this Home's node that is not serving shows Restart needed, after a reload 
   const restartLine = "This Home's node is set up but not started. Restart this Home to start it.";
   const now = Date.now() / 1000;
   const state = hostileState({ step: "nodes", checks: null });
-  state.summary.local_node = { provisioned: true, run_by: "Iz.", location: "Paris", running: false };
+  state.summary.local_node = { provisioned: true, run_by: "Jo.", location: "Paris", running: false };
   assert.equal(createView(state).homeNeedsRestart(), true);
   // The slot was filled from the summary, with no include response.
   const nodes = createView(state).poolsMarkup();
@@ -471,7 +472,7 @@ test("this Home's node that is not serving shows Restart needed, after a reload 
   state.step = "active";
   state.summary.pool_installed = true;
   state.summary.pool = {
-    members: [{ share: 1, run_by: "Iz.", this_home: true, registered: true, provides: [] }],
+    members: [{ share: 1, run_by: "Jo.", this_home: true, registered: true, provides: [] }],
     term: { start: now - 86_400, end: now + 400 * 86_400, days: 365 },
     threshold: THRESHOLD,
     fingerprint: "AB",
@@ -493,7 +494,7 @@ test("Register again shows only when the pool kept its members' cards", () => {
   state.summary.pool_installed = true;
   state.summary.pool = {
     members: [
-      { share: 1, run_by: "Iz.", registered: true, provides: [] },
+      { share: 1, run_by: "Jo.", registered: true, provides: [] },
       { share: 2, run_by: "Ter", registered: false, provides: [] },
     ],
     term: { start: now - 86_400, end: now + 400 * 86_400, days: 365 },
@@ -586,7 +587,7 @@ test("readServing keeps what the Serving card shows and drops what it cannot tru
   for (const contact of [null, undefined, 0, -5, 1.5, "1793040166", Number.NaN]) {
     assert.equal(readServing(servingSummary({ last_owner_contact: contact })).lastContact, 0, String(contact));
   }
-  assert.equal(readServing(servingSummary({ owner_name: " Iz. " })).ownerName, "Iz.");
+  assert.equal(readServing(servingSummary({ owner_name: " Jo. " })).ownerName, "Jo.");
   assert.deepEqual(readServing({}).provides, []);
 });
 
@@ -640,16 +641,16 @@ test("mergeLocalNode takes the included node's fields and keeps the served node'
   };
   // The include route has no Carrier handle: its address is always null.
   const included = {
-    provisioned: true, run_by: "Iz.", location: "Paris", fingerprint: "AB CD", running: false,
+    provisioned: true, run_by: "Jo.", location: "Paris", fingerprint: "AB CD", running: false,
     address: null, needs_restart: true,
   };
   assert.deepEqual(mergeLocalNode(summary, included), {
-    provisioned: true, run_by: "Iz.", location: "Paris", fingerprint: "AB CD", running: false, address: NODE_ADDRESS,
+    provisioned: true, run_by: "Jo.", location: "Paris", fingerprint: "AB CD", running: false, address: NODE_ADDRESS,
   });
   // A partial answer changes only what it carries.
-  assert.deepEqual(mergeLocalNode(summary, { run_by: "Iz." }), { ...summary, run_by: "Iz." });
+  assert.deepEqual(mergeLocalNode(summary, { run_by: "Jo." }), { ...summary, run_by: "Jo." });
   assert.deepEqual(mergeLocalNode(undefined, included), {
-    provisioned: true, run_by: "Iz.", location: "Paris", fingerprint: "AB CD", running: false,
+    provisioned: true, run_by: "Jo.", location: "Paris", fingerprint: "AB CD", running: false,
   });
 });
 
@@ -658,7 +659,7 @@ test("includeDraft prefills Run by with this Home's Profile name when the summar
   assert.deepEqual(includeDraft({}), empty);
   assert.deepEqual(includeDraft(null), empty);
   assert.deepEqual(includeDraft({ local_profile_name: 42 }), empty);
-  assert.deepEqual(includeDraft({ local_profile_name: " Iz. " }), { ...empty, runBy: "Iz." });
+  assert.deepEqual(includeDraft({ local_profile_name: " Jo. " }), { ...empty, runBy: "Jo." });
 });
 
 test("Hosting shows the Serving card with this Home's node address", () => {
@@ -678,8 +679,8 @@ test("Hosting shows the Serving card with this Home's node address", () => {
   // The backend does not count releases yet.
   assert.doesNotMatch(html, /Releases served/);
 
-  const named = createView(hostingState(servingSummary({ owner_name: "Iz.", provider_running: false }), NODE_ADDRESS)).hostingMarkup();
-  assert.match(named, />This Home holds a key share for Iz\.<\/h2>/);
+  const named = createView(hostingState(servingSummary({ owner_name: "Jo.", provider_running: false }), NODE_ADDRESS)).hostingMarkup();
+  assert.match(named, />This Home holds a key share for Jo\.<\/h2>/);
   assert.doesNotMatch(named, /title="did:key/);
   assert.match(named, /data-tone="pending">Node not running\. Restart this Home\.</);
   assert.match(named, /The owner has not checked this node yet\./);
@@ -699,13 +700,13 @@ test("Hosting shows the node address alone, or nothing, without a served node", 
 });
 
 test("the served pools sit below the Hosting note", () => {
-  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const html = spoken(readFileSync(new URL("./index.html", import.meta.url), "utf8"));
   const node = html.indexOf('id="hosting-node"');
   assert.ok(node > html.indexOf(escapeText(HOSTING_POOLS_LINE)), "the served pools render below the note");
 });
 
 test("old_copy_is_gone", () => {
-  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const html = spoken(readFileSync(new URL("./index.html", import.meta.url), "utf8"));
   assert.doesNotMatch(html, /In this version, nodes are set up outside the Custody app/);
   assert.doesNotMatch(html, /class="cp-howto"/);
   assert.doesNotMatch(html, /deploy\/custody-host/);
@@ -713,8 +714,8 @@ test("old_copy_is_gone", () => {
   assert.ok(html.includes(escapeText(HOSTING_POOLS_LINE)));
   // The Include note stays.
   assert.match(html, /use <b>Include this Home<\/b> in Pools\./);
-  // R3-D6 (user 2026-11-12 13:05): the unreachable node-Home note is gone.
-  const view = readFileSync(new URL("./src/view.js", import.meta.url), "utf8");
+  // R3-D6: the unreachable node-Home note is gone.
+  const view = spoken(readFileSync(new URL("./src/view.js", import.meta.url), "utf8"));
   assert.doesNotMatch(view, /NODE_HOME_LINE|nodeHomeMarkup/);
   assert.doesNotMatch(view, /Forming your own pool on this Home comes in a later version/);
 });
@@ -761,14 +762,14 @@ test("hosting_lists_one_card_per_pool", () => {
   const second = "b".repeat(64);
   const state = hostingState(null, NODE_ADDRESS);
   state.summary.serving = [
-    servingSummary({ owner_name: "Iz.", pool_fingerprint: first }),
+    servingSummary({ owner_name: "Jo.", pool_fingerprint: first }),
     servingSummary({ owner_name: "Ann", pool_fingerprint: second }),
     // Not a served node: no card.
     "serving",
   ];
   state.servedPools = {
     items: readServedPools([
-      { pool_fingerprint: first, owner_name: "Iz.", roles: ["custody"], status: "consent_ending", term_end: 1_800_000_000, shares_held: 3 },
+      { pool_fingerprint: first, owner_name: "Jo.", roles: ["custody"], status: "consent_ending", term_end: 1_800_000_000, shares_held: 3 },
       { pool_fingerprint: second, owner_name: "Ann", roles: ["custody"], status: "waiting_for_pool", term_end: null, shares_held: 0 },
       { pool_fingerprint: "not-hex", status: "serving" },
       { pool_fingerprint: "c".repeat(64), status: "unknown" },
@@ -780,7 +781,7 @@ test("hosting_lists_one_card_per_pool", () => {
   assert.equal(html.match(/data-action="stop-serving-confirm"/g).length, 2);
   assert.ok(html.includes(`data-pool="${first}"`));
   assert.ok(html.includes(`data-pool="${second}"`));
-  assert.match(html, />This Home holds a key share for Iz\.<\/h2>/);
+  assert.match(html, />This Home holds a key share for Jo\.<\/h2>/);
   assert.match(html, />This Home holds a key share for Ann<\/h2>/);
   assert.match(html, /data-tone="pending">Consent ends in under 7 days</);
   assert.match(html, /data-tone="pending">Waiting for the owner&#039;s pool</);
@@ -821,7 +822,7 @@ test("Hosting reports this holder’s delivery receipts and expired operations",
 });
 
 test("Pools on a Home that serves other pools still forms its own pool", () => {
-  // Plan B T2.2 (removal approved 2026-11-12 10:35): a Home may own a pool
+  // Plan B T2.2: a Home may own a pool
   // and serve others.
   const line = escapeText("This Home serves another Home's pool. Forming your own pool on this Home comes in a later version.");
   for (const step of ["prepare", "nodes", "review"]) {
@@ -848,10 +849,10 @@ test("Pools on a Home that serves other pools still forms its own pool", () => {
 });
 
 test("the Include this Home form explains each field and keeps Run by editable", () => {
-  const state = hostileState({ slots: [includeDraft({ local_profile_name: "Iz." }), { kind: "empty", text: "", error: "", note: "" }] });
+  const state = hostileState({ slots: [includeDraft({ local_profile_name: "Jo." }), { kind: "empty", text: "", error: "", note: "" }] });
   state.summary.threshold = { required: 1, total: 2 };
   const html = createView(state).poolsMarkup();
-  assert.match(html, /<input class="cp-input" id="run-by-0" [^>]*value="Iz\."[^>]*>/);
+  assert.match(html, /<input class="cp-input" id="run-by-0" [^>]*value="Jo\."[^>]*>/);
   assert.doesNotMatch(html, /id="run-by-0" [^>]*(readonly|disabled)/);
   assert.match(html, /aria-describedby="run-by-help-0"/);
   assert.match(html, /aria-describedby="location-help-0"/);
@@ -997,7 +998,7 @@ test("the offer card shows a bad label, a refusal, or a failed read inline", () 
 });
 
 test("the offer card shows on a Home that serves other pools too", () => {
-  // Plan B T2.2 (removal approved 2026-11-12 10:35): the offer stays on
+  // Plan B T2.2: the offer stays on
   // below eight pools.
   const serving = offerState(offerView());
   serving.summary.serving = [servingSummary()];
@@ -1148,7 +1149,7 @@ test("Remove of this Home's node asks for the passkey before it deletes anything
 
 test("this Home's slot shows its Remove refusal and holds Remove while it runs", () => {
   const state = hostileState();
-  state.slots[0] = { kind: "home", runBy: "Iz.", location: "Paris", restart: false, busy: true, error: "" };
+  state.slots[0] = { kind: "home", runBy: "Jo.", location: "Paris", restart: false, busy: true, error: "" };
   const busy = createView(state).poolsMarkup();
   assert.match(busy, /data-action="remove" data-slot="0" disabled/);
   state.slots[0] = { ...state.slots[0], busy: false, error: errorView({ code: "pool_installed" }).line };
@@ -1839,10 +1840,10 @@ function activeState(health = {}) {
   const now = Date.now() / 1000;
   const state = hostileState({ step: "active", verify: null, ...health });
   state.summary.pool_installed = true;
-  state.summary.local_node = { provisioned: true, run_by: "Iz.", location: "Paris", running: true };
+  state.summary.local_node = { provisioned: true, run_by: "Jo.", location: "Paris", running: true };
   state.summary.pool = {
     members: [
-      { share: 1, run_by: "Iz.", location: "Paris", this_home: true, registered: true, provides: ["custody", "chain"] },
+      { share: 1, run_by: "Jo.", location: "Paris", this_home: true, registered: true, provides: ["custody", "chain"] },
       { share: 2, run_by: "McKaya", location: "Lisbon", registered: true, provides: ["custody", "chain"] },
       { share: 3, run_by: "Ter", location: "Berlin", registered: true, provides: ["custody", "chain"] },
     ],
@@ -2034,7 +2035,7 @@ test("every Copy button carries the full value and a purpose Home accepts", () =
     const review = base();
     review.step = "review";
     review.slots = [
-      { kind: "home", runBy: "Iz.", location: "Paris", restart: false },
+      { kind: "home", runBy: "Jo.", location: "Paris", restart: false },
       { kind: "card", text: "elastos-node-card:v1:aa", card },
       { kind: "card", text: "elastos-node-card:v1:bb", card: { ...card, run_by: "Ter" } },
     ];

@@ -1,0 +1,29 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "shelf-reader",
+  "version": "0.1.0",
+  "description": "A helper that answers questions about two book shelves. It may read one file and nothing else",
+  "author": "elastos",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.2": "22a057ab77e0e97813e41d865f99f3220ae433ac1f3a804e09a9dc929f05c235"
+  },
+  "execution": "component",
+  "projections": [
+    "facts"
+  ],
+  "entrypoint": "shelf-reader.component.wasm",
+  "asks": [
+    {
+      "resource": "localhost://Users/self/Documents/Two-Shelves/links.json",
+      "actions": ["read"]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "gpu": false
+  }
+}

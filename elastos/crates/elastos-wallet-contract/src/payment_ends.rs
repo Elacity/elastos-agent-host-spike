@@ -27,6 +27,20 @@ pub fn payment_given_up_here(rejection_reason: Option<&str>, wallet_answered: bo
     }
 }
 
+/// Why a payment that was signed is over: Home stopped after the signature and
+/// before it began to send, and sends it no more.
+pub const TRANSACTION_NOT_SENT_REASON: &str =
+    "This payment was not sent. Home stopped before it could send it. Start a new one.";
+
+/// Whether Runtime ended a signed payment with one of its two reasons, so that
+/// Wallet waits for no outcome of it any more.
+pub fn signed_payment_is_over(reason: &str) -> bool {
+    matches!(
+        reason,
+        TRANSACTION_NOT_SENT_REASON | TRANSACTION_NUMBER_USED_REASON
+    )
+}
+
 /// Why a payment that was signed is over: Runtime found on the chain that its
 /// address used the payment's number for another one. Wallet keeps the signed
 /// record and waits for no outcome of it any more.

@@ -1,5 +1,6 @@
 // Hebrew, Arabic and Persian read from the right, also with a number or a Latin
 // word inside. Real style sheets, the real renderer of an answer, a real browser.
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -7,8 +8,10 @@ import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { chromium } from "./system-uiux-fixture.mjs";
 
 globalThis.window = Object.assign(new EventTarget(), { location: { href: "http://home.invalid/", hash: "" }, setTimeout, clearTimeout, setInterval, clearInterval });
-const read = (path) => readFileSync(new URL(`../capsules/${path}`, import.meta.url), "utf8");
-const { renderMarkdown } = await import("../capsules/assistant/browser/agent-stream.js");
+const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const assistant = pageFolder("assistant");
+const chat = pageFolder("chat-room");
+const { renderMarkdown } = await import(`../${assistant}/agent-stream.js`);
 
 const HEBREW = "שלחתי לך 3 קבצים מ-Library, ראית?";
 const PERSIAN = "سلام، فایل report.pdf را دیدی؟";
@@ -55,9 +58,9 @@ const left = { reads: "ltr", nearRight: false, nearLeft: true };
 
 test("Chat's messages and names read from the side of their language", async () => {
   const messages = [`${HEBREW}\nכן`, `${PERSIAN}\nبله`, `${ENGLISH}\nYes`, `${HEBREW}\nok`].map((text, at) => `<li class="message"><div class="message-meta"><span>דן (Work)</span><span>10:00</span></div><div class="message-body" id="m${at}">${text}</div></li>`).join("");
-  const field = read("chat-room/browser/index.html").match(/<textarea id="message-input"[^>]*>/)[0];
+  const field = read(`${chat}/index.html`).match(/<textarea id="message-input"[^>]*>/)[0];
   assert.match(field, / dir="auto"/);
-  await withPage(`<ul>${messages}</ul><h2 id="conversation-title">דן (Work)</h2>`, read("chat-room/browser/style.css"), async (page, side) => {
+  await withPage(`<ul>${messages}</ul><h2 id="conversation-title">דן (Work)</h2>`, read(`${chat}/style.css`), async (page, side) => {
     const both = (id) => page.locator(id).evaluate(lines);
     const fromRight = { reads: "rtl", short: "rtl", shortNearRight: true, shortNearLeft: false };
     assert.deepEqual(await both("#m0"), fromRight);
@@ -66,15 +69,15 @@ test("Chat's messages and names read from the side of their language", async () 
     assert.deepEqual(await both("#m3"), { reads: "rtl", short: "ltr", shortNearRight: false, shortNearLeft: true }, "each line on its own side");
     assert.deepEqual(await side("#conversation-title"), { reads: "rtl", nearRight: false, nearLeft: true }, "a name stays in its place");
   });
-  assert.ok(read("chat-room-ui/src/lib.rs").includes('body.set_class_name("message-body");'), "Chat draws its messages with this class");
+  assert.ok(read("capsules/chat-room-ui/src/lib.rs").includes('body.set_class_name("message-body");'), "Chat draws its messages with this class");
 });
 
 test("Assistant's answers and the person's own words do too", async () => {
-  assert.match(read("assistant/browser/index.html"), /id="agent-composer-input"\s+class="agent-composer-input"\s+dir="auto"/);
+  assert.match(read(`${assistant}/index.html`), /id="agent-composer-input"\s+class="agent-composer-input"\s+dir="auto"/);
   const answer = (text) => renderMarkdown(`${text}\n\n## ${text}\n\n1. ${text}\n2. ${text}\n\n> ${text}\n\n| ${text} | x |\n| --- | --- |\n| ${text} | 3 |`);
   const row = (id, text) => `<div class="agent-msg agent-msg-agent" id="${id}"><div class="agent-msg-body">${answer(text)}</div></div>`;
   const own = (id, text) => `<div class="agent-msg agent-msg-user"><div class="agent-msg-body"><div class="agent-msg-user-text" id="${id}">${text}\nok</div></div></div>`;
-  await withPage(row("he", HEBREW) + row("en", ENGLISH) + own("mine", HEBREW), `:root { --text: #222; }${read("assistant/browser/agent-harness.css")}`, async (page, side) => {
+  await withPage(row("he", HEBREW) + row("en", ENGLISH) + own("mine", HEBREW), `:root { --text: #222; }${read(`${assistant}/agent-harness.css`)}`, async (page, side) => {
     for (const block of [".agent-md-p", ".agent-md-h", ".agent-md-quote"]) {
       assert.deepEqual(await side(`#he ${block}`), right, `Hebrew ${block}`);
       assert.deepEqual(await side(`#en ${block}`), left, `English ${block}`);
@@ -102,4 +105,27 @@ test("Assistant's answers and the person's own words do too", async () => {
     assert.ok(firstEnglish < secondEnglish);
     assert.deepEqual(await page.locator("#mine").evaluate(lines), { reads: "rtl", short: "ltr", shortNearRight: false, shortNearLeft: true });
   });
+});
+
+test("a page with modules says its fixed texts in the language of the browser", async () => {
+  const pages = ["library", "wallet", "marketplace", "system"].map(pageFolder);
+  const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+  try {
+    const page = await browser.newPage({ locale: "de-DE" });
+    for (const folder of pages) {
+      // The page as it stands, with its words and without its program.
+      await page.route("**/*", (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === "/") return route.fulfill({ contentType: "text/html", body: read(`${folder}/index.html`) });
+        return path === "/words.js" ? route.fulfill({ contentType: "text/javascript", body: read(`${folder}/words.js`) }) : route.abort();
+      });
+      await page.goto("http://page.fixture/");
+      const said = await page.evaluate(() => [...document.querySelectorAll("[data-say]")]
+        .filter((node) => !node.dataset.say.includes(" ") && elastosWords.has(node.dataset.say) && say.english(node.dataset.say) !== say(node.dataset.say))
+        .map((node) => [node.textContent.replace(/\s+/g, " ").trim(), say(node.dataset.say)]).filter(([text]) => text));
+      assert.ok(said.length > 5, `${folder}: ${said.length} texts`);
+      assert.deepEqual(said.filter(([text, german]) => !text.includes(german)), [], folder);
+      await page.unroute("**/*");
+    }
+  } finally { await browser.close(); }
 });

@@ -219,7 +219,7 @@ class Fixture:
             self.data / "bin",
             self.data / "receipts",
             self.data / "capsules/home/browser",
-            self.data / "capsules/system/browser",
+            self.data / "capsules/home/browser/settings",
         ):
             owner_dir(path)
         shutil.copyfile(pathlib.Path(sys.executable).resolve(), self.runtime)
@@ -229,12 +229,10 @@ class Fixture:
             self.capsule_receipt,
             b'{"schema":"elastos.source-home.managed-capsules/v1","capsules":[]}\n',
         )
-        for name in ("home", "system"):
-            shutil.copyfile(
-                ROOT / f"capsules/{name}/browser/index.html",
-                self.data / f"capsules/{name}/browser/index.html",
-            )
-            (self.data / f"capsules/{name}/browser/index.html").chmod(0o600)
+        # Home's package also has its own page at the address of System.
+        for page in ("browser/index.html", "browser/settings/index.html"):
+            shutil.copyfile(ROOT / "capsules/home" / page, self.data / "capsules/home" / page)
+            (self.data / "capsules/home" / page).chmod(0o600)
         write(self.data / "gateway", self._gateway_source())
         write(self.data / "principal-root-upgrade", self._upgrade_source())
         self.write_install_receipt()
@@ -252,7 +250,7 @@ addr = sys.argv[sys.argv.index("--addr") + 1]
 host, port_text = addr.rsplit(":", 1)
 data = pathlib.Path(os.environ["XDG_DATA_HOME"]) / "elastos"
 home = (data / "capsules/home/browser/index.html").read_bytes()
-system = (data / "capsules/system/browser/index.html").read_bytes()
+system = (data / "capsules/home/browser/settings/index.html").read_bytes()
 if os.environ.get("ELASTOS_SMOKE_BAD_HOME") == "1":
     home = b"wrong Home\\n"
 

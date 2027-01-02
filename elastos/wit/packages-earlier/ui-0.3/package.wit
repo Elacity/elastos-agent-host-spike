@@ -1,0 +1,431 @@
+// The larger screen of an app. docs/UI_V03.md is its contract: every limit
+// with its reason, every refusal, and what each element is to a keyboard and
+// to a screen reader. It stands beside elastos:ui@0.2, which stays as it is.
+// An app names one of the two in its manifest, never both.
+//
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
+//
+// An app gets no address, no key, no path and no other app's data through this
+// package. What a person chose comes as a grant for that one thing.
+
+package elastos:ui@0.3.0;
+
+interface types {
+  use elastos:core/types@0.1.0.{grant-id};
+
+  // 0 is the window an app starts with.
+  type window-id = u32;
+  // 1 to 64 bytes from [a-z0-9._-], used once in a window.
+  type element-id = string;
+  // The app's own name for a row or an option: 1 to 128 bytes, no control
+  // characters. Used once in its list.
+  type key = string;
+  // A press, a sent form or a drop that a person made. It is good for one
+  // thing that needs one: a copy, a save, or opening another app.
+  type press-id = u64;
+  // A name from the closed list of icons in docs/UI_V03.md.
+  type icon = string;
+
+  enum tone { neutral, accent, good, warning, bad }
+
+  flags style { strong, emphasis, code, strike, quiet }
+  enum moment-look { day, clock, day-and-clock, ago }
+  // A point in time, in milliseconds since 1970. An app does not know where
+  // the person is, so Home writes it out in their own zone and language.
+  record moment { at-ms: u64, look: moment-look }
+  // `link` is a web address. Home shows it and asks before it opens it. The
+  // app does not hear of it. With `when`, Home writes the time after `text`.
+  record span { text: string, style: style, link: option<string>, when: option<moment> }
+
+  // A picture by reference. Its bytes are never inside a screen.
+  variant picture {
+    // A file this app may read.
+    file(grant-id),
+    // A picture the app gave to Home with pictures.put.
+    %own(string),
+    // A picture that one of Home's own services named in an answer.
+    home(string),
+  }
+
+  record badge { label: string, tone: tone }
+
+  // A file a person chose. `name` is its last part, never where it is kept.
+  record file { grant: grant-id, name: string, size: u64, media-type: string, may-change: bool }
+}
+
+interface elements {
+  use types.{element-id, key, icon, tone, span, picture, badge};
+
+  enum arrangement {
+    // One below the other.
+    column,
+    // Side by side; what does not fit goes to the next line.
+    row,
+    // Equal tiles, as many side by side as fit.
+    grid,
+    // Buttons and fields in one bar. On a phone the bar stays at the bottom.
+    toolbar,
+    card,
+    // Named by its label, as a region of its own.
+    section,
+    bullets,
+    numbers,
+  }
+  // What may be dropped on an element.
+  flags drops { rows, files }
+  record group { label: string, arrangement: arrangement, accepts: drops, scrolls: bool }
+
+  // Two panes: the first child is the side, the second the main one. A phone
+  // shows one of them, with Home's own way back to the side.
+  record split { side-label: string, main-label: string, main-shown: bool }
+
+  // Its fields are sent together, in one event. Home draws the send button.
+  record form { label: string, send-label: string, enabled: bool }
+
+  variant text-role {
+    heading(u8), paragraph, code, quote, caption,
+  }
+  record text { role: text-role, spans: list<span> }
+
+  enum size { small, medium, large, full }
+  record image { source: picture, alt: string, size: size }
+
+  enum look { plain, primary, quiet, danger }
+  record button {
+    label: string, icon: option<icon>, look: look, enabled: bool,
+    // The menu it opens, instead of a press.
+    menu: option<element-id>,
+    // Home puts this text on the clipboard when the person presses.
+    copies: option<string>,
+    badge: option<badge>,
+  }
+
+  record toggle { label: string, on: bool, enabled: bool }
+
+  record option-row { key: key, label: string, detail: string, icon: option<icon> }
+  enum choice-look { menu, radio, segments }
+  record choice {
+    label: string, look: choice-look, options: list<option-row>,
+    chosen: list<key>, many: bool, enabled: bool,
+  }
+
+  enum field-kind { line, lines, search, number, date, email, web-address }
+  // `on-send`: Enter, or leaving the field. `while-typing`: also a quarter of
+  // a second after the last key.
+  enum tells { on-send, while-typing }
+  record field {
+    label: string, kind: field-kind, value: string, hint: string,
+    max-bytes: u32, enabled: bool, required: bool,
+    // What is wrong with the value, said beside the field.
+    problem: string,
+    tells: tells,
+  }
+
+  // Long text. Home holds it; see the interface `texts`.
+  record editor { label: string, read-only: bool, wraps: bool, fixed-width: bool }
+
+  record slider { label: string, value: s64, least: s64, most: s64, step: s64, enabled: bool }
+
+  // Its children are `page`s. Home changes pages by itself and tells the app.
+  record tabs { label: string, chosen: element-id }
+  record page { label: string, icon: option<icon>, badge: option<badge> }
+
+  record menu-item {
+    id: element-id, label: string, icon: option<icon>, enabled: bool,
+    checked: option<bool>, danger: bool, copies: option<string>,
+    // The menu this item opens. One level only.
+    menu: option<element-id>,
+  }
+  // Shown only when a button or a row that names it is asked for it.
+  record menu { label: string, items: list<menu-item> }
+
+  // In front of the window while the screen holds it. Without a `confirm`
+  // label it has only the way out.
+  record dialog { title: string, confirm: string, cancel: string, danger: bool, enabled: bool }
+
+  enum rows-look { %list, table, tiles, messages }
+  enum column-width { narrow, medium, wide }
+  record column {
+    key: key, label: string, width: column-width,
+    sorts: bool, at-end: bool,
+    // Also shown on a phone. The first column always is.
+    on-phone: bool,
+  }
+  enum choose { none, one, many }
+  record sort { column: key, down: bool }
+  // A long list, a table, tiles or messages. Its rows come in parts, with
+  // screen.put-rows, when Home asks for them.
+  record rows {
+    label: string, look: rows-look, columns: list<column>,
+    // A new version drops the rows Home holds and asks for them again.
+    version: u64, total: u32,
+    choose: choose, chosen: list<key>, sort: option<sort>,
+    opens: bool, drags: bool, accepts: drops, menu: option<element-id>,
+    // Said when `total` is 0.
+    empty: string,
+    // The row to bring into view, once for each version.
+    show: option<u32>,
+  }
+
+  record progress { label: string, done: u64, of: u64, cancel: bool }
+  // Said by a screen reader when it changes.
+  record status { text: string, tone: tone }
+
+  enum pick { one-file, many-files }
+  record file-button {
+    label: string, icon: option<icon>, pick: pick,
+    // Media types such as `image/*`, or endings such as `.zip`. Empty is any.
+    accepts: list<string>,
+    // Asks for the right to save over the file as well.
+    may-change: bool, enabled: bool,
+  }
+
+  // What a moving picture hears from the person.
+  // `text` also brings up the keyboard of a phone. With `pad`, Home draws the
+  // buttons of a game pad on a phone.
+  flags inputs { keys, text, pointer, pad }
+  record surface {
+    label: string, width: u32, height: u32, inputs: inputs, sound: bool,
+    // A moving picture that one of Home's own services named in an answer. Home
+    // draws it, plays its sound and brings it the keys, the pointer, touch, a
+    // copy and a paste by itself. The app gets none of them, only
+    // `surface-active`, and sends no picture and no sound to it.
+    shows: option<string>,
+  }
+
+  variant body {
+    group(group), split(split), form(form),
+    text(text), image(image), badge(badge), rule,
+    button(button), toggle(toggle), choice(choice), field(field),
+    editor(editor), slider(slider),
+    tabs(tabs), page(page), menu(menu), dialog(dialog),
+    rows(rows), progress(progress), status(status),
+    file-button(file-button), surface(surface),
+  }
+  enum shown-on { every-width, wide-only, phone-only }
+  // `parent` stands earlier in the list. None is the window itself.
+  record element { id: element-id, parent: option<element-id>, shown-on: shown-on, body: body }
+}
+
+interface screen {
+  use elastos:core/types@0.1.0.{bus-error, grant-id};
+  use types.{window-id, element-id, key, press-id, icon, span, picture, badge, file};
+  use elements.{element};
+
+  variant edit {
+    // A new element at the end of its parent, or a new body for the one with
+    // this id. Its children stay.
+    put(element),
+    // The same, in front of a sibling.
+    put-before(tuple<element, element-id>),
+    // The element and everything in it.
+    remove(element-id),
+  }
+
+  record row-button { id: element-id, label: string, icon: option<icon> }
+  record row {
+    key: key,
+    // One for each column. In `list` and `tiles`: title, second line, note at
+    // the end. In `messages`: text, who wrote it, when.
+    cells: list<list<span>>,
+    picture: option<picture>, picture-alt: string, icon: option<icon>,
+    badges: list<badge>, buttons: list<row-button>,
+    // In `messages`: this person wrote it. Elsewhere it has no meaning.
+    %own: bool,
+    // How deep it stands in a tree, and whether it is unfolded.
+    level: u8, unfolded: option<bool>,
+    enabled: bool,
+  }
+  record rows-part { id: element-id, version: u64, first: u32, rows: list<row> }
+
+  enum window-width { compact, medium, wide }
+  record window { title: string, width: window-width }
+
+  variant value { text(string), on(bool), chosen(list<key>), number(s64) }
+  record form-value { id: element-id, value: value }
+
+  variant dropped { rows(tuple<element-id, list<key>>), files(list<file>) }
+
+  record key-press { code: string, text: string, down: bool, repeated: bool }
+  enum pointer-kind { move, down, up, wheel, leave }
+  record pointer {
+    kind: pointer-kind, x: u32, y: u32, buttons: u8, wheel-x: s32, wheel-y: s32,
+  }
+  // One bit for each button of the common game pad, in its usual order.
+  record pad { buttons: u32, left-x: s16, left-y: s16, right-x: s16, right-y: s16 }
+
+  variant ending { done(u64), failed(bus-error), cancelled }
+
+  variant happening {
+    // -- what a person did --
+    // A button, or an item of a menu.
+    pressed(element-id),
+    // A button of a row, or an item of a row's menu.
+    row-pressed(tuple<element-id, key, element-id>),
+    row-opened(tuple<element-id, key>),
+    row-unfolded(tuple<element-id, key, bool>),
+    rows-chosen(tuple<element-id, list<key>>),
+    sorted(tuple<element-id, key, bool>),
+    toggled(tuple<element-id, bool>),
+    chosen(tuple<element-id, list<key>>),
+    typed(tuple<element-id, string>),
+    slid(tuple<element-id, s64>),
+    form-sent(tuple<element-id, list<form-value>>),
+    page-shown(tuple<element-id, element-id>),
+    confirmed(element-id),
+    // The way out of a dialog, the way back in a split, or the stop of a progress.
+    left(element-id),
+    // The text of an editor has this new revision.
+    edited(tuple<element-id, u64>),
+    selected(tuple<element-id, u32, u32>),
+    dropped-on(tuple<element-id, option<key>, dropped>),
+    files-chosen(tuple<element-id, list<file>>),
+    files-refused(tuple<element-id, string>),
+    key(tuple<element-id, key-press>),
+    pointer(tuple<element-id, pointer>),
+    pad(tuple<element-id, pad>),
+    // -- what Home tells --
+    // Home needs these rows: list, version, first, how many.
+    rows-wanted(tuple<element-id, u64, u32, u32>),
+    window-shown(window-width),
+    window-hidden,
+    window-closed,
+    // A surface has the keyboard, or no longer has it.
+    surface-active(tuple<element-id, bool>),
+    // A task or a save: done, and of how much when that is known. Tasks and
+    // saves share one row of numbers.
+    moved(tuple<u64, u64, option<u64>>),
+    ended(tuple<u64, ending>),
+    // One of Home's services has something new.
+    service-changed(string),
+  }
+  record event { window: window-id, press: option<press-id>, what: happening }
+
+  // The whole screen of one window. The answer is its new revision.
+  present: async func(window: window-id, elements: list<element>) -> result<u64, bus-error>;
+  // Only what differs. All of it happens, or none.
+  change: async func(window: window-id, edits: list<edit>) -> result<u64, bus-error>;
+  // An answer to `rows-wanted`, or rows that changed, without being asked.
+  put-rows: async func(window: window-id, part: rows-part) -> result<_, bus-error>;
+  // What happened since the last call, oldest first. It waits this long for
+  // the first one; 0 does not wait. An empty list means nothing happened.
+  next-events: async func(wait-ms: u32) -> result<list<event>, bus-error>;
+
+  open-window: async func(window: window) -> result<window-id, bus-error>;
+  name-window: async func(window: window-id, title: string) -> result<_, bus-error>;
+  close-window: async func(window: window-id) -> result<_, bus-error>;
+  // The keyboard goes to this element.
+  focus: async func(window: window-id, id: element-id) -> result<_, bus-error>;
+}
+
+// The text of an editor. Home holds it, so a person never waits for the app
+// while they write. Places are byte offsets on UTF-8 character boundaries.
+interface texts {
+  use elastos:core/types@0.1.0.{bus-error};
+  use types.{window-id, element-id, tone};
+
+  record part { revision: u64, total: u32, text: string }
+  // Colour only: a mark never changes how wide a letter is.
+  record mark { %from: u32, to: u32, tone: tone }
+
+  read: async func(window: window-id, id: element-id, %from: u32, max: u32) -> result<part, bus-error>;
+  // Replaces the text between two places. `conflict` when the person wrote
+  // after revision `seen`; the app reads again and decides.
+  write: async func(window: window-id, id: element-id, seen: u64, %from: u32, to: u32, text: string) -> result<u64, bus-error>;
+  select: async func(window: window-id, id: element-id, %from: u32, to: u32) -> result<_, bus-error>;
+  marks: async func(window: window-id, id: element-id, seen: u64, marks: list<mark>) -> result<_, bus-error>;
+}
+
+interface pictures {
+  use elastos:core/types@0.1.0.{bus-error};
+
+  // One part of a picture. It can be shown once its last part is here.
+  put: async func(name: string, media-type: string, total: u32, %from: u32, part: list<u8>) -> result<_, bus-error>;
+  forget: async func(name: string) -> result<_, bus-error>;
+}
+
+// Files in and out. Home does the upload, the download and the choice of the
+// place; the app sees parts.
+interface files {
+  use elastos:core/types@0.1.0.{bus-error, grant-id};
+  use types.{press-id, file};
+
+  read: async func(file: grant-id, %from: u64, max: u32) -> result<list<u8>, bus-error>;
+
+  variant target {
+    // Home asks the person for the place in their Library.
+    library,
+    // The device the person sits at.
+    device,
+    // The file they chose with the right to change it. `conflict` when it is
+    // no longer the one this app read.
+    over(grant-id),
+  }
+  record new-file { name: string, media-type: string, size: u64, target: target }
+  // The answer is the number of this save. `ended` comes when the file is kept.
+  // `over` needs no press: the person allowed it when they chose the file.
+  start: async func(press: option<press-id>, file: new-file) -> result<u64, bus-error>;
+  put: async func(save: u64, %from: u64, part: list<u8>) -> result<_, bus-error>;
+  cancel: async func(save: u64) -> result<_, bus-error>;
+}
+
+// Calls that go on for minutes.
+interface tasks {
+  use elastos:core/types@0.1.0.{bus-error, invoke-request};
+  use home.{call};
+
+  variant work { provider(invoke-request), service(call) }
+  // The answer is the number of this task. Events `moved` and `ended` follow.
+  start: async func(work: work) -> result<u64, bus-error>;
+  // A part of what the task brought. An empty part is its end.
+  read: async func(task: u64, %from: u64, max: u32) -> result<list<u8>, bus-error>;
+  cancel: async func(task: u64) -> result<_, bus-error>;
+}
+
+// Home's own services. docs/UI_V03.md has the closed list of operations of
+// each, what goes in and what comes out. The person allows each service to an
+// app, to read or to change, with capabilities.request("elastos://home/<service>").
+interface home {
+  use elastos:core/types@0.1.0.{bus-error};
+
+  enum service { contacts, profile, inbox, library, catalog, assistant, settings, wallet, browser }
+  // `params` and the answer are JSON objects.
+  record call { service: service, operation: string, params: list<u8> }
+  ask: async func(call: call) -> result<list<u8>, bus-error>;
+}
+
+// What happens beside the window. A copy and an opened app need a press.
+interface desk {
+  use elastos:core/types@0.1.0.{bus-error};
+  use types.{press-id};
+
+  copy: async func(press: press-id, text: string) -> result<_, bus-error>;
+  // `start` is a JSON object that the other app gets as its first message.
+  open-app: async func(press: press-id, app: string, start: list<u8>) -> result<_, bus-error>;
+  // The number beside the app's icon; 0 takes it away.
+  badge: async func(count: u32) -> result<_, bus-error>;
+}
+
+// Moving pictures and sound of a `surface`.
+interface media {
+  use elastos:core/types@0.1.0.{bus-error};
+  use types.{window-id, element-id};
+
+  enum pixels { rgba8, rgb565, jpeg, webp, png }
+  // The whole picture, or the part of it that changed.
+  record area { x: u32, y: u32, width: u32, height: u32 }
+  record frame { pixels: pixels, area: area, data: list<u8> }
+  // Waits until Home can take the next picture, at most 60 in a second, so a
+  // loop of `show` keeps time by itself. `false`: nobody looks at it now.
+  show: async func(window: window-id, id: element-id, frame: frame) -> result<bool, bus-error>;
+  // Signed 16 bit samples, lowest byte first, channels side by side. The
+  // answer is how many milliseconds of sound now wait.
+  play: async func(window: window-id, id: element-id, rate: u32, channels: u8, samples: list<u8>) -> result<u32, bus-error>;
+}
+
+// Everything above, for a guest that wants it in one line.
+world app-screen {
+  import screen; import texts; import pictures; import files; import tasks;
+  import home; import desk; import media;
+}

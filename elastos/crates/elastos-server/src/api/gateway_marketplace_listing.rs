@@ -42,6 +42,9 @@ use tracing::Instrument;
 
 pub(crate) const MARKET_LISTING_SCHEMA_V1: &str = "elastos.marketplace.listing/v1";
 const MARKET_CARD_ACCESS_SCHEMA_V1: &str = "elastos.marketplace.card-access/v1";
+/// The answer of a card that does not hold the item, for a page that reads the
+/// offers only when somebody opens the item.
+const MARKET_CARD_NO_ACCESS_SCHEMA_V1: &str = "elastos.marketplace.card-no-access/v1";
 
 /// Every ElastOS protection scheme, whichever version, begins with this.
 /// An entry that carries it and is not the current, complete scheme is
@@ -144,6 +147,11 @@ pub(in crate::api::gateway) struct MarketListingRequest {
     pub start: MarketListingStart,
     #[serde(default)]
     card_access: bool,
+    /// Only with `card_access`: a card that can say Buy or Add a Wallet account
+    /// is answered without the offers, which it does not show. They are 6 of
+    /// the 17 requests that each chain node gets for such a card.
+    #[serde(default)]
+    without_offers: bool,
 }
 
 /// The only way to obtain one is `verify_market_item_binding`.
@@ -528,14 +536,9 @@ pub(crate) enum MarketItemCustody {
     Unknown,
 }
 
-/// The listing's `custody_route`, stated only when proven.
-pub(crate) fn market_custody_route(custody: &MarketItemCustody) -> Option<&'static str> {
-    match custody {
-        MarketItemCustody::Pool => Some("pool"),
-        MarketItemCustody::Unresolved => Some("unresolved"),
-        MarketItemCustody::NotHeldHere | MarketItemCustody::Unknown => None,
-    }
-}
+#[path = "gateway_marketplace_listing/held.rs"]
+mod held;
+pub(crate) use held::market_custody_route;
 
 /// [`MarketItemCustody`] for an item the binding check verified.
 pub(crate) fn verified_market_item_custody(
@@ -716,6 +719,7 @@ pub(crate) async fn build_market_listing_object(
     authority: &RuntimeWalletAuthority,
     start: &MarketListingStart,
     card_access: bool,
+    without_offers: bool,
     deadline: tokio::time::Instant,
 ) -> Result<serde_json::Value, MarketListingRefusal> {
     let located = LocatedMarketStart::locate(state, start).await?;
@@ -775,8 +779,15 @@ pub(crate) async fn build_market_listing_object(
             account,
         ))
     });
+    // An account that the chain could not answer for keeps its offers: the card
+    // then says View, and that shows this answer without another read.
+    let no_access = match account {
+        Some(_) => access_subject.is_some() && !access_unknown,
+        None => access_unknown,
+    };
     let offers = match offers {
         None if access_subject.is_some() && matches!(access_state, "creator" | "purchased") => None,
+        None if without_offers && access_state == "available" && no_access => None,
         None => Some(resolve_market_item_offers(state, &item).await?),
         Some(offers) => Some(offers),
     };
@@ -792,7 +803,11 @@ pub(crate) async fn build_market_listing_object(
         "unknown"
     };
     let mut object = serde_json::json!({
-        "schema": if offers.is_some() { MARKET_LISTING_SCHEMA_V1 } else { MARKET_CARD_ACCESS_SCHEMA_V1 },
+        "schema": match (&offers, access_state) {
+            (Some(_), _) => MARKET_LISTING_SCHEMA_V1,
+            (None, "available") => MARKET_CARD_NO_ACCESS_SCHEMA_V1,
+            _ => MARKET_CARD_ACCESS_SCHEMA_V1,
+        },
         "item": {
             "chain_namespace": verified.item.chain_namespace,
             "network": verified.item.network,
@@ -861,7 +876,7 @@ pub(crate) async fn build_market_listing_object(
     // item's pool, `unresolved` when it cannot, so the page disables Buy,
     // Open and Download only then.
     let started = tokio::time::Instant::now();
-    let custody = verified_market_item_custody(state, &verified);
+    let custody = held::card_custody(state, authority, &verified);
     log_market_listing_phase("custody_check", started);
     if let Some(route) = market_custody_route(&custody) {
         object["custody_route"] = serde_json::Value::String(route.to_string());
@@ -933,7 +948,9 @@ async fn marketplace_listing_inner(
     let Some(parsed_start) = request.start.parse() else {
         return invalid_start();
     };
-    if request.card_access && !matches!(parsed_start, ParsedMarketListingStart::Item { .. }) {
+    if request.card_access && !matches!(parsed_start, ParsedMarketListingStart::Item { .. })
+        || request.without_offers && !request.card_access
+    {
         return invalid_start();
     }
     let folder = match parsed_start {
@@ -954,6 +971,7 @@ async fn marketplace_listing_inner(
             &authority,
             &request.start,
             request.card_access,
+            request.without_offers,
             deadline,
         )
         .await
@@ -1237,101 +1255,12 @@ fn canonical_market_uint256(value: &str) -> Option<String> {
     })
 }
 
-/// Advisory, from the shared document only (D8, R12).
-fn market_listing_readability(metadata: &serde_json::Value) -> &'static str {
-    if !metadata.is_object() {
-        return "unverified";
-    }
-    let mut elastos_scheme = false;
-    for entry in metadata
-        .pointer("/asset/protections")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let scheme = entry
-            .get("protectionType")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        if PROTECTION.registry().is_listed_scheme(scheme)
-            && ELASTOS_PROTECTION_IDENTITIES
-                .iter()
-                .all(|field| is_canonical_base64(entry.get(*field)))
-        {
-            return "verified";
-        }
-        elastos_scheme |= scheme.starts_with(ELASTOS_PROTECTION_SCHEME_PREFIX);
-    }
-    let media = metadata.pointer("/media/protectionType");
-    let media_schemes: Vec<&str> = match media {
-        Some(serde_json::Value::Array(values)) => {
-            values.iter().filter_map(|v| v.as_str()).collect()
-        }
-        Some(serde_json::Value::String(value)) => vec![value.as_str()],
-        _ => Vec::new(),
-    };
-    elastos_scheme |= media_schemes
-        .iter()
-        .any(|scheme| scheme.starts_with(ELASTOS_PROTECTION_SCHEME_PREFIX));
-    if elastos_scheme {
-        "unverified"
-    } else {
-        "foreign"
-    }
-}
-
-fn is_canonical_base64(value: Option<&serde_json::Value>) -> bool {
-    use base64::Engine as _;
-    let Some(text) = value.and_then(serde_json::Value::as_str) else {
-        return false;
-    };
-    !text.is_empty()
-        && base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .is_ok_and(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes) == text)
-}
-
-/// Text from the shared document, bounded by the same bound as
-/// `bounded_directory_text` bounds index text. Control characters become
-/// spaces: a description with lines is still one line of text on a card, and
-/// the page refuses them.
-fn market_listing_text(value: Option<&serde_json::Value>) -> String {
-    bounded_market_text(
-        value
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .trim(),
-    )
-}
-
-fn bounded_market_text(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(MARKET_DIRECTORY_MAX_TEXT_CHARS)
-        .collect()
-}
-
-/// `properties.category`, else `media.contentType`, lowercased BEFORE it is
-/// bounded (Q-M1): lowercasing can lengthen text, and a category cut first
-/// could come out longer than the bound the page holds it to.
-fn market_listing_category(metadata: &serde_json::Value) -> String {
-    let category = metadata
-        .pointer("/properties/category")
-        .or_else(|| metadata.pointer("/media/contentType"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
-    bounded_market_text(&category)
-}
-
-/// `ipfs://<cid>` or a bare CID. Anything else -- a URL, a path inside a
-/// folder, an empty string -- is no cover, never a guess.
-fn market_listing_cover_cid(value: Option<&serde_json::Value>) -> Option<String> {
-    let text = value.and_then(serde_json::Value::as_str)?.trim();
-    let cid = text.strip_prefix("ipfs://").unwrap_or(text);
-    is_market_folder_cid(cid).then(|| cid.to_string())
-}
+#[path = "gateway_marketplace_listing_card.rs"]
+mod listing_card;
+use listing_card::{
+    market_listing_category, market_listing_cover_cid, market_listing_readability,
+    market_listing_text,
+};
 
 /// The shared document, or the legacy `listing.json` redirect.
 ///
@@ -1746,7 +1675,7 @@ pub(in crate::api::gateway) struct MarketItemOffers {
     /// The contract that holds the item's copies, as the chain names it.
     pub(in crate::api::gateway) operative: String,
     pub(in crate::api::gateway) offers: Vec<serde_json::Value>,
-    truncated: bool,
+    pub(in crate::api::gateway) truncated: bool,
     finalized_block_number: u64,
 }
 
@@ -1872,12 +1801,10 @@ fn market_listing_access_subject_key(data_dir: &std::path::Path) -> Option<[u8; 
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)
             .ok()
             .flatten()?;
-    let derivation = hkdf::Hkdf::<sha2::Sha256>::new(None, &device_key.to_bytes());
-    let mut key = [0u8; 32];
-    derivation
-        .expand(b"elastos.marketplace.access-subject-key/v1", &mut key)
-        .ok()?;
-    Some(key)
+    match device_key.key_here() {
+        Some(key) => elastos_identity::market_subject_key(key).ok(),
+        None => device_key.holder()?.0.market_subject_key().ok(),
+    }
 }
 
 /// The account an object's `access_state` answers for, as the page may know

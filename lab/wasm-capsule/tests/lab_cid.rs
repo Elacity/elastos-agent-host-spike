@@ -1,4 +1,4 @@
-//! A lab bundle is named only by cc-capsule-identity's lab CID (PRINCIPLES P10,
+//! A lab bundle is named only by capsule-identity's lab CID (PRINCIPLES P10,
 //! P13, P15). The lane reaches it through one export,
 //! `wasm_capsule_tools::bundle_identity`, and keeps no naming rule of its own.
 //! The bundle's `capsule.json` is this capsule's own `elastos.capsule/v1`
@@ -11,6 +11,7 @@ mod common;
 
 use common::build::{fixture_git, git_without_inherited_vars, lane_dir, lane_paths, TempDir};
 use common::MODULE_BUNDLE_LAB_CID;
+use elastos_common::test_process::TestCommand as _;
 use elastos_common::{CapsuleManifest, CapsuleType};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,7 +102,7 @@ fn lane_files_reads_names_git_would_quote() {
     let tmp = TempDir::new("lane-files-quoted");
     let init = fixture_git(tmp.path())
         .args(["init", "-q"])
-        .output()
+        .test_output()
         .expect("run git init in the temp folder");
     assert!(
         init.status.success(),
@@ -134,7 +135,7 @@ fn victim_state(tmp: &TempDir, victim: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec
     let head = fixture_git(tmp.path())
         .current_dir(victim)
         .args(["rev-parse", "HEAD"])
-        .output();
+        .test_output();
     let read = |name: &str| fs::read(victim.join(name)).expect("read a victim file");
     let head = head.expect("run git rev-parse in the victim").stdout;
     (
@@ -150,7 +151,7 @@ fn shared_config() -> Vec<u8> {
     let common = git_without_inherited_vars()
         .current_dir(lane_dir())
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
+        .test_output()
         .expect("run git in the lane")
         .stdout;
     let common = String::from_utf8(common).expect("a UTF-8 common dir");
@@ -181,7 +182,7 @@ fn fixture_git_ignores_the_callers_git_dir() {
             .current_dir(&victim)
             .args(identity)
             .args(args)
-            .output();
+            .test_output();
         assert!(
             made.expect("run git in the victim").status.success(),
             "git {args:?} failed in the victim"
@@ -194,7 +195,7 @@ fn fixture_git_ignores_the_callers_git_dir() {
         .args(["--exact", "lane_files_reads_names_git_would_quote"])
         .env("GIT_DIR", victim.join(".git"))
         .env("GIT_WORK_TREE", &victim)
-        .output()
+        .test_output()
         .expect("run the child test");
     assert_eq!(
         victim_state(&tmp, &victim),
@@ -217,7 +218,7 @@ fn fixture_git_ignores_the_callers_git_dir() {
 #[test]
 fn the_lane_tests_list_files_in_one_place() {
     // Built at run time, so this file does not match itself. `audit/` is the
-    // cx-wasm-audit lane's crate, so only this lane's `tests/` and `tools/`
+    // wasm-audit lane's crate, so only this lane's `tests/` and `tools/`
     // are read.
     let quoted = format!("\"{}\"", ["ls", "-files"].concat());
     let mut found = Vec::new();
@@ -305,7 +306,7 @@ fn the_lane_keeps_no_bundle_name_rule_of_its_own() {
 }
 
 /// Whether `path` may name retired code as history, so only the retired label
-/// is checked in it: `audit/` (the cx-wasm-audit lane's), the docs and
+/// is checked in it: `audit/` (the wasm-audit lane's), the docs and
 /// `falsifiers.json`.
 fn holds_history(path: &str) -> bool {
     path.starts_with("audit/") || path.ends_with(".md") || path == "falsifiers.json"

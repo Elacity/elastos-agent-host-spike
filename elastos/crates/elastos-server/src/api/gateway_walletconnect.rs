@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 pub(super) const GRANT: &str = "walletconnect.internet.grant";
 pub(super) const REVOKE: &str = "walletconnect.internet.revoke";
-const CONSENT: &str = "WalletConnect needs internet access for wallet connections and sign-in. Its relay service can see this computer's internet address. Your keys stay in your wallet. Turn Off ends all WalletConnect connections on this Home.";
+const CONSENT: &str = say!("server.walletconnect_needs_internet_access_for");
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_SOCKETS: usize = 2;
 const RESOURCE: &str = "elastos://wallet/walletconnect/internet";
@@ -19,8 +19,10 @@ const RESOURCE: &str = "elastos://wallet/walletconnect/internet";
 mod attempts;
 pub(in crate::api) use attempts::{
     admit_attempt, attempt_config, attempt_headers_present, attempt_route, install_attempt,
-    install_confirmation, issue_lock, preflight, retire_attempt, AttemptCapacity,
+    install_confirmation, issue_lock, preflight, retire_attempt, selected, AttemptCapacity,
 };
+#[path = "gateway_phone_wallet.rs"]
+pub(in crate::api::gateway) mod phone;
 
 #[cfg(test)]
 pub(super) async fn attempt_deadline_for_test(
@@ -71,6 +73,9 @@ async fn cancel_sockets(
         for done in &mut waiting {
             let _ = done.wait_for(|done| *done).await;
         }
+        if session_id.is_none() {
+            state.walletconnect.phones.wipe(Some(principal)).await;
+        }
     })
     .await;
     if closed.is_err() {
@@ -83,7 +88,7 @@ async fn cancel_sockets(
 struct AdminConsentRequired;
 impl std::fmt::Display for AdminConsentRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow internet access in Inbox.")
+        f.write_str(say!("server.ask_an_admin_of_this_home_to_open"))
     }
 }
 impl std::error::Error for AdminConsentRequired {}
@@ -92,7 +97,7 @@ impl std::error::Error for AdminConsentRequired {}
 pub(super) struct ConsentConflict;
 impl std::fmt::Display for ConsentConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Refresh Inbox and review the current request before trying again.")
+        f.write_str(say!("server.refresh_inbox_and_review_the_current_request"))
     }
 }
 impl std::error::Error for ConsentConflict {}
@@ -115,6 +120,7 @@ pub(crate) struct WalletConnectService {
     unadmitted_remote: Arc<tokio::sync::Semaphore>,
     unadmitted: Arc<tokio::sync::Semaphore>,
     inner: Mutex<Inner>,
+    phones: phone::Phones,
     #[cfg(test)]
     pub(in crate::api::gateway) pongs: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -127,6 +133,7 @@ impl Default for WalletConnectService {
             issue_lock: Mutex::new(()),
             unadmitted_remote: Arc::new(tokio::sync::Semaphore::new(15)),
             inner: Mutex::default(),
+            phones: Default::default(),
             #[cfg(test)]
             pongs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -166,6 +173,38 @@ pub(in crate::api) async fn watch_attempt_socket_for_test(
         },
     );
     receiver
+}
+
+/// A place among the lines of this person, for as long as the completion lives.
+/// Turn Off, sign-out and the removal of a person end it through the receiver.
+fn take_socket_place(
+    inner: &mut Inner,
+    id: &str,
+    principal: String,
+    session_id: Option<String>,
+) -> anyhow::Result<(watch::Receiver<bool>, SocketCompletion)> {
+    inner.sockets.retain(|_, s| !*s.done.borrow());
+    anyhow::ensure!(
+        inner
+            .sockets
+            .values()
+            .filter(|s| s.principal == principal)
+            .count()
+            < MAX_SOCKETS,
+        "WalletConnect connection quota exceeded"
+    );
+    let (cancel, cancelled) = watch::channel(false);
+    let (done, finished) = watch::channel(false);
+    inner.sockets.insert(
+        id.to_owned(),
+        SocketOwner {
+            principal,
+            session_id,
+            cancel,
+            done: finished,
+        },
+    );
+    Ok((cancelled, SocketCompletion(done)))
 }
 
 struct SocketCompletion(watch::Sender<bool>);
@@ -235,7 +274,7 @@ fn request(c: &Consent) -> anyhow::Result<serde_json::Value> {
     }
     Ok(
         json!({"resource":"elastos://wallet/walletconnect/internet", "id":c.id, "issued_at":c.at,
-        "text":if c.status == "granted" { "Stop all WalletConnect connections, including wallet sign-in." } else { CONSENT }}),
+        "text":if c.status == "granted" { say!("server.stop_all_walletconnect_connections_including") } else { CONSENT }}),
     )
 }
 /// What the words say about the permission. It makes the checks of `check_owner`, saves nothing
@@ -313,7 +352,7 @@ async fn check_owner(
 fn granted_token(data: &FsPath, c: &Consent) -> anyhow::Result<(CapabilityToken, String)> {
     anyhow::ensure!(
         c.status == "granted",
-        "Review WalletConnect internet access in Inbox"
+        "Review WalletConnect web access in Inbox"
     );
     let owner = crate::auth::load_principal_for_proof_binding(
         data,
@@ -334,8 +373,8 @@ async fn check_owner_inner(
     audit_success: bool,
 ) -> anyhow::Result<()> {
     let data = &state.data_dir;
-    let mut c = load(data)?
-        .ok_or_else(|| anyhow::anyhow!("Review WalletConnect internet access in Inbox"))?;
+    let mut c =
+        load(data)?.ok_or_else(|| anyhow::anyhow!("Review WalletConnect web access in Inbox"))?;
     let (mut token, holder) = granted_token(data, &c)?;
     let manager = state.browser_internet.capability_manager()?;
     let resource = ResourceId::new(RESOURCE);
@@ -368,19 +407,44 @@ async fn check_owner_inner(
         .await?;
     Ok(())
 }
+/// Whether WalletConnect may connect wallets now. Turning that off needs the
+/// passkey; finishing a stop that began does not.
+pub(super) fn is_allowed(data: &FsPath) -> bool {
+    matches!(load(data), Ok(Some(consent)) if consent.status == "granted")
+}
+/// Leaves one open request in the place of a permission that ended or was
+/// refused.
+pub(super) async fn ask_again(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    let inner = state.walletconnect.inner.lock().await;
+    ensure_consent_request(state, context, &inner).await
+}
+/// Begins the action that ends the permission.
+pub(super) const TURN_OFF: &str = "walletconnect-internet-turn-off:";
+
+/// A yes is given in Inbox only. System's page "Who may do what" can end it.
+fn ensure_may_decide(launch: &RequiredHomeLaunchToken, ends: bool) -> anyhow::Result<()> {
+    let actor = launch.launch_context.executable_actor.as_str();
+    anyhow::ensure!(
+        actor == INBOX_CAPSULE_ID || ends && actor == SYSTEM_CAPSULE_ID,
+        say!("server.open_inbox_from_home_then_try_again")
+    );
+    Ok(())
+}
+
 pub(super) async fn step_up_request(
     state: &GatewayState,
     launch: &RequiredHomeLaunchToken,
     op: &str,
 ) -> anyhow::Result<serde_json::Value> {
     ensure_admin_context(&state.data_dir, &launch.context)?;
-    anyhow::ensure!(
-        launch.launch_context.executable_actor == INBOX_CAPSULE_ID,
-        "Open Inbox from Home, then try again."
-    );
+    ensure_may_decide(launch, op == REVOKE)?;
     let _guard = state.walletconnect.inner.lock().await;
-    let c = load(&state.data_dir)?
-        .ok_or_else(|| anyhow::anyhow!("Start a WalletConnect connection in Wallet first."))?;
+    let c = load(&state.data_dir)?.ok_or_else(|| {
+        anyhow::anyhow!(say!("server.start_a_walletconnect_connection_in_wallet"))
+    })?;
     if !((op == GRANT && c.status == "requested") || (op == REVOKE && c.status == "granted")) {
         return Err(ConsentConflict.into());
     }
@@ -393,18 +457,16 @@ pub(super) async fn answer(
     token: Option<&str>,
 ) -> anyhow::Result<String> {
     ensure_admin_context(&state.data_dir, &launch.context)?;
-    anyhow::ensure!(
-        launch.launch_context.executable_actor == INBOX_CAPSULE_ID,
-        "Open Inbox from Home, then try again."
-    );
+    ensure_may_decide(launch, action.starts_with(TURN_OFF))?;
     let mut inner = state.walletconnect.inner.lock().await;
-    let mut c = load(&state.data_dir)?
-        .ok_or_else(|| anyhow::anyhow!("Start a WalletConnect connection in Wallet first."))?;
+    let mut c = load(&state.data_dir)?.ok_or_else(|| {
+        anyhow::anyhow!(say!("server.start_a_walletconnect_connection_in_wallet"))
+    })?;
     let (verb, id) = action
         .strip_prefix("walletconnect-internet-")
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| {
-            anyhow::anyhow!("Home could not complete this WalletConnect request. Try again.")
+            anyhow::anyhow!(say!("server.home_could_not_complete_this_walletconnect"))
         })?;
     if id != c.id {
         return Err(ConsentConflict.into());
@@ -422,13 +484,36 @@ pub(super) async fn answer(
                 if c.status != if stopping { "granted" } else { "requested" } {
                     return Err(ConsentConflict.into());
                 }
-                let approving_passkey = consume_passkey_step_up_token_with_approver(
+                let mut signs = None;
+                if !stopping {
+                    let manager = state.browser_internet.capability_manager()?;
+                    // Nobody can sign it now: the person's yes stays, for the next try.
+                    // It is signed before the yes is used up, so that holds at any moment.
+                    manager.can_issue()?;
+                    signs = Some(manager);
+                }
+                let mut signed = None;
+                let approving_passkey = consume_passkey_step_up_token_after(
                     &state.data_dir,
                     token.unwrap_or_default(),
                     launch,
                     180,
                     if stopping { REVOKE } else { GRANT },
                     &request(&c)?,
+                    || {
+                        let Some(manager) = signs else {
+                            return Ok(());
+                        };
+                        let capability = manager.issue(
+                            launch.context.principal_id(),
+                            ResourceId::new(RESOURCE),
+                            Action::Execute,
+                            TokenConstraints::default(),
+                            None,
+                        )?;
+                        signed = Some(capability.to_base64().map_err(anyhow::Error::msg)?);
+                        Ok(())
+                    },
                 )
                 .map_err(|error| {
                     if gateway_passkey_step_up::step_up_is_stale(&error) {
@@ -441,15 +526,8 @@ pub(super) async fn answer(
                 c.cleanup_pending = stopping;
                 c.principal = Some(launch.context.principal_id().to_string());
                 c.proof = Some(approving_passkey);
-                if !stopping {
-                    let capability = state.browser_internet.capability_manager()?.grant(
-                        launch.context.principal_id(),
-                        ResourceId::new(RESOURCE),
-                        Action::Execute,
-                        TokenConstraints::default(),
-                        None,
-                    );
-                    c.capability = Some(capability.to_base64().map_err(anyhow::Error::msg)?);
+                if signed.is_some() {
+                    c.capability = signed;
                 }
                 save(&state.data_dir, &c)?;
             }
@@ -478,13 +556,16 @@ pub(super) async fn answer(
                     .await??;
                 }
                 inner.sockets.clear();
+                // A request without a line could write its file again.
+                let phones = state.walletconnect.phones.wipe(None);
+                tokio::time::timeout(Duration::from_secs(3), phones).await?;
                 clear_all_storage(&state.data_dir)?;
                 c.cleanup_pending = false;
                 save(&state.data_dir, &c)?;
-                return Ok("WalletConnect is off on this Home.".into());
+                return Ok(say!("server.walletconnect_is_off_on_this_home").into());
             }
         }
-        _ => anyhow::bail!("Home could not complete this WalletConnect request. Try again."),
+        _ => anyhow::bail!(say!("server.home_could_not_complete_this_walletconnect")),
     }
     save(&state.data_dir, &c)?;
     Ok("Saved.".into())
@@ -517,17 +598,17 @@ pub(super) async fn notification(
             "walletconnect_internet_decision"
         }
         .into(),
-        title: "WalletConnect internet access".into(),
+        title: say!("server.walletconnect_internet_access").into(),
         body: if pending {
             CONSENT
         } else if update_finishing(&checked) {
-            "WalletConnect continues when the update finishes."
+            say!("server.walletconnect_continues_when_the_update")
         } else if checked.is_ok() {
-            "WalletConnect can use the internet for wallet connections and sign-in."
+            say!("server.walletconnect_can_use_the_internet_for_wallet")
         } else if c.cleanup_pending {
-            "WalletConnect is off on this Home. Choose Finish disconnecting before you allow internet access again."
+            say!("server.walletconnect_is_off_on_this_home_choose")
         } else {
-            "WalletConnect is off on this Home."
+            say!("server.walletconnect_is_off_on_this_home")
         }
         .into(),
         severity: if pending { "attention" } else { "info" }.into(),
@@ -551,7 +632,30 @@ pub(super) async fn notification(
         step_up_request: None,
         request_binding: None,
         step_bindings: Vec::new(),
+        answers: Vec::new(),
     })
+}
+
+/// The id of the permission and the request that the passkey signs to end it,
+/// while WalletConnect can use it. An error: Home cannot say now whether it can.
+pub(super) async fn standing(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Option<(String, serde_json::Value)>> {
+    ensure_admin_context(&state.data_dir, context)?;
+    let granted = |consent: &Consent| consent.status == "granted";
+    let Some(consent) = load(&state.data_dir)?.filter(granted) else {
+        return Ok(None);
+    };
+    let checked = check_for_words(state, &consent).await;
+    if has_ended(state, &consent, &checked) {
+        return Ok(None);
+    }
+    if !update_finishing(&checked) {
+        checked?;
+    }
+    let request = request(&consent)?;
+    Ok(Some((consent.id, request)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -582,7 +686,7 @@ pub(super) async fn internet(
             })?;
             anyhow::ensure!(
                 input.action == "request",
-                "Home could not complete this WalletConnect request. Try again."
+                say!("server.home_could_not_complete_this_walletconnect")
             );
             ensure_consent_request(&state, &authority.home_launch_context(), &inner).await?;
         }
@@ -618,7 +722,7 @@ async fn ensure_consent_request(
     let current = load(&state.data_dir)?;
     anyhow::ensure!(
         current.as_ref().is_none_or(|c| !c.cleanup_pending),
-        "Finish clearing the previous WalletConnect session in Inbox first."
+        say!("server.finish_clearing_the_previous_walletconnect")
     );
     let ended = match &current {
         Some(c) => has_ended(state, c, &check_for_words(state, c).await),
@@ -677,13 +781,25 @@ pub(in crate::api) fn connector_launch_authority(
     runtime_wallet_authority(data, &launch)
 }
 
+/// The launch of the WalletConnect page. Where Home draws WalletConnect, only
+/// Home's own service speaks for it.
+pub(in crate::api) fn page_launch_authority(
+    data: &FsPath,
+    headers: &HeaderMap,
+) -> anyhow::Result<RuntimeWalletAuthority> {
+    let authority = connector_launch_authority(data, headers)?;
+    anyhow::ensure!(
+        !sealed_walletconnect(data),
+        "WalletConnect has no page here"
+    );
+    Ok(authority)
+}
+
 #[derive(Debug)]
 struct StaleRevision;
 impl std::fmt::Display for StaleRevision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "WalletConnect session changed. Close this window and open WalletConnect again.",
-        )
+        f.write_str(say!("server.walletconnect_session_changed_close_this"))
     }
 }
 impl std::error::Error for StaleRevision {}
@@ -692,7 +808,7 @@ fn connector_authority(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> anyhow::Result<RuntimeWalletAuthority> {
-    let authority = connector_launch_authority(&state.data_dir, headers)?;
+    let authority = page_launch_authority(&state.data_dir, headers)?;
     // The signed launch carries principal, live session and exact launch instance.
     // Retaining these headers binds relay tickets and recurring checks to that launch.
     if headers
@@ -834,7 +950,7 @@ pub(super) async fn storage(
     let result = async {
         let authority = if method == axum::http::Method::DELETE {
             // Cleanup retries keep launch/proof checks but can use the old storage revision.
-            connector_launch_authority(&state.data_dir, &headers)?
+            page_launch_authority(&state.data_dir, &headers)?
         } else {
             connector_authority(&state, &headers)?
         };
@@ -912,7 +1028,6 @@ fn relay_url(value: &str, project: &str) -> anyhow::Result<url::Url> {
     anyhow::ensure!(ids == [project], "WalletConnect relay project has changed");
     Ok(url)
 }
-#[cfg(any(unix, test))]
 fn check_liveness(pong: Duration, activity: Duration) -> anyhow::Result<()> {
     anyhow::ensure!(
         pong < Duration::from_secs(45),
@@ -964,7 +1079,7 @@ pub(super) async fn relay(
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     [("retry-after", "5")],
-                    "WalletConnect admission connections are busy",
+                    say!("server.walletconnect_admission_connections_are_busy"),
                 )
                     .into_response()
             }
@@ -973,7 +1088,7 @@ pub(super) async fn relay(
     let Ok(permit) = state.walletconnect.unadmitted.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            "WalletConnect admission connections are busy",
+            say!("server.walletconnect_admission_connections_are_busy"),
         )
             .into_response();
     };
@@ -1007,38 +1122,17 @@ async fn relay_connection(
     drop(remote_permit);
     let config = load_walletconnect_connector_config(&state.data_dir)?;
     let url = relay_url(&hello.relay, &config.project_id)?;
-    let principal = owner.principal.clone();
-    let session_id = owner.session_id.clone();
     let id = gateway_home_token::uuid_like_token();
-    let (cancel, mut cancelled) = watch::channel(false);
-    let (done, finished) = watch::channel(false);
-    let completion = SocketCompletion(done);
-    {
+    let (mut cancelled, completion) = {
         let mut inner = state.walletconnect.inner.lock().await;
         check_owner(state, Some(&inner), false).await?;
         inner.sockets.retain(|_, s| !*s.done.borrow());
         if let Some(attempt) = owner.attempt.as_ref() {
             attempts::admit_socket(&inner, attempt, owner.local)?;
         }
-        anyhow::ensure!(
-            inner
-                .sockets
-                .values()
-                .filter(|s| s.principal == principal)
-                .count()
-                < MAX_SOCKETS,
-            "WalletConnect connection quota exceeded"
-        );
-        inner.sockets.insert(
-            id.clone(),
-            SocketOwner {
-                principal,
-                session_id,
-                cancel,
-                done: finished,
-            },
-        );
-    }
+        let (principal, session_id) = (owner.principal.clone(), owner.session_id.clone());
+        take_socket_place(&mut inner, &id, principal, session_id)?
+    };
     // All network work is inside the cancellation branch, including Exit admission,
     // TLS and the upstream WebSocket handshake. Dropping it closes the transport.
     let result = tokio::select! {
@@ -1068,6 +1162,10 @@ struct RelayOwner {
 async fn relay_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<RelayOwner> {
     if attempt_headers_present(headers) {
         let context = attempts::admit_attempt(state, headers).await?;
+        anyhow::ensure!(
+            !sealed_walletconnect(&state.data_dir),
+            "WalletConnect has no page here"
+        );
         let deadline = attempts::deadline(state, &context.ceremony_id).await?;
         Ok(RelayOwner {
             principal: attempts::actor(&context.ceremony_id),
@@ -1082,7 +1180,7 @@ async fn relay_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Resul
         #[cfg(unix)]
         anyhow::ensure!(
             !crate::home_key_custody::apps_locked(&state.data_dir),
-            "Unlock Home first."
+            say!("server.unlock_home_first")
         );
         let context = authority.home_launch_context();
         Ok(RelayOwner {
@@ -1116,19 +1214,32 @@ impl Drop for ExitReservation {
 }
 
 #[cfg(unix)]
-async fn transport(
+type RelayStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::UnixStream>>;
+/// Never made: these systems have no local Exit.
+#[cfg(not(unix))]
+type RelayStream = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+#[cfg(not(unix))]
+struct ExitReservation;
+#[cfg(not(unix))]
+async fn open_upstream(
+    _state: &GatewayState,
+    _principal: &str,
+    _url: url::Url,
+) -> anyhow::Result<(RelayStream, ExitReservation)> {
+    anyhow::bail!("The local Exit transport is unavailable on this platform")
+}
+
+/// Home's one way to the relay service: the exit helper, then TLS to its name.
+#[cfg(unix)]
+async fn open_upstream(
     state: &GatewayState,
-    headers: &HeaderMap,
-    socket: &mut WebSocket,
+    principal: &str,
     url: url::Url,
-) -> anyhow::Result<()> {
-    use futures_util::{SinkExt, StreamExt};
+) -> anyhow::Result<(RelayStream, ExitReservation)> {
     use tokio::io::AsyncWriteExt;
-    use tokio_tungstenite::tungstenite::{
-        client::IntoClientRequest, protocol::WebSocketConfig, Message as Upstream,
-    };
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
     let host = url.host_str().unwrap();
-    let principal = relay_owner(state, headers).await?.principal;
     let registry = state
         .provider_registry
         .as_ref()
@@ -1140,13 +1251,13 @@ async fn transport(
     }))).await??;
     let receipt = provider_response_data(&response)
         .ok_or_else(|| anyhow::anyhow!("Exit admission failed"))?;
-    let _reservation = ExitReservation {
+    let reservation = ExitReservation {
         registry: registry.clone(),
         stream_id: receipt["stream_id"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Exit stream id is missing"))?
             .to_owned(),
-        principal: principal.clone(),
+        principal: principal.to_owned(),
     };
     anyhow::ensure!(
         receipt["schema"] == "elastos.exit.stream-session/v1"
@@ -1198,7 +1309,21 @@ async fn transport(
         .await?;
         Ok::<_, anyhow::Error>(upstream)
     };
-    let mut upstream = tokio::time::timeout(Duration::from_secs(15), open).await??;
+    let upstream = tokio::time::timeout(Duration::from_secs(15), open).await??;
+    Ok((upstream, reservation))
+}
+
+#[cfg(unix)]
+async fn transport(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    socket: &mut WebSocket,
+    url: url::Url,
+) -> anyhow::Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Upstream;
+    let principal = relay_owner(state, headers).await?.principal;
+    let (mut upstream, _reservation) = open_upstream(state, &principal, url).await?;
     socket
         .send(Message::Text("{\"ready\":true}".into()))
         .await?;
@@ -1281,6 +1406,7 @@ pub(crate) fn clear_principal_storage(data: &FsPath, principal: &str) -> anyhow:
     Ok(())
 }
 fn clear_all_storage(data: &FsPath) -> anyhow::Result<()> {
+    phone::forget_all(data)?;
     let _files = session_files_lock(data)?;
     let dir = root(data).join("sessions");
     if !dir.try_exists()? {

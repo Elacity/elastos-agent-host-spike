@@ -47,7 +47,7 @@ impl AppCalls {
         async move {
             let ended = tokio::select! {
                 ended = app => ended,
-                () = told_to_end() => Err(anyhow::anyhow!("The command was told to end, so this app has ended.")),
+                () = told_to_end() => Err(anyhow::anyhow!(say!("cli.the_command_was_told_to_end_so_this_app_has"))),
             };
             drop(self.command);
             if let Some((api_url, client_token)) = self.home.get() {
@@ -104,10 +104,10 @@ fn configure_component_bridge(
     runtime.set_bridge_hostcall(Arc::new(move |line, capsule_id, principal_id| {
         let runtime = bridge_runtime
             .upgrade()
-            .ok_or_else(|| "Component Runtime has ended".to_string())?;
+            .ok_or_else(|| say!("cli.component_runtime_has_ended").to_string())?;
         let manifest_capabilities = runtime
             .bridge_bounds_for_capsule(capsule_id)
-            .ok_or_else(|| "Component has no admitted bridge ceiling".to_string())?;
+            .ok_or_else(|| say!("cli.component_has_no_admitted_bridge_ceiling").to_string())?;
         let response = answer_while_running(&hostcall_handle, &running, async {
             let (api_url, client_token) = session
                 .get_or_try_init(|| async {
@@ -146,7 +146,7 @@ pub async fn run_capsule(
     capsule_args: Vec<String>,
 ) -> anyhow::Result<()> {
     if dev_unsigned_component && (!with.is_empty() || carrier_addr.is_some() || cid.is_some()) {
-        anyhow::bail!("--dev-unsigned-component takes only a local Component folder");
+        anyhow::bail!(say!("cli.dev_unsigned_component_takes_only_a_local"));
     }
     if let Some(plan) = resolve_provider_host_plan(
         path.as_deref(),
@@ -164,8 +164,8 @@ pub async fn run_capsule(
     }
     if !with.is_empty() || carrier_addr.is_some() {
         anyhow::bail!(
-            "--with and --carrier-addr apply only when hosting a native provider; supported providers are: {}",
-            crate::provider_host::ProviderPlane::supported_set()
+            say!("cli.with_and_carrier_addr_apply_only_when_hosting"),
+            supported_set = crate::provider_host::ProviderPlane::supported_set()
         );
     }
 
@@ -198,21 +198,27 @@ pub async fn run_capsule(
         };
     }
     if dev_unsigned_component {
-        anyhow::bail!("--dev-unsigned-component requires a Component manifest");
+        anyhow::bail!(say!("cli.dev_unsigned_component_requires_a_component"));
     }
     if let Some(ref manifest) = manifest {
         match manifest.execution_type() {
             elastos_common::CapsuleType::WebProjection => {
-                anyhow::bail!("Web projection '{}' opens through Home", manifest.name);
+                anyhow::bail!(
+                    say!("cli.web_projection_name_opens_through_home"),
+                    name = manifest.name
+                );
             }
             elastos_common::CapsuleType::NativeHost => {
                 anyhow::bail!(
-                    "Native host helper '{}' is launched only by Runtime",
-                    manifest.name
+                    say!("cli.native_host_helper_name_is_launched_only_by"),
+                    name = manifest.name
                 );
             }
             elastos_common::CapsuleType::NativeProvider => {
-                anyhow::bail!("Native provider '{}' is launched only through trusted Runtime components; capsule manifests grant no native execution", manifest.name);
+                anyhow::bail!(
+                    say!("cli.native_provider_name_is_launched_only_through"),
+                    name = manifest.name
+                );
             }
             elastos_common::CapsuleType::MicroVM => {
                 let runtime =
@@ -232,8 +238,8 @@ pub async fn run_capsule(
             elastos_common::CapsuleType::Wasm => {
                 if !manifest.is_component_capsule() {
                     anyhow::bail!(
-                        "WASI Preview 1 capsules are not supported; '{}' must use runtime_abi=\"elastos.component/v1\"",
-                        manifest.name
+                        say!("cli.wasi_preview_1_capsules_are_not_supported_2"),
+                        name = manifest.name
                     );
                 }
                 return run_staged_component(&capsule_dir, capsule_args, expected_cid.as_ref())
@@ -270,15 +276,16 @@ pub async fn run_capsule(
         match handle.manifest.capsule_type {
             elastos_common::CapsuleType::Wasm => {}
             _ => {
-                println!(
-                    "Capsule '{}' running (ID: {})",
-                    handle.manifest.name, handle.id
+                tell!(
+                    "cli.capsule_name_running_id_id",
+                    name = handle.manifest.name,
+                    id = handle.id
                 );
-                println!("Press Ctrl+C to stop...");
+                tell!("cli.press_ctrl_c_to_stop_2");
                 tokio::signal::ctrl_c().await?;
-                println!("\nStopping capsule...");
+                tell!("cli.stopping_capsule");
                 runtime.stop(&handle).await?;
-                println!("Capsule stopped.");
+                tell!("cli.capsule_stopped");
             }
         }
         Ok(())
@@ -390,7 +397,7 @@ async fn resolve_capsule_dir(
         return Ok(path);
     }
 
-    anyhow::bail!("Either path or --cid must be specified");
+    anyhow::bail!(say!("cli.either_path_or_cid_must_be_specified"));
 }
 
 async fn load_valid_manifest_if_present(
@@ -405,7 +412,7 @@ async fn load_valid_manifest_if_present(
     let manifest = elastos_server::bundle_admission::ordinary_manifest(&data)?;
     manifest
         .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.invalid_manifest_value"), value = e))?;
     Ok(Some(manifest))
 }
 
@@ -416,12 +423,8 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
     }
     let value: serde_json::Value =
         serde_json::from_slice(&elastos_common::capsule_manifest_file::read(&manifest)?)?;
-    if value.get("bus_contract").and_then(|item| item.as_str())
-        == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        || value["wit_interfaces"]
-            .as_object()
-            .is_some_and(|pins| !pins.is_empty())
-    {
+    let named = value["wit_interfaces"].as_object();
+    if named.is_some_and(|pins| !pins.is_empty()) {
         anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL);
     }
     Ok(
@@ -451,7 +454,8 @@ async fn run_staged_component(
         .await
         .map_err(|error| match error {
             elastos_server::bundle_admission::BundleRefusal::Missing(_) => anyhow::anyhow!(
-                "{error}; stage the signed folder with `elastos stage-bundle <folder> --signature <file>`"
+                say!("cli.error_stage_the_signed_folder_with_elastos"),
+                error = error
             ),
             other => other.into(),
         })
@@ -492,7 +496,9 @@ async fn run_unsigned_development_component(
         runtime
             .run_unsigned_development_component(capsule_dir, capsule_args)
             .await
-            .map_err(|error| anyhow::anyhow!("Component capsule failed: {error}"))
+            .map_err(|error| {
+                anyhow::anyhow!(say!("cli.component_capsule_failed_error"), error = error)
+            })
     };
     let app = crate::runtime_control::while_home_stays_open(&data_dir, &runtime, app);
     let handle = calls.end_with(app).await?;
@@ -543,13 +549,17 @@ async fn run_microvm_via_operator_runtime(
         .send()
         .await?;
     if !resp.status().is_success() {
-        anyhow::bail!("Launch failed: {}", resp.text().await?);
+        anyhow::bail!(
+            say!("cli.launch_failed_the_await"),
+            the_await = resp.text().await?
+        );
     }
     let body: serde_json::Value = resp.json().await?;
     if body.get("status").and_then(|s| s.as_str()) != Some("ok") {
         anyhow::bail!(
-            "Launch failed: {}",
-            body.get("error")
+            say!("cli.launch_failed_error"),
+            error = body
+                .get("error")
                 .and_then(|e| e.as_str())
                 .unwrap_or("unknown")
         );
@@ -559,10 +569,9 @@ async fn run_microvm_via_operator_runtime(
     eprintln!("[run] MicroVM '{}' launched: {}", manifest.name, handle);
     let saved = crate::runtime_control::enable_host_raw_mode_pub();
     let data_dir = crate::default_data_dir();
-    let ended = tokio::select! {
-        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
-        ended = crate::runtime_control::home_locks_or_ends(&data_dir) => Err(ended),
-    };
+    let stopped = tokio::signal::ctrl_c();
+    let ended = crate::runtime_control::until_home_locks_or_ends(&data_dir, stopped).await;
+    let ended = ended.and_then(|signal| signal.map_err(Into::into));
     drop(saved);
     let _ = client
         .post(format!("{}/api/supervisor/stop-capsule", coords.api_url))
@@ -834,9 +843,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("capsule.json"),
-            r#"{"type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@2.0.0"}"#,
+            r#"{"type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@v1"}"#,
         )
         .unwrap();
+        assert!(is_component_bundle(dir.path()).await.unwrap());
+        crate::build_cmd::pin_core(dir.path());
         for dev_unsigned in [true, false] {
             let err = run_capsule(
                 Some(dir.path().to_path_buf()),
@@ -849,19 +860,8 @@ mod tests {
             .await
             .expect_err("a v2 component is refused");
             let message = err.to_string();
-            assert!(
-                message.contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
-                "{message}"
-            );
             assert!(message.contains("POST /api/capsules"), "{message}");
         }
-        std::fs::write(
-            dir.path().join("capsule.json"),
-            r#"{"type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@v1"}"#,
-        )
-        .unwrap();
-        assert!(is_component_bundle(dir.path()).await.unwrap());
-        crate::build_cmd::pin_core(dir.path());
         let err = is_component_bundle(dir.path()).await.unwrap_err();
         assert_eq!(err.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
     }

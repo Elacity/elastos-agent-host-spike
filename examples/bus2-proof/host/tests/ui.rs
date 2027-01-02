@@ -3,8 +3,8 @@ mod common;
 
 use std::time::Duration;
 
-use bus2_host::elastos::bus::types::InvokeRequest;
-use bus2_host::elastos::bus::ui::{Block, Button, Image, Item, Nested, Span};
+use bus2_host::elastos::core::types::InvokeRequest;
+use bus2_host::elastos::ui::ui::{Block, Button, Image, Item, Nested, Span};
 use bus2_host::objects::{request_grant, start_read};
 use bus2_host::ui::{check_document, note_read, revoke, MAX_QUOTE_PARAGRAPHS, MAX_REVOKED};
 use bus2_host::{

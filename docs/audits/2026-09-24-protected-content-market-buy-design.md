@@ -1,10 +1,8 @@
 # Buying from any live offer — market buy design
 
-Date: 2026-09-24. Status: **implemented on the branch; first installed
-buy passed on Base mainnet on 25 September (see the
-[implementation report](2026-09-25-protected-content-market-buy-implementation-report.md));
-the remaining installed journeys are open.** Implementation lands on `feat/protected-content-listing-buy`, stacked
-on PR #62.
+Status: implemented. These journeys have no recorded run on an installed
+Home: changed terms, resale with two offers, adoption, Download copy and
+playback of an item protected by ElastOS, and a buy from a link.
 Scope: how a buyer finds, buys and later opens a protected item in the
 Marketplace. The custody ceremony, the rights request, the decrypt provider
 and the contracts are unchanged.
@@ -374,9 +372,7 @@ sharing a database.
 
 ## Rulings made during implementation
 
-Binding, made on `feat/protected-content-listing-buy` while this design was
-implemented; each supersedes any conflicting sentence elsewhere in this
-document, which have been updated to match.
+These rules take precedence over earlier descriptions in this document.
 
 - **R9 KID normalization.** Every KID read from a document is normalized
   before any comparison — strip an optional `0x`, require exactly 32 hex
@@ -469,7 +465,7 @@ document, which have been updated to match.
   byte; a larger document is refused (`unavailable` for the listing,
   adoption `pending` after a buy). The IPFS provider's `cat` still
   reads the whole file before the range is applied, so a true cap needs a
-  provider change (TASKS.md follow-up). `listing.json` is probed only when
+  provider change, which is a follow-up. `listing.json` is probed only when
   `metadata.json` answers not-found, which is detected from the provider's
   error text until providers carry a typed not-found code.
 - **R31 No address in Marketplace-facing errors.** Every `0x` followed by
@@ -500,14 +496,16 @@ document, which have been updated to match.
   request (the offers answer also its ledger and token id); the
   chain-provider writes a producer fixture that the server's tests
   deserialize.
-- **R39 Equal-terms existing listing.** When a listing already exists for
-  the same mint and its commercial fields (seller, price, pay token,
-  processor, ledger, token id, operative, chain namespace/network, KID)
-  equal the market purchase's, adoption binds the purchase record to that
-  listing's existing package digest instead of leaving it pending. A
-  listing with genuinely different terms for the same mint is a recorded
-  limitation: adoption stays `pending` (TASKS.md follow-up). Quantity is
-  availability, not a term, and is not compared.
+- **R39 Existing listing of the same item.** When a listing already exists
+  for the same mint and names the same item (chain namespace/network,
+  ledger, token id, operative, KID) and the same content (content id and
+  CID), adoption binds the purchase record to that listing's existing
+  package digest, whatever its seller, price, coin or quantity. The held
+  listing is not overwritten, and the terms that were paid stay in the
+  market purchase record. A granted listing still gives way to the
+  purchase. A listing that names another item or other content for the mint
+  is refused: adoption stays `pending`. (Until December 2026 the terms had
+  to be equal too, and a purchase on other terms could not be opened.)
 - **R40 did:pkh publisher tightened.** The did:pkh relaxation requires
   `manifest.publisher_did` to parse as a `did:key`, not merely be
   non-empty; it is granted only as an explicit parameter passed by

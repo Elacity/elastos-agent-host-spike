@@ -1,0 +1,106 @@
+{"start": {"person": "person:shelf", "app": "every-door", "session": "session:shelf", "device": "device:shelf"}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"granted": {"id": "right:write", "person_did": null}}}
+"call"
+{"answer": {"invoked": {"status": "stored", "audit": "audit:1", "bytes": {"text": ""}}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"invoked": {"status": "ok", "audit": null, "bytes": {"text": "{\"note\":\"kept\"}"}}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"granted": {"id": "right:write", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "conflict", "text": "somebody else wrote"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"invoked": {"status": "ok", "audit": null, "bytes": {"hex": "89504e470d0a1a0a0000000d4948445200000018000000100802000000834628c20000029e4944415478da0dcc910285300040d171328ae74914cf93513c4f26f92e27937c9e4cf27134c9c7d1a40f78ef7cc01142d0097a81120c8249a005b3601158c12ad8045eb00b0e41149c824b9005b7e01154c12bf80442483a492f5192413249b464962c122b59259bc44b76c9218992537249b2e4963c922a79259ffc478a4ed12b9462504c0aad98158bc22a56c5a6f08a5d7128a2e2545c8aacb8158fa22a5ec5a7fed14837d28fa89161641ad123f3c8326247d6916dc48fec23c7481c3947ae913c728f3c2375e41df9c67fa4e934bd466906cda4d19a59b368ac66d56c1aafd93587266a4ecda5c99a5bf368aae6d57cfa1f193a436f5086c13019b461362c066b580d9bc11b76c3618886d37019b2e1363c866a780d9ff94796ced25b9465b04c166d992d8bc55a56cb66f196dd7258a2e5b45c966cb92d8fa55a5ecb67ff91a373f40ee5181c93433b66c7e2b08ed5b139bc63771c8ee8381d97233b6ec7e3a88ed7f1b97fe4e93cbd477906cfe4d19ed9b378ac67f56c1eefd93d87277a4ecfe5c99edbf378aae7f57cfe1f05ba401f508121300574600e2c011b58035bc007f6c011888133700572e00e3c811a78035ff847912ed2475464884c111d99234bc446d6c816f1913d724462e48c5c911cb9234fa446dec817ff51a24bf409951812534227e6c492b08935b1257c624f1c89983813572227eec493a88937f1a57f94e9327d466586cc94d19939b3646c66cd6c199fd933472666cecc95c9993bf3646ae6cd7cf91f15ba425f5085a1301574612e2c055b580b5bc117f6c2518885b3701572e12e3c855a780b5ff94795aed2575465a84c155d992b4bc556d6ca56f195bd725462e5ac5c955cb92b4fa556deca57ff51a36bf40dd5181a534337e6c6d2b08db5b1357c636f1c8dd8381b572337eec6d3a88db7f1357e16e02957f0d8bef10000000049454e44ae426082"}}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "denied", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "denied", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "not-found", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "not-found", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "invalid", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "invalid", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "unavailable", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "unavailable", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "timeout", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "timeout", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "conflict", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "conflict", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "go"}}
+"call"
+{"answer": {"refused": {"why": "internal", "text": "for this story"}}}
+"call"
+{"answer": {"granted": {"id": "right:read", "person_did": null}}}
+"call"
+{"answer": {"refused": {"why": "internal", "text": "for this story"}}}
+"screen"
+{"event": "opened"}
+"screen"
+{"event": "closed"}
+"screen"
+{"event": {"user-input": {"hex": "1b5b41"}}}
+"screen"
+{"event": {"message": {"text": "hello"}}}
+"screen"
+{"event": {"grant-revoked": "right:notes"}}
+"screen"
+{"event": {"cancelled": "a"}}
+"screen"
+{"event": {"confirmed": "b"}}
+"screen"
+{"event": {"tab-selected": "c"}}
+"screen"
+{"event": {"pressed": "in.button"}}
+"screen"
+{"event": {"text-submitted": ["in.field", "d"]}}
+"screen"
+{"event": {"toggle-changed": ["e", false]}}
+"screen"
+{"event": {"select-changed": ["in.choice", "two"]}}
+"screen"
+{"event": {"file-picked": ["f", "shared-file:g"]}}
+"screen"
+{"event": "stop-requested"}
+"end"

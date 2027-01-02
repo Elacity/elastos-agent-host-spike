@@ -1,11 +1,12 @@
 // Saves the first Recovery Kit from the sheet where the owner sets their
 // passphrase, and brings one in on the sign-in page. System saves every later one. Home asks for the same fresh check
 // with the passkey for both, and writes both into the same record.
+import "./home-recovery-kit-words.js";
 import { LATER_RECOVERY_KIT_MESSAGE, LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, RECOVERY_KIT_SIZE_MESSAGE, readRecoveryKitFile, recoveryKitKind } from "./recovery-kit-file.js";
 
 const OPERATION = "auth.full-recovery-bundle.export";
 
-const kitName = (day = new Date()) => `Home Recovery Kit ${day.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}.json`;
+const kitName = (day = new Date()) => say("home.home_recovery_kit_to_locale_date_string_json", { toLocaleDateString: day.toLocaleDateString(elastosWords.language() === "en" ? "en-GB" : elastosWords.locale(), { day: "numeric", month: "long", year: "numeric" }) });
 
 function download(kit) {
   const name = kitName();
@@ -18,25 +19,38 @@ function download(kit) {
   return name;
 }
 
-// Parts that Home may not be able to read, as it names them to a person and in a request.
-const PARTS = [["Wallet keys", "wallet_keys"], ["contacts", "contacts"]];
+// Home names parts in English. Only the labels on the page change language.
+const PARTS = [[say.english("home.wallet_keys"), "wallet_keys"], [say.english("system.contacts_of_a_kit"), "contacts"]];
 
-/** Why there is no kit, in Home's words where it has some for a person, and `without`: the parts that it could not read. */
+function partNames(names) {
+  return names.map(name => say.again(name))
+    .reduce((first, second) => first ? say("home.first_and_second", { first, second }) : second, "");
+}
+
+/** Why there is no kit, in Home's words where it has some for a person, and `without`: the parts that it could not read, as its answer names them. */
 function kitNotSaved(error) {
   const said = typeof error?.detail === "string" ? error.detail.trim() : "";
   const [, unread] = /^Home cannot read your (.+) now, so this Recovery Kit would not have them\./.exec(said) || [];
-  if (unread) return { why: `Home cannot read your ${unread} now. Save the kit without them? Your ${unread} would not come back with it.`, without: unread };
+  if (unread) return { why: say("home.home_cannot_read_your_unread_now_save_the_kit", { unread: partNames(unread.split(" and ")) }), without: unread };
   // The button here has another name than the one in System.
-  const plain = said.replace("select Download Recovery Kit again", "press Save the kit again").replace(/\.$/, "");
-  const forPeople = plain.length <= 400 && !/^home_locked$|[<>{}]|\b(DID|[Cc]arrier|[Ii]nternet|[Nn]etwork)\b/.test(plain);
-  return { why: `The kit is not saved yet.${plain && forPeople ? ` Home says: ${plain}.` : ""}`, without: "" };
+  const retry = say("home.press_save_the_kit_again");
+  const plain = said.replace(say.english("home.select_download_recovery_kit_again"), retry).replace(/\.$/, "");
+  const forPeople = text => !/^home_locked$|[<>{}]|\b(DID|[Cc]arrier|[Ii]nternet|[Nn]etwork)\b/.test(text);
+  // Check the length before translation because the same notice can take more words.
+  if (!plain || plain.length > 400 || !forPeople(plain)) return { why: say("home.the_kit_is_not_saved_yet"), without: "" };
+  // Keep the period with the notice so it matches the original server sentence.
+  const [, notice, approval] = /^Home could not prepare your Recovery Kit: (.+\.) After that, select Download Recovery Kit again(; you will approve with your passkey again)?\.$/s.exec(said) || [];
+  const detail = notice ? say(approval ? "home.kit_preparation_retry_with_passkey" : "home.kit_preparation_retry", {
+    notice: say.again(notice), retry,
+  }) : plain;
+  return { why: forPeople(detail) ? say("home.the_kit_is_not_saved_yet_home_says_plain", { plain: detail }) : say("home.the_kit_is_not_saved_yet"), without: "" };
 }
 
 /** The name of the file, and `saved` for when the owner says that they have it: only then the kit counts. `without` names parts that the owner agreed to leave out. */
 export async function saveRecoveryKit({ homeToken, password, without = "", stepUp, fetchJson }) {
   const headers = { "x-elastos-home-token": homeToken };
   const { principal_id, localhost_root } = await fetchJson("/api/auth/recovery/status", { headers });
-  const kit = { principal_id, localhost_root, label: "Recovery Kit", download_password: password || null };
+  const kit = { principal_id, localhost_root, label: say("home.recovery_kit"), download_password: password || null };
   const leave_out = PARTS.filter(([words]) => without.split(" and ").includes(words)).map(([, part]) => part);
   if (leave_out.length) kit.leave_out = leave_out;
   const step_up_token = await stepUp(homeToken, OPERATION, kit);
@@ -49,7 +63,7 @@ export async function saveRecoveryKit({ homeToken, password, without = "", stepU
     method: "POST", headers, body: JSON.stringify({ schema: "elastos.full-recovery-bundle.saved.request/v1", bundle_id: made.bundle_id }),
   });
   // Home may have read since then what it could not read before.
-  const missing = PARTS.filter(([, part]) => made.included?.left_out?.includes(part)).map(([words]) => words).join(" and ");
+  const missing = partNames(PARTS.filter(([, part]) => made.included?.left_out?.includes(part)).map(([words]) => words));
   return { name, saved, missing };
 }
 
@@ -62,13 +76,13 @@ export const encryptedKit = (kit) => recoveryKitKind(kit) === "package";
 /** The kit in a file, whether it has a password, and whether the file only names a kit on this Home. Any other file throws. */
 export async function readRecoveryKit(file) {
   const kit = await readRecoveryKitFile(file);
-  if (!recoveryKitKind(kit)) throw new Error("Choose a full Recovery Kit JSON file.");
+  if (!recoveryKitKind(kit)) throw new Error(say.english("home.choose_a_full_recovery_kit_json_file"));
   return { kit, encrypted: encryptedKit(kit), staged: kit.schema === LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA };
 }
 
 /** What the page says about a file that is no kit. */
 export const unreadKitMessage = (error) => [RECOVERY_KIT_SIZE_MESSAGE, LATER_RECOVERY_KIT_MESSAGE].includes(error?.message) ? error.message
-  : "Choose a valid full Recovery Kit JSON file.";
+  : say("home.choose_a_valid_full_recovery_kit_json_file");
 
 /** Whether the kit names a signed Profile. With a password only Home can look. */
 export function kitHasProfile(kit) {
@@ -80,8 +94,8 @@ export function kitHasProfile(kit) {
 
 // The picker is cleared then, so the page names the accepted file.
 export function recoverySelectedMessage(name, encrypted, staged) {
-  return (staged ? "Local archive reference selected. " : `Kit selected${name ? `: ${name}` : ""}. `) + (encrypted
-    ? "Enter its password, then continue with your passkey." : "Continue with your passkey to recover this account.");
+  return (staged ? `${say("home.local_archive_reference_selected")} ` : `${say("home.kit_selected_value", { value: name ? `: ${name}` : "" })} `) + (encrypted
+    ? say("home.enter_its_password_then_continue_with_your") : say("home.continue_with_your_passkey_to_recover_this"));
 }
 
 /** The bytes that bring a kit in. The owner's own Profile is still on this Home, so only another account needs one in the kit. */
@@ -98,7 +112,7 @@ export function recoveryImportBody({ principal_id, localhost_root }, kit, passwo
 /** What the passkey approves: exactly these bytes. */
 export async function recoveryImportApproval(body) {
   const subtle = globalThis.crypto?.subtle;
-  if (!subtle) throw new Error("This browser cannot verify the Recovery Kit import.");
+  if (!subtle) throw new Error(say.english("home.this_browser_cannot_verify_the_recovery_kit"));
   const bytes = new TextEncoder().encode(body);
   const digest = await subtle.digest("SHA-256", bytes);
   const requestSha256 = [...new Uint8Array(digest)]
@@ -110,8 +124,7 @@ export async function recoveryImportApproval(body) {
   };
 }
 
-const RECOVERY_NEEDS_ADMIN = "Only an admin of this Home can bring another account here. "
-  + "Ask an admin to make this account an admin too. Then import your kit in System.";
+const RECOVERY_NEEDS_ADMIN = say("home.only_an_admin_of_this_home_can_bring_another");
 
 // Why Home did not take the kit, in its own words where it has some for a person.
 // The password is named when it is the cause, or when Home gave no reason and the
@@ -122,15 +135,15 @@ export function recoveryRefusedMessage(error, withPassword) {
   try { refusal = JSON.parse(said); } catch (_) { /* Most refusals are plain text. */ }
   if (refusal?.code === "declared_plaintext_objects") {
     const count = Number(refusal.plaintext_object_count) || 1;
-    return `Recovery did not start: ${count} file(s) in this account's folder on this Home are not encrypted. Stop Home and move the Users folder out of Home's data folder. Start Home and choose your kit again. After that, stop Home and copy back what is missing.`;
+    return say("home.recovery_did_not_start_count_file_s_in_this", { count });
   }
   if (/admin passkey required for full recovery bundle/.test(said)) return RECOVERY_NEEDS_ADMIN;
   const reason = !refusal && said.length <= 400 && !/[<>{}]|\b(DID|[Cc]arrier|[Ii]nternet|[Nn]etwork)\b/.test(said)
     ? said.replace(/\.$/, "") : "";
   if (/invalid full recovery bundle password/.test(said) || (withPassword && (!said || said.startsWith("<")))) {
-    return "Recovery could not finish. Choose your kit again, check its password, and retry.";
+    return say("home.recovery_could_not_finish_choose_your_kit");
   }
-  return `Recovery could not finish. ${reason ? `Home says: ${reason}. ` : ""}Your kit is unchanged. Choose it again to retry.`;
+  return (reason ? say("home.recovery_could_not_finish_home_says_reason", { reason }) : say("home.recovery_could_not_finish_your_kit_is"));
 }
 
 // What a full-import response still lacks, as one plain next step, or "" when
@@ -140,38 +153,38 @@ export function recoveryRefusedMessage(error, withPassword) {
 export function recoveryImportIncompleteMessage(response, ownProfile = false) {
   const people = response?.people_identity_restore;
   if (people?.status === "absent" && !ownProfile) {
-    return "Your account was recovered. This kit has no signed Profile or name. Choose a newer kit that includes your Profile.";
+    return say("home.your_account_was_recovered_this_kit_has_no");
   }
   const [, refused] = /^the (Profile|contacts) in this Recovery Kit cannot be used/.exec(readText(people?.reason)) || [];
   const known = response?.schema === "elastos.full-recovery-bundle.import.response/v2";
   const profile = known && (people?.status === "restored" || refused === "contacts");
   const wallet = known && response.wallet_restore?.status === "complete";
   const closed = !wallet && response?.wallet_restore?.reason_code === "wallet_locked";
-  const back = profile && wallet ? "account, Profile and Wallet were" : profile ? "account and Profile were"
-    : wallet ? "account and Wallet were" : "account was";
+  const back = profile && wallet ? say("home.account_profile_and_wallet_were") : profile ? say("home.account_and_profile_were")
+    : wallet ? say("home.account_and_wallet_were") : say("home.account_was");
   const missing = [
-    refused ? `Home cannot use the ${refused} in this kit` : !profile && !ownProfile && "your Profile or contacts are not back yet",
-    !wallet && (closed ? "Wallet is closed, so Home could not bring back its keys" : "Wallet is not finished yet"),
-  ].filter(Boolean).join(", and ");
+    refused ? say("home.home_cannot_use_the_refused_in_this_kit", { refused: say.again(refused) }) : !profile && !ownProfile && say("home.your_profile_or_contacts_are_not_back_yet"),
+    !wallet && (closed ? say("home.wallet_is_closed_so_home_could_not_bring_back") : say("home.wallet_is_not_finished_yet")),
+  ].filter(Boolean).join(`${say("home.and")} `);
   if (!missing) {
     return response.runtime_audit?.status === "complete" ? ""
-      : `Your ${back} recovered. ${readText(response.left_in_kit) ? "This" : "Only this"} Home's recovery record did not save. Choose the same kit again to finish it.`;
+      : (readText(response.left_in_kit) ? say("home.your_back_recovered_this_homes_recovery", { back }) : say("home.your_back_recovered_only_this_homes_recovery", { back }));
   }
   // The same kit again brings no part that Home cannot use, and nothing into a closed Wallet.
-  const next = closed ? "Keep this kit. Reload this page and sign in, then open Home keys to see why."
-    : !wallet || !refused ? "Choose the same kit again to finish."
-      : refused === "Profile" ? "Reload this page and sign in. System then shows the next step for your Profile."
-        : "Keep this kit. Reload this page and sign in.";
-  return `Your ${back} recovered, but ${missing}. ${next}`;
+  const next = closed ? say("home.keep_this_kit_reload_this_page_and_sign_in")
+    : !wallet || !refused ? say("home.choose_the_same_kit_again_to_finish")
+      : refused === say.english("home.profile") ? say("home.reload_this_page_and_sign_in_system_then")
+        : say("home.keep_this_kit_reload_this_page_and_sign_in_2");
+  return say("home.your_back_recovered_but_missing_next", { back, missing, next });
 }
 
 // What this Home already had, so the kit did not replace it, and what this version
 // could not take from the kit, or "".
 export function recoveryKeptMessage(response) {
   const people = response?.people_identity_restore;
-  const kept = [people?.profile_kept && "Profile", people?.contact_store_kept && "contacts"].filter(Boolean);
+  const kept = [people?.profile_kept && say("home.profile"), people?.contact_store_kept && say("system.contacts_of_a_kit")].filter(Boolean);
   return [
-    kept.length ? `Recovery finished. Home kept the ${kept.join(" and ")} already on it. Only what was missing came from the kit.` : "",
+    kept.length ? say("home.recovery_finished_home_kept_the_kept_already", { kept: kept.reduce((first, second) => say("home.first_and_second", { first, second })) }) : "",
     readText(response?.left_in_kit),
   ].filter(Boolean).join(" ");
 }
@@ -180,7 +193,7 @@ export function recoveryKeptMessage(response) {
 export function withWhatStayed(response, error, whenToTryAgain) {
   const left = readText(response?.left_in_kit);
   if (!left) return error;
-  const said = error?.status === 429 ? whenToTryAgain("recover an account", error) : error;
+  const said = error?.status === 429 ? whenToTryAgain(say("home.recover_an_account"), error) : error;
   return new Error(`${said?.message || said} ${left}`);
 }
 
@@ -191,6 +204,6 @@ export function recoveryUnconfirmedMessage(summary, response, ownProfile) {
     && summary?.identity?.profile_readiness?.status === "ready"
     && readText(summary?.identity?.profile?.display_name)) return "";
   return ownProfile
-    ? "Your new passkey opens this Home. Home could not confirm your Profile, and this kit holds none. Reload this page and sign in; System then shows the next step for your Profile."
-    : "Recovery finished, but Home could not confirm your signed Profile and name. Choose the same kit again to retry.";
+    ? say("home.your_new_passkey_opens_this_home_home_could")
+    : say("home.recovery_finished_but_home_could_not_confirm");
 }

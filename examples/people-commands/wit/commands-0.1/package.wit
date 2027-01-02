@@ -1,0 +1,140 @@
+// One command set for everything between people: messages, email, calls and
+// streams. A first version for review. A Home offers it only when its owner
+// turned `command_set` on. docs/COMMAND_SET.md says more.
+//
+// It stands beside elastos:messaging@0.1.0 and changes nothing there.
+//
+// An app names a person, never a device and never what carries the call.
+// Events arrive through `events`, media through `media`. Files stay in
+// WebSpaces: an attachment is a reference to one.
+
+package elastos:commands@0.1.0;
+
+interface types {
+  type person = string;
+  // The id of a grant from elastos:core/capabilities for the action `message`.
+  // `elastos://voicecall:<person>` is the right to reach this one person,
+  // `elastos://voicecall:self` the right to be reached by a contact. The other
+  // services have the same two. Every call carries one of them.
+  type capability = string;
+  type message-id = string;
+  type session-id = string;
+  type webspace-ref = string;
+
+  // The whole list, the same for every service and whatever carries it. The
+  // text is Home's own.
+  variant command-error {
+    unreachable(string),
+    busy(string),
+    rejected(string),
+    no-capability(string),
+    carrier-offline(string),
+  }
+
+  record message {
+    id: message-id,
+    sender: person,
+    // Only an email has a subject, and only an email can answer another one.
+    subject: option<string>,
+    body: string,
+    attachments: list<webspace-ref>,
+    answers: option<message-id>,
+  }
+
+  record ring {
+    session: session-id,
+    person: person,
+    // True for a call from this person, false for a call to them.
+    incoming: bool,
+    camera: bool,
+    microphone: bool,
+  }
+
+  variant event {
+    ringing(ring),
+    answered(session-id),
+    // The other person is in another call.
+    busy(session-id),
+    no-answer(session-id),
+    // Without an error, somebody ended it.
+    ended(tuple<session-id, option<command-error>>),
+    received(message),
+    // The message reached the other person's Home.
+    delivered(message-id),
+    // One of their apps is finished with the message. It does not mean that
+    // the person saw it, and no app may show it as such.
+    read(message-id),
+  }
+
+  enum track { voice, picture, screen, data }
+
+  record frame {
+    track: track,
+    // The app counts. A gap means that frames were lost.
+    position: u64,
+    // At most 16 KiB, in the app's own format. Home does not look inside.
+    bytes: list<u8>,
+  }
+}
+
+interface messaging {
+  use types.{person, capability, message-id, webspace-ref, command-error};
+  // An id means that the message is on its way. Only `delivered` says that it
+  // arrived.
+  send: async func(capability: capability, to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, command-error>;
+}
+
+interface email {
+  use types.{person, capability, message-id, webspace-ref, command-error};
+  send: async func(capability: capability, to: person, subject: string, body: string, attachments: list<webspace-ref>) -> result<message-id, command-error>;
+  reply: async func(capability: capability, message: message-id, body: string) -> result<message-id, command-error>;
+}
+
+interface voicecall {
+  use types.{person, capability, session-id, command-error};
+  // The other Home has the call. `ringing` and the rest are events.
+  dial: async func(capability: capability, to: person) -> result<session-id, command-error>;
+  answer: async func(capability: capability, session: session-id) -> result<_, command-error>;
+  hangup: async func(capability: capability, session: session-id) -> result<_, command-error>;
+}
+
+interface videocall {
+  use types.{person, capability, session-id, command-error};
+  dial: async func(capability: capability, to: person, camera: bool, microphone: bool) -> result<session-id, command-error>;
+  answer: async func(capability: capability, session: session-id, camera: bool, microphone: bool) -> result<_, command-error>;
+  hangup: async func(capability: capability, session: session-id) -> result<_, command-error>;
+  // Opens the track `screen` for this app's own frames.
+  share-screen: async func(capability: capability, session: session-id) -> result<_, command-error>;
+}
+
+interface streaming {
+  use types.{person, capability, session-id, command-error};
+  // Contacts can subscribe to it by this name.
+  publish: async func(capability: capability, channel: string) -> result<session-id, command-error>;
+  subscribe: async func(capability: capability, publisher: person, channel: string) -> result<session-id, command-error>;
+  pause: async func(capability: capability, session: session-id) -> result<_, command-error>;
+  // The stream goes on at this position, or at the nearest one that the
+  // publisher's Home still has.
+  seek: async func(capability: capability, session: session-id, position: u64) -> result<_, command-error>;
+  stop: async func(capability: capability, session: session-id) -> result<_, command-error>;
+}
+
+interface events {
+  use types.{capability, event, command-error};
+  record arrived { number: u64, event: event }
+  // Waits until something happens. With `...:self` it brings what comes for
+  // this person and what comes of the app's own commands, with `...:<person>`
+  // only the second, for this person.
+  //
+  // `finished` is the number of the last event that the app is done with, 0 at
+  // first. An app that ends before it says so gets the event again.
+  next: async func(capability: capability, finished: u64) -> result<arrived, command-error>;
+}
+
+interface media {
+  use types.{capability, session-id, frame, command-error};
+  // Never waits for the other side. A frame can be lost.
+  send: async func(capability: capability, session: session-id, frame: frame) -> result<_, command-error>;
+  // Waits for the next frame of the other side.
+  next: async func(capability: capability, session: session-id) -> result<frame, command-error>;
+}

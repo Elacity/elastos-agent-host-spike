@@ -16,12 +16,12 @@ repository builder) and the proxy options are the photo viewer's; see its README
 | Commit | sha256 | Where |
 | --- | --- | --- |
 | `fff65d76` to `779f37a8` | `56a577fbf0351f7933c767c1ff1533171e907fee1068db4b23c3230dc4474e3c` | this cloud container, in the pinned container and natively |
-| `4df2ef7c` on `claude/photo-kit` (Codex fixes) | `2da051738952323727a1a3cf373ccf9e9e474f5f7cee3b0042a4c030663b73db` | the same |
-| `1eb9aee4` on `claude/photo-kit-shared` | `87e3f4540d74cb35fcac77b9d4150fee2bd2664ca720a3c0c82bf20ffd644e98` | the same; the guest took the kit's shared `bus.rs`, whose write builds a `serde_json::Value` per byte (`examples/capsule-kit/v1-guest/README.md`) |
-| the merge of the Codex fixes into `claude/photo-kit-shared` | `8765e7904ddb61f5e10f9514cd3df5a1a84ee9d7e33d0c2f2b45f581a1bfda40` | the same: both changes together |
-| `claude/photo-kit-crate` (the kit's crate, the cheaper write back) | [recorded-hashes.txt](../../capsule-kit/repro/recorded-hashes.txt) | in the pinned container only: the kit's crate is a path dependency outside this workspace and Cargo hashes it by its absolute path, so a native build gives a hash of its checkout path (here `a479a911…`) |
+| `4df2ef7c` | `2da051738952323727a1a3cf373ccf9e9e474f5f7cee3b0042a4c030663b73db` | the same |
+| `1eb9aee4` | `87e3f4540d74cb35fcac77b9d4150fee2bd2664ca720a3c0c82bf20ffd644e98` | the same; the guest took the kit's shared `bus.rs`, whose write builds a `serde_json::Value` per byte (`examples/capsule-kit/v1-guest/README.md`) |
+| the shared kit with viewer corrections | `8765e7904ddb61f5e10f9514cd3df5a1a84ee9d7e33d0c2f2b45f581a1bfda40` | the same: both changes together |
+| Shared guest crate with reduced write cost | [recorded-hashes.txt](../../capsule-kit/repro/recorded-hashes.txt) | in the pinned container only: the kit's crate is a path dependency outside this workspace and Cargo hashes it by its absolute path, so a native build gives a hash of its checkout path (here `a479a911…`) |
 
-The Mac's native build differs, as expected (Cursor's run of `779f37a8`); the Mac has not run the container
+The Mac's native build differs, as expected (revision `779f37a8`); the Mac has not run the container
 yet.
 
 The closure CID of the core packed by `capsule-bundle pack` (`bundle-test`) holds only for the bytes of its

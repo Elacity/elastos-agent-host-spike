@@ -27,7 +27,7 @@ const PAGES = {
     <script>addEventListener("beforeunload", (event) => { if (typed.value) event.preventDefault(); });</script>`,
   "/next": "<title>Next</title>",
 };
-const INPUT = 25, DELETE = 75, NAME = 125, WORK = 175, FILE = 225;
+const INPUT = 25, DELETE = 75, NAME = 125, WORK = 175, FILE = 225, ANSWER = 275;
 
 async function until(read, label) {
   const deadline = Date.now() + 10_000;
@@ -58,6 +58,8 @@ async function openForm(t, wallet = () => ({})) {
   const asked = [];
   const server = http.createServer((request, response) => {
     asked.push(request.url);
+    // This page never begins.
+    if (request.url === "/slow") return;
     // Home's own answers come through the engine's way out, with the whole address.
     if (request.url.endsWith("/wallet-bridge")) return response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(wallet(origin)));
     const page = PAGES[request.url];
@@ -90,6 +92,56 @@ async function openForm(t, wallet = () => ({})) {
     quick: () => quickBrowserPageState(page, 20_000),
   };
 }
+
+test("a website hears presses, activates Space and writes each uncanceled character once", async (t) => {
+  const { read, input } = await openForm(t);
+  await read(`{
+    window.heard = [];
+    window.clicks = 0;
+    const button = document.createElement("button");
+    button.onclick = () => clicks++;
+    document.body.append(button);
+    button.focus();
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      document.addEventListener(type, e => {
+        heard.push([e.type, e.key, e.code, e.shiftKey, e.repeat]);
+        if (e.key === "k") e.preventDefault();
+      });
+    }
+  }`);
+  const press = (text, code, shift = false, repeat = false) =>
+    input({ type: "paste_text", text, press: { code, shift, repeat } });
+  await press(" ", "Space");
+  await press(" ", "Space", false, true);
+  await press(" ", "Space", false, true);
+  assert.equal(await read("clicks"), 1);
+  assert.deepEqual(await read("heard.splice(0)"), ["keydown", "keypress", "keyup"].map(type =>
+    [type, " ", "Space", false, false]));
+
+  await read("typed.focus()");
+  await press("k", "KeyK");
+  assert.deepEqual(await read("heard.splice(0)"), [["keydown", "k", "KeyK", false, false], ["keyup", "k", "KeyK", false, false]]);
+  assert.equal(await read("typed.value"), "");
+  await press("A", "KeyQ", true);
+  await press("A", "KeyQ", true, true);
+  assert.equal(await read("typed.value"), "AA");
+  assert.deepEqual(await read("heard.splice(0).filter(e => e[0] === 'keydown')"), [
+    ["keydown", "A", "KeyQ", true, false], ["keydown", "A", "KeyQ", true, true],
+  ]);
+  await input({ type: "paste_text", text: "日" });
+  assert.equal(await read("typed.value"), "AA日");
+  assert.deepEqual(await read("heard"), []);
+  await press(" ", "Space");
+  await press(" ", "Space", false, true);
+  assert.equal(await read("typed.value"), "AA日  ");
+
+  await read('typed.addEventListener("keydown", e => { window.comma = [e.key, e.code, e.keyCode]; }, { once: true })');
+  await press(",", "KeyM");
+  assert.deepEqual(await read("window.comma"), [",", "KeyM", 188]);
+  const text = '"é"'.repeat(16384);
+  await input({ type: "paste_text", text });
+  assert.equal(await read("typed.value"), "AA日  ," + text);
+});
 
 test("a question from a website goes to Browser at once, and the person's answer goes back", async (t) => {
   const browser = await openForm(t);
@@ -150,6 +202,51 @@ test("a website that asks about a file has the file", async (t) => {
   assert.equal(await browser.read("answer.textContent"), "uploaded");
 });
 
+for (const moment of ["before", "after"]) test(`a file that a question kept from its field is not called given: ${moment} the field is found`, async (t) => {
+  const browser = await openForm(t);
+  await browser.click(FILE);
+  const chooser = await until(() => browser.quick().file_chooser.request_id, "the question for a file");
+  const upload = { type: "file_upload", request_id: chooser, file_name: "plan.txt", mime_type: "text/plain", content_base64: "cGxhbg==" };
+  const { _cdp: cdp } = browser.page;
+  const { request } = cdp;
+  const pageAsks = async () => {
+    void request.call(cdp, "Runtime.evaluate", { expression: "alert('Hello')" }).catch(() => {});
+    await until(() => cdp.question, "the page's question");
+  };
+  cdp.request = async function (method, ...rest) {
+    if (method !== "DOM.resolveNode") return request.call(cdp, method, ...rest);
+    cdp.request = request;
+    if (moment === "before") await pageAsks();
+    const found = await request.call(cdp, method, ...rest);
+    if (moment === "after") await pageAsks();
+    return found;
+  };
+  const sent = await within(5000, "the answer about the file", browser.input(upload));
+  assert.equal(sent.accepted, false);
+  assert.equal(sent.file_upload, undefined);
+  await browser.answer(browser.quick().page_question, true);
+  assert.equal(browser.quick().file_chooser.request_id, chooser, "the website still asks");
+  assert.equal((await within(5000, "the file", browser.input(upload))).accepted, true);
+  assert.equal(browser.quick().page_question.message, "Got plan.txt");
+});
+
+test("one file choice gives the website one input and one change", async (t) => {
+  const browser = await openForm(t);
+  await browser.read(`{
+    const field = document.querySelector('input[type=file]');
+    field.oninput = () => answer.textContent += "input ";
+    field.onchange = () => answer.textContent += field.files[0].name;
+  }`);
+  await browser.click(FILE);
+  const chooser = await until(() => browser.quick().file_chooser.request_id, "the question for a file");
+  const sent = await within(5000, "the file", browser.input({
+    type: "file_upload", request_id: chooser, file_name: "plan.txt", mime_type: "text/plain", content_base64: "cGxhbg==",
+  }));
+  assert.equal(sent.accepted, true);
+  assert.equal(sent.file_upload.file_name, "plan.txt");
+  assert.equal(await browser.read("answer.textContent"), "input plan.txt");
+});
+
 test("a half-filled page is left only when the person says so", async (t) => {
   const browser = await openForm(t);
   await browser.click(INPUT);
@@ -175,13 +272,22 @@ test("a busy page stays open and comes back by itself", async (t) => {
   await browser.input({ type: "paste_text", text: "a long letter" });
   const work = browser.click(WORK);
   await until(() => browser.asked.includes("/busy"), "the page's long work");
-  const state = await within(6500, "the state of a busy page", browser.state());
+  const state = await within(4000, "the state of a busy page", browser.state());
   assert.equal(state.url, `${browser.origin}/form`);
   assert.equal(state.title, "Form");
   assert.equal(browser.quick().url, `${browser.origin}/form`);
   assert.equal((await work).accepted, true);
   assert.equal(await browser.read("answer.textContent"), "worked");
   assert.equal(await browser.read("typed.value"), "a long letter");
+});
+
+test("a click that leads to a page which does not begin is taken, and the page before it stays", async (t) => {
+  const browser = await openForm(t);
+  await browser.read(`answer.innerHTML = '<button onclick="location.href = String.fromCharCode(47) + this.textContent">slow</button>'`);
+  const clicked = await within(4000, "the click", browser.click(ANSWER));
+  assert.equal(clicked.accepted, true);
+  await until(() => browser.asked.includes("/slow"), "the question for the next page");
+  assert.equal((await within(4000, "the state of the page", browser.state())).url, `${browser.origin}/form`);
 });
 
 test("a half-filled page that the person closes goes without a wait", async (t) => {
@@ -232,6 +338,155 @@ test("a site that asks for an address learns that none can be used, and the pers
   assert.deepEqual([about, site], ["address", new URL(browser.origin).host]);
   // The notice belongs to the site that asked.
   assert.equal(walletNoticeOf({ ...browser.page, url: "https://other.example/", _cdp: { walletRuntime: browser.page._cdp.walletRuntime } }), null);
+});
+
+test("a form posts once in the one window or in the frame it names", async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  await page.addInitScript(walletInitScript(normalizeWalletBridge({ accounts: [] })));
+  const shop = "https://shop.example/";
+  const posts = [], opened = [];
+  context.on("page", (other) => opened.push(other.url()));
+  let html;
+  // The mouse needs no function of the page, and some of these pages have spoiled theirs.
+  const pressButton = async () => {
+    const { x, y } = await page.evaluate(() => {
+      const place = document.getElementsByTagName("button")[0].getBoundingClientRect();
+      return { x: place.x + place.width / 2, y: place.y + place.height / 2 };
+    });
+    await page.mouse.click(x, y);
+  };
+  await context.route("**/*", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") posts.push([request.url(), request.postData()]);
+    const body = request.url() === shop ? html : request.url().endsWith("/holder")
+      ? '<iframe name="receipt" src="https://other.example/initial"></iframe>' : "<title>Result</title>";
+    return route.fulfill({ contentType: "text/html", body });
+  });
+  for (const [before, target, button, framed, attributes = ""] of [
+    ['<input id="receipt">', "receipt", "", false],
+    ['<base target="receipt">', "", "", false],
+    ["", "", "", false, `onsubmit="this.target='_blank'"`],
+    ['<script>document.addEventListener("submit", e => { e.target.target = "_blank"; })</script>', "", "", false],
+    ["", "_blank", "", false, 'onsubmit="event.stopPropagation()"'],
+    ['<base target="_blank">', "", "", false, 'target=""'],
+    ['<base target="_blank"><iframe name="receipt" src="/initial"></iframe>', "receipt", 'formtarget=""', false],
+    ["", "_blank", "", false],
+    ['<script>var receipt = "text"</script><iframe name="receipt" src="/initial"></iframe>', "receipt", "", true],
+    ['<iframe src="/holder"></iframe>', "receipt", "", true],
+    ['<iframe src="https://other.example/holder"></iframe>', "receipt", "", true],
+    ['<iframe name="receipt" src="/initial"></iframe>', "receipt", 'formtarget="_blank"', false],
+    // A number is a name too, and on a page of another origin it is also a frame's place.
+    ['<iframe src="https://other.example/holder"></iframe>', "0", "", false],
+    ['<iframe name="0" src="/initial"></iframe>', "0", "", "0"],
+    // Chromium opens a window for a name like this one, also when a frame has it.
+    ['<iframe name="a&#10;&lt;" src="/initial"></iframe>', "a&#10;&lt;", "", false],
+    // The names of a page's own things do not stand in for what Browser asks them.
+    ['<output form="own" name="getAttribute"></output><output form="own" name="setAttribute"></output><output form="own" name="removeAttribute"></output>',
+      "_blank", "", false, 'id="own"'],
+    ['<img name="querySelector"><base target="_blank">', "", "", false],
+    ['<script>window.HTMLFormElement = Element.prototype.getAttribute = null</script>', "_blank", "", false],
+    ['<script>var length = 0</script><iframe name="receipt" src="/initial"></iframe>', "receipt", "", true],
+    ['<iframe name="toString" src="/initial"></iframe>', "toString", "", "toString"],
+    // A page can put something of its own where its next frame would be.
+    ['<script>Window.prototype[0] = "a"</script>', "receipt", "", false],
+    ['<script>Window.prototype[0] = window</script>', "receipt", "", false],
+    ['<script>Window.prototype[0] = { name: "receipt" }</script>', "receipt", "", false],
+    ['<script>Window.prototype[1] = window</script><iframe src="/holder"></iframe>', "receipt", "", true],
+    ['<script>Window.prototype[1] = window</script><iframe src="/initial"></iframe>', "receipt", "", false],
+    ['<iframe name="blank" src="/initial"></iframe>', "blank", "", "blank"],
+  ]) {
+    html = `${before}<form method="post" action="/send" ${attributes} ${target ? `target="${target}"` : ""}>
+      <input name="amount" value="5"><button ${button}>Send</button></form>`;
+    for (const direct of [false, true]) {
+      await page.goto(shop);
+      const frame = page.frame({ name: typeof framed === "string" ? framed : "receipt" });
+      const destination = framed || (direct && button) ? frame : page.mainFrame();
+      const moves = [];
+      const record = (changed) => moves.push(changed.url());
+      page.on("framenavigated", record);
+      if (frame) {
+        // Looking up a frame for a cancelled submission must leave its page intact.
+        await page.evaluate(() => {
+          const form = document.forms[0];
+          form.addEventListener("submit", (event) => event.preventDefault(), { once: true });
+          form.requestSubmit();
+        });
+        assert.equal(await frame.title(), "Result");
+      }
+      await Promise.all([
+        destination.waitForURL(shop + "send"),
+        direct ? page.evaluate(() => document.forms[0].submit()) : pressButton(),
+      ]);
+      page.off("framenavigated", record);
+      assert.deepEqual(moves, [shop + "send"]);
+      assert.deepEqual(posts.splice(0), [[shop + "send", "amount=5"]]);
+      assert.equal(page.url(), destination === frame ? shop : shop + "send");
+      assert.deepEqual(opened, []);
+    }
+  }
+});
+
+test("no form and no link opens a window that nobody sees, wherever it stands", async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  await page.addInitScript(walletInitScript(normalizeWalletBridge({ accounts: [] })));
+  const shop = "https://shop.example/";
+  const opened = [];
+  context.on("page", (other) => opened.push(other.url()));
+  let html;
+  await context.route("**/*", (route) => route.fulfill({
+    contentType: "text/html", body: route.request().url() === shop ? html : "<title>Result</title>",
+  }));
+  const receipt = '<iframe name="receipt" src="/initial"></iframe>';
+  const part = (inner) => `<div><template shadowrootmode="open">${inner}</template></div>`;
+  const link = (rest) => `<a ${rest}>Go</a>`;
+  const press = () => page.locator("a, button").first().click();
+  for (const [name, body, act, framed] of [
+    ["form in a part of its own", part('<form method="post" action="/end" target="_blank"><button>Go</button></form>')],
+    ["the same with Enter", part('<form method="post" action="/end" target="_blank"><input></form>'), async () => {
+      await page.locator("input").focus();
+      await page.keyboard.press("Enter");
+    }],
+    ["the same to its frame", part('<form method="post" action="/end" target="receipt"><button>Go</button></form>') + receipt, press, true],
+    ["link in a part of its own", part(link('href="/end" target="_blank"'))],
+    ["link to a name that no frame has", link('href="/end" target="shop"')],
+    ["link to a name in the page's base", `<base target="_blank">${link('href="/end"')}`],
+    ["link that the page sends to a new window", link(`href="/end" onclick="this.target = '_blank'"`)],
+    ["link in a picture", `<svg width="90" height="90"><a href="/end" target="_blank"><rect width="90" height="90"></rect></a></svg>`,
+      () => page.locator("rect").click()],
+    ["link to a frame", link('href="/end" target="receipt"') + receipt, press, true],
+    ["script to a frame", receipt, () => page.evaluate(() => { open("/end", "receipt"); }), true],
+    ["script to a name that no frame has", "", () => page.evaluate(() => { open("/end", "shop"); })],
+    ["script to an empty name", "", () => page.evaluate(() => { open("/end", ""); })],
+    ["link beside a text in the place of a frame", `<script>Object.prototype[0] = "a"</script>${link('href="/end" target="shop"')}`],
+    ["link beside the page itself in the place of a frame", `<script>Window.prototype[0] = window</script>${link('href="/end" target="shop"')}`],
+    ["link beside a thing with the name of a frame", `<script>Window.prototype[0] = { name: "shop" }</script>${link('href="/end" target="shop"')}`],
+    ["script beside the page itself in the place of a frame", "<script>Window.prototype[0] = window</script>", () => page.evaluate(() => { open("/end", "shop"); })],
+    ["link to a frame called blank", link('href="/end" target="blank"') + '<iframe name="blank" src="/initial"></iframe>', press, "blank"],
+    ["link to blank, which no frame is called", link('href="/end" target="blank"')],
+  ]) {
+    html = body;
+    await page.goto(shop);
+    const place = framed ? page.frame({ name: framed === true ? "receipt" : framed }) : page.mainFrame();
+    await Promise.all([place.waitForURL(`${shop}end`), (act || press)()]).catch((error) => assert.fail(`${name}: ${error.message}`));
+    assert.equal(page.url(), framed ? shop : `${shop}end`, name);
+    assert.deepEqual(opened, [], name);
+  }
+  // What a page does itself with a press stays its own.
+  html = `<base target="_blank">${link('href="#" onclick="document.title = \'pressed\'; return false"')}`;
+  await page.goto(shop);
+  await press();
+  assert.equal(await page.title(), "pressed");
+  assert.equal(page.url(), shop);
+  await until(async () => await page.locator("a").getAttribute("target") === null, "the link is as the page made it");
+  assert.deepEqual(opened, []);
 });
 
 // Browser has one page. A link that saves a file leaves it, and what stands in

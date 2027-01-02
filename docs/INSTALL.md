@@ -1,37 +1,38 @@
 # Installing ElastOS
 
-## Current isolation and target boundary
+This guide says how to install, update, repair and remove Home. What version 3
+does, and what it does not do yet, is in the [release notes](RELEASE_3.0.md).
+[SECURITY.md](../SECURITY.md) says what Home protects and what is still open.
 
-First-party apps run as web projections in the browser's opaque sandboxed
-frames. Runtime checks each app's signed launch token and actor before it performs an effect.
-Home can currently obtain every app's capability, so a compromised Home can
-reach those apps' authority. The target limits Home to delegation and gives each
-app a separate, revocable capability. The WASM Component authoring path runs in
-Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
+**Updating from 2.0.2?** Once Home finishes the update to version 3, it cannot
+go back to version 2. Stop Home with Ctrl+C. [Copy the whole data folder and
+the program](UPGRADE_FROM_2.0.2.md#before-the-update) before you install.
+Keep both copies private. You need both to restore 2.0.2.
 
-Providers run as native operating-system processes under the Runtime user's
-account. On macOS, and on Linux x86_64 and aarch64, Runtime starts the
-localhost, object, chain, DID, wallet and model providers and the local AI
-engine inside an operating-system box. Each box holds only the rights compiled
-into the signed Runtime. The other native providers, such as IPFS and WebSpace,
-start in such a box too, or not at all. The Browser's virtual machine has a box
-that hides Home's private folders and does not list every right. Terminal in the browser is a
-sealed app without rights of its own; no page starts a program on this computer.
+## Home as a program with an icon
 
-The [data, keys and backups](#data-keys-and-backups) section explains current
-host access and the protection target for hosted and locked self-hosted Homes.
+The website offers **ElastOS Home** for Mac (Apple chip) and Linux when the
+publisher has put it there. You open the download and press **Install**. It
+checks the same signed release as the command below, installs Home to the same
+places, and starts it. From then on Home starts with your computer and needs no
+terminal. A sign in the menu bar or tray says whether Home runs; its menu opens
+Home, stops and starts it, and removes it. Home still starts locked.
 
-The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
-records the remaining gates. Source checks describe this source tree. Accepted
-installed proof binds the exact Runtime, components and app assets to the
-journeys tested on that device.
+The command below stays, and both ways can be used side by side: the icon finds
+a Home that a command started, and stops it too. See
+[Home as a program with an icon](HOME_ICON.md) for how it works, how it is
+published and what its publisher needs.
 
 ## Install from the publisher
 
 The installer looks up signed releases for Linux x86_64/aarch64 and macOS Apple silicon. Intel Mac and other OS families fail closed. The signed release determines which binaries exist for a given platform.
 
-This checkout's installer combines installation, Home setup, and launch into one
-command:
+**Check the publisher's key.** Compare the installer's `Maintainer key:` line
+with this full key. If they differ, press Ctrl+C to stop the installer.
+
+`did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe`
+
+This command installs Home, sets it up and opens it.
 
 ```bash
 curl -fsSL https://elastos.elacitylabs.com/install.sh | bash
@@ -66,6 +67,19 @@ automatic direct reconnection after a restart or local address change. Carrier
 owns peer address resolution. See
 [Community availability](COLLABORATION_NETWORK_PROFILE.md#availability) for
 the bootstrap and connection contract.
+
+On Linux a release has two programs. A system with a new enough C library, such as
+Ubuntu 22.04, Debian 12, Red Hat Enterprise Linux 9 or later, gets the one that can
+load a signed [connection module](CONNECTION_MODULE.md). Every other Linux gets the
+program that needs nothing from the system and cannot load one. Everything else is
+the same in both, and updates keep the program you have. To choose the program that
+runs everywhere yourself:
+
+```bash
+curl -fsSL https://elastos.elacitylabs.com/install.sh | bash -s -- --static
+```
+
+Run the installer again without `--static` to change back.
 
 The installer detects the platform (Linux `x86_64`/`aarch64` or
 macOS Apple silicon), verifies the signed release, installs Runtime, and
@@ -146,9 +160,11 @@ stop after bootstrap.
 The current default Home exposes Assistant, Chat (Community), System, People,
 Wallet, Library, Marketplace, Creator, and Inbox. Documents has no icon: it
 shows a text that you open in Library. On Apple Silicon Macs it also exposes
-Browser. On supported Linux ARM64 computers with KVM, Browser is optional; see [Jetson](#jetson) for `elastos setup --browser`.
-People is installed as a
-separate app capsule; Home presents it but does not own its state or authority.
+Browser. Linux x86-64 uses a remote Browser Engine. For Linux ARM64 with KVM see
+[Jetson](#jetson). Archive and File Viewer also lack icons. People owns its state and authority.
+On a new desktop, Home pins Chat, People, Browser (if available), Library, Wallet,
+Marketplace and System beside Assistant and Apps in the Dock. On a phone, the Dock
+shows Assistant and the first four available apps in that list. Creator starts unpinned.
 
 Native Windows is not an accepted install target today. The current product
 direction is a local Linux Runtime inside WSL2 with a small Windows launcher.
@@ -181,11 +197,20 @@ See [Getting started](GETTING_STARTED.md#source-built-trusted-source-example)
 for an explicit `source add` example. Use the public installer when testing the
 published install path.
 
+## Read a book or play a game
+
+Home includes Media Viewer, Nonogram Advance and GBA Emulator. In Library,
+open an EPUB book, a CBZ comic or a 3D model (GLB, OBJ or STL) to see it in
+Media Viewer.
+
+Select Nonogram Advance in the launcher to play. GBA Emulator starts the
+game and keeps your saved progress in your Home. An update adds any missing
+apps and keeps saved games from an earlier installation.
+
 ## Optional components
 
-The Home profile in this checkout includes Documents, Library, Kubo and the
-IPFS provider. Running an additional setup command for those components repeats
-the default selection. A published release uses its own signed manifest.
+The Home profile also includes Documents, Library, Kubo and the IPFS provider.
+A published release uses its own signed manifest.
 
 Add site-serving tools when operating a website. They are there for Linux only.
 On a Mac, `setup` skips them and `elastos site serve` does not work:
@@ -272,13 +297,13 @@ The image needs [Linux 6.2 or newer](#install-from-the-publisher). Check it with
 
 Home and chat use the ordinary user account. Browser uses the local Engine's
 virtual machine on Apple Silicon Macs and supported Linux ARM64 hosts with KVM.
-On Linux, Marketplace lists Browser with its setup command. To turn it on, run
+On Linux ARM64, Marketplace lists Browser with its setup command. To turn it on, run
 `elastos setup --browser` in a terminal as the user who installed Home. The
 command installs the signed Browser helpers, shows the host access changes and
 asks for administrator approval. It then downloads and verifies the image with
 progress. Close Home and start it again with `elastos home --browser`.
 
-The Linux installer and ordinary `elastos setup` leave Browser preparation to
+The Linux ARM64 installer and ordinary `elastos setup` leave Browser preparation to
 your choice until you enable it. Home lists Browser on supported Linux ARM64
 computers; opening it before setup explains the command and restart. After you
 enable Browser, ordinary setup refreshes its signed helpers and image during
@@ -287,8 +312,11 @@ image on demand. Apple Silicon setup continues to prepare its helpers and image
 before Home starts. The image
 streams to disk with progress; a transfer stops after 30 seconds without data.
 Runtime keeps the committed Browser profile separate from the image during
-reopen and updates. Linux x86-64 keeps Browser hidden and retires helpers and
-images from unsupported releases while preserving Browser profiles.
+reopen and updates. On Linux x86-64 Home can open Browser with a remote engine.
+Setup removes obsolete helpers and images and keeps Browser profiles. This
+computer cannot run a local Browser Engine. Open Browser and choose **More**
+then **Settings**. Under **Pages are shown by**, select a computer that offers
+a remote engine. Under **Pages go out through**, select the connection to use.
 
 To remove Browser host access, close Browser and run this before uninstalling:
 
@@ -323,7 +351,7 @@ through a tunnel. Use it in the board's own browser.
 
 To use Home in the board's own browser, add a security key (USB) to your
 account. It must be a FIDO2 key with a PIN or fingerprint. On the computer,
-sign in through the tunnel, open System, choose Accounts and select Add passkey
+sign in through the tunnel, open This Home, choose Accounts and select Add passkey
 (admins only). Confirm with your current passkey, then create the new passkey
 on the security key. Then plug the key into the board, open
 `http://localhost:8090/home/` in the board's browser and select Use passkey.
@@ -331,6 +359,11 @@ Use `localhost` there too: the key does not work at `127.0.0.1` or at the
 board's network address.
 
 ## How updates reach your Home
+
+Open Search and type **This Home**. In German, type **Dieses Home** or **This Home**.
+Choose **About** to check for updates. You can also search for **Updates**,
+**Passkeys** or **Recovery Kit** to go straight to that part of **This Home**.
+The **System** app can stay open in a separate window.
 
 Updates are pull only. Nothing is pushed to your Home. The publisher's seed
 keeps the signed release, and your Home asks for it.
@@ -342,11 +375,20 @@ your name or installed version. The Community server belongs to the same
 publisher and does get your name:
 [Contact requests by DID](../SECURITY.md#contact-requests-by-did). When Home finds
 an update, Inbox shows an admin "Update available". An admin can stop these checks with
-**Check for updates automatically** in **System > About**.
+**Check for updates automatically** in **This Home > About**.
 
-System also asks while it is open, whatever that switch says: every 5 seconds while
-it is visible (every 2 seconds while Home restarts) and every 30 seconds while it
-is hidden. The Runtime reuses a check that is less than 30 seconds old.
+Even with automatic checks off, This Home and System ask Runtime for update status.
+The sealed System app refreshes Updates after 3 idle seconds during an update
+or 30 seconds otherwise. Hiding the app stops its timer.
+
+**Open updates**, **Update Home** and settings such as **Passkeys** open
+**This Home**. While visible, this page asks every 5 seconds, every 1 second while
+an update is queued, staged, downloaded or verified, and every 2 seconds during
+a restart. It still asks every 30 seconds while the tab is hidden. Close the
+page to stop these requests.
+
+Runtime reuses a check for 30 seconds, or up to 10 minutes while
+either window is open. After that, it can contact the update server again.
 
 **What a check does.** The Runtime opens one Carrier connection to the trusted
 source saved in `sources.json` during install. It asks for the latest signed
@@ -357,12 +399,12 @@ release is refused. The `discovery_uri` and `ipns_name` fields in
 `sources.json` are shown but not used to find updates. If the Carrier
 connection fails, the check fails.
 
-**What System shows.** The Home update heading names the offered version. During
-the download, System shows progress and keeps the signed release notes visible
+**What This Home shows.** The Home update heading names the offered version. During
+the download, This Home shows progress and keeps the signed release notes visible
 under "What's new", above the update button. The Version row shows the installed
 version.
 
-**Local app files.** Home answers HTTP first; the file check runs in the background ("checking local app files"). The first start moves files under AppCapsules, ElastOS, Local, Users, and UsersAI onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. Files that an app you wrote or fetched yourself saved in `ElastOS` outside `Documents` stay on disk and encrypted, and v3.0 opens them for no program: before you upgrade, let that app copy them to another folder it may use. While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops when identity/device.key beside credentials.json cannot be read, with that plain sentence.
+**Local app files.** Home answers HTTP first; the file check runs in the background ("checking local app files"). The first start moves files under AppCapsules, ElastOS, Local, Users, and UsersAI onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. Files that an app you wrote yourself for 2.0.2 saved stay on disk and encrypted until you give them to [the app with the same name](UPGRADE_FROM_2.0.2.md#if-you-made-an-app-for-202). While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops when identity/device.key beside credentials.json cannot be read, with that plain sentence.
 
 **Approve and restart.** You approve the update with your passkey for that
 exact release. The Runtime always downloads the new Runtime binary and
@@ -379,9 +421,9 @@ restarts Home. A download fails only after 30 seconds without data.
 restored. An update sets aside what the way back needs, and begins only when
 that, its files and 2 GB more fit on the disk. So the previous release comes back and
 starts when the disk has filled up meanwhile, and without a connection. If the
-computer loses power while Home restarts, run
-`elastos home --browser` afterwards: it finishes the update or goes back to the
-previous release. The version that ran the update decides how; see
+computer loses power while Home restarts, run `elastos home --browser` when
+power returns and follow Home's instructions. If recovery stops, keep the
+files in place. For help with your version, see
 [Recover an interrupted update](#recover-an-interrupted-update).
 
 **Terminal.** From a terminal, check or install in place:
@@ -392,8 +434,8 @@ elastos update
 ```
 
 A terminal update or Undo leaves Home stopped, even if it was running before.
-Start it again with `elastos home --browser`. An update from System restarts
-Home by itself. While System installs an update, `elastos update` and Undo say so
+Start it again with `elastos home --browser`. An update from This Home restarts
+Home by itself. While This Home installs an update, `elastos update` and Undo say so
 and change nothing: let that update finish, then run the command again.
 
 After install, the web is used only to look up the publisher's current Carrier
@@ -429,13 +471,19 @@ After the update to 3.0 has finished, no command brings 2.1, 2.0.2 or older back
 those releases cannot open the app files that 3.0 has moved. Keep a copy if you
 may want to run your present release again:
 
-1. In System, choose **Download Recovery Kit** and keep the file outside Home.
+1. In This Home, choose **Download Recovery Kit** and keep the file outside Home.
 2. Stop Home, and leave it stopped until the copy is complete.
 3. Copy the whole data directory and the Runtime binary with their file rights,
    for example with `cp -a`. The table in [Installed files](#installed-files)
    says where they are.
 4. Have at least 5 GB free, or 10 GB if you use Browser. Start Home and update.
-   Keep the computer powered and do not close it until Home is back.
+   Keep the computer powered and do not close it until Home is back. Do not change
+   Home's folders in that time.
+
+**Did the version check time out?** The 2.0.2 updater gives the new program
+5 seconds to report its version. On a slow or busy computer, the first start
+can take longer. If you see `version check timed out`, the update stopped.
+Home stays on 2.0.2. Try the update again.
 
 The copy holds your keys, wallets and files, and opens them without a passphrase,
 also after you set one in 3.0. Protect it as you protect Home.
@@ -456,9 +504,14 @@ often apps used a right, the pools and shares in Custody, and your No to the pub
 list of channels. A Recovery Kit of 2.1 also brings back the keys of what you published
 in Creator.
 
-You cannot go back from 3.0 to 2.1 with Undo. Undo then says "This Home cannot go back
-from 3.0.0 to 2.1.0-rc.4 with Undo.", gives the reason and changes nothing. To be able
-to run 2.1 again, [copy your data](#before-you-update-to-30) before the update.
+Undo cannot take a Home from 3.0 back to 2.1. It names both versions, gives the
+reason and leaves your Home as it is. For example, on 3.0.0 the first line depends
+on the release you select.
+
+- "This Home cannot go back from 3.0.0 to 2.1.0-rc.4 with Undo."
+- "This Home cannot go back from 3.0.0 to 2.1.0-rc.5 with Undo."
+
+To run 2.1 again, [copy your data](#before-you-update-to-30) before the update.
 
 If a Recovery Kit of a later version has a part that 3.0 does not know, Home restores
 the rest and names that part. Keep that kit, and import it again when a later version
@@ -484,8 +537,9 @@ release is refused.
 
 Undo goes back only to a release with signed app records. Version 3.0 is the
 first that has them, so a Home on 3.0 or later can go back to 3.0.0 at the
-earliest. It cannot go back to 2.1, 2.0.2 or older. Undo then says "This Home cannot
-go back from 3.0.0 to 2.0.2 with Undo.", gives the reason and changes nothing.
+earliest. It cannot go back to 2.1, 2.0.2 or older. For example, if you select
+2.0.2 from 3.0.0, Undo says "This Home cannot go back from 3.0.0 to 2.0.2 with
+Undo.", gives the reason and changes nothing.
 This is not the case where an update does not start: then the previous release
 comes back by itself. [Copy your data](#before-you-update-to-30) before the
 update if you may want 2.0.2 again.
@@ -523,7 +577,7 @@ On 2.0.0 and its test releases from 0.8.0-alpha.25, an update that stops partway
 keeps Home closed until it is recovered. Keep the installation files and data
 in place, and stay connected to the network Home updates over.
 
-1. Run `elastos home --browser`. It finishes recovery of a System update. If it
+1. Run `elastos home --browser` and follow Home's instructions. If it
    says to run `elastos update` again, the update was started with
    `elastos update`: run `elastos update`, then `elastos home --browser`. The
    command first finishes that update or puts the version from before back, and
@@ -543,7 +597,9 @@ in place, and stay connected to the network Home updates over.
    read what you write there. Nobody from ElastOS ever asks for your Recovery Kit,
    its password, your passphrase or a Wallet key: send them to nobody. We are
    fixing this in a later update
-   ([#108](https://github.com/elastos/elastos-runtime/issues/108)).
+   ([#108](https://github.com/elastos/elastos-runtime/issues/108)). The update to 3.0
+   repairs both cases itself after a power cut, at the next sign-in to the computer;
+   on a Linux without `systemd`, only once the program of 3.0 is installed.
 
 A Home with an installed update controller keeps its controller Runtime and
 private receipt in the data directory. The controller of the version that runs
@@ -623,8 +679,9 @@ The maintainer release DID is
 installer's `Maintainer key:` line with the complete DID in the repository
 [README](../README.md#install-from-the-publisher).
 
-An existing Home with the old source pin refuses a release signed by the new
-maintainer. On the Runtimes that still trust the old key, `elastos update`
+The maintainer changed the release signing key because the previous key was
+stored on the public server. An existing Home with the old source pin refuses a
+release signed by the new maintainer. On the Runtimes that still trust the old key, `elastos update`
 reports one line:
 
 ```text
@@ -660,8 +717,15 @@ of that key exists.
 | Trusted sources and verified release | `sources.json` and `installation/` in the data directory | same |
 
 `--install-dir` moves only the binary. Everything else in the data directory is
-yours: identity keys, wallets, recovery material and user files. ElastOS adds
-no login items, launch agents or desktop entries.
+yours: identity keys, wallets, recovery material and user files. With the install
+command, ElastOS adds no login items, launch agents or desktop entries. Only
+[Home as a program with an icon](HOME_ICON.md) starts Home with your computer, and
+its switch turns that off. One exception does not stay and
+does not start Home: while a version before 3.0 updates to 3.0, one entry finishes
+the update at your next sign-in, should the power go. It is
+`~/Library/LaunchAgents/org.elastos.first-update.plist` on a Mac and
+`~/.config/systemd/user/elastos-first-update.service` on Linux. 3.0 removes it
+when it runs, and otherwise the entry removes itself.
 
 The installer adds one line to your login profile so new terminals find
 `elastos`: `~/.zprofile` for zsh; for bash, the first of `~/.bash_profile`,
@@ -692,12 +756,21 @@ The installer stops this installation's Runtime the same way an install does:
 it stops only processes whose ownership records and command match this
 installation, and removes nothing if another process holds them. It then
 removes the binary, the components (including the release scripts and the
-Browser image), the trusted sources, and the verified release, then prints the
+Browser image), the trusted sources, the verified release, and Home's cache
+(`~/.cache/elastos`, on a Mac `~/Library/Caches/elastos`), then prints the
 PATH line the installer added so you can delete it from your login profile. Your data
 directory stays, including Browser profiles and the apps you installed from other
 publishers, so installing again continues with the same identity and the same
-apps. Pass the same `--install-dir` you installed with. An install or update that
-is running or was interrupted stops the removal; finish it first.
+apps. Pass the same `--install-dir` you installed with. The empty file
+`.elastos.install.lock` stays beside the place of the binary, so that an install
+and a removal never work at the same time. You can delete it if you do not want
+Home again.
+
+If an install or update is running, wait for it to finish. If Home has a
+queued or interrupted update, run `elastos home --browser` and follow Home's
+instructions. If the installer asks you to run `install.sh` again, use the
+install command without `--uninstall`. Retry removal after recovery. If
+recovery stops, see [Recover an interrupted update](#recover-an-interrupted-update).
 
 On Linux, the administrator helper owns Browser host access. If you enabled it,
 close Browser and remove that access before uninstalling:
@@ -719,17 +792,46 @@ and separate data backups first; check the
 [storage table](../SECURITY.md#stored-keys-and-recovery) for coverage. If you
 publish apps, copy the `publisher` folder of the data directory too: no Recovery
 Kit contains its key, and without it you can never update or withdraw your apps.
+On another computer the copy opens with the passphrase that this Home had when you
+made it, so write that down with it.
+
+## Current isolation and target boundary
+
+Home draws sealed WebAssembly apps. Only Creator, Custody, Player, Reader and
+File Viewer use separate tabs. Runtime checks each app's signed launch token and actor.
+Home can currently obtain every app's capability, so a compromised Home can
+reach those apps' authority. The target limits Home to delegation and gives each
+app a separate, revocable capability. The WASM Component authoring path runs in
+Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
+
+Providers run as native operating-system processes under the Runtime user's
+account. On macOS, and on Linux x86_64 and aarch64, Runtime starts the
+localhost, object, chain, DID, wallet and model providers and the local AI
+engine inside an operating-system box. Each box holds only the rights compiled
+into the signed Runtime. The other native providers, such as IPFS and WebSpace,
+start in such a box too, or not at all. The Browser's virtual machine has a box
+that hides Home's private folders and does not list every right. Terminal in the browser is a
+sealed app without rights of its own; no page starts a program on this computer.
+
+The [data, keys and backups](#data-keys-and-backups) section explains current
+host access and the protection target for hosted and locked self-hosted Homes.
+
+The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
+records the remaining gates. Source checks describe this source tree. Accepted
+installed proof binds the exact Runtime, components and app assets to the
+journeys tested on that device.
 
 ## Data, keys and backups
 
 Runtime stores keys next to the data they protect in its data home. A complete
 data-folder copy contains the keys needed to read the protected data. Once a Home
 passphrase is set, these keys are encrypted with it, and a copy made since then
-needs that passphrase to open the protected data. The passphrase does not protect
-the rest of the copy, such as your website sign-ins in Browser, your keys for
-online AI and the publisher key. The
+needs that passphrase to open the protected data. That includes your website
+sign-ins in Browser, your keys for online AI and the publisher key. The
 [storage table](../SECURITY.md#stored-keys-and-recovery) says which data stays
-plain. Protect the backup with the same care as the running Home.
+plain. Protect the backup with the same care as the running Home. After an update, or
+after you set the passphrase, Home needs a moment to put your website sign-ins under
+it. Make the copy when **System > Security** no longer says that something can be read.
 
 You can change the passphrase in **System > Security**. A copy from before the change
 still opens with the old passphrase, and a copy made later only with the new one. If
@@ -740,7 +842,7 @@ Close Home before you copy the folder, and copy it when no update is open. A cop
 opens in another place when its ElastOS program is where it was; if not, run the
 installer there once. Its start changes nothing in the folder it came from. Two
 Homes that use the same program file also share its updates, so give a copy its
-own program if you keep both. System's **Download Recovery Kit**
+own program if you keep both. **Download Recovery Kit** in **This Home**
 saves one recovery file. Keep it under your own control, with its optional
 password.
 The [storage table](../SECURITY.md#stored-keys-and-recovery) lists its contents
@@ -782,10 +884,11 @@ With a Recovery Kit and a saved copy of the `Users` folder, keep this order:
    cp -Rpn "$HOME/saved/Users/." "$HOME/Library/Application Support/elastos/Users/"
    ```
 
-   On Linux, the last part is `"$HOME/.local/share/elastos/Users/"`. There, also
-   save and copy back the folder `browser-profiles` beside it: it holds your
-   sign-ins to websites in Browser.
-4. Start Home.
+   On Linux, the last part is `"$HOME/.local/share/elastos/Users/"`.
+4. Start Home. Your sign-ins to websites in Browser do not come along this way,
+   because the lock of the old Home covers them. Only a copy of the whole data
+   folder keeps them. If Browser says that they are under the lock of another Home,
+   choose **Reset profile** in its Settings and sign in to the websites again.
 
 Use hosted accounts only for public demos. Keep wallets, private data and
 recovery material on your own device until
@@ -806,8 +909,11 @@ locked. An unlocked self-hosted Home trusts its owner and their host software.
 The Recovery Kit restores the same Profile signing seed and the same built-in
 Wallet private keys that were in the export. A new passkey controls sign-in
 only; it does not replace those keys. If your device or a Recovery Kit copy was
-stolen, move funds to new wallet keys and create a new Profile before you treat
-the old identity as closed.
+stolen, move funds to new wallet keys. In **This Home > Security**, exchange your identity key.
+If you made and confirmed a **renewal file** before the theft, you need that
+file now. If you never confirmed one, each contact must call you and enter
+your 24 digits. [A stolen identity key](../SECURITY.md#a-stolen-identity-key)
+says what that can and cannot do.
 
 Each new or imported Wallet address has its own key. A Recovery Kit saved
 before then does not hold it, so Home asks you to save a new one.
@@ -831,14 +937,14 @@ accounts are off:
    than, stay as they are. Only what is missing or damaged comes from the Kit.
 
 A guest who lost every passkey creates a new guest account. An admin then chooses
-**Make admin** for it in System > Accounts. After that the guest imports the
-Recovery Kit of the old account in System > Security. Only an admin can bring another
+**Make admin** for it in This Home > Accounts. After that the guest imports the
+Recovery Kit of the old account in This Home > Security. Only an admin can bring another
 account into this Home. Until the admin chooses **Make guest** again, the new account
 can do everything that an admin can.
 
 ### Restore or save a large Recovery Kit
 
-Home and System normally open the Recovery Kit in the browser. If its contents
+The sign-in page and **This Home** normally open the Recovery Kit in the browser. If its contents
 exceed 32 MiB, run this command on the destination Home as its operator. Use the
 original plain or password-protected archive.
 
@@ -847,18 +953,18 @@ elastos recovery-kit stage --file "/path/to/recovery-kit.json"
 ```
 
 The command preserves the input file and prints the path to a small private
-reference. Select that reference in the usual Home or System recovery screen.
+reference. Select that reference on the sign-in page or in **This Home > Security**.
 Use the original kit password when prompted and approve recovery with your
 passkey. A reference works on the Home that prepared it. To restore on another
 Home, take the original archive there and stage it again.
 
 For a large export, run `elastos recovery-kit enable-export` on the Home. In
-System, choose the option to save the Recovery Kit on this Home and approve the
-export. System shows the archive filename inside `recovery-kit-transfer` in the
+**This Home**, choose the option to save the Recovery Kit on this Home and approve the
+export. **This Home** shows the archive filename inside `recovery-kit-transfer` in the
 Home data directory and clearly notes when an unpassworded save is plain text.
 Copy the archive to private offline storage and keep its password if set.
 After you verify your offline copy, remove the saved local `.json` archive and
-its `.reference.json` file in System (`Remove from Home computer`) or with
+its `.reference.json` file in **This Home** (`Remove from Home computer`) or with
 `elastos recovery-kit list` and `elastos recovery-kit remove --sha256 <digest>`
 (or `--all`). Protect the reference like the kit itself. Operators who use a
 custom Home data directory can add `--data-dir <directory>` to any recovery-kit

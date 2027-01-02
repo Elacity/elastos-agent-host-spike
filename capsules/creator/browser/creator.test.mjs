@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { spoken } from "../../../scripts/words.mjs";
 
 import {
   buildPublishBody,
   mintPoolChoices,
   poolRowHidden,
-  libraryOpenQueryForObjectUri,
   attemptConflictFrom,
   buildResumeBody,
   formatRecordedTerms,
@@ -28,16 +28,12 @@ import {
   creatorHandoffUriWithinBounds,
   creatorPublicErrorMessage,
   copyTextToClipboard,
-  libraryHandoffFromQueryObject,
   libraryHandoffApplyPlan,
   feeReplacementStatusCopy,
   FEE_REPLACEMENT_GENERIC_COPY,
   LIBRARY_HANDOFF_BUSY_MESSAGE,
   collectUnfinishedProtectionFolderUris,
   mergeUnfinishedProtectionAnswers,
-  awaitHomeOpenTargetAck,
-  creatorSystemSecurityOpenMessage,
-  creatorSystemSecurityOpenPayload,
   creatorRecoveryCoverageNotice,
   listingShareLink,
   protectSubmitDisabled,
@@ -50,9 +46,13 @@ import {
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   RECOVERY_COVERAGE_NUDGE_STORAGE_KEY,
   safeLocalStorage,
+  resaleSharesText,
+  resellerCutFits,
+  resellerCutOf,
   royaltySplitValidation,
   defaultPoolConnectIntent,
-  resolveMime,
+  mediaTypeOfFile,
+  protectionOfFile,
   scalePriceToBaseUnits,
   creatorMintFrom,
   pendingBudgetMs,
@@ -325,21 +325,23 @@ test("humanSize treats a non-numeric size as zero", () => {
   assert.equal(humanSize("not a number"), "0 B");
 });
 
-test("resolveMime trusts the extension map for types browsers report unreliably", () => {
-  assert.equal(resolveMime({ name: "book.epub", type: "" }), "application/epub+zip");
-  assert.equal(resolveMime({ name: "comic.cbz", type: "application/zip" }), "application/vnd.comicbook+zip");
-  assert.equal(resolveMime({ name: "model.glb", type: "" }), "model/gltf-binary");
-  assert.equal(resolveMime({ name: "notes.md", type: "" }), "text/markdown");
+test("mediaTypeOfFile names the endings that browsers report unreliably", () => {
+  assert.equal(mediaTypeOfFile({ name: "book.epub", type: "" }), "application/epub+zip");
+  assert.equal(mediaTypeOfFile({ name: "comic.cbz", type: "application/zip" }), "application/vnd.comicbook+zip");
+  assert.equal(mediaTypeOfFile({ name: "model.glb", type: "" }), "model/gltf-binary");
+  assert.equal(mediaTypeOfFile({ name: "notes.md", type: "" }), "text/markdown");
+  assert.equal(mediaTypeOfFile({ name: "Model.STL", type: "" }), "model/stl");
 });
 
-test("resolveMime falls back to the browser-reported type for unmapped extensions", () => {
-  assert.equal(resolveMime({ name: "clip.mp4", type: "video/mp4" }), "video/mp4");
+test("mediaTypeOfFile falls back to the browser-reported type for unmapped extensions", () => {
+  assert.equal(mediaTypeOfFile({ name: "clip.mp4", type: "video/mp4" }), "video/mp4");
 });
 
-test("resolveMime falls back to octet-stream when nothing else is known", () => {
-  assert.equal(resolveMime({ name: "mystery", type: "" }), "application/octet-stream");
-  assert.equal(resolveMime({ name: "", type: "" }), "application/octet-stream");
-  assert.equal(resolveMime(undefined), "application/octet-stream");
+test("mediaTypeOfFile falls back to octet-stream when nothing else is known", () => {
+  assert.equal(mediaTypeOfFile({ name: "mystery", type: "" }), "application/octet-stream");
+  assert.equal(mediaTypeOfFile({ name: "", type: "" }), "application/octet-stream");
+  assert.equal(mediaTypeOfFile(undefined), "application/octet-stream");
+  assert.equal(mediaTypeOfFile({ name: "notes.constructor", type: "" }), "application/octet-stream");
 });
 
 const UNSUPPORTED_TYPE_COPY =
@@ -399,6 +401,69 @@ test("RUNTIME_PROTECTABLE_EXTENSIONS matches Runtime's mime_for_name table", () 
   assert.deepEqual([...RUNTIME_PROTECTABLE_EXTENSIONS].sort(), [...known].sort());
 });
 
+test("a file is called media or object as Home will treat it, also when the browser does not know its type", () => {
+  const source = readFileSync(new URL("../../../elastos/crates/elastos-server/src/library.rs", import.meta.url), "utf8");
+  const table = source.slice(source.indexOf("fn mime_for_name("));
+  for (const extension of RUNTIME_PROTECTABLE_EXTENSIONS) {
+    const type = table.match(new RegExp(`"${extension}"[^=]*=> "([^"]+)"`))[1];
+    const kind = /^(audio|video)\//.test(type) ? "media" : "object";
+    for (const said of ["", "application/octet-stream", type]) {
+      assert.equal(protectionOfFile({ name: `My File.${extension.toUpperCase()}`, type: said }), kind, `${extension} ${said}`);
+    }
+  }
+  // What Home does not take is still named by its type, beside the refusal.
+  assert.equal(protectionOfFile({ name: "film.xyz", type: "video/xyz" }), "media");
+  assert.equal(protectionOfFile({ name: "comic.cbz", type: "" }), "object");
+  assert.equal(protectionOfFile(undefined), "object");
+});
+
+for (const path of ["pick", "resume"]) {
+  test(`${path} shows Player and the conversion step for an .mkv with no reported type`, () => {
+    const nodes = new Map();
+    function querySelector(selector) {
+      if (selector === "#fee-replacement" || selector === "[data-custody-readiness]") return null;
+      if (!nodes.has(selector)) {
+        const classes = new Set();
+        nodes.set(selector, {
+          querySelector, querySelectorAll: () => [], parentElement: { querySelector },
+          replaceChildren() {},
+          set className(value) {
+            classes.clear();
+            for (const name of value.split(/\s+/)) if (name) classes.add(name);
+          },
+          classList: {
+            add: name => classes.add(name),
+            remove: (...names) => names.forEach(name => classes.delete(name)),
+            toggle: (name, on) => on ? classes.add(name) : classes.delete(name),
+            contains: name => classes.has(name),
+          },
+        });
+      }
+      return nodes.get(selector);
+    }
+    const app = creator.createCreatorApp({ querySelector }, {});
+    const conversion = querySelector('li[data-stage="transcode"]');
+    conversion.classList.add("hidden");
+    const show = name => {
+      const file = { name, type: "", size: 100 };
+      if (path === "pick") app.onFile(file);
+      else app.showResumeTarget({ ...file, uri: targetUriFor("localhost://root", name) }, "Resuming");
+      assert.equal(querySelector("#drop-title").textContent, name);
+      assert.equal(querySelector("#drop-badge").classList.contains("hidden"), false);
+      return querySelector("#drop-meta-text").textContent;
+    };
+    const video = show("clip.mkv");
+    assert.match(video, /plays in Elacity Player/);
+    assert.doesNotMatch(video, /Reader/);
+    assert.equal(querySelector("#drop-badge").textContent, "media");
+    assert.equal(conversion.classList.contains("hidden"), false);
+    if (path === "resume") assert.match(video, /Resuming/);
+    assert.match(show("paper.pdf"), /opens in Elacity Reader/);
+    assert.equal(querySelector("#drop-badge").textContent, "object");
+    assert.equal(conversion.classList.contains("hidden"), true);
+  });
+}
+
 test("the largest cover is the one Home takes", () => {
   const home = readFileSync(new URL("../../../elastos/crates/elastos-server/src/library.rs", import.meta.url), "utf8");
   const limit = home.match(/RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = ([\d* ]+);/)[1];
@@ -446,6 +511,30 @@ test("summarizeRoyaltyRows treats an empty or missing row list as a zero sum", (
   assert.equal(summarizeRoyaltyRows([]).sum, 0);
   assert.equal(summarizeRoyaltyRows(undefined).sum, 0);
   assert.equal(summarizeRoyaltyRows([{ royalty: "not a number" }]).sum, 0);
+});
+
+test("the reseller's share is taken as it stands, and the rest goes to the royalty holders", () => {
+  const read = ["", "90", "82.5", "95", "0", "95.1", "95.04", "-0.04", "90e", " 9", "1e1"].map((text) => resellerCutOf(text));
+  assert.deepEqual(read, [900, 900, 825, 950, 0, 951, NaN, NaN, NaN, NaN, NaN]);
+  assert.deepEqual([0, 950, 951, -1, NaN].map(resellerCutFits), [true, true, false, false, false]);
+  for (const [cut, percent] of [[0, "0"], [825, "82.5"], [900, "90"], [950, "95"]]) {
+    assert.equal(resaleSharesText(cut), `Of each resale, ${percent}% goes to the person who sells their copy. The rest goes to the royalty holders of the item, as its contract shares it.`);
+  }
+  assert.match(resaleSharesText(951), /^Enter a share from 0 to 95%/);
+  elastosWords.set("de");
+  try {
+    assert.match(resaleSharesText(825), /^Von jedem Weiterverkauf gehen 82,5 % an die Person, .* Der Rest geht an die Inhaber der Tantiemen, /);
+  } finally {
+    elastosWords.set("en");
+  }
+});
+
+test("the page, its field and Library ask for the same most", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const [, page] = read("./creator.js").match(/const RESELLER_CUT_MAX = (\d+);/);
+  const [, field] = read("./index.html").match(/id="reseller-cut"[^>]* max="([\d.]+)"/);
+  const [, library] = read("../../../elastos/crates/elastos-server/src/library.rs").match(/const RESELLER_CUT_MAX: u16 = (\d+);/);
+  assert.deepEqual([page, String(Number(field) * 10), library], ["950", "950", "950"]);
 });
 
 test("the untouched You row keeps the chain default royalty split", () => {
@@ -851,6 +940,13 @@ test("creatorMintFrom returns null when the server sent no such refusal", () => 
   assert.equal(creatorMintFrom(null), null);
 });
 
+test("an approval that may have been sent is not called one that can never settle", () => {
+  for (const [reason, over] of [["approval_rejected", true], ["approval_expired", true], ["maybe_sent", false]]) {
+    const rows = failureDetailRows({ message: "refused", approvalClosed: { reason } });
+    assert.equal(rows.some((row) => row.value.includes("can never settle")), over, reason);
+  }
+});
+
 test("failureDetailRows breaks a failure down from typed fields only", () => {
   const rows = failureDetailRows({
     message: "Runtime custody creator mint is unavailable",
@@ -910,7 +1006,7 @@ test("failureDetailRows names what a wait is waiting for", () => {
     }),
     [
       { label: "Reported", value: "pending" },
-      { label: "Waiting for", value: "the network to confirm the transaction" },
+      { label: "Waiting for", value: "the chain to confirm the transaction" },
     ],
   );
   assert.deepEqual(
@@ -920,7 +1016,7 @@ test("failureDetailRows names what a wait is waiting for", () => {
     }),
     [
       { label: "Reported", value: "pending" },
-      { label: "Waiting for", value: "the network to finalize the confirmed transaction" },
+      { label: "Waiting for", value: "the chain to finalize the confirmed transaction" },
     ],
   );
 });
@@ -1018,7 +1114,7 @@ test("finalityWaitText says the transaction is confirmed and when to expect the 
   assert.match(text, /confirmed/i);
   assert.match(text, /finaliz/i);
   assert.match(text, /about 12 min/);
-  assert.doesNotMatch(text, /waiting for the network to confirm/i);
+  assert.doesNotMatch(text, /waiting for the (?:network|chain) to confirm/i);
   // Past the estimate, or with no estimate, never a time gone by.
   assert.match(finalityWaitText({ readyAt }, (readyAt + 120) * 1000), /any moment now/);
   assert.match(finalityWaitText({ readyAt: null }, 0), /usually about 15 min/);
@@ -1344,6 +1440,34 @@ test("each fail-closed refusal of an earlier attempt offers Start over, never a 
   assert.equal(attemptConflictFrom({ status: "error" }), null);
 });
 
+// Its time ran out in another wallet, or its creator said there that it was not
+// sent. A file from Library or a Resume is no new file, so Protect and list
+// alone meets the same refusal again.
+test("a publication that another wallet may have sent offers Start over and says why", () => {
+  const response = {
+    status: "error",
+    message: "Runtime custody creator mint is unavailable",
+    detail: "This request may be sent already. Look in Wallet under Activity before you start again.",
+    approval_closed: { reason: "maybe_sent" },
+    attempt_conflict: { reason: "approval_handoff_expired", can_start_over: true, can_resume: false },
+  };
+  const error = {
+    message: response.message,
+    detail: response.detail,
+    approvalClosed: response.approval_closed,
+    attemptConflict: attemptConflictFrom(response),
+  };
+  assert.deepEqual(recoveryActionsFor(error), ["start_over"]);
+  assert.equal(creatorPublicErrorMessage(response.detail, error), response.detail);
+  assert.deepEqual(failureDetailRows(error).slice(1), [
+    { label: "Cause", value: response.detail },
+    {
+      label: "Earlier attempt",
+      value: "cannot continue: a request it sent has an unknown outcome. Start over to protect it again",
+    },
+  ]);
+});
+
 test("a saved custody attempt uses the same publish request on Resume", () => {
   for (const reason of ["custody_saved", "custody_holder_update_required", "remote_seal_shares_pending"]) {
     const conflict = attemptConflictFrom({
@@ -1441,7 +1565,7 @@ test("an expired handoff offers Start over for the same file", async () => {
 // as on develop. The `public_metadata` publish stage and its typed failure.
 // ---------------------------------------------------------------------------
 
-const readCreatorSource = () => readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+const readCreatorSource = () => spoken(readFileSync(new URL("./creator.js", import.meta.url), "utf8"));
 
 /** One `GET /api/apps/creator/public-ipfs` body, with the server's names. */
 function ipfsStatus(overrides = {}) {
@@ -1671,25 +1795,11 @@ test("Set aside recovery warns about a possible Wallet confirmation before Start
   assert.match(source, /discard\.textContent = "Start over"/);
 });
 
-test("libraryOpenQueryForObjectUri extracts folder and object URI for valid capsules", () => {
-  assert.deepEqual(
-    libraryOpenQueryForObjectUri("localhost://Users/abc123/Pictures/rc2-notes-light.ddrm"),
-    {
-      uri: "localhost://Users/abc123/Pictures",
-      objectUri: "localhost://Users/abc123/Pictures/rc2-notes-light.ddrm",
-    },
-  );
-  assert.equal(libraryOpenQueryForObjectUri(""), null);
-  assert.equal(libraryOpenQueryForObjectUri("localhost://Documents"), null);
-  assert.equal(libraryOpenQueryForObjectUri("localhost://Documents/"), null);
-  assert.equal(libraryOpenQueryForObjectUri("https://example.com/file.ddrm"), null);
-});
-
 test("a successful listing offers a Marketplace handoff for its listing URI", () => {
   const source = readCreatorSource();
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.match(html, /id="open-marketplace-button"[^>]*>View in Marketplace</);
-  assert.match(source, /target: "marketplace",\s+query: \{ listing_uri: lastListingShareLink \}/);
+  assert.match(source, /if \(lastListingShareLink\) revealInHome\("marketplace", \{ listing_uri: lastListingShareLink \}\)/);
 });
 
 test("boot still offers unfinished mints when gated", () => {
@@ -1752,32 +1862,15 @@ test("gate_open false opens the Creator", async (t) => {
   assert.equal(h.reads.count, 1, "no waiting on a Home that does not share");
 });
 
-test("the Home shell lets Creator open Inbox, Marketplace and System security", () => {
-  const host = readFileSync(new URL("../../home/browser/home-shell-host.js", import.meta.url), "utf8");
-  const creatorTargets = host.split("\n").find((text) => text.trim().startsWith("creator: new Set("));
-  assert.ok(creatorTargets, "the Creator's open targets are declared");
-  assert.match(creatorTargets, /"inbox"/);
-  assert.match(creatorTargets, /"system"/);
-  assert.match(
-    host,
-    /context\.targetId === "creator" && target === "system"[\s\S]*data\.query\.settings !== "security"/,
-    "Creator may open System security settings with a tight query",
-  );
-  assert.match(creatorTargets, /"marketplace"/);
-});
-
-test("creatorSystemSecurityOpenPayload targets System security settings", () => {
-  assert.deepEqual(creatorSystemSecurityOpenPayload("frame-token"), {
-    type: "home:open-target",
-    target: "system",
-    query: { settings: "security" },
-    homeToken: "frame-token",
-  });
-  assert.match(
-    creatorSystemSecurityOpenMessage("", true),
-    /Open Creator from Home to change Recovery settings/,
-  );
-  assert.equal(creatorSystemSecurityOpenMessage("https://home.test", false), "");
+test("Home shows Library, Inbox and Marketplace beside the tab, and Recovery is a question of its own", () => {
+  const runtime = readFileSync(new URL("../../../elastos/crates/elastos-server/src/api/gateway_home_tab.rs", import.meta.url), "utf8");
+  const places = JSON.parse(runtime.match(/let there = (\[[^\]]*\]);/)[1]);
+  const source = readCreatorSource();
+  const asked = [...source.matchAll(/revealInHome\("([a-z]+)"/g)].map(([, place]) => place).sort();
+  assert.deepEqual(asked, ["inbox", "library", "marketplace"]);
+  for (const place of asked) assert.ok(places.includes(place), place);
+  assert.match(source, /tab\.client\.ask\("home:recovery"\)/);
+  assert.match(runtime, /Wish::Recovery \{\} => app == CREATOR_CAPSULE_ID/);
 });
 
 test("Creator handoff URI accepts 512 characters and rejects 513", () => {
@@ -1841,21 +1934,6 @@ test("collectUnfinishedProtectionFolderUris discovers nested Library folders", a
   assert.ok(listed.has("localhost://home/Videos"));
 });
 
-test("libraryHandoffFromQueryObject parses shell navigate queries", () => {
-  assert.deepEqual(
-    libraryHandoffFromQueryObject({
-      library_uri: "localhost://home/Documents/My Video.mp4",
-      library_revision: "rev:1",
-      library_name: "My Video.mp4",
-    }),
-    {
-      uri: "localhost://home/Documents/My Video.mp4",
-      revision: "rev:1",
-      name: "My Video.mp4",
-    },
-  );
-});
-
 test("mergeUnfinishedProtectionAnswers deduplicates by object URI", () => {
   const merged = mergeUnfinishedProtectionAnswers([
     { unfinished: [{ uri: "localhost://a/file.mp4", name: "file.mp4" }] },
@@ -1868,8 +1946,8 @@ test("Creator names the wallet step only when the server reports an account prob
   const ambiguous = "Runtime custody failed for eip155:8453";
   assert.equal(creatorPublicErrorMessage(ambiguous), "This Home could not protect the file.");
   assert.equal(creatorPublicErrorMessage("Runtime custody mint failed"), "This Home could not protect the file.");
-  assert.match(creatorPublicErrorMessage(ambiguous, { walletDefault: {} }), /Open Wallet.*default account/);
-  assert.match(creatorPublicErrorMessage(ambiguous, { walletDrift: {} }), /original account as the default/);
+  assert.match(creatorPublicErrorMessage(ambiguous, { walletDefault: {} }), /Open Wallet.*default address/);
+  assert.match(creatorPublicErrorMessage(ambiguous, { walletDrift: {} }), /Use by default at its original address/);
   assert.equal(creatorPublicErrorMessage("Choose a file."), "Choose a file.");
 });
 
@@ -2174,66 +2252,6 @@ test("libraryHandoffFromSearchParams reads Library launch query fields", () => {
     null,
     "library_revision is required",
   );
-});
-
-test("awaitHomeOpenTargetAck waits for a Home open-target result", async () => {
-  const posts = [];
-  const listeners = new Map();
-  const topWindow = {
-    postMessage(payload, origin) {
-      posts.push({ payload, origin });
-    },
-  };
-  const selfWindow = {
-    addEventListener(type, callback) {
-      if (!listeners.has(type)) {
-        listeners.set(type, []);
-      }
-      listeners.get(type).push(callback);
-    },
-    removeEventListener(type, callback) {
-      const values = listeners.get(type) || [];
-      listeners.set(type, values.filter((entry) => entry !== callback));
-    },
-    setTimeout() {
-      return 0;
-    },
-    clearTimeout() {},
-    dispatchEvent(event) {
-      for (const callback of listeners.get(event.type) || []) {
-        callback(event);
-      }
-    },
-  };
-  const waiting = awaitHomeOpenTargetAck({
-    homeParentOrigin: "https://home.test",
-    homeToken: "creator-token",
-    target: "system",
-    query: { settings: "security" },
-    topWindow,
-    selfWindow,
-    randomUUID: () => "open-target-ack-test",
-  });
-  assert.equal(posts.length, 1);
-  assert.deepEqual(posts[0].payload, {
-    type: "home:open-target",
-    target: "system",
-    query: { settings: "security" },
-    homeToken: "creator-token",
-    requestId: "open-target-ack-test",
-  });
-  selfWindow.dispatchEvent({
-    type: "message",
-    source: topWindow,
-    origin: "https://home.test",
-    data: {
-      type: "home:open-target-result",
-      requestId: "open-target-ack-test",
-      target: "system",
-      ok: true,
-    },
-  });
-  assert.equal(await waiting, true);
 });
 
 test("listingShareLink prefers a published listing_uri and falls back to mint id", () => {

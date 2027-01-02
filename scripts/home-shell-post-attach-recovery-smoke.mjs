@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-wallpaper-20261030b";
 const requests = [];
@@ -219,9 +220,9 @@ class FakeEventSource {
 const summary = {
   authority: { signed_in: true },
   active_shell: {
-    active: "home-gui",
+    active: "home-desk",
     candidates: [
-      { name: "home-gui", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
+      { name: "home-desk", title: "Home GUI", role: "shell", launchable: true, route: "/apps/home/" },
       { name: "home-cli", title: "Home CLI", role: "shell", launchable: true, route: "/apps/home-cli/" },
     ],
   },
@@ -325,13 +326,9 @@ globalThis.fetch = async (url, init = {}) => {
     return jsonResponse({ active: summary.active_shell.active });
   }
   if (url === "/api/apps/home/launch") {
-    if (body?.target === "home-gui") {
+    if (body?.target === "home-desk") {
       rootShellLaunchCount += 1;
-      return jsonResponse({
-        attach_kind: "iframe",
-        route: "/apps/home-gui/?shell_mode=root&home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=gui-token",
-        target: "home-gui",
-      });
+      return jsonResponse(VIEW);
     }
     if (body?.target === "system") {
       return jsonResponse({
@@ -431,7 +428,7 @@ await waitFor(
 
 click(recoveryHome);
 await waitFor(
-  () => requests.some((request) => request.url === "/api/apps/home/active-shell" && request.body?.active === "home-gui"),
+  () => requests.some((request) => request.url === "/api/apps/home/active-shell" && request.body?.active === "home-desk"),
   "post-attach recovery did not drive the explicit Desktop recovery path",
   () => ({ requests }),
 );

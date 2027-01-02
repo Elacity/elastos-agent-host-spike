@@ -143,6 +143,8 @@ def make_source_capsules(root):
         ),
     )
     (nonogram / "nonogram.gba").write_bytes(b"nonogram-rom")
+    for notice in ("LICENSE", "ATTRIBUTION.md"):
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "capsules/gba-nonogram" / notice, nonogram / notice)
     (nonogram / "icons").mkdir(parents=True)
     (nonogram / "icons" / "icon.svg").write_text("<svg></svg>\n", encoding="utf-8")
     for size in [32, 64, 128, 256]:
@@ -321,6 +323,29 @@ def assert_source_archive_overlay(stamper):
                 raise AssertionError("install path failure changed the installation")
 
 
+def assert_chat_default_sources(stamper):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for folder, execution in (("", "web-projection"), ("app", "component")):
+            source = Path("capsules/chat-room") / folder
+            card = ROOT / source if folder else ROOT / "scripts/fixtures/former-pages/chat-room"
+            manifest = json.loads((card / "capsule.json").read_text())
+            entrypoint = manifest["entrypoint"]
+            data = root / execution
+            installed = data / "capsules/chat-room"
+            for directory in (root / source, installed):
+                write_json(directory / "capsule.json", manifest)
+                (directory / entrypoint).parent.mkdir(parents=True, exist_ok=True)
+                (directory / entrypoint).write_bytes(execution.encode())
+            components = data / "components.json"
+            write_json(components, {})
+            stamper.stamp_component_capsules(components, data, root, "darwin-arm64", ["chat-room"])
+            entry = json.loads(components.read_text())["capsules"]["chat-room"]
+            expected = "sha256:" + sha256(root / source / entrypoint)
+            if entry["execution"] != execution or entry["entrypoint_sha256"] != expected:
+                raise AssertionError(f"wrong default Chat source for {execution}")
+
+
 def assert_setup_order():
     setup = (ROOT / "scripts" / "setup-source-home.sh").read_text(encoding="utf-8")
     main = setup.split('echo "[setup-source-home] repo:', 1)[1]
@@ -418,11 +443,10 @@ def run_smoke():
         raise AssertionError(
             "components.json must install Elacity Reader from its capsule tree"
         )
-    # Protected content ships after 0.8.0: a release Home installs the Player
-    # and the Reader only with `setup --with`; a source Home may still carry them.
-    for capsule, label in [("elacity-player", "Elacity Player"), ("elacity-reader", "Elacity Reader")]:
-        if capsule in source_components["profiles"]["home"]["components"]:
-            raise AssertionError(f"profile home must not include {label} in 0.8.0")
+    # Both source and release Homes carry these viewers and the bundled game.
+    for capsule in ("elacity-player", "elacity-reader", "media-viewer", "gba-emulator", "gba-nonogram"):
+        if source_components["profiles"]["home"]["components"].count(capsule) != 1:
+            raise AssertionError(f"Home must install {capsule} exactly once")
 
     with tempfile.TemporaryDirectory() as temp:
         temp_root = Path(temp)
@@ -434,6 +458,19 @@ def run_smoke():
         make_source_capsules(root)
         make_installed_capsules(root, data_dir)
         make_kubo_rewritten_components(components_path)
+        for notice in ("LICENSE", "ATTRIBUTION.md"):
+            file = data_dir / "capsules/gba-nonogram" / notice
+            original = file.read_bytes()
+            file.write_bytes(b"changed")
+            before = tree_hashes(data_dir)
+            try:
+                stamper.stamp_component_capsules(components_path, data_dir, root, "darwin-arm64", ["gba-nonogram"])
+            except SystemExit as error:
+                if notice not in str(error) or tree_hashes(data_dir) != before:
+                    raise AssertionError("notice mismatch must stop before stamping") from error
+            else:
+                raise AssertionError(f"stamp accepted changed {notice}")
+            file.write_bytes(original)
         write_json(
             managed_state_path,
             {
@@ -562,6 +599,7 @@ def run_smoke():
             raise AssertionError("unsafe cleanup probe modified protected user data")
 
     assert_source_archive_overlay(stamper)
+    assert_chat_default_sources(stamper)
     assert_setup_order()
     print("PASS source-home capsule inventory smoke")
 

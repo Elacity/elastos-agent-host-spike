@@ -13,12 +13,9 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use aes_gcm::{
-    aead::{Aead, Payload},
-    Aes256Gcm, KeyInit, Nonce,
-};
 use anyhow::{anyhow, Context};
 use base64::Engine as _;
+use elastos_common::held_path::{self, NameKind};
 use elastos_common::localhost::rooted_localhost_fs_path;
 use elastos_runtime::auth::{
     validate_principal_root_protection, AuthChallengeV1, AuthSessionGrantV1, PrincipalId,
@@ -33,13 +30,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::auth_state_files::{
-    ensure_regular_auth_parent, home_key, home_mutex, observe_optional_regular_file_identity,
-    open_regular_lock_file, regular_file_identity_from_metadata, sync_parent_directory,
-    write_secret_bytes_atomic, write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
+    ensure_own_data_root, ensure_regular_auth_parent, home_key, home_mutex,
+    observe_optional_regular_file_identity, open_regular_lock_file,
+    regular_file_identity_from_metadata, sync_parent_directory, write_secret_bytes_atomic,
+    write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
 };
-use crate::home_key_custody::SecretKey32;
+use crate::crypto::sign_in_domain;
 use crate::host_lock::FileLock;
-use reads::{RootDataKey, PUT_BACK_BOTH};
+use reads::PUT_BACK_BOTH;
 
 #[path = "auth_creator_kit_coverage.rs"]
 mod creator_kit_coverage;
@@ -47,8 +45,11 @@ pub(crate) mod envelope_bound;
 mod object_adapter;
 #[cfg(all(test, unix))]
 pub(crate) use object_adapter::before_the_next_object_commit;
+#[cfg(unix)]
+use object_adapter::commit_staged_object;
 pub(crate) use object_adapter::{
     principal_root_object_content_bound, protect_legacy_plaintext_principal_root_object,
+    PrincipalRootObjectPrecondition,
 };
 use object_adapter::{
     read_principal_root_object_locked, read_protected_principal_root_object_file,
@@ -137,6 +138,7 @@ mod owner_audit;
 pub(crate) mod reads;
 #[cfg(unix)]
 pub(crate) mod recovery_archive_custody;
+mod root_keys;
 pub(crate) mod setup_lifecycle;
 #[cfg(all(test, unix))]
 use reads::stored_principal_kind;
@@ -150,6 +152,7 @@ pub(crate) use reads::{
     owner_setup_pending, principal_stored_localhost_root, stored_principal_record,
 };
 use reads::{scan_principal_root_with_protection, validate_principal_root_object_binding_in_state};
+pub(crate) use root_keys::*;
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -1242,6 +1245,10 @@ pub struct AuthState {
     /// That JSON value, one entry per quarantined record, in principal order.
     #[serde(skip)]
     quarantined_raw: Vec<Value>,
+    /// The agent records that this load added to `principals`. Not stored: a
+    /// save drops the same ones again.
+    #[serde(skip)]
+    pub(crate) merged_agents: Vec<PrincipalRecord>,
 }
 
 impl Default for AuthState {
@@ -1264,6 +1271,7 @@ impl Default for AuthState {
             guest_registration_enabled: false,
             quarantined: Vec::new(),
             quarantined_raw: Vec::new(),
+            merged_agents: Vec::new(),
         }
     }
 }
@@ -1370,7 +1378,7 @@ pub(crate) struct GuestRegistrationCapacityExceeded {
 
 impl std::fmt::Display for GuestRegistrationCapacityExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Guest sign-up is full. Use an existing account or try again later.")
+        f.write_str(say!("server.guest_sign_up_is_full_use_an_existing_account"))
     }
 }
 
@@ -1498,16 +1506,7 @@ pub(crate) fn begin_guest_registration(
     }
     mutate_auth_state(data_dir, |state| {
         require_guest_registration_policy(state)?;
-        let now = now_ts();
-        state.guest_registrations.retain(|record| {
-            record
-                .terminal
-                .as_ref()
-                .is_none_or(|terminal| terminal.expires_at > now)
-        });
-        if state.guest_registrations.len() >= MAX_GUEST_REGISTRATIONS {
-            return Err(guest_registration_capacity_error(state, now));
-        }
+        setup_lifecycle::guest_registration_room(state, now_ts())?;
         let mut options = identity.begin_bound_principal_registration(
             ceremony_id,
             request.rp_id,
@@ -1555,15 +1554,7 @@ pub(crate) fn complete_guest_registration(
         {
             index
         } else {
-            state.guest_registrations.retain(|record| {
-                record
-                    .terminal
-                    .as_ref()
-                    .is_none_or(|terminal| terminal.expires_at > now)
-            });
-            if state.guest_registrations.len() >= MAX_GUEST_REGISTRATIONS {
-                return Err(guest_registration_capacity_error(state, now));
-            }
+            let cut_off = setup_lifecycle::guest_registration_room(state, now)?;
             let candidate = identity.verify_bound_registration(
                 ceremony_id,
                 response,
@@ -1601,6 +1592,9 @@ pub(crate) fn complete_guest_registration(
             };
             if serde_json::to_vec(&record)?.len() > MAX_GUEST_REGISTRATION_BYTES {
                 return enrollment_denied();
+            }
+            if let Some(cut_off) = cut_off {
+                state.guest_registrations.remove(cut_off);
             }
             state.guest_registrations.push(record);
             // This same auth record is the pre-effect recovery owner.
@@ -1828,7 +1822,7 @@ pub fn arm_owner_enrollment(
     setup_lifecycle::refuse_arm_if_setup_closed(data_dir)?;
     let secret = zeroize::Zeroizing::new(random_secret_hex());
     let digest = claimant_digest(&secret)?;
-    let (_, runtime_id) = elastos_identity::load_or_create_did(data_dir)?;
+    let runtime_id = elastos_identity::runtime_did(data_dir)?;
     let now = now_ts();
     mutate_auth_state(data_dir, |state| {
         setup_lifecycle::refuse_closed_setup(state)?;
@@ -2364,7 +2358,7 @@ fn check_owner_claim(
     if record.public {
         require_secure_owner_persistence(data_dir)?;
     }
-    let (_, runtime_id) = elastos_identity::load_or_create_did(data_dir)?;
+    let runtime_id = elastos_identity::runtime_did(data_dir)?;
     if record.runtime_id != runtime_id
         || record.purpose != "first-owner"
         || record.origin != request.origin
@@ -2430,7 +2424,7 @@ pub(crate) fn begin_owner_enrollment_with_intent(
             if request.origin.len() > 512 || request.rp_id.len() > 253 {
                 return enrollment_denied();
             }
-            let (_, runtime_id) = elastos_identity::load_or_create_did(data_dir)?;
+            let runtime_id = elastos_identity::runtime_did(data_dir)?;
             state.owner_enrollment = Some(OwnerEnrollment {
                 runtime_id,
                 purpose: "first-owner".into(),
@@ -3003,6 +2997,57 @@ mod guest_registration_tests {
                 .len(),
             MAX_GUEST_REGISTRATIONS
         );
+    }
+
+    /// A sign-up that was cut off never ends by itself. When the list is full,
+    /// the one that was cut off first makes room, and only for a proven passkey.
+    #[cfg(unix)]
+    #[test]
+    fn cut_off_guest_sign_ups_do_not_close_the_sign_up() {
+        let (root, mut identity) = fixture();
+        let root = root.path();
+        let claim = random_secret_hex();
+        let intent = PasskeyEnrollmentIntent::Recover {};
+        let finish = |identity: &mut elastos_identity::IdentityManager,
+                      id: &str,
+                      response: &elastos_identity::RegistrationResponse| {
+            complete_guest_registration(root, identity, &client(&claim), id, response, &intent)
+        };
+        let kept = || -> Vec<String> {
+            let state = load_auth_state(root).unwrap();
+            let kept = state.guest_registrations.into_iter();
+            kept.map(|record| record.ceremony_id).collect()
+        };
+        let mut cut_off = Vec::new();
+        for index in 0..MAX_GUEST_REGISTRATIONS {
+            let id = format!("guest-{index}");
+            let response = begin(root, &mut identity, &claim, &id);
+            fail_owner_enrollment_once_for_test(root, OwnerEnrollmentTestFault::BeforeCredential);
+            finish(&mut identity, &id, &response).unwrap_err();
+            cut_off.push((id, response));
+        }
+        let ids: Vec<String> = cut_off.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(kept(), ids);
+
+        // Asking for a passkey, or a passkey that proves nothing, drops nobody.
+        let new = begin(root, &mut identity, &claim, "new");
+        let other = begin(root, &mut identity, &claim, "other");
+        finish(&mut identity, "new", &other).unwrap_err();
+        assert_eq!(kept(), ids);
+        finish(&mut identity, "new", &new).unwrap();
+        assert_eq!(kept()[..ids.len() - 1], ids[1..]);
+        assert_eq!(kept().last().unwrap(), "new");
+
+        // The others can still go on. The dropped one starts again.
+        finish(&mut identity, &cut_off[0].0, &cut_off[0].1).unwrap_err();
+        for (id, response) in &cut_off[1..] {
+            finish(&mut identity, id, response).unwrap();
+        }
+        // Finished ones never make room before their time.
+        let full = finish(&mut identity, "other", &other).unwrap_err();
+        let full = full.downcast_ref::<GuestRegistrationCapacityExceeded>();
+        assert!(full.unwrap().retry_after_secs.is_some());
+        assert_eq!(kept().len(), MAX_GUEST_REGISTRATIONS);
     }
 
     #[cfg(unix)]
@@ -5093,7 +5138,7 @@ fn load_audit_chain_activation_unlocked(
     if activation.schema != AUDIT_CHAIN_ACTIVATION_SCHEMA {
         anyhow::bail!("unsupported audit chain activation schema");
     }
-    let (_, expected_did) = elastos_identity::load_authority_did(data_dir)?;
+    let expected_did = elastos_identity::authority_did(data_dir)?;
     if activation.signer_did != expected_did {
         anyhow::bail!("audit chain activation signer is not the Runtime identity");
     }
@@ -5135,12 +5180,11 @@ fn persist_audit_chain_activation_unlocked(
     if let Some(parent) = path.parent() {
         ensure_regular_auth_parent(data_dir, parent)?;
     }
-    let (signing_key, signer_did) = elastos_identity::load_authority_did(data_dir)?;
-    let (signature, _) = crate::crypto::domain_separated_sign(
-        &signing_key,
+    let (signature, signer_did) = sign_in_domain(
+        &elastos_identity::authority_signer(data_dir)?,
         AUDIT_CHAIN_ACTIVATION_DOMAIN,
         &audit_chain_activation_payload(activated_at, checkpoint)?,
-    );
+    )?;
     let activation = AuditChainActivationV2 {
         schema: AUDIT_CHAIN_ACTIVATION_SCHEMA.to_string(),
         activated_at,
@@ -5195,11 +5239,8 @@ fn validate_checkpoint_progress(
 }
 
 pub fn load_auth_state(data_dir: &Path) -> anyhow::Result<AuthState> {
-    let mut state = load_auth_state_with_identity(data_dir)?.0;
-    if let Ok(sessions) = wallet_signin::sessions(data_dir, &state) {
-        state.sessions.extend(sessions);
-    }
-    Ok(state)
+    let state = reads::seen_in_this_look(data_dir)?;
+    Ok(wallet_signin::with_sessions(data_dir, state))
 }
 
 fn load_auth_state_with_identity(
@@ -5366,7 +5407,7 @@ fn parse_auth_state(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<AuthState> 
 }
 
 pub fn verify_auth_audit_chain_ready(data_dir: &Path) -> anyhow::Result<()> {
-    reads::verify_ready(data_dir).map(|_| ())
+    reads::verify_ready_with_folder(data_dir)
 }
 
 /// A later PR names one of these when it changes an AgentAdmission record.
@@ -6207,6 +6248,7 @@ pub(crate) fn save_auth_state_allowing(
 ) -> anyhow::Result<()> {
     // Every error path, including the gap before the checkpoint, leaves a cold cache.
     invalidate_verified_auth_state_cache(data_dir);
+    reads::forget_look();
     #[cfg(test)]
     consume_recovery_reassignment_test_fault(
         data_dir,
@@ -6220,7 +6262,7 @@ pub(crate) fn save_auth_state_allowing(
         invalidate_verified_auth_state_cache(data_dir);
         // Agents are in the loaded state but never in the sign-in file: the
         // guard and the bytes both see the records that file holds.
-        let stripped = crate::agents::without_agent_roots(data_dir, state);
+        let stripped = crate::agents::without_agent_roots(state);
         let saved = stripped.as_ref().unwrap_or(state);
         refuse_agent_admission_changes(data_dir, saved, permit)?;
         let device_key_identity = observe_runtime_device_key_file_identity(data_dir)?;
@@ -6361,6 +6403,11 @@ pub fn upsert_principal_for_binding_as_role_named(
         {
             let localhost_root = principal_kind_localhost_root(&principal_id, existing.kind);
             preserve_passkey_binding_metadata(&mut binding, &existing.proof_binding);
+            if existing.principal_id != principal_id {
+                // Somebody else's wallet or key from now on: it says nothing
+                // more about what the person before them may do.
+                existing.role = role;
+            }
             existing.principal_id = principal_id;
             existing.proof_binding = binding;
             if let Some(display_name) = display_name {
@@ -6578,8 +6625,7 @@ pub(crate) fn renew_session_grant_with_audit(
         anyhow::bail!("auth session refresh audit binding mismatch");
     }
     if grant.session_id.starts_with("auth:wallet:") {
-        append_audit_event(data_dir, event)?;
-        return renew_session_grant(data_dir, grant);
+        return wallet_signin::renewal::renew_with_row(data_dir, grant, event);
     }
     let event = sign_audit_event(data_dir, event)?;
     mutate_auth_state(data_dir, |state| {
@@ -6823,6 +6869,8 @@ pub fn begin_declarative_principal_root_protection_activation(
 pub(crate) struct PrincipalRootProtectionActivationWithPlaintext {
     pub(crate) guard: PrincipalRootProtectionActivationGuard,
     pub(crate) plaintext_objects: Vec<PrincipalRootMigrationSelectionV1>,
+    /// The note of a started protection is this run's own.
+    noted: bool,
 }
 
 /// First-time activation cannot demand an already-clean root: the shell writes
@@ -6861,10 +6909,15 @@ pub(crate) fn begin_principal_root_protection_activation_alone(
     if protection.is_none() {
         refuse_damaged_principal_root_objects(&scan)?;
     }
+    let mut noted = false;
     if !scan.selections.is_empty() {
         // Admission precedes the caller's first protection or step-up write.
         require_principal_root_migration_capacity(data_dir, 1)?;
-        reads::note_protection_started(data_dir)?;
+        // One that is there says what an earlier run or the start found.
+        noted = !reads::protection_is_noted(data_dir)?;
+        if noted {
+            reads::note_protection_started(data_dir)?;
+        }
     }
     Ok(PrincipalRootProtectionActivationWithPlaintext {
         guard: PrincipalRootProtectionActivationGuard {
@@ -6872,6 +6925,7 @@ pub(crate) fn begin_principal_root_protection_activation_alone(
             _lifecycle: lifecycle,
         },
         plaintext_objects: scan.selections,
+        noted,
     })
 }
 
@@ -6913,7 +6967,7 @@ pub(crate) fn begin_declarative_principal_root_protection_activation_with_candid
     data_dir: &Path,
     candidate: &PrincipalRootProtectionV1,
     declared_kind: PrincipalKind,
-    data_key: &[u8; 32],
+    data_key: &dyn FilesKey,
     inventory: &[PrincipalRootProtectedObjectDeclarationV1],
 ) -> anyhow::Result<PrincipalRootProtectionActivationGuard> {
     validate_sign_in_file_protection(candidate)?;
@@ -6932,7 +6986,7 @@ pub(crate) fn begin_declarative_principal_root_protection_activation_with_candid
             declared_kind,
         )?;
     }
-    if principal_data_key_id(data_key) != candidate.data_key_id {
+    if data_key.key_id() != candidate.data_key_id {
         anyhow::bail!("candidate principal-root protection data key binding mismatch");
     }
     let guard = principal_root_object_mutation_lock(data_dir)
@@ -7091,46 +7145,6 @@ pub(crate) fn principal_root_object_label_never_opens(damage: &PrincipalRootObje
     )
 }
 
-/// The agent signing-key reader takes ownership and immediately wraps
-/// this allocation in Zeroizing. Transfer it without copying its contents.
-#[cfg(unix)]
-pub(crate) fn decrypt_principal_root_object_envelope_bytes(
-    data_key: &[u8; 32],
-    expected: &PrincipalRootObjectExpectation<'_>,
-    bytes: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    decrypt_protected_object(data_key, expected, bytes).map(|mut plain| std::mem::take(&mut *plain))
-}
-
-/// Full parse, binding and AES-GCM over an envelope's whole bytes.
-pub(crate) fn decrypt_protected_object(
-    data_key: &[u8; 32],
-    expected: &PrincipalRootObjectExpectation<'_>,
-    bytes: &[u8],
-) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
-    let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(bytes)?;
-    validate_principal_root_object_envelope(
-        &envelope,
-        expected.principal_id,
-        expected.localhost_root,
-        expected
-            .data_key_id
-            .ok_or_else(|| anyhow!("principal-root object has no key to open it"))?,
-        expected.object_uri,
-    )?;
-    let nonce = b64_url_decode(&envelope.nonce)?;
-    if nonce.len() != 12 {
-        anyhow::bail!("principal-root object nonce must be 12 bytes");
-    }
-    let ciphertext = b64_url_decode(&envelope.ciphertext)?;
-    decrypt_aes256_gcm_bytes_with_aad(
-        data_key,
-        &nonce,
-        &ciphertext,
-        principal_root_object_aad(&envelope).as_bytes(),
-    )
-}
-
 /// Opens a declared object without following a final symlink and requires a
 /// regular file. Returns the file and its length at open. `O_NONBLOCK` keeps
 /// a FIFO swapped in after the walk from blocking the open while the caller
@@ -7141,9 +7155,9 @@ pub(crate) fn open_principal_root_object_file(path: &Path) -> anyhow::Result<(Fi
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = options
-        .open(path)
-        .with_context(|| format!("failed to read {path:?}"))?;
+    let file =
+        held_path::whole_or_in_parts(path, |path| options.open(path), held_path::HeldName::open)
+            .with_context(|| format!("failed to read {path:?}"))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("failed to inspect {path:?}"))?;
@@ -7308,11 +7322,6 @@ pub(crate) fn write_protected_principal_root_object_resolved(
             kept_elsewhere: false,
         },
     )
-}
-
-pub(crate) enum PrincipalRootObjectPrecondition<'a> {
-    Absent,
-    Revision(&'a str),
 }
 
 #[derive(Debug)]
@@ -7578,92 +7587,6 @@ fn write_principal_root_object_locked(
     )
 }
 
-pub(crate) fn recovery_archive_from_kit(
-    data_dir: &Path,
-    kit: &RecoveryKitV1,
-) -> anyhow::Result<PrincipalRootRecoveryArchiveV1> {
-    let archive_key = load_or_create_recovery_archive_key(data_dir)?;
-    let mut nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(kit)?);
-    Ok(PrincipalRootRecoveryArchiveV1 {
-        cipher: kit.crypto.cipher.clone(),
-        nonce: b64_url(&nonce),
-        encrypted_recovery_kit: encrypt_aes256_gcm_bytes(archive_key.as_ref(), &nonce, &bytes)?,
-        created_at: kit.created_at,
-    })
-}
-
-pub(crate) fn recovery_kit_from_archive(
-    data_dir: &Path,
-    archive: &PrincipalRootRecoveryArchiveV1,
-) -> anyhow::Result<RecoveryKitV1> {
-    if archive.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER {
-        anyhow::bail!("unsupported recovery kit archive cipher");
-    }
-    let archive_key = reads::load_existing_recovery_archive_key(data_dir)?;
-    let nonce = b64_url_decode(&archive.nonce)?;
-    if nonce.len() != 12 {
-        anyhow::bail!("recovery kit archive nonce must be 12 bytes");
-    }
-    let ciphertext = b64_url_decode(&archive.encrypted_recovery_kit)?;
-    let plaintext = decrypt_aes256_gcm_bytes(&archive_key[..], &nonce, &ciphertext)?;
-    serde_json::from_slice(&plaintext).map_err(Into::into)
-}
-
-pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Result<SecretKey32> {
-    elastos_runtime::auth::validate_recovery_kit(kit).map_err(anyhow::Error::msg)?;
-    let data_key = recovery_kit_data_key(kit)?;
-    let descriptor = decrypt_root_descriptor(kit, &data_key[..])?;
-    if descriptor.get("schema").and_then(Value::as_str) != Some(RECOVERY_DESCRIPTOR_SCHEMA)
-        || descriptor.get("principal_id").and_then(Value::as_str) != Some(kit.principal_id.as_str())
-        || descriptor.get("localhost_root").and_then(Value::as_str)
-            != Some(kit.localhost_root.as_str())
-        || descriptor.get("data_key_id").and_then(Value::as_str) != Some(kit.data_key_id.as_str())
-    {
-        anyhow::bail!("recovery kit root descriptor binding mismatch");
-    }
-    Ok(data_key)
-}
-
-pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<SecretKey32> {
-    let salt = b64_url_decode(&kit.salt)?;
-    let nonce = b64_url_decode(&kit.nonce)?;
-    if salt.len() != 32 {
-        anyhow::bail!("recovery kit salt must be 32 bytes");
-    }
-    if nonce.len() != 12 {
-        anyhow::bail!("recovery kit nonce must be 12 bytes");
-    }
-    let wrapping_key = derive_recovery_wrapping_key(
-        &kit.recovery_phrase,
-        &salt,
-        &kit.principal_id,
-        &kit.localhost_root,
-    )?;
-    let wrapped_data_key = b64_url_decode(&kit.wrapped_data_key)?;
-    let raw = decrypt_aes256_gcm_bytes(&wrapping_key[..], &nonce, &wrapped_data_key)?;
-    let key = SecretKey32::from_slice(&raw, "recovered principal data key must be 32 bytes")?;
-    if principal_data_key_id(&key[..]) != kit.data_key_id {
-        anyhow::bail!("recovery kit data key binding mismatch");
-    }
-    Ok(key)
-}
-
-pub(crate) fn derive_recovery_wrapping_key(
-    recovery_phrase: &str,
-    salt: &[u8],
-    principal_id: &str,
-    localhost_root: &str,
-) -> anyhow::Result<SecretKey32> {
-    let hk = Hkdf::<Sha256>::new(Some(salt), recovery_phrase.as_bytes());
-    let mut key = zeroize::Zeroizing::new([0u8; 32]);
-    let info = format!("elastos:root-recovery:v1:{principal_id}:{localhost_root}");
-    hk.expand(info.as_bytes(), key.as_mut_slice())
-        .map_err(|_| anyhow!("recovery key derivation failed"))?;
-    Ok(SecretKey32::from_zeroizing(key))
-}
-
 pub(crate) fn encrypt_aes256_gcm_bytes(
     key: &[u8],
     nonce: &[u8],
@@ -7824,7 +7747,7 @@ pub(crate) struct LastAdminPasskeyRemovalDenied;
 
 impl std::fmt::Display for LastAdminPasskeyRemovalDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Add another admin passkey before removing this one.")
+        f.write_str(say!("server.add_another_admin_passkey_before_removing"))
     }
 }
 
@@ -7834,7 +7757,7 @@ impl std::error::Error for LastAdminPasskeyRemovalDenied {}
 pub(crate) struct LastAccountMethodRemovalDenied;
 impl std::fmt::Display for LastAccountMethodRemovalDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Keep a passkey on this account, or choose Remove account.")
+        f.write_str(say!("server.keep_a_passkey_on_this_account_or_choose"))
     }
 }
 impl std::error::Error for LastAccountMethodRemovalDenied {}
@@ -8140,7 +8063,7 @@ fn commit_recovered_root_reassignment_inner(
         &replacement_grant.session_id,
         updated_at,
     )?;
-    let (_, runtime_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let runtime_did = elastos_identity::runtime_did(data_dir)?;
     verify_audit_event_signature(&signed_audit_event, &runtime_did)?;
 
     let durable_grant_id = replacement_grant.grant_id.clone();
@@ -8567,7 +8490,7 @@ pub fn verify_signed_full_recovery_outcome_audit_event(
     data_dir: &Path,
     event: &RuntimeAuditEventV1,
 ) -> anyhow::Result<()> {
-    let (_, runtime_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let runtime_did = elastos_identity::runtime_did(data_dir)?;
     verify_audit_event_signature(event, &runtime_did)
 }
 
@@ -8590,12 +8513,12 @@ pub fn sign_audit_event(
     data_dir: &Path,
     mut event: RuntimeAuditEventV1,
 ) -> anyhow::Result<RuntimeAuditEventV1> {
-    let (signing_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
-    event.signer_did = Some(signer_did);
+    let person = elastos_identity::Person::named(event.principal_id.as_deref());
+    let signer = elastos_identity::runtime_signer(data_dir)?.for_whom(person);
+    event.signer_did = Some(signer.did().to_string());
     event.signature = None;
     let bytes = serde_json::to_vec(&event)?;
-    let (signature, _) =
-        crate::crypto::domain_separated_sign(&signing_key, AUDIT_EVENT_DOMAIN, &bytes);
+    let (signature, _) = sign_in_domain(&signer, AUDIT_EVENT_DOMAIN, &bytes)?;
     event.signature = Some(signature);
     Ok(event)
 }
@@ -8669,9 +8592,8 @@ fn sign_audit_chain_link(
         &event_hash,
         &chain_hash,
     )?;
-    let (signing_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
-    let (signature, _) =
-        crate::crypto::domain_separated_sign(&signing_key, AUDIT_CHAIN_DOMAIN, &payload);
+    let signer = elastos_identity::runtime_signer(data_dir)?;
+    let (signature, signer_did) = sign_in_domain(&signer, AUDIT_CHAIN_DOMAIN, &payload)?;
     Ok(AuditChainLinkV1 {
         schema: AUDIT_CHAIN_SCHEMA.to_string(),
         sequence,
@@ -8727,9 +8649,8 @@ fn sign_audit_chain_state(
         .map(|link| link.chain_hash.clone())
         .unwrap_or_else(|| AUDIT_CHAIN_GENESIS.to_string());
     let payload = audit_chain_state_payload(activated_at, head_sequence, &head_hash)?;
-    let (signing_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
-    let (signature, _) =
-        crate::crypto::domain_separated_sign(&signing_key, AUDIT_CHAIN_STATE_DOMAIN, &payload);
+    let signer = elastos_identity::runtime_signer(data_dir)?;
+    let (signature, signer_did) = sign_in_domain(&signer, AUDIT_CHAIN_STATE_DOMAIN, &payload)?;
     Ok(AuditChainStateV1 {
         schema: AUDIT_CHAIN_STATE_SCHEMA.to_string(),
         activated_at,
@@ -8759,9 +8680,8 @@ fn sign_audit_chain_anchor(
     chain_hash: &str,
 ) -> anyhow::Result<AuditChainAnchorV1> {
     let payload = audit_chain_anchor_payload(sequence, chain_hash)?;
-    let (signing_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
-    let (signature, _) =
-        crate::crypto::domain_separated_sign(&signing_key, AUDIT_CHAIN_ANCHOR_DOMAIN, &payload);
+    let signer = elastos_identity::runtime_signer(data_dir)?;
+    let (signature, signer_did) = sign_in_domain(&signer, AUDIT_CHAIN_ANCHOR_DOMAIN, &payload)?;
     Ok(AuditChainAnchorV1 {
         schema: AUDIT_CHAIN_ANCHOR_SCHEMA.to_string(),
         sequence,
@@ -8840,7 +8760,7 @@ fn verify_audit_chain_from(
     {
         return Ok(());
     }
-    let (_, expected_runtime_did) = elastos_identity::load_authority_did(data_dir)?;
+    let expected_runtime_did = elastos_identity::authority_did(data_dir)?;
     if let Some(chain_state) = state.audit_chain_state.as_ref() {
         if chain_state.schema != AUDIT_CHAIN_STATE_SCHEMA {
             anyhow::bail!("unsupported audit chain state schema");
@@ -9062,8 +8982,8 @@ fn verified_device_localhost_root(did: &str) -> String {
     format!("localhost://Users/{}", hex::encode(&digest[..12]))
 }
 
-/// A principal's root, resolved once where the principal is bound (C6 P1,
-/// rong-ruling-1455b-s3c1a-1430-1000). Only this module constructs one.
+/// A principal's root, resolved once where the principal is bound
+/// (C6 P1). Only this module constructs one.
 /// A remote principal's root owns no localhost path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPrincipalRoot {
@@ -9213,7 +9133,7 @@ impl ResolvedPrincipalRoot {
         }
     }
 
-    /// The remote principal's root (D2, rong-ruling-1514-1515-p2a-1059 3.3):
+    /// The remote principal's root (D2):
     /// `remote:` plus 32 hex digits, and no localhost root.
     pub(crate) fn remote(remote_principal_id: &str) -> anyhow::Result<Self> {
         let shaped = match remote_principal_id.strip_prefix("remote:") {
@@ -9248,90 +9168,6 @@ pub fn now_ts() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-pub(crate) fn principal_root_data_key_from_protection(
-    data_dir: &Path,
-    protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<RootDataKey> {
-    if protection.crypto.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER {
-        anyhow::bail!("unsupported principal-root cipher");
-    }
-    if protection
-        .protectors
-        .iter()
-        .any(|protector| protector.kind == PrincipalRootProtectorKind::OwnerRoot)
-    {
-        return open_agent_root_data_key(data_dir, protection);
-    }
-    let archive = reads::recovery_kit_archive(protection)?;
-    let kit = recovery_kit_from_archive(data_dir, archive)?;
-    let key = RootDataKey::from_secret(verify_recovery_kit_material(&kit)?);
-    if kit.principal_id != protection.principal_id
-        || kit.localhost_root != protection.localhost_root
-        || kit.data_key_id != protection.data_key_id
-    {
-        anyhow::bail!("recovery kit archive is not bound to this principal root");
-    }
-    Ok(key)
-}
-
-/// An agent's data key, opened from the wrap its own stored protection holds.
-/// Nothing but the checked key leaves this function.
-pub(crate) fn open_agent_root_data_key(
-    data_dir: &Path,
-    protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<RootDataKey> {
-    let (owner_id, nonce, wrapped) = crate::agents::stored_wrap(data_dir, protection)?;
-    let owner_root =
-        principal_stored_localhost_root(Some(data_dir), &owner_id).map_err(anyhow::Error::msg)?;
-    let wrap_key = owner_root_wrap_key(data_dir, &owner_id, &owner_root, protection)?
-        .ok_or_else(|| anyhow!("agent's owner holds no storage protection"))?;
-    let key = decrypt_aes256_gcm_bytes(wrap_key.as_slice(), &nonce, &wrapped)
-        .map_err(|_| anyhow!("principal-root decrypt failed"))?;
-    let key = RootDataKey::new(key, "agent data key has the wrong length")?;
-    if principal_data_key_id(&key[..]) != protection.data_key_id {
-        anyhow::bail!("agent data key does not match its protection");
-    }
-    Ok(key)
-}
-
-/// What an owner-root wrap key is derived for. Each part is length-prefixed
-/// in the derivation, so no two inputs can run together.
-const OWNER_ROOT_WRAP_INFO: &str = "elastos/usersai-owner-root/v1";
-
-/// Derives the key that wraps an agent's data key under its owner's root:
-/// HKDF-SHA256 over the owner's data key, bound to the owner, the agent, the
-/// agent's root and the agent's data key id. The owner's protection is
-/// loaded here and its data key never leaves this function. Only the derived
-/// key is returned, and it is erased when dropped. `None`: the owner has no
-/// storage protection.
-pub(crate) fn owner_root_wrap_key(
-    data_dir: &Path,
-    owner_id: &str,
-    owner_root: &str,
-    agent: &PrincipalRootProtectionV1,
-) -> anyhow::Result<Option<SecretKey32>> {
-    let Some(owner) = load_principal_root_protection(data_dir, owner_id, owner_root)? else {
-        return Ok(None);
-    };
-    let owner_key = principal_root_data_key_from_protection(data_dir, &owner)?;
-    let mut info = Vec::new();
-    for part in [
-        OWNER_ROOT_WRAP_INFO,
-        owner_id,
-        agent.principal_id.as_str(),
-        agent.localhost_root.as_str(),
-        agent.data_key_id.as_str(),
-    ] {
-        info.extend_from_slice(&(part.len() as u64).to_be_bytes());
-        info.extend_from_slice(part.as_bytes());
-    }
-    let mut key = zeroize::Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, owner_key.as_slice())
-        .expand(&info, key.as_mut_slice())
-        .map_err(|_| anyhow!("owner-root wrap key derivation failed"))?;
-    Ok(Some(SecretKey32::from_zeroizing(key)))
 }
 
 /// Checks the object URI against the root the minted kind owns. The caller
@@ -9476,11 +9312,11 @@ fn scan_declared_principal_root_objects(
     }
     if mode == PrincipalRootScanMode::Plan && scan.selections.len() > MAX_MIGRATION_OBJECTS {
         return Err(anyhow!(
-            "{} files in protected Home folders are not encrypted (first: {}); Home encrypts up \
-             to {MAX_MIGRATION_OBJECTS} in one run. Move some of them out of their folders and \
-             try again; then move them back and try again.",
-            scan.selections.len(),
-            principal_root_home_relative_path(localhost_root, &scan.selections[0].object_uri),
+            say!("server.selections_files_in_protected_home_folders"),
+            selections = scan.selections.len(),
+            object_uri =
+                principal_root_home_relative_path(localhost_root, &scan.selections[0].object_uri),
+            MAX_MIGRATION_OBJECTS = MAX_MIGRATION_OBJECTS
         ));
     }
     Ok(scan)
@@ -9494,20 +9330,16 @@ fn principal_root_plaintext_size_refusal(
 ) -> anyhow::Error {
     const MIB: u64 = 1024 * 1024;
     anyhow!(
-        "{} is not encrypted and is {} MiB. Home encrypts existing files of up to 16 MiB in \
-         place. Move it out of your Home's data folder and try again; once Home is running, \
-         upload it again in Library, which encrypts files of up to 100 MiB.",
-        principal_root_home_relative_path(localhost_root, object_uri),
-        len.div_ceil(MIB),
+        say!("server.object_uri_is_not_encrypted_and_is_mib_mib"),
+        object_uri = principal_root_home_relative_path(localhost_root, object_uri),
+        mib = len.div_ceil(MIB)
     )
 }
 
 fn principal_root_plaintext_total_refusal(localhost_root: &str, object_uri: &str) -> anyhow::Error {
     anyhow!(
-        "Unencrypted files in protected Home folders add up to more than 64 MiB (reached at \
-         {}); Home encrypts up to 64 MiB in one run. Move some of them out of their folders and \
-         try again; then move them back and try again.",
-        principal_root_home_relative_path(localhost_root, object_uri),
+        say!("server.unencrypted_files_in_protected_home_folders"),
+        object_uri = principal_root_home_relative_path(localhost_root, object_uri)
     )
 }
 
@@ -9604,18 +9436,18 @@ fn walk_declared_principal_root_objects(
         walk.refuse_linked_ancestors(uri)?;
         match declaration {
             PrincipalRootProtectedObjectDeclarationV1::Exact { object_uri } => {
-                let metadata = match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata,
+                match held_path::look(&path).map(|(kind, _)| kind) {
+                    Ok(NameKind::File) => {}
+                    Ok(NameKind::Link) => {
+                        return Err(walk.refusal(object_uri, say!("server.is_a_link")));
+                    }
+                    Ok(_) => {
+                        return Err(walk.refusal(object_uri, say!("server.is_not_a_regular_file")));
+                    }
                     Err(err) if err.kind() == ErrorKind::NotFound => continue,
                     Err(err) => {
                         return Err(err).context("failed to inspect declared principal-root object")
                     }
-                };
-                if metadata.file_type().is_symlink() {
-                    return Err(walk.refusal(object_uri, "is a link."));
-                }
-                if !metadata.is_file() {
-                    return Err(walk.refusal(object_uri, "is not a regular file."));
                 }
                 declared.insert(object_uri.clone(), path);
             }
@@ -9633,13 +9465,14 @@ struct PrincipalRootWalk<'a> {
 }
 
 impl PrincipalRootWalk<'_> {
-    const ACTION: &'static str = "Protected Home folders hold only regular files and folders.";
+    const ACTION: &'static str = say!("server.protected_home_folders_hold_only_regular");
 
     fn refusal(&self, uri: &str, problem: &str) -> anyhow::Error {
         anyhow!(
-            "{} {problem} {} Move it out of your Home's data folder, then try again.",
-            principal_root_home_relative_path(self.localhost_root, uri),
-            Self::ACTION,
+            say!("server.uri_problem_action_move_it_out_of_your_homes"),
+            uri = principal_root_home_relative_path(self.localhost_root, uri),
+            problem = problem,
+            action = Self::ACTION
         )
     }
 
@@ -9661,7 +9494,7 @@ impl PrincipalRootWalk<'_> {
             ancestor.push_str(segment);
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(self.refusal(&ancestor, "is a link."));
+                    return Err(self.refusal(&ancestor, say!("server.is_a_link")));
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => break,
@@ -9681,50 +9514,48 @@ impl PrincipalRootWalk<'_> {
         depth: usize,
         declared: &mut std::collections::BTreeMap<String, PathBuf>,
     ) -> anyhow::Result<()> {
-        let metadata = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
+        match held_path::look(path).map(|(kind, _)| kind) {
+            Ok(NameKind::Folder) => {}
+            Ok(NameKind::Link) => return Err(self.refusal(uri, say!("server.is_a_link"))),
+            Ok(NameKind::File) => {
+                declared.insert(uri.to_string(), path.to_path_buf());
+                return Ok(());
+            }
+            Ok(NameKind::Other) => {
+                return Err(self.refusal(uri, say!("server.is_not_a_regular_file")));
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err).context("failed to inspect declared principal-root root"),
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(self.refusal(uri, "is a link."));
-        }
-        if metadata.is_file() {
-            declared.insert(uri.to_string(), path.to_path_buf());
-            return Ok(());
-        }
-        if !metadata.is_dir() {
-            return Err(self.refusal(uri, "is not a regular file."));
         }
         if depth >= MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH {
-            return Err(self.refusal(uri, "is more than 16 folders deep."));
+            return Err(self.refusal(uri, say!("server.is_more_than_16_folders_deep")));
         }
 
-        let mut entries = std::fs::read_dir(path)?
-            .collect::<Result<Vec<_>, _>>()
+        let mut names = held_path::names_in(path)
             .context("failed to enumerate declared principal-root root")?;
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
-            let Ok(name) = entry.file_name().into_string() else {
+        names.sort();
+        for name in names {
+            let child_path = path.join(&name);
+            let Ok(name) = name.into_string() else {
                 let folder = printable_path(path);
                 return Err(anyhow!(
-                    "A file in {folder} has a name that is not valid UTF-8. {} Move it out of \
-                     {folder}, then try again.",
-                    Self::ACTION,
+                    say!("server.a_file_in_folder_has_a_name_that_is_not_valid"),
+                    folder = folder,
+                    action = Self::ACTION
                 ));
             };
             let child_uri = format!("{uri}/{name}");
-            let child_path = entry.path();
-            let child_metadata = std::fs::symlink_metadata(&child_path)?;
-            if child_metadata.file_type().is_symlink() {
-                return Err(self.refusal(&child_uri, "is a link."));
-            }
-            if child_metadata.is_dir() {
-                self.collect(&child_path, &child_uri, depth + 1, declared)?;
-            } else if child_metadata.is_file() {
-                declared.insert(child_uri, child_path);
-            } else {
-                return Err(self.refusal(&child_uri, "is not a regular file."));
+            match held_path::look(&child_path)?.0 {
+                NameKind::Folder => {
+                    self.collect(&child_path, &child_uri, depth + 1, declared)?;
+                }
+                NameKind::File => {
+                    declared.insert(child_uri, child_path);
+                }
+                NameKind::Link => return Err(self.refusal(&child_uri, say!("server.is_a_link"))),
+                NameKind::Other => {
+                    return Err(self.refusal(&child_uri, say!("server.is_not_a_regular_file")));
+                }
             }
         }
         Ok(())
@@ -9776,10 +9607,9 @@ pub(crate) fn refuse_principal_root_depth_breach(
                     .join("/")
             );
             return Err(anyhow!(
-                "{} was not saved: it would be more than 16 folders deep in {}, and Home does not \
-                 start with folders that deep. Save it fewer folders down.",
-                principal_root_home_relative_path(localhost_root, &shown),
-                principal_root_home_relative_path(localhost_root, root_uri),
+                say!("server.shown_was_not_saved_it_would_be_more_than_16"),
+                shown = principal_root_home_relative_path(localhost_root, &shown),
+                root_uri = principal_root_home_relative_path(localhost_root, root_uri)
             ));
         }
     }
@@ -9933,29 +9763,29 @@ impl PrincipalRootObjectNotice {
         let disk_folder = &self.disk_folder;
         match &self.damage {
             PrincipalRootObjectDamage::LabelUnreadable => format!(
-                "{path} does not carry the label this Home writes on encrypted files: it may be \
-                 damaged, written by other software, or your own file that looks like one. Home \
-                 will not encrypt, change or delete it. If it opens in Library, copy it to a new \
-                 file there and move the original out of {disk_folder}. Otherwise move it out of \
-                 {disk_folder}; if it is your own unencrypted file, upload it again in Library."
+                say!("server.path_does_not_carry_the_label_this_home"),
+                path = path,
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::Empty => format!(
-                "{path} is empty. Home may have been stopped while it was saved. Save it again, \
-                 or move it out of {disk_folder} to clear this notice."
+                say!("server.path_is_empty_home_may_have_been_stopped"),
+                path = path,
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::OtherKey {
                 file_key_id,
                 current_key_id,
             } => format!(
-                "{path} is labelled for key {}, but this Home's key is {}, so Home will not open \
-                 it. Keep it: only a Home with that key can open it. To clear this notice, move \
-                 it out of {disk_folder}.",
-                printable_label(file_key_id),
-                printable_label(current_key_id),
+                say!("server.path_is_labelled_for_key_file_key_id_but_this"),
+                path = path,
+                file_key_id = printable_label(file_key_id),
+                current_key_id = printable_label(current_key_id),
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::NoKey => format!(
-                "{path} is encrypted, but this Home has no key yet. Import the Recovery Kit it \
-                 was made with in System → Recovery, or move it out of {disk_folder}."
+                say!("server.path_is_encrypted_but_this_home_has_no_key"),
+                path = path,
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::WrongPlace { label_uri } => {
                 let label_path = printable_label(&principal_root_home_relative_path(
@@ -9963,32 +9793,33 @@ impl PrincipalRootObjectNotice {
                     label_uri,
                 ));
                 format!(
-                    "{path} is labelled for {label_path}, so Home will not open it here. It may \
-                     hold the latest copy of {label_path}; keep it. To clear this notice, move it \
-                     out of {disk_folder}."
+                    say!("server.path_is_labelled_for_label_path_so_home_will"),
+                    path = path,
+                    label_path = label_path,
+                    disk_folder = disk_folder
                 )
             }
             PrincipalRootObjectDamage::OtherHome => format!(
-                "{path} is labelled for another Home, so this Home will not open it. To clear \
-                 this notice, move it out of {disk_folder}."
+                say!("server.path_is_labelled_for_another_home_so_this"),
+                path = path,
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::UnsupportedFormat { schema, cipher } => format!(
-                "{path} uses an encryption format this version of Home does not know ({}, {}). \
-                 Home will not open or change it. Update ElastOS, or move it out of \
-                 {disk_folder}.",
-                printable_label(schema),
-                printable_label(cipher),
+                say!("server.path_uses_an_encryption_format_this_version"),
+                path = path,
+                schema = printable_label(schema),
+                cipher = printable_label(cipher),
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::FailedCheck => format!(
-                "{path} is damaged: its contents failed the integrity check, so Home will not \
-                 open it. Restore it from your own backup, or move it out of {disk_folder}."
+                say!("server.path_is_damaged_its_contents_failed_the"),
+                path = path,
+                disk_folder = disk_folder
             ),
             PrincipalRootObjectDamage::Unchecked => format!(
-                "{path} could not be checked in this pass: Home reads at most 80 MiB of files \
-                 without a label in one pass and stopped before it. Home will not encrypt, \
-                 change or delete it until it is checked. Move the other files listed with it \
-                 out of their folders, or move it out of {disk_folder}; Home checks it again the \
-                 next time it starts or shows Recovery status."
+                say!("server.path_could_not_be_checked_in_this_pass_home"),
+                path = path,
+                disk_folder = disk_folder
             ),
         }
     }
@@ -10011,8 +9842,8 @@ pub(crate) fn principal_root_object_changed_error(
     object_uri: &str,
 ) -> anyhow::Error {
     anyhow!(
-        "{} changed while Home was preparing to encrypt it. Nothing was changed; try again.",
-        principal_root_home_relative_path(localhost_root, object_uri)
+        say!("server.object_uri_changed_while_home_was_preparing"),
+        object_uri = principal_root_home_relative_path(localhost_root, object_uri)
     )
 }
 
@@ -10499,15 +10330,9 @@ pub(crate) fn encrypt_aes256_gcm_bytes_with_aad(
     plaintext: &[u8],
     aad: &[u8],
 ) -> anyhow::Result<String> {
-    let cipher = Aes256Gcm::new_from_slice(key)?;
+    let cipher = crate::crypto::FileCipher::new(key)?;
     let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
+        .seal(nonce, plaintext, aad)
         .map_err(|_| anyhow!("principal-root encryption failed"))?;
     Ok(b64_url(&ciphertext))
 }
@@ -10518,16 +10343,9 @@ pub(crate) fn decrypt_aes256_gcm_bytes_with_aad(
     ciphertext: &[u8],
     aad: &[u8],
 ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
-    let cipher = Aes256Gcm::new_from_slice(key)?;
+    let cipher = crate::crypto::FileCipher::new(key)?;
     cipher
-        .decrypt(
-            Nonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map(zeroize::Zeroizing::new)
+        .open(nonce, ciphertext.to_vec(), aad)
         .map_err(|_| anyhow!("principal-root decrypt failed"))
 }
 
@@ -10810,11 +10628,7 @@ fn migrate_principal_root_objects_plan_locked(
             &data_key,
             &object.journal.plaintext_sha256,
         )?;
-        tempfile::TempPath::try_from_path(object.journal.stage_path.clone())?
-            .persist(&object.path)
-            .map_err(|error| error.error)
-            .context("failed to atomically commit staged principal-root object")?;
-        sync_parent_directory(&object.path)?;
+        commit_staged_object(data_dir, &journal.localhost_root, object)?;
         maybe_inject_principal_root_migration_indexed_fault(
             data_dir,
             PrincipalRootMigrationIndexedFaultStage::Commit,
@@ -11083,43 +10897,13 @@ fn validate_principal_root_migration_plan(
     Ok(())
 }
 
-#[cfg(unix)]
-pub(crate) fn encrypt_principal_root_object_bytes(
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    protection: &PrincipalRootProtectionV1,
-    data_key: &[u8; 32],
-    plaintext: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    let mut nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let mut envelope = PrincipalRootObjectEnvelopeV1 {
-        schema: PRINCIPAL_ROOT_OBJECT_SCHEMA.to_string(),
-        principal_id: principal_id.to_string(),
-        localhost_root: localhost_root.to_string(),
-        data_key_id: protection.data_key_id.clone(),
-        object_uri: object_uri.to_string(),
-        cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
-        nonce: b64_url(&nonce),
-        ciphertext: String::new(),
-    };
-    envelope.ciphertext = encrypt_aes256_gcm_bytes_with_aad(
-        data_key,
-        &nonce,
-        plaintext,
-        principal_root_object_aad(&envelope).as_bytes(),
-    )?;
-    serde_json::to_vec_pretty(&envelope).map_err(Into::into)
-}
-
 fn verify_migrated_principal_root_object(
     encrypted: &[u8],
     principal_id: &str,
     localhost_root: &str,
     object_uri: &str,
     protection: &PrincipalRootProtectionV1,
-    data_key: &[u8; 32],
+    data_key: &dyn FilesKey,
     plaintext_sha256: &str,
 ) -> anyhow::Result<()> {
     decrypt_migrated_principal_root_object(
@@ -11140,28 +10924,16 @@ fn decrypt_migrated_principal_root_object(
     localhost_root: &str,
     object_uri: &str,
     protection: &PrincipalRootProtectionV1,
-    data_key: &[u8; 32],
+    data_key: &dyn FilesKey,
     plaintext_sha256: &str,
 ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
-    let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(encrypted)?;
-    validate_principal_root_object_envelope(
-        &envelope,
+    let expected = PrincipalRootObjectExpectation {
         principal_id,
         localhost_root,
-        &protection.data_key_id,
         object_uri,
-    )?;
-    let nonce = b64_url_decode(&envelope.nonce)?;
-    if nonce.len() != 12 {
-        anyhow::bail!("principal-root object nonce must be 12 bytes");
-    }
-    let ciphertext = b64_url_decode(&envelope.ciphertext)?;
-    let plaintext = decrypt_aes256_gcm_bytes_with_aad(
-        data_key,
-        &nonce,
-        &ciphertext,
-        principal_root_object_aad(&envelope).as_bytes(),
-    )?;
+        data_key_id: Some(&protection.data_key_id),
+    };
+    let plaintext = data_key.open_moving(&expected, encrypted)?;
     if sha256_label(&plaintext) != plaintext_sha256 {
         anyhow::bail!("principal-root migration round-trip verification failed");
     }
@@ -11173,7 +10945,7 @@ fn decrypt_migration_backup(
     journal: &PrincipalRootMigrationJournalV1,
     object: &PrincipalRootMigrationJournalObjectV1,
     protection: &PrincipalRootProtectionV1,
-    data_key: &[u8; 32],
+    data_key: &dyn FilesKey,
 ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     decrypt_migrated_principal_root_object(
         bytes,
@@ -11470,7 +11242,7 @@ fn verify_journal_encrypted_object(
     journal: &PrincipalRootMigrationJournalV1,
     object: &PrincipalRootMigrationJournalObjectV1,
     protection: &PrincipalRootProtectionV1,
-    data_key: &[u8; 32],
+    data_key: &dyn FilesKey,
 ) -> anyhow::Result<()> {
     let path = rooted_localhost_fs_path(data_dir, &object.object_uri)
         .ok_or_else(|| anyhow!("principal-root migration journal object path is invalid"))?;
@@ -12497,7 +12269,7 @@ pub(crate) fn ensure_protected_principal_root_object_parent(
     let relative = parent.strip_prefix(data_dir).map_err(|_| {
         anyhow!("protected principal-root object path escapes the Runtime data root")
     })?;
-    ensure_auth_owner_only_directory(data_dir)?;
+    ensure_own_data_root(data_dir)?;
     let mut current = data_dir.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
@@ -13597,7 +13369,7 @@ pub(crate) mod tests {
                 tv_nsec: libc::UTIME_OMIT,
             },
             libc::timespec {
-                tv_sec: original_identity.mtime_secs as libc::time_t,
+                tv_sec: original_identity.mtime_secs as _,
                 tv_nsec: original_identity.mtime_nanos as libc::c_long,
             },
         ];
@@ -13676,7 +13448,7 @@ pub(crate) mod tests {
                 tv_nsec: libc::UTIME_OMIT,
             },
             libc::timespec {
-                tv_sec: original_identity.mtime_secs as libc::time_t,
+                tv_sec: original_identity.mtime_secs as _,
                 tv_nsec: original_identity.mtime_nanos as libc::c_long,
             },
         ];
@@ -14465,7 +14237,7 @@ pub(crate) mod tests {
         let data_key = recovery_kit_data_key(&reassignment.kit).unwrap();
         let recovery_public_key =
             elastos_protected_content_custody::derive_creator_recovery_public_key(
-                &data_key,
+                data_key.here().unwrap(),
                 &reassignment.recovered_principal_id,
                 &reassignment.recovered_localhost_root,
             )
@@ -14702,6 +14474,24 @@ pub(crate) mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Two people of one Home can hold the same wallet. It brings no rights along.
+    #[test]
+    fn a_wallet_that_somebody_else_links_brings_no_role_along() {
+        let home = tempfile::tempdir().unwrap();
+        let link = |person: &str, role, now| {
+            let wallet = passkey_binding_with_credential("shared-wallet", 1, 10, now);
+            let person = person.to_string();
+            upsert_principal_for_binding_as_role(home.path(), wallet, person, role, now).unwrap()
+        };
+        use RuntimePrincipalRole::{Admin, Guest};
+        assert_eq!(link("person:local:owner", Admin, 10).role, Admin);
+        // The same person again keeps the role that they have here.
+        assert_eq!(link("person:local:owner", Guest, 11).role, Admin);
+        let guest = link("person:local:guest", Guest, 12);
+        assert_eq!(guest.principal_id, "person:local:guest");
+        assert_eq!(guest.role, Guest);
     }
 
     #[cfg(unix)]
@@ -16699,6 +16489,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// A Home of an earlier installer has a data folder that others can read,
+    /// and on Ubuntu one that its group can change. Its person can still save.
+    #[cfg(unix)]
+    #[test]
+    fn protected_writes_go_into_a_home_of_an_earlier_installer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let principal_id = "person:local:earlier-installer";
+        let root = store_test_principal_root_protection(&data, principal_id).localhost_root;
+        let set =
+            |mode| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let save = |name: &str| {
+            let uri = format!("{root}/.AppData/ElastOS/{name}/state.json");
+            let path = rooted_localhost_fs_path(&data, &uri).unwrap();
+            write_protected_principal_root_object(&data, principal_id, &root, &uri, &path, b"kept")
+                .map(|()| path)
+        };
+        for (loose, name) in [(0o755, "Profile"), (0o775, "People"), (0o770, "Chat")] {
+            set(loose);
+            let path = save(name).unwrap_or_else(|error| panic!("{loose:o}: {error:#}"));
+            assert_eq!(mode(&data), loose);
+            for folder in path.ancestors().skip(1).take_while(|at| *at != data) {
+                assert_eq!(mode(folder), 0o700, "{}", folder.display());
+            }
+        }
+        // What everybody can change, and a loose folder below it, stay refused.
+        for loose in [0o777, 0o757] {
+            set(loose);
+            assert!(save("Never").is_err(), "{loose:o}");
+        }
+        set(0o755);
+        let users = data.join("Users");
+        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(save("Never").is_err());
+        assert_eq!(mode(&users), 0o750);
+        let never = format!("{root}/.AppData/ElastOS/Never");
+        assert!(!rooted_localhost_fs_path(&data, &never).unwrap().exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn protected_principal_root_writes_reject_insecure_or_symlink_parents_without_writing() {
@@ -17188,7 +17021,7 @@ pub(crate) mod tests {
 
         assert!(err.to_string().contains(
             "Documents/envelope.json is encrypted, but this Home has no key yet. Import the \
-             Recovery Kit it was made with in System → Recovery"
+             matching Recovery Kit in This Home → Security"
         ));
         assert_eq!(std::fs::read(path).unwrap(), encrypted);
     }
@@ -19889,7 +19722,7 @@ pub(crate) mod tests {
         assert!(resolved.owns_object_uri(&sibling_uri).is_err());
     }
 
-    /// P6 (Codex r1 #1462, Rong 1158 sec. 3): a stored Agent resolves to its
+    /// P6: a stored Agent resolves to its
     /// UsersAI root, never a person's Users root. The record is minted the way
     /// `agent_principal_owns_the_usersai_root` mints one; no production API
     /// mints an Agent kind yet.
@@ -19913,8 +19746,7 @@ pub(crate) mod tests {
         assert!(resolved.owns_object_uri(&sibling_uri).is_err());
     }
 
-    /// Resolution only reads the device identity; it never mints one (Codex
-    /// r1 #1462, Rong 1158 sec. 3).
+    /// Resolution only reads the device identity; it never mints one.
     #[test]
     fn resolved_root_creates_no_device_identity() {
         let data_dir = tempfile::tempdir().unwrap();

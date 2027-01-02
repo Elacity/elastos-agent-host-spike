@@ -51,17 +51,17 @@ pub fn merge_exit_config(
     };
     let object = config
         .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Exit configuration must be an object"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.exit_configuration_must_be_an_object")))?;
     let backends = object
         .entry("backends")
         .or_insert_with(|| serde_json::json!([]))
         .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("Exit backends must be a list"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.exit_backends_must_be_a_list")))?;
     let managed = &walletconnect["backends"][0];
     if let Some(index) = backends.iter().position(|b| b["id"] == managed["id"]) {
         anyhow::ensure!(
             &backends[index] == managed,
-            "WalletConnect Exit backend has a conflicting route"
+            say!("cli.walletconnect_exit_backend_has_a_conflicting")
         );
         backends.remove(index);
     }
@@ -122,7 +122,7 @@ pub fn runtime_exit_config(
     let binding = crate::config_file::browser_exit_binding(data_dir)?;
     anyhow::ensure!(
         existing.get("browser_exit_number").is_none() && existing.get("extra").is_none(),
-        "Set browser_exit_number in config.toml"
+        say!("cli.set_browser_exit_number_in_config_toml")
     );
     let config = if existing.is_null() {
         serde_json::json!({})

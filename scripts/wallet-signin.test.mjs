@@ -491,7 +491,8 @@ test('MetaMask enrollment keeps phone relay admission off until a phone method e
 });
 
 import {openWalletSigninEntry} from '../capsules/home/browser/wallet-signin-window.mjs';
-import {homeGuiReply} from '../capsules/home-gui/browser/home-gui-authority.js';
+// As the desktop answers Home: with its own token beside the one that it names.
+const homeGuiReply=(message,homeToken)=>({...message,homeToken});
 test("New wallet binds Desktop's exact visible window token while a hidden rail exists",async()=>{
  const listen=new EventTarget(),desktop={},sent=[],rail={targetId:'wallet',source:{postMessage(){throw new Error('hidden rail selected');}}},wallet={targetId:'wallet',source:{closed:false,postMessage:data=>sent.push(data)}};
  const contexts=new Map([['rail-token',rail],['window-token',wallet]]);

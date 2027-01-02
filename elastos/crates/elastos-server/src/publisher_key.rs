@@ -23,6 +23,8 @@ use std::path::{Component, Path, PathBuf};
 use ed25519_dalek::SigningKey;
 use elastos_bundle_identity::CheckedBundle;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use zeroize::Zeroizing;
 
 use crate::bundle_admission::{BundleRefusal, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_SCHEMA};
 use crate::crypto::domain_separated_sign;
@@ -40,6 +42,11 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 /// Bytes of `signing.key` read before the file is refused as too large.
 #[cfg(unix)]
 const PUBLISHER_KEY_READ_LIMIT: u64 = 128;
+/// The same secret, sealed twice.
+#[cfg(unix)]
+const SEALED_KEY_READ_LIMIT: u64 = 4096;
+#[cfg(unix)]
+const KEY_FILE: &str = "signing.key";
 
 #[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,21 +125,31 @@ fn run_before_signature_parent_swap() {
 }
 
 /// What `elastos keys publisher` tells the person.
-pub const PUBLISHER_KEY_LINE: &str = "Your publisher key stays in your ElastOS folder.";
+pub const PUBLISHER_KEY_LINE: &str = say!("server.your_publisher_key_stays_in_your_elastos");
 
 /// What a publisher has to keep. The folder also holds the state of the app
 /// catalog: other Homes refuse one that does not go on from the last they read.
 pub fn keep_publisher_folder(key: &Path) -> String {
-    format!(
-        "Your Recovery Kit does not contain your publisher key. Without this key you can never \
-         update or withdraw your apps.\nKeep a private copy of the whole folder {}. Make a new copy after each \
-         app that you publish or withdraw.",
-        key.parent().unwrap_or(key).display()
-    )
+    #[cfg(unix)]
+    let sealed = key
+        .ancestors()
+        .nth(2)
+        .is_some_and(crate::home_key_custody::has_passphrase);
+    #[cfg(not(unix))]
+    let sealed = false;
+    let mut keep = format!(
+        say!("server.your_recovery_kit_does_not_contain_your"),
+        key = key.parent().unwrap_or(key).display()
+    );
+    if sealed {
+        keep.push('\n');
+        keep.push_str(say!("server.on_another_computer_the_copy_opens_with_the"));
+    }
+    keep
 }
 
 /// What `elastos sign-bundle` tells the person.
-pub const SIGN_BUNDLE_LINE: &str = "Sign the bundle's name, not its files.";
+pub const SIGN_BUNDLE_LINE: &str = say!("server.sign_the_bundles_name_not_its_files");
 
 /// First bytes of the public-key digest that the fingerprint shows.
 const FINGERPRINT_BYTES: usize = 8;
@@ -230,6 +247,16 @@ pub fn open_publisher_key(data_dir: &Path) -> anyhow::Result<PublisherKey> {
     }
 }
 
+/// What signs for the apps that this Home offers. With a key keeper the key itself
+/// does not come here.
+pub(crate) fn publisher_signer(data_dir: &Path) -> anyhow::Result<elastos_identity::DidSigner> {
+    #[cfg(unix)]
+    if let Some(keeper) = crate::key_keeper::kept(data_dir) {
+        return keeper.publisher_key();
+    }
+    Ok(open_publisher_key(data_dir)?.signing_key().clone().into())
+}
+
 #[cfg(any(test, not(unix)))]
 fn refuse_publisher_key_custody() -> anyhow::Result<PublisherKey> {
     anyhow::bail!("publisher key custody is unsupported on this operating system")
@@ -237,9 +264,10 @@ fn refuse_publisher_key_custody() -> anyhow::Result<PublisherKey> {
 
 #[cfg(unix)]
 fn open_publisher_key_unix(data_dir: &Path) -> anyhow::Result<PublisherKey> {
+    elastos_identity::may_open_keys(data_dir)?;
     let path = publisher_key_path(data_dir);
     let directory = open_publisher_dir(data_dir)?;
-    let signing_key = load_or_create_publisher_key(&directory, &path)?;
+    let signing_key = load_or_create_publisher_key(data_dir, &directory, &path)?;
     let did = encode_signing_key_did(&signing_key);
     let fingerprint = fingerprint(&signing_key.verifying_key());
     Ok(PublisherKey {
@@ -351,13 +379,43 @@ fn open_publisher_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 
 #[cfg(unix)]
 fn load_or_create_publisher_key(
+    data_dir: &Path,
     directory: &std::fs::File,
     path: &Path,
 ) -> anyhow::Result<SigningKey> {
     let lock_guard = lock_publisher_dir(directory)?;
-    let signing_key = read_or_create_publisher_key(directory, path)?;
+    let signing_key = read_or_create_publisher_key(data_dir, directory, path)?;
     drop(lock_guard);
     Ok(signing_key)
+}
+
+/// After an unlock: a key that is readable goes under the lock of Home, and one
+/// whose copy still opens with an earlier passphrase is sealed again.
+#[cfg(unix)]
+pub(crate) fn seal_key_file(data_dir: &Path) -> anyhow::Result<()> {
+    use crate::home_secrets::{seal_signing_key, wipe_after, APP_SIGNING_KEY};
+    if !publisher_key_path(data_dir).try_exists()? {
+        return Ok(());
+    }
+    let directory = open_publisher_dir(data_dir)?;
+    let _lock = lock_publisher_dir(&directory)?;
+    // A write that stopped can have left a readable key under this name.
+    // SAFETY: the name is a NUL-terminated literal inside `directory`.
+    unsafe { libc::unlinkat(directory.as_raw_fd(), KEY_TEMP.as_ptr(), 0) };
+    let Some(bytes) = read_key_file(&directory)? else {
+        return Ok(());
+    };
+    let Some(sealed) = seal_signing_key(data_dir, APP_SIGNING_KEY, KEY_FILE, &bytes)? else {
+        return Ok(());
+    };
+    // Only a key that this reads back takes the place of the one that is there.
+    signing_key_from_stored_bytes(&stored_key(data_dir, sealed.clone())?.0)?;
+    let old = open_at(
+        &directory,
+        c"signing.key",
+        libc::O_WRONLY | libc::O_NONBLOCK,
+    )?;
+    wipe_after(old, || write_key_file(&directory, &sealed))
 }
 
 #[cfg(unix)]
@@ -419,18 +477,50 @@ fn publisher_lock_is_current(
 
 #[cfg(unix)]
 fn read_or_create_publisher_key(
+    data_dir: &Path,
     directory: &std::fs::File,
     path: &Path,
 ) -> anyhow::Result<SigningKey> {
     run_before_publisher_key_open();
-    match read_publisher_key(directory)? {
+    match read_publisher_key(data_dir, directory)? {
         Some(signing_key) => Ok(signing_key),
-        None => store_new_publisher_key(directory, path),
+        None => store_new_publisher_key(data_dir, directory, path),
     }
 }
 
 #[cfg(unix)]
-fn read_publisher_key(directory: &std::fs::File) -> anyhow::Result<Option<SigningKey>> {
+fn read_publisher_key(
+    data_dir: &Path,
+    directory: &std::fs::File,
+) -> anyhow::Result<Option<SigningKey>> {
+    let Some(bytes) = read_key_file(directory)? else {
+        return Ok(None);
+    };
+    let (secret, from_elsewhere) = stored_key(data_dir, bytes)?;
+    let signing_key = signing_key_from_stored_bytes(&secret)?;
+    if from_elsewhere {
+        write_key_file(directory, &key_file_content(data_dir, &secret)?)?;
+    }
+    Ok(Some(signing_key))
+}
+
+/// The key's text in this file, opened when it is sealed. `true` when the file
+/// is a copy from another Home.
+#[cfg(unix)]
+fn stored_key(data_dir: &Path, bytes: Vec<u8>) -> anyhow::Result<(Zeroizing<Vec<u8>>, bool)> {
+    use crate::home_secrets::{open_signing_key, APP_SIGNING_KEY};
+    open_signing_key(data_dir, APP_SIGNING_KEY, KEY_FILE, bytes)
+}
+
+/// What the file holds for this key: sealed once this Home has a passphrase.
+#[cfg(unix)]
+fn key_file_content(data_dir: &Path, secret: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use crate::home_secrets::{signing_key_content, APP_SIGNING_KEY};
+    signing_key_content(data_dir, APP_SIGNING_KEY, KEY_FILE, secret)
+}
+
+#[cfg(unix)]
+fn read_key_file(directory: &std::fs::File) -> anyhow::Result<Option<Vec<u8>>> {
     let file = match open_at(directory, c"signing.key", libc::O_RDONLY | libc::O_NONBLOCK) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -445,14 +535,17 @@ fn read_publisher_key(directory: &std::fs::File) -> anyhow::Result<Option<Signin
     }
     let mut bytes = Vec::new();
     (&file)
-        .take(PUBLISHER_KEY_READ_LIMIT + 1)
+        .take(SEALED_KEY_READ_LIMIT + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > PUBLISHER_KEY_READ_LIMIT {
+    let limit = match crate::home_secrets::is_sealed(&bytes) {
+        true => SEALED_KEY_READ_LIMIT,
+        false => PUBLISHER_KEY_READ_LIMIT,
+    };
+    if bytes.len() as u64 > limit {
         anyhow::bail!("the publisher key file is corrupt");
     }
-    let signing_key = signing_key_from_stored_bytes(&bytes)?;
     fchmod_fd(&file, 0o600)?;
-    Ok(Some(signing_key))
+    Ok(Some(bytes))
 }
 
 #[cfg(unix)]
@@ -485,52 +578,72 @@ fn generated_publisher_key_notice(path: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn store_new_publisher_key(directory: &std::fs::File, path: &Path) -> anyhow::Result<SigningKey> {
-    let signing_key = create_publisher_key_file(directory)?;
-    eprintln!("{}", generated_publisher_key_notice(path));
-    eprintln!("{}", keep_publisher_folder(path));
+fn store_new_publisher_key(
+    data_dir: &Path,
+    directory: &std::fs::File,
+    path: &Path,
+) -> anyhow::Result<SigningKey> {
+    let signing_key = create_publisher_key_file(data_dir, directory)?;
+    eprintln!(
+        "{}",
+        crate::words::again(generated_publisher_key_notice(path))
+    );
+    eprintln!("{}", crate::words::again(keep_publisher_folder(path)));
     Ok(signing_key)
 }
 
-/// Write the secret to a new `0600` file, fsync it, then rename it onto
-/// `signing.key`. The rename is the first time that name points at these
-/// bytes, so a crash leaves the previous key, or no key.
+/// Make the secret and store it. In a Home with a passphrase it never lies
+/// readable on the disk: without Home's keys there is no new one.
 #[cfg(unix)]
-fn create_publisher_key_file(directory: &std::fs::File) -> anyhow::Result<SigningKey> {
+fn create_publisher_key_file(
+    data_dir: &Path,
+    directory: &std::fs::File,
+) -> anyhow::Result<SigningKey> {
     let (signing_key, _) = elastos_runtime::signature::generate_keypair();
-    let text = hex::encode(signing_key.to_bytes());
-    let temp_name = c".signing.key.tmp";
+    let text = Zeroizing::new(hex::encode(signing_key.to_bytes()));
+    let content = key_file_content(data_dir, text.as_bytes())?;
+    // A key that appeared meanwhile stays. Replacing it would lose a secret
+    // that is already stored.
+    if open_at(directory, c"signing.key", libc::O_RDONLY | libc::O_NONBLOCK).is_ok() {
+        return read_publisher_key(data_dir, directory)?
+            .ok_or_else(|| anyhow::anyhow!("the publisher key file is not a regular file"));
+    }
+    write_key_file(directory, &content)?;
+    Ok(signing_key)
+}
+
+#[cfg(unix)]
+const KEY_TEMP: &std::ffi::CStr = c".signing.key.tmp";
+
+/// Write a new `0600` file, fsync it, then rename it onto `signing.key`. The
+/// rename is the first time that name points at these bytes, so a crash leaves
+/// the previous key, or no key.
+#[cfg(unix)]
+fn write_key_file(directory: &std::fs::File, content: &[u8]) -> anyhow::Result<()> {
     // SAFETY: `directory` is the open publisher directory. The name is a
     // fixed NUL-terminated literal, so unlinkat removes only this temp entry.
     unsafe {
-        libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
+        libc::unlinkat(directory.as_raw_fd(), KEY_TEMP.as_ptr(), 0);
     }
     let mut temp = open_at(
         directory,
-        temp_name,
+        KEY_TEMP,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
     )?;
     fchmod_fd(&temp, 0o600)?;
-    let mut renamed = false;
     let stored = (|| {
-        temp.write_all(text.as_bytes())?;
+        temp.write_all(content)?;
         temp.sync_all()?;
         #[cfg(test)]
         if publisher_key_fault_is(PublisherKeyFault::BeforeKeyRename) {
             anyhow::bail!("the publisher key was not stored");
-        }
-        // A key that appeared while this temp was written stays. Replacing
-        // it would lose a secret that is already stored.
-        if open_at(directory, c"signing.key", libc::O_RDONLY | libc::O_NONBLOCK).is_ok() {
-            return read_publisher_key(directory)?
-                .ok_or_else(|| anyhow::anyhow!("the publisher key file is not a regular file"));
         }
         // SAFETY: both names are NUL-terminated and live in `directory`.
         // renameat replaces the directory entry in one step.
         if unsafe {
             libc::renameat(
                 directory.as_raw_fd(),
-                temp_name.as_ptr(),
+                KEY_TEMP.as_ptr(),
                 directory.as_raw_fd(),
                 c"signing.key".as_ptr(),
             )
@@ -539,13 +652,12 @@ fn create_publisher_key_file(directory: &std::fs::File) -> anyhow::Result<Signin
             return Err(std::io::Error::last_os_error().into());
         }
         directory.sync_all()?;
-        renamed = true;
-        Ok(signing_key)
+        Ok(())
     })();
-    if !renamed {
+    if stored.is_err() {
         // SAFETY: same temp name created above. A crash is what skips this.
         unsafe {
-            libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
+            libc::unlinkat(directory.as_raw_fd(), KEY_TEMP.as_ptr(), 0);
         }
     }
     stored
@@ -634,8 +746,7 @@ pub struct SignedBundle {
 }
 
 /// What `elastos sign-bundle` prints when [`SignedBundle::record_inside`].
-pub const RECORD_INSIDE_LINE: &str =
-    "This app already carries its signed record inside, so no record.json was added.";
+pub const RECORD_INSIDE_LINE: &str = say!("server.this_app_already_carries_its_signed_record");
 
 /// Why `sign_bundle` wrote nothing.
 #[derive(Debug)]
@@ -663,9 +774,9 @@ impl std::fmt::Display for SignBundleError {
                     "the signature file would sit inside the bundle and change its name"
                 )
             }
-            Self::SignatureInsideStore => formatter.write_str(
-                "Home keeps its bundles and signatures in capsules/by-cid. Use --out to save the signature outside that folder, for example in Documents.",
-            ),
+            Self::SignatureInsideStore => {
+                formatter.write_str(say!("server.home_keeps_its_bundles_and_signatures_in"))
+            }
             Self::Walk(error) => write!(formatter, "{error}"),
             Self::Key(error) => write!(formatter, "{error}"),
             Self::Io(error) => write!(formatter, "{error}"),
@@ -1506,6 +1617,14 @@ mod tests {
             project.path().read_dir().unwrap().next().is_none(),
             "the publisher key was written into the project folder"
         );
+        // A computer without a Home: the key alone, and nothing of a Home beside it.
+        // The same where even the data folder is not there yet.
+        let new = project.path().join("data");
+        publisher_key_text(&new).unwrap();
+        for data in [data.path(), new.as_path()] {
+            let alone = BTreeSet::from([data.join("publisher")]);
+            assert_eq!(direct_entries(data), alone);
+        }
 
         let path = publisher_key_path(data.path());
         assert_eq!(path, data.path().join("publisher").join("signing.key"));
@@ -2118,6 +2237,7 @@ mod tests {
 
     #[test]
     fn the_publisher_key_is_created_at_mode_0600() {
+        use elastos_common::test_process::TestCommand as _;
         if std::env::var_os("PUBLISHER_KEY_MODE_CHILD").is_some() {
             watch_publisher_key_creation(Path::new(
                 &std::env::var_os("PUBLISHER_KEY_MODE_DIR").unwrap(),
@@ -2129,7 +2249,7 @@ mod tests {
             opened.contains("0o600,"),
             "open_at does not pass 0o600: {opened}"
         );
-        let body = function_source("create_publisher_key_file");
+        let body = function_source("write_key_file");
         assert!(body.contains("0o600"), "{body}");
         assert!(body.contains("sync_all"), "{body}");
         assert!(body.contains("renameat"), "{body}");
@@ -2143,7 +2263,7 @@ mod tests {
             .arg("--exact")
             .arg("publisher_key::tests::the_publisher_key_is_created_at_mode_0600")
             .arg("--test-threads=1")
-            .output()
+            .test_output()
             .unwrap();
         if !output.status.success() {
             panic!(
@@ -2234,7 +2354,7 @@ mod tests {
             std::fs::write(Path::new(&path).join("fifo-error.txt"), error.to_string()).unwrap();
             return;
         }
-        let body = function_source("read_publisher_key");
+        let body = function_source("read_key_file");
         assert!(body.contains("take("), "{body}");
         assert!(body.contains("PUBLISHER_KEY_READ_LIMIT"), "{body}");
         assert!(!body.contains("read_to_string"), "{body}");

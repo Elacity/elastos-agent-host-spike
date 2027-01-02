@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Moving from Bus v1 | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html" aria-current="page">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Moving from Bus v1</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#is-this-about-my-app">Is this about my app?</a></li><li><a href="#what-is-different">What is different</a></li><li><a href="#move-the-app">Move the app</a></li><li><a href="#saved-data">Saved data</a></li><li><a href="#a-project-of-an-earlier-preview">A project of an earlier preview</a></li></ul></nav>
+<p>An app made for ElastOS 2.0.2 names the interface <code>elastos:bus@v1</code>. It works until the end of <strong>30 March 2027</strong> (UTC). After that day Home does not open it any more. This page moves such an app to the present interface.</p>
+<h2 id="is-this-about-my-app"><a href="#is-this-about-my-app">Is this about my app?</a></h2>
+<p>Look into its <code>capsule.json</code>. This is an old app:</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos init old-app --type wasm
+cat old-app/capsule.json</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>elastos:bus@v1 is deprecated and will be removed on 2027-03-31. …
+"bus_contract": "elastos:bus@v1",</code></pre></figure>
+<p>An app that has <code>wit_interfaces</code> needs nothing.</p>
+<h2 id="what-is-different"><a href="#what-is-different">What is different</a></h2>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Bus v1</th><th scope="col">Now</th></tr></thead><tbody>
+<tr><td>The app runs once from beginning to end</td><td>It stays open, gets events and shows a screen</td></tr>
+<tr><td>No screen; other programs showed something</td><td><a href="interface-ui.html">Blocks</a> that Home draws</td></tr>
+<tr><td><code>fn run() -&gt; Result&lt;(), BusError&gt;</code></td><td><code>async fn run(events)</code>, or the library's <code>App</code></td></tr>
+<tr><td>Every call blocks</td><td>Calls that wait are <code>async</code></td></tr>
+<tr><td><code>request(CapabilityRequest { … })</code></td><td><code>request(resource, actions, reason).await</code>, or <code>request_grant</code> in the library</td></tr>
+<tr><td><code>invoke(InvokeRequest { body, … })</code> returns a body</td><td><code>invoke(InvokeRequest { params, … }, body).await</code> returns a status, a stream and an ending</td></tr>
+<tr><td>Bytes as a list of numbers in JSON</td><td>A stream of bytes</td></tr>
+<tr><td>Six errors</td><td>Seven: <code>conflict</code> is new, for a file that somebody else changed</td></tr>
+<tr><td><code>runtime.info</code> has two facts</td><td>It also has the app's own ID</td></tr>
+<tr><td><code>identity.context</code> has the local name</td><td>It also has the person's public name, when they allow it</td></tr>
+<tr><td><code>capabilities</code> or <code>permissions.storage</code></td><td><code>asks</code>, with the actions for each place</td></tr>
+<tr><td>No clock, no random bytes, no parts, no messages</td><td>All of them: see <a href="interfaces.html">the overview</a></td></tr>
+</tbody></table></div>
+<h2 id="move-the-app"><a href="#move-the-app">Move the app</a></h2>
+<ol><li>Make a new project. It has the right manifest, the library and the interface files.</li><li>Put your own code in: what the app computes goes over as it is.</li><li>Turn what <code>run</code> did into a state, a screen and events: <a href="app.html">How an app works</a>.</li><li>Write each place that the app used into <code>asks</code>, with its actions.</li><li>Test it, then publish it under the <strong>same name</strong> and with the <strong>same key</strong>, with a higher version. Then it is an update for the people who have the old one.</li></ol>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init new-app
+cat new-app/src/lib.rs</code></pre></figure>
+<p>The core of the old app was this:</p>
+<figure class="from"><pre tabindex="0"><code>wit_bindgen::generate!({
+    path: "../../../../wit",
+    world: "product-capsule-v1",
+});
+
+const RESOURCE: &amp;str = "elastos://test/bus/probe";
+const PRINCIPAL: &amp;str = "person:local:bus-conformance";
+
+struct BusConformance;
+
+impl exports::elastos::bus::lifecycle::Guest for BusConformance {
+    fn run() -&gt; Result&lt;(), elastos::bus::types::BusError&gt; {
+        let runtime = elastos::bus::runtime::info();
+        if runtime.abi != "elastos.component/v1" {
+            return Err(elastos::bus::types::BusError::Invalid(format!(
+                "unexpected component ABI {}",
+                runtime.abi
+            )));
+        }
+
+        let identity = elastos::bus::identity::context();
+        if identity.principal.as_deref() != Some(PRINCIPAL)
+            &amp;&amp; !identity.principal.as_deref().is_some_and(|principal| {
+                matches!(principal.strip_prefix("agent:v2:"), Some(id) if id.len() == 32 &amp;&amp; id.bytes().all(|byte| byte.is_ascii_hexdigit() &amp;&amp; !byte.is_ascii_uppercase()))
+            })
+        {
+            return Err(elastos::bus::types::BusError::Denied(
+                "Runtime did not bind the conformance principal".to_string(),
+            ));
+        }
+
+        let grant = elastos::bus::capabilities::request(
+            &amp;elastos::bus::types::CapabilityRequest {
+                resource: RESOURCE.to_string(),
+                actions: vec!["read".to_string()],
+                reason: "verify the Component-to-Bus authority path".to_string(),
+            },
+        )?;
+
+        let response =
+            elastos::bus::providers::invoke(&amp;elastos::bus::types::InvokeRequest {
+                resource: RESOURCE.to_string(),
+                operation: "read".to_string(),
+                body: br#"{"probe":"bus-v1-conformance"}"#.to_vec(),
+                grant: Some(grant.id),
+            })?;
+
+        if response.status != "ok" {
+            return Err(elastos::bus::types::BusError::Invalid(format!(
+                "provider returned status {}",
+                response.status
+            )));
+        }
+        if response.audit.is_none() {
+            return Err(elastos::bus::types::BusError::Invalid(
+                "Runtime omitted the invocation audit receipt".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+export!(BusConformance);</code></pre></figure>
+<p>It asks for one right, makes one call and ends. The same work in an app of today, with a person who sees what happens, is <code>keep</code> and <code>open</code> in the diary:</p>
+<figure class="from"><pre tabindex="0"><code>/// Each question disturbs the person, so the app keeps the answer while it runs.
+async fn keep&lt;B: Bus&gt;(
+    kept: &amp;mut Option&lt;String&gt;,
+    home: &amp;mut B,
+    action: &amp;str,
+    why: &amp;str,
+) -&gt; Result&lt;String, HostError&gt; {
+    if kept.is_none() {
+        *kept = Some(home.request_grant(PAGE, &amp;[action], why).await?.id);
+    }
+    Ok(kept.clone().unwrap_or_default())
+}</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>async fn open&lt;B: Bus&gt;(&amp;mut self, home: &amp;mut B) -&gt; Result&lt;String, HostError&gt; {
+    let grant = keep(&amp;mut self.may_read, home, "read", "open your diary").await?;
+    let bytes = home.read_bytes(&amp;grant, 1000).await?;
+    Ok(String::from_utf8_lossy(&amp;bytes).into_owned())
+}</code></pre></figure>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cd new-app
+cargo test
+elastos capsule build
+elastos capsule sign
+cd ..</code></pre></figure>
+<h2 id="saved-data"><a href="#saved-data">Saved data</a></h2>
+<p>An app of 2.0.2 that was not installed from a signed bundle kept its files in a folder that only its name chose. Now each publisher's app has <a href="files.html#the-apps-own-folder">its own folder</a>, and that one begins empty. Let the old app save a copy into Documents before the move, while it still runs, and let the new one take it with the <a href="files.html#a-file-that-the-person-hands-over">file button</a>.</p>
+<h2 id="a-project-of-an-earlier-preview"><a href="#a-project-of-an-earlier-preview">A project of an earlier preview</a></h2>
+<p>Test versions of ElastOS 3.0 had one file for all interfaces, and an app named it with <code>"bus_contract": "elastos:bus@2.0.0"</code>. No release had that file, and Home refuses such an app. <code>elastos capsule renew</code> gives its project the packages and the new library. Then build and install it again; its files stay.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule renew new-app</code></pre></figure>
+<figure class="says"><figcaption>It prints</figcaption><pre tabindex="0"><code>The app library is already the one of this elastos.</code></pre></figure>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="commands.html">The commands</a><a class="next" href="refusals.html">Every refusal and what to do</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

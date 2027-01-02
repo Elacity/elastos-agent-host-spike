@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
-import { createLibraryActions } from "../capsules/library/browser/src/actions.js";
-import { createLibraryRuntime } from "../capsules/library/browser/src/api.js";
+import { createLibraryActions } from "../scripts/fixtures/former-pages/library/browser/src/actions.js";
+import { createLibraryRuntime } from "../scripts/fixtures/former-pages/library/browser/src/api.js";
+import { spoken } from "./words.mjs";
 
-const host = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
+const host = spoken(readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8"));
 function fn(name) {
   const start = host.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert(start >= 0, name);
@@ -166,10 +167,12 @@ test("fresh Runtime picker launch binds only the live opener request", async () 
       createHomeAuthorityCheck: () => () => true,
       HOME_GUI_SHELL_ID: "home-gui",
       HOME_CLI_SHELL_ID: "home-cli",
+      HOME_DESK_SHELL_ID: "home-desk",
       // The desktop's summary says that Library opens in a window of its own.
       UNLISTED_WINDOW_TARGETS: new Set(),
       shellState: { currentSummary: {} }, targetById: () => ({ attach_kind: "iframe" }),
-      v2Openings: 0, v2Newest: 0, v2Closings: 0,
+      v2Openings: 0, v2Newest: 0, v2Closings: 0, v2StepsBack: 0, bringHomeV2FrameBack: () => null,
+      asWindow: (launched) => launched,
       SYSTEM_APP_ID: "system",
       createHomeBackgroundImageReader: () => null,
       homeLaunchTokenFromRoute: () => "fresh-picker",

@@ -32,9 +32,15 @@ async fn record_pending_launch(
     )
     .await
     .expect("test Browser launch reservation");
-    record_browser_launch_reconciliation_obligation(&state.data_dir, &reservation, stream_id, None)
-        .await
-        .expect("durable test launch reconciliation");
+    record_browser_launch_reconciliation_obligation(
+        &state.data_dir,
+        &reservation,
+        stream_id,
+        None,
+        true,
+    )
+    .await
+    .expect("durable test launch reconciliation");
     reservation
 }
 
@@ -168,22 +174,17 @@ async fn manual_clock_keeps_an_idle_product_timer_paused() {
     .await;
 }
 
+/// The clock stands still for as long as the sweep takes. A count of turns is
+/// used up in a moment when the disk of a busy computer is slow.
 async fn settle_sweep_without_virtual_time_autoadvance(
     reconciler: &BrowserLifecycleReconciler,
     expected_completed_sweeps: usize,
 ) {
-    tokio::select! {
-        biased;
-        _ = reconciler.wait_for_completed_sweeps(expected_completed_sweeps) => {}
-        _ = async {
-            for _ in 0..5_000_000 {
-                tokio::task::yield_now().await;
-            }
-        } => panic!(
-            "reconciler sweep {expected_completed_sweeps} did not settle under a paused clock \
-             without a real-clock timeout"
-        ),
-    }
+    with_manual_test_clock(async {
+        let settled = reconciler.wait_for_completed_sweeps(expected_completed_sweeps);
+        settled.await;
+    })
+    .await;
 }
 
 // Drives one backoff retry of a controlled reconciler parked after sweep
@@ -558,6 +559,66 @@ async fn stale_stream_timeout_releases_exact_claim_for_retry_without_restart() {
         reconciler.join().await.expect("Runtime shutdown");
     })
     .await;
+}
+
+/// What a failed launch could not end at once is ended later, also when it was
+/// more than its stream, and then the same window opens again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_launch_that_could_not_end_at_once_ends_later_and_frees_its_window() {
+    for (only_its_stream_is_open, launches, streams) in [(false, 1, 0), (true, 0, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = browser_engine_cleanup_test_state(
+            dir.path(),
+            Arc::new(TokioMutex::new(Vec::new())),
+            MockBrowserEngineCloseFailure::Adapter,
+            0,
+            None,
+            None,
+        )
+        .await;
+        let (home, person, launch) = (&state.data_dir, "person:local:late-end", "launch:late-end");
+        let open = || create_browser_open_job(home, person, launch, None, "intent:late-end");
+        let job = open().await.unwrap();
+        let reservation = reserve_browser_launch(home, person, retrying_browser_lifecycle(launch))
+            .await
+            .unwrap();
+        let stream = BrowserStreamCleanup {
+            stream_id: "stream:late-end".to_string(),
+            principal_id: person.to_string(),
+        };
+        if only_its_stream_is_open {
+            record_browser_stream_cleanup_failure(home, stream.clone())
+                .await
+                .unwrap();
+        }
+        hand_over_failed_browser_launch(
+            &state,
+            &reservation,
+            Some(&stream),
+            false,
+            only_its_stream_is_open,
+        )
+        .await;
+        fail_browser_open_job(
+            &job.handle,
+            json!({"outcome": {"state": "cleanup_pending"}}),
+        )
+        .await;
+        assert_eq!(
+            (
+                browser_launch_reconciliation_obligation_count(home).await,
+                browser_stream_cleanup_obligation_count(home).await,
+            ),
+            (launches, streams)
+        );
+        assert!(!open().await.unwrap().should_spawn, "it still ends");
+
+        assert!(cleanup_stale_browser_pages(&state).await);
+        assert!(!browser_principal_has_live_sessions(home, person).await);
+        assert!(open().await.unwrap().should_spawn, "nothing is left of it");
+        clear_browser_lifecycle_memory_for_restart(home).await;
+    }
 }
 
 #[cfg(unix)]

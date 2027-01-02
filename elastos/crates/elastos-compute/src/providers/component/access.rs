@@ -6,13 +6,16 @@ use super::*;
 
 mod bindings {
     wasmtime::component::bindgen!({
-        path: "../../wit-access",
+        path: "../../wit/packages/access-0.1",
         inline: "package elastos:paid-host; world paid-app { import elastos:access/proof@0.1.0; }",
         world: "elastos:paid-host/paid-app",
     });
 }
 use bindings::elastos::access::proof;
 pub(super) use proof::{AccessError, AccessProof};
+
+/// The package that a manifest names only beside a paid item.
+pub(super) const ACCESS_PIN: &str = elastos_common::ACCESS_WIT_PIN;
 
 /// Only the linker of an app whose signed manifest names a paid item gets
 /// this. Any other app that imports it does not start.
@@ -182,11 +185,23 @@ mod tests {
         let refusal =
             r#"{"id":1,"response":{"type":"error","code":"access_denied","message":"not yours"}}"#;
         let answer = move || -> futures_answer::Answer { Box::pin(async { Ok(refusal.into()) }) };
+        let provider = ComponentProvider::new();
+        // An app that sells nothing cannot name the package, and the same
+        // program without the name is refused by the interface it asks for.
         let mut free = manifest();
         free.access = None;
-        let (_provider, _, start) = started(free, answer).await;
-        let error = start.unwrap_err().to_string();
-        assert!(error.contains("elastos:access/proof@0.1.0"), "{error}");
+        assert!(provider
+            .load_admitted(APP.to_vec(), free.clone())
+            .await
+            .is_err());
+        for access in [None, manifest().access] {
+            free.wit_interfaces.remove(ACCESS_PIN);
+            free.access = access;
+            let refused = provider.load_admitted(APP.to_vec(), free.clone()).await;
+            let error = refused.unwrap_err().to_string();
+            let expected = "component import elastos:access/proof@0.1.0 is not pinned";
+            assert!(error.contains(expected), "{error}");
+        }
 
         let (provider, handle, start) = started(manifest(), answer).await;
         start.unwrap();
@@ -202,6 +217,35 @@ mod tests {
         .unwrap();
         assert_eq!(frame.nodes[0], Block::text("Locked: refused: not yours"));
         provider.stop(&handle).await.unwrap();
+    }
+
+    /// The same rule in the form of new projects: the package and the item, or
+    /// no proof.
+    #[tokio::test]
+    async fn a_new_app_is_linked_to_the_proof_by_its_package() {
+        let guest = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        let import = r#"(component (import "elastos:access/proof@0.1.0" (instance (export "holder" (func (result string)))))"#;
+        let guest = wat::parse_str(guest.replacen("(component", import, 1)).unwrap();
+        let mut new = manifest();
+        let digest = super::super::tests::earlier_digest;
+        new.wit_interfaces.remove(ACCESS_PIN);
+        let provider = ComponentProvider::new();
+        let refused = provider.load_checked(guest.clone(), new.clone(), false);
+        let refused = refused.await.unwrap_err().to_string();
+        let expected = "component import elastos:access/proof@0.1.0 is not pinned";
+        assert!(refused.contains(expected), "{refused}");
+
+        new.wit_interfaces
+            .insert(ACCESS_PIN.into(), digest(ACCESS_PIN));
+        let loaded = provider.load_checked(guest.clone(), new.clone(), false);
+        let handle = loaded.await.unwrap();
+        provider.start(&handle).await.unwrap();
+        provider.stop(&handle).await.unwrap();
+
+        new.access = None;
+        assert!(provider.load_checked(guest, new, false).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
