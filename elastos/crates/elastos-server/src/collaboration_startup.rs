@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use base64::Engine as _;
+use elastos_identity::DidSigner;
 use elastos_runtime::provider::Provider;
-use elastos_runtime::signature::SigningKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -271,7 +271,7 @@ pub(crate) fn parse_and_validate_collaboration_startup_configuration(
 /// existing device-derived key and exact built-in Carrier gossip provider.
 pub async fn start_collaboration_runtime_service(
     data_root: &Path,
-    signing_key: SigningKey,
+    signing_key: impl Into<DidSigner>,
     configuration: CollaborationStartupConfiguration,
     carrier: Option<Arc<dyn Provider>>,
     provider_registry: Arc<elastos_runtime::provider::ProviderRegistry>,
@@ -304,8 +304,9 @@ pub async fn start_collaboration_runtime_service(
         return Ok(None);
     };
     tracing::info!("Home is starting Community");
-    let runtime_node_id = iroh::SecretKey::from_bytes(&signing_key.to_bytes()).public();
-    let discovery_signing_key = SigningKey::from_bytes(&signing_key.to_bytes());
+    let signing_key: DidSigner = signing_key.into();
+    let runtime_node_id = iroh::PublicKey::from_bytes(&signing_key.verifying_key().to_bytes())?;
+    let discovery_signing_key = signing_key.clone();
     let carrier = carrier.context(
         "configured default collaboration conversation requires the built-in Carrier provider",
     )?;
@@ -325,6 +326,10 @@ pub async fn start_collaboration_runtime_service(
     )
     .await?
     .with_community_membership(core.community_membership().clone());
+    #[cfg(unix)]
+    discovery_service
+        .direct_message_service()
+        .start_commands(data_root)?;
     tracing::info!("collaboration startup: registering Community status and presence");
     let product_port = CollaborationChatProductPort::new(core.clone())?;
     provider_registry
@@ -351,6 +356,7 @@ pub async fn start_collaboration_runtime_service(
     let (shutdown, shutdown_rx) = watch::channel(false);
     let stopped = shutdown_rx.clone();
     let discovery_service = Arc::new(discovery_service);
+    crate::api::gateway::look_after_model_runs(&provider_registry, data_root, &profile);
     // A locked Home can outlive this Community service.
     let discovery = Arc::downgrade(&discovery_service);
     let register_profile_contexts = move |dir: &Path| -> anyhow::Result<()> {
@@ -529,6 +535,10 @@ impl CollaborationRuntimeService {
 
     /// Cancel and join the exact worker before its Carrier handle is released.
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        if let Some(discovery) = &self.discovery_service {
+            discovery.direct_message_service().stop_commands().await;
+        }
         let _ = self.shutdown.send(true);
         let chat_result = join_collaboration_task(self.task.take(), "collaboration worker").await;
         let discovery_result =
@@ -1005,29 +1015,49 @@ impl CommunityFailureLog {
 /// Cancels a pending Community cycle when its Home leaves. Direct has its own
 /// Runtime lifecycle and never uses this gate.
 async fn run_community_periodic<F, Fut>(
-    shutdown: watch::Receiver<bool>,
-    joined: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+    mut joined: watch::Receiver<bool>,
     cadence: Duration,
     mut cycle: F,
 ) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    run_collaboration_periodic(shutdown, cadence, || {
-        let mut joined = joined.clone();
-        let work = cycle();
-        async move {
-            if !*joined.borrow_and_update() {
+    loop {
+        // While its Home is out of Community, this worker waits for the return.
+        while !*joined.borrow_and_update() {
+            let changed = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => return,
+                changed = joined.changed() => changed,
+            };
+            if changed.is_err() {
+                let _ = shutdown.wait_for(|stop| *stop).await;
                 return;
             }
-            tokio::select! {
-                biased;
-                _ = joined.changed() => {},
-                _ = work => {},
-            }
         }
-    })
-    .await;
+        let mut left = joined.clone();
+        let leaves = left.wait_for(|joined| !*joined);
+        let work = run_collaboration_periodic(shutdown.clone(), cadence, || {
+            let mut joined = joined.clone();
+            let work = cycle();
+            async move {
+                if !*joined.borrow_and_update() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = joined.changed() => {},
+                    _ = work => {},
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = work => return,
+            Ok(_) = leaves => {}
+        }
+    }
 }
 
 async fn run_collaboration_periodic<F, Fut>(
@@ -1070,6 +1100,7 @@ pub(crate) async fn run_collaboration_discovery_sync_worker(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut mailbox_round = 0usize;
+    let direct_messages = discovery_service.direct_message_service();
     loop {
         if *shutdown.borrow() {
             return;
@@ -1085,6 +1116,7 @@ pub(crate) async fn run_collaboration_discovery_sync_worker(
                 tokio::join!(
                     discovery_service.sync_registered_contexts_once(now_secs()),
                     discovery_service.sync_services_mailboxes_once(&data_root, mailbox_round),
+                    direct_messages.say_where_people_are(),
                 );
             } => {
                 mailbox_round = mailbox_round.wrapping_add(1);
@@ -2962,6 +2994,8 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        // Runs of contacts can be open from before this start.
+        assert!(crate::api::gateway::has_run_keeper(temp.path(), None));
         wait_for_requests(&carrier, 3).await;
         service.shutdown().await.unwrap();
         let requests = carrier
@@ -3675,8 +3709,8 @@ mod tests {
             let joined = join_collaboration_network(carrier.clone(), &profile)
                 .await
                 .unwrap();
-            accept_shared(&core, &remote, incoming.envelope_bytes(), now).unwrap();
             if let Some(metadata) = local_metadata {
+                accept_shared(&core, &remote, incoming.envelope_bytes(), now).unwrap();
                 *carrier.pending_message.lock().unwrap() =
                     Some(String::from_utf8(metadata).unwrap());
                 carrier.push_for("gossip_peek", [peek(0, 0, Vec::new())]);
@@ -3701,6 +3735,7 @@ mod tests {
                         vec![gossip_frame(&remote, announcement.envelope_bytes())],
                     )],
                 );
+                carrier.push_for("gossip_ack", [ack(0, 1, true)]);
             }
             let driver = CollaborationTransportDriver::new(core.clone(), joined)
                 .with_home_delivery(presence.clone(), Arc::new(ProviderRegistry::new()))
@@ -3721,6 +3756,18 @@ mod tests {
                 temp.path().to_path_buf(),
                 shutdown_rx,
             ));
+            if !blocked_outgoing {
+                // The presence is confirmed at this Home's turn. The message
+                // comes only once that send hangs.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while carrier.pending_ops.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the presence is confirmed");
+                accept_shared(&core, &remote, incoming.envelope_bytes(), now).unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     let feed = chat
@@ -3868,6 +3915,44 @@ mod tests {
         shutdown.send(true).unwrap();
         worker.await.unwrap();
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_of_a_left_community_waits_without_waking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let made = Arc::new(AtomicUsize::new(0));
+        let (membership, joined) = watch::channel(false);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let counted = made.clone();
+        let worker = tokio::spawn(run_community_periodic(
+            shutdown_rx,
+            joined,
+            COLLABORATION_LIVE_CADENCE,
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        ));
+        for _ in 0..120 {
+            tokio::time::advance(COLLABORATION_LIVE_CADENCE).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(made.load(Ordering::SeqCst), 0, "a left Community rests");
+        membership.send_replace(true);
+        tokio::task::yield_now().await;
+        assert_eq!(made.load(Ordering::SeqCst), 1, "joining goes on at once");
+        tokio::time::advance(COLLABORATION_LIVE_CADENCE).await;
+        tokio::task::yield_now().await;
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        membership.send_replace(false);
+        tokio::time::advance(COLLABORATION_LIVE_CADENCE).await;
+        tokio::task::yield_now().await;
+        drop(membership);
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished());
+        shutdown.send(true).unwrap();
+        worker.await.unwrap();
+        assert_eq!(made.load(Ordering::SeqCst), 2);
     }
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[tokio::test]

@@ -42,6 +42,7 @@ const BEHAVIOR_HOST_SCRIPT = `
         const trace = {
           appReadyMessages: [],
           refreshMessages: [],
+          openTargets: [],
           clipboardRequests: [],
           passkeyRequests: [],
         };
@@ -129,6 +130,10 @@ const BEHAVIOR_HOST_SCRIPT = `
             trace.refreshMessages.push({ origin: event.origin, payload: data });
             return;
           }
+          if (data.type === "home:open-target") {
+            trace.openTargets.push(data);
+            return;
+          }
           if (data.type === "home:clipboard-request") {
             trace.clipboardRequests.push(data);
             pendingClipboard = { source: event.source, data };
@@ -160,6 +165,15 @@ async function startServer() {
     background: "#101216",
     hostScript: BEHAVIOR_HOST_SCRIPT,
     async onApiRequest({ response, url }) {
+      if (url.pathname === "/preferences") {
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        response.end(`<!doctype html><html lang="en">
+          <script src="/apps/home/elastos-keyboard.js"></script>
+          <script src="/apps/home/words.js"></script>
+          <script src="/apps/system/words.js"></script>
+          <div id="place" style="height:95vh"></div></html>`);
+        return true;
+      }
       if (url.pathname === "/api/apps/system/summary") {
         jsonResponse(response, systemSummary(summaryAppearance));
         return true;
@@ -202,11 +216,11 @@ async function readAppearanceState(frame) {
   return frame.evaluate(() => ({
     errorHidden: document.querySelector(".system-error")?.hidden ?? null,
     errorText: document.querySelector(".system-error")?.textContent?.trim() ?? "",
-    theme: document.querySelector('#theme-segment [data-theme-option].active')?.dataset.themeOption ?? "",
-    accent: document.querySelector('#accent-picker [data-accent-option].active')?.dataset.accentOption ?? "",
-    accentCustom: document.querySelector("#accent-custom-hex")?.value ?? "",
-    dockAutoHide: document.querySelector("#dock-autohide")?.checked ?? null,
-    sounds: document.querySelector("#ui-sounds")?.checked ?? null,
+    language: document.querySelector("#language-choice").value,
+    disabled: document.querySelector("#language-choice").disabled,
+    theme: window.elastosTheme.preference(),
+    accent: window.elastosTheme.accent(),
+    accentCustom: window.elastosTheme.accentCustom(),
     copied: document.querySelector("#device-did-copy")?.dataset.copied ?? "",
     copyTitle: document.querySelector("#device-did-copy")?.title ?? "",
     copyLabel: document.querySelector("#device-did-copy")?.getAttribute("aria-label") ?? "",
@@ -233,16 +247,8 @@ async function collectStartupDiagnostics(frame, page, summaryTrace, pageErrors, 
           : "",
       frameUrl: window.location.href,
       readyState: document.readyState,
-      theme:
-        document.querySelector('#theme-segment [data-theme-option].active')
-          ?.dataset.themeOption ?? "",
-      accent:
-        document.querySelector('#accent-picker [data-accent-option].active')
-          ?.dataset.accentOption ?? "",
-      accentCustom:
-        document.querySelector("#accent-custom-hex")?.value ?? "",
-      dockAutoHide: document.querySelector("#dock-autohide")?.checked ?? null,
-      sounds: document.querySelector("#ui-sounds")?.checked ?? null,
+      language: document.querySelector("#language-choice")?.value,
+      openAppearance: document.querySelector("#open-appearance")?.disabled === false,
     }));
     if (
       summaryTrace.length > 0 ||
@@ -398,6 +404,7 @@ async function main() {
       }
       if (url.pathname === "/api/apps/system/appearance/preferences") {
         const body = request.postDataJSON();
+        assert(request.method() === "POST", "System must post the language choice");
         appearanceRequests.push(body);
         const plan = appearancePlans.shift();
         assert(plan, "Unexpected System appearance write", { body });
@@ -422,7 +429,8 @@ async function main() {
             });
             return;
           }
-          summaryAppearance = plan.response;
+          // A late answer about an earlier state is not what Home has.
+          if (plan.response.revision > summaryAppearance.revision) summaryAppearance = plan.response;
           await route.fulfill({
             status: 200,
             contentType: "application/json",
@@ -619,166 +627,82 @@ async function main() {
       initialState.theme === "dark" &&
         initialState.accent === "orange" &&
         initialState.accentCustom === "#4f7fff" &&
-        initialState.dockAutoHide === true &&
-        initialState.sounds === false,
+        initialState.language === "auto" && !initialState.disabled,
       "System did not load authoritative appearance values from summary",
       initialState,
     );
 
-    const holdTheme = deferred();
-    const seenTheme = deferred();
-    nextAppearancePlan(appearancePlans, {
-      expectBody: { theme: "light" },
-      response: appearanceRecord({ revision: 6, theme: "light" }),
-      hold: holdTheme,
-      seen: seenTheme,
-    });
-    const refreshCountBeforeTheme = await page.evaluate(
-      () => window.__systemHost.trace.refreshMessages.length,
-    );
-    await frame.click('#theme-segment [data-theme-option="light"]');
-    await seenTheme.promise;
-    const pendingThemeState = {
-      ...(await frame.evaluate(() => ({
-        themeDisabled: document.querySelector('#theme-segment [data-theme-option="dark"]')?.disabled ?? null,
-        dockDisabled: document.querySelector("#dock-autohide")?.disabled ?? null,
-        soundsDisabled: document.querySelector("#ui-sounds")?.disabled ?? null,
-      }))),
-      requestCount: await page.evaluate(
-        () => window.__systemHost.trace.refreshMessages.length,
-      ),
-    };
+    await frame.click("#open-appearance");
+    await page.waitForFunction(() => window.__systemHost.trace.openTargets.length === 1);
+    const [opened] = await page.evaluate(() => window.__systemHost.trace.openTargets);
     assert(
-      pendingThemeState.themeDisabled === true &&
-        pendingThemeState.dockDisabled === true &&
-        pendingThemeState.soundsDisabled === true &&
-        appearanceRequests.length === 1,
-      "System did not serialize appearance writes behind one busy boundary",
-      pendingThemeState,
+      opened.target === "system" && opened.homeToken === "system-token" &&
+        opened.query?.view === "app" && opened.query.settings === "personalization" &&
+        Object.keys(opened.query).length === 2 && appearanceRequests.length === 0,
+      "Home did not open the sealed System Appearance editor",
+      opened,
     );
-    holdTheme.resolve();
-    await waitForAppearance(
-      frame,
-      () =>
-        document.querySelector('#theme-segment [data-theme-option].active')
-          ?.dataset.themeOption === "light",
-    );
+
+    const hold = deferred(), seen = deferred();
+    const refreshCount = await page.evaluate(() => window.__systemHost.trace.refreshMessages.length);
+    nextAppearancePlan(appearancePlans, {
+      expectBody: { language: "de" },
+      response: appearanceRecord({ revision: 6, language: "de", theme: "light" }),
+      hold, seen,
+    });
+    await frame.selectOption("#language-choice", "de");
+    await seen.promise;
+    const pending = await readAppearanceState(frame);
     assert(
-      (await page.evaluate(() => window.__systemHost.trace.refreshMessages.length)) ===
-        refreshCountBeforeTheme + 1,
-      "Accepted System theme write did not emit verified home:refresh-summary",
+      pending.disabled && appearanceRequests.length === 1 &&
+        await page.evaluate(() => window.__systemHost.trace.refreshMessages.length) === refreshCount,
+      "System did not wait for Home to save the language",
+      pending,
     );
+    hold.resolve();
+    await frame.waitForFunction(() => document.documentElement.lang === "de" &&
+      document.querySelector("#language-choice:enabled")?.value === "de" && window.elastosTheme.preference() === "light");
+    await page.waitForFunction(count => window.__systemHost.trace.refreshMessages.length === count, refreshCount + 1);
+
+    const accepted = appearanceRecord({ revision: 7, language: "en", theme: "light",
+      accent: "custom", accent_custom: "#336699", dock_auto_hide: false });
+    nextAppearancePlan(appearancePlans, { expectBody: { language: "en" }, response: accepted });
+    await frame.selectOption("#language-choice", "en");
+    await frame.waitForFunction(() => document.documentElement.lang === "en" &&
+      document.querySelector("#language-choice:enabled")?.value === "en" &&
+      document.documentElement.dataset.elAccent === "custom" &&
+      document.documentElement.style.getPropertyValue("--el-accent") === "#336699");
+    await page.waitForFunction(count => window.__systemHost.trace.refreshMessages.length === count, refreshCount + 2);
 
     nextAppearancePlan(appearancePlans, {
-      expectBody: { dock_auto_hide: false },
-      response: appearanceRecord({ revision: 7, theme: "light", dock_auto_hide: false }),
+      expectBody: { language: "de" },
+      response: appearanceRecord({ revision: 6, language: "de", accent_custom: "#ff0000", sounds: true }),
     });
-    await frame.click('label:has(#dock-autohide)');
-    await waitForAppearance(
-      frame,
-      () => document.querySelector("#dock-autohide")?.checked === false,
-    );
-
-    nextAppearancePlan(appearancePlans, {
-      expectBody: { accent: "custom" },
-      response: appearanceRecord({
-        revision: 8,
-        theme: "light",
-        accent: "custom",
-        dock_auto_hide: false,
-      }),
-    });
-    await frame.click('#accent-picker [data-accent-option="custom"]');
-    await waitForAppearance(
-      frame,
-      () =>
-        document.querySelector('#accent-picker [data-accent-option].active')
-          ?.dataset.accentOption === "custom" &&
-        document.querySelector("#accent-custom-popover")?.hidden === false,
-    );
-
-    const refreshCountBeforeCustom = await page.evaluate(
-      () => window.__systemHost.trace.refreshMessages.length,
-    );
-    nextAppearancePlan(appearancePlans, {
-      expectBody: { accent_custom: "#336699" },
-      response: appearanceRecord({
-        revision: 9,
-        theme: "light",
-        accent: "custom",
-        accent_custom: "#336699",
-        dock_auto_hide: false,
-      }),
-    });
-    await frame.fill("#accent-custom-hex", "#336699");
-    await frame.press("#accent-custom-hex", "Enter");
-    await waitForAppearance(
-      frame,
-      () => document.querySelector("#accent-custom-hex")?.value === "#336699",
-    );
-    await page.waitForFunction(
-      (expectedCount) => window.__systemHost.trace.refreshMessages.length === expectedCount,
-      refreshCountBeforeCustom + 1,
-    );
-
-    const refreshCountBeforeStale = await page.evaluate(
-      () => window.__systemHost.trace.refreshMessages.length,
-    );
-    nextAppearancePlan(appearancePlans, {
-      expectBody: { sounds: true },
-      response: appearanceRecord({
-        revision: 8,
-        theme: "dark",
-        accent: "orange",
-        accent_custom: "#ff0000",
-        dock_auto_hide: true,
-        sounds: true,
-      }),
-    });
-    await frame.click('label:has(#ui-sounds)');
-    await waitForAppearance(
-      frame,
-      () =>
-        document.querySelector("#ui-sounds")?.checked === false &&
-        document.querySelector('#theme-segment [data-theme-option].active')
-          ?.dataset.themeOption === "light" &&
-        document.querySelector('#accent-picker [data-accent-option].active')
-          ?.dataset.accentOption === "custom" &&
-        document.querySelector("#accent-custom-hex")?.value === "#336699" &&
-        document.querySelector("#dock-autohide")?.checked === false,
-    );
+    await frame.selectOption("#language-choice", "de");
+    await waitForAppearance(frame, () => document.querySelector("#language-choice:enabled")?.value === "en");
     const staleState = await readAppearanceState(frame);
     assert(
-      staleState.theme === "light" &&
-        staleState.accent === "custom" &&
-        staleState.accentCustom === "#336699" &&
-        staleState.dockAutoHide === false &&
-        staleState.sounds === false &&
-        (await page.evaluate(() => window.__systemHost.trace.refreshMessages.length)) ===
-          refreshCountBeforeStale,
+      staleState.theme === "light" && staleState.accent === "custom" &&
+        staleState.accentCustom === "#336699" && staleState.language === "en" && staleState.errorHidden &&
+        await page.evaluate(() => window.__systemHost.trace.refreshMessages.length) === refreshCount + 2,
       "Lower revision appearance response changed accepted System appearance state",
       staleState,
     );
 
     nextAppearancePlan(appearancePlans, {
-      expectBody: { dock_auto_hide: true },
+      expectBody: { language: "auto" },
       errorText: "appearance request failed",
       status: 500,
     });
-    await frame.click('label:has(#dock-autohide)');
-    await waitForAppearance(
-      frame,
-      () =>
-        document.querySelector("#dock-autohide")?.checked === false &&
-        document.querySelector("#ui-sounds")?.checked === false &&
-        !document.querySelector(".system-error")?.hidden,
-    );
+    await frame.selectOption("#language-choice", "auto");
+    await waitForAppearance(frame, () => document.querySelector("#language-choice:enabled")?.value === "en" &&
+      !document.querySelector(".system-error")?.hidden);
     const failedWriteState = await readAppearanceState(frame);
     assert(
-      failedWriteState.dockAutoHide === false &&
-        failedWriteState.sounds === false &&
-        failedWriteState.errorHidden === false &&
-        failedWriteState.errorText.length > 0,
+      failedWriteState.language === "en" && failedWriteState.theme === "light" &&
+        failedWriteState.accent === "custom" && failedWriteState.accentCustom === "#336699" &&
+        failedWriteState.errorHidden === false && failedWriteState.errorText.length > 0 &&
+        await page.evaluate(() => window.__systemHost.trace.refreshMessages.length) === refreshCount + 2,
       "Failed System appearance write did not restore authoritative controls",
       failedWriteState,
     );
@@ -827,9 +751,10 @@ async function main() {
       copyAfter,
     );
 
-    summaryAppearance = {
+    const malformedAppearance = {
       schema: "elastos.home.appearance/v1 ",
       revision: 10,
+      language: "de",
       theme: "light",
       accent: "orange",
       accent_custom: "#336699",
@@ -859,7 +784,7 @@ async function main() {
           status: 200,
           contentType: "application/json",
           headers: CORS_HEADERS,
-          body: JSON.stringify(systemSummary(summaryAppearance)),
+          body: JSON.stringify(systemSummary(malformedAppearance)),
         });
         return;
       }
@@ -891,7 +816,7 @@ async function main() {
     assert(
       malformedState.errorHidden === false &&
         malformedState.errorText.length > 0 &&
-        malformedState.theme === "",
+        malformedState.disabled && malformedState.language === "auto" && malformedState.theme === "dark",
       "System accepted a malformed authoritative appearance summary",
       malformedState,
     );

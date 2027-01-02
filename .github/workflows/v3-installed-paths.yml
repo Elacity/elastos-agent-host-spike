@@ -4,8 +4,8 @@ name: v3 checks in the installed program
 # the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
-# These are the two Linux thirds, x86-64 and ARM64, with the same steps and the same
-# command. A check is closed only when it passes on both and on a Mac (ARM64) for the
+# All paths run on Linux x86-64 and ARM64. Paths 2, 9, 10 and 23 also run on Mac ARM64.
+# A check is closed only when it passes on both and on a Mac (ARM64) for the
 # same commit: scripts/v3-acceptance/combine.py puts the three together. A Linux ARM64
 # result of the lab counts just as well as the one from here: what counts is the
 # commit, the programs of a release and Home's start, and each result names them.
@@ -15,16 +15,18 @@ name: v3 checks in the installed program
 # a result of its own; combine.py takes them all, names a part that is missing and refuses parts with other programs.
 #
 # A part is red when one of its checks fails or has no result; its last step names them. That
-# blocks nothing: it is not a required check and no pull request
+# blocks nothing: this workflow is not a required check and no pull request
 # waits for it, so a change of the product alone does not start it before it is
-# on the branch above. The next step, once the core has landed: run it for every
-# product change on both Linux systems and macOS ARM64, put the results
+# on the branch above. The required jobs v3-journeys-linux and v3-journeys-macos in ci.yml
+# run paths 21 through 24 on both Linux systems and on Mac.
+# The next step, once the core has landed: run the other paths for every
+# product change on the three systems too, put the results
 # together with combine.py --require-all, and make that a required check.
 on:
   push:
     branches: [spike/agent-host]
   schedule:
-    # 04:23 Bangkok, after the example gates.
+    # After the example gates.
     - cron: "23 21 * * *"
   workflow_dispatch:
   pull_request:
@@ -105,9 +107,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
-  # The programs of a release, built once for all parts of a system.
+  # The programs of a release, built once for all parts of a system. Path 10 also needs three other releases, which take longer
+  # than everything else together, so they have machines of their own (2 January 2027: 120 minutes were not enough for all).
   v3-programs:
-    name: v3-programs-${{ matrix.arch }}
+    name: v3-${{ matrix.made }}-${{ matrix.arch }}
     strategy:
       # Each system gets its programs, also when the other one stops.
       fail-fast: false
@@ -116,18 +119,41 @@ jobs:
           - arch: amd64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+            made: programs
+          - arch: amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            made: earlier
+          - arch: amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            made: later
           - arch: arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            made: programs
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            made: earlier
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            made: later
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
       # What a release ships: nothing else closes a check.
       V3_BUILD: shipped
+      V3_RUNTIME: glibc
     outputs:
-      # Each system writes only its own.
-      sha256-amd64: ${{ steps.build.outputs.sha256-amd64 }}
-      sha256-arm64: ${{ steps.build.outputs.sha256-arm64 }}
+      # Each machine writes only its own.
+      sha256-programs-amd64: ${{ steps.build.outputs.sha256-programs-amd64 }}
+      sha256-earlier-amd64: ${{ steps.build.outputs.sha256-earlier-amd64 }}
+      sha256-later-amd64: ${{ steps.build.outputs.sha256-later-amd64 }}
+      sha256-programs-arm64: ${{ steps.build.outputs.sha256-programs-arm64 }}
+      sha256-earlier-arm64: ${{ steps.build.outputs.sha256-earlier-arm64 }}
+      sha256-later-arm64: ${{ steps.build.outputs.sha256-later-arm64 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -145,6 +171,7 @@ jobs:
       - name: install the compiler of the earlier release that path 10 starts from
         # CLI_SOURCE_RELEASE in scripts/update-hop-compare.py: its source asks for this Rust. Without it one half of UPG-1
         # has no result.
+        if: matrix.made == 'earlier'
         continue-on-error: true
         timeout-minutes: 13
         run: python3 -I scripts/repeat-download.py rustup toolchain install 1.91.0 --profile minimal --target ${{ matrix.target }}
@@ -152,15 +179,18 @@ jobs:
         id: build
         env:
           ARCH: ${{ matrix.arch }}
+          MADE: ${{ matrix.made }}
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
-          scripts/v3-installed-binary-acceptance.sh --build-only --hand-on "$RUNNER_TEMP/v3-programs/programs.tar"
-          echo "sha256-$ARCH=$(sha256sum "$RUNNER_TEMP/v3-programs/programs.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          share=(--share "$MADE")
+          [ "$MADE" != programs ] || share=(--share runtime --share helpers)
+          scripts/v3-installed-binary-acceptance.sh --build-only --hand-on "$RUNNER_TEMP/v3-programs/$MADE.tar" "${share[@]}"
+          echo "sha256-$MADE-$ARCH=$(sha256sum "$RUNNER_TEMP/v3-programs/$MADE.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: hand the programs on
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: v3-programs-${{ matrix.arch }}
-          path: ${{ runner.temp }}/v3-programs/programs.tar
+          name: v3-${{ matrix.made }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/v3-programs/${{ matrix.made }}.tar
           if-no-files-found: error
           retention-days: 1
   v3-installed-paths:
@@ -187,6 +217,7 @@ jobs:
     env:
       # What a release ships, and Home as a person starts it: nothing else closes a check.
       V3_BUILD: shipped
+      V3_RUNTIME: glibc
       V3_START: home
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -198,6 +229,19 @@ jobs:
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: v3-programs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/v3-programs
+      - name: download the release that path 10 starts from
+        # Without it, or the two later ones, only path 10 has no result.
+        continue-on-error: true
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-earlier-${{ matrix.arch }}
+          path: ${{ runner.temp }}/v3-programs
+      - name: download the releases that path 10 goes to
+        continue-on-error: true
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-later-${{ matrix.arch }}
           path: ${{ runner.temp }}/v3-programs
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
@@ -235,7 +279,7 @@ jobs:
         if: steps.playwright-libraries.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 20
-        run: |
+        run: &install-path-browser |
           python3 -I scripts/repeat-download.py npm ci --ignore-scripts --prefix elastos/tools/browser-playwright-engine
           npx --prefix elastos/tools/browser-playwright-engine playwright install chromium
           echo "ELASTOS_PLAYWRIGHT_MODULE=$GITHUB_WORKSPACE/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
@@ -277,12 +321,17 @@ jobs:
       - name: install the program and try the paths of this part
         env:
           PART: ${{ matrix.part }}
-          # The build job's own word for its file, not the file's.
-          PROGRAMS_SHA256: ${{ needs.v3-programs.outputs[format('sha256-{0}', matrix.arch)] }}
+          # The build job's own word for its files, not the files'.
+          PROGRAMS_SHA256: ${{ needs.v3-programs.outputs[format('sha256-programs-{0}', matrix.arch)] }}
+          EARLIER_SHA256: ${{ needs.v3-programs.outputs[format('sha256-earlier-{0}', matrix.arch)] }}
+          LATER_SHA256: ${{ needs.v3-programs.outputs[format('sha256-later-{0}', matrix.arch)] }}
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
+          releases=()
+          [ ! -f "$RUNNER_TEMP/v3-programs/earlier.tar" ] || releases+=(--handed "$RUNNER_TEMP/v3-programs/earlier.tar" "$EARLIER_SHA256")
+          [ ! -f "$RUNNER_TEMP/v3-programs/later.tar" ] || releases+=(--handed "$RUNNER_TEMP/v3-programs/later.tar" "$LATER_SHA256")
           scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance" --part "$PART" \
-            --handed "$RUNNER_TEMP/v3-programs/programs.tar" "$PROGRAMS_SHA256"
+            --handed "$RUNNER_TEMP/v3-programs/programs.tar" "$PROGRAMS_SHA256" "${releases[@]}"
       - name: upload the table
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
@@ -293,13 +342,131 @@ jobs:
           if-no-files-found: error
       - name: every check of this part has a result and none fails
         # The table is uploaded by now. What this kind of machine can never do is named and stays open for the lab: GitHub's
-        # ARM64 machines have no KVM and cannot run the pinned builder. For every other reason the job is repeated.
+        # ARM64 machines have no KVM and cannot run the pinned builder, and none of them has the image of Browser's Engine. For every other reason the job is repeated.
+        # A step of a journey that people have already may not become "not connected" unseen either.
         run: |
-          jq -r '(if .platform == "Linux-aarch64" then ["kvm", "builder"] else [] end) as $never
+          offered="$(python3 scripts/v3-acceptance/journey_gate.py --offered)"
+          jq -r --argjson offered "$offered" '(if .platform == "Linux-aarch64" then ["kvm", "builder", "engine"] else ["engine"] end) as $never
             | [.rows[] | select(.ran)] as $tried
             | [$tried[] | select(.state == "NO RESULT" or .state == "FAIL")]
-            | map(select(.state == "NO RESULT" and ((.outside // ["unknown"]) - $never) == [])) as $cannot | (. - $cannot) as $open
+            | map(select(.state == "NO RESULT" and ((.outside // ["unknown"]) - $never) == [])) as $cannot
+            | ((. - $cannot) + [$tried[] | select(.state == "NOT CONNECTED") | .check as $check | (.steps // {}) as $steps
+                | $offered[$check][]? | select($steps[.] == "NOT CONNECTED") | {check: $check, state: "lost a step", reason: .}]) as $open
             | if $tried == [] then "No check was tried.\n" | halt_error(1)
               elif $open != [] then [$open[] | "\(.check) \(.state): \(.reason)"] | join("\n") + "\n" | halt_error(1)
               elif $cannot != [] then "Nothing is open here. Not possible on this machine: \([$cannot[].check] | join(", "))"
               else "Nothing is open here." end' "$RUNNER_TEMP/v3-acceptance/v3-acceptance.json"
+  # The same for the Mac, whose machine at GitHub has three processors: 180 minutes were not enough to build it all in one job.
+  v3-programs-macos:
+    name: v3-programs-macos (${{ matrix.share }})
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [runtime, helpers, earlier, later]
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      V3_BUILD: shipped
+    outputs:
+      sha256-runtime: ${{ steps.build.outputs.sha256-runtime }}
+      sha256-helpers: ${{ steps.build.outputs.sha256-helpers }}
+      sha256-earlier: ${{ steps.build.outputs.sha256-earlier }}
+      sha256-later: ${{ steps.build.outputs.sha256-later }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown,aarch64-apple-darwin
+      - name: install the compiler for the second start of path 10
+        if: matrix.share == 'earlier'
+        timeout-minutes: 13
+        run: python3 -I scripts/repeat-download.py rustup toolchain install 1.91.0 --profile minimal
+      - name: build a share of the programs
+        id: build
+        env:
+          SHARE: ${{ matrix.share }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
+          scripts/v3-installed-binary-acceptance.sh --build-only --hand-on "$RUNNER_TEMP/v3-programs/$SHARE.tar" --share "$SHARE"
+          echo "sha256-$SHARE=$(shasum -a 256 "$RUNNER_TEMP/v3-programs/$SHARE.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: hand the programs on
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: v3-programs-macos-${{ matrix.share }}
+          path: ${{ runner.temp }}/v3-programs/${{ matrix.share }}.tar
+          if-no-files-found: error
+          retention-days: 1
+  # Path 10 uses the published 2.0.2 for E2E-5 and also checks the update from the earlier release built from source.
+  v3-updates-macos:
+    needs: v3-programs-macos
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      V3_BUILD: shipped
+      V3_START: home
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown,aarch64-apple-darwin
+      - name: download the programs, elastos
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-programs-macos-runtime
+          path: ${{ runner.temp }}/v3-programs
+      - name: download the programs, all others
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-programs-macos-helpers
+          path: ${{ runner.temp }}/v3-programs
+      - name: download the programs, the release that path 10 starts from
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-programs-macos-earlier
+          path: ${{ runner.temp }}/v3-programs
+      - name: download the programs, the releases that path 10 goes to
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: v3-programs-macos-later
+          path: ${{ runner.temp }}/v3-programs
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: install the same browser as on Linux
+        timeout-minutes: 20
+        run: *install-path-browser
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: reserve hosted Mac build and fixture capacity
+        timeout-minutes: 10
+        run: python3 scripts/update-hop-compare.py prepare-ci-disk
+      - name: check app installation, updates, messages and web access on Mac ARM64
+        env:
+          # The building job's own word for its files, not the files'.
+          RUNTIME_SHA256: ${{ needs.v3-programs-macos.outputs.sha256-runtime }}
+          HELPERS_SHA256: ${{ needs.v3-programs-macos.outputs.sha256-helpers }}
+          EARLIER_SHA256: ${{ needs.v3-programs-macos.outputs.sha256-earlier }}
+          LATER_SHA256: ${{ needs.v3-programs-macos.outputs.sha256-later }}
+        run: |
+          test "$(uname -m)" = arm64
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
+          scripts/v3-installed-binary-acceptance.sh --path 10 --path 9 --path 23 --path 2 --require-all --out "$RUNNER_TEMP/v3-acceptance" \
+            --handed "$RUNNER_TEMP/v3-programs/runtime.tar" "$RUNTIME_SHA256" \
+            --handed "$RUNNER_TEMP/v3-programs/helpers.tar" "$HELPERS_SHA256" \
+            --handed "$RUNNER_TEMP/v3-programs/earlier.tar" "$EARLIER_SHA256" \
+            --handed "$RUNNER_TEMP/v3-programs/later.tar" "$LATER_SHA256"
+      - name: upload the table
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: v3-updates-macos
+          path: ${{ runner.temp }}/v3-acceptance
+          retention-days: 14
+          if-no-files-found: error

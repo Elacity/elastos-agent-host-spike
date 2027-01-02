@@ -24,8 +24,9 @@ async fn contact_steps(
         &generate_keypair().0.to_bytes(),
     ));
     let names = std::collections::HashMap::new();
+    let recipient = (recipient.as_str(), None);
     let response =
-        send_profile_contact_request_response(&service, state, &names, ctx, &authority, &recipient)
+        send_profile_contact_request_response(&service, state, &names, ctx, &authority, recipient)
             .await;
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)

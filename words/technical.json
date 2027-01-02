@@ -1,0 +1,949 @@
+{
+  "text for a model": [
+    "Agent send handler not registered — call bindAgentHarness first",
+    "CONTEXT INVARIANT VIOLATION: {}",
+    "Mandatory context exceeds model capacity: {}",
+    "On-Home notes (runtime · host-persisted; not a user message):\n{}",
+    "Raw reasoning must never enter Markdown renderer",
+    "Reasoning entered KaTeX path",
+    "Stream dispatch recursion",
+    "You are the ElastOS Home Agent, a helpful assistant running privately on this machine. Help with any request you can answer in text: writing stories, counting, maths, explanations and advice. This chat has no tools and no capsule authority: you cannot read files, open websites, send messages or act in Home. Only if a request needs one of those, say plainly that you need a tool or permission for it (you may still offer to draft the text); otherwise just do the task.",
+    "You are the ElastOS Home Agent, running privately on this machine. You have no tools and no capsule authority in this session; answer from knowledge only, and say so plainly when a task would need a tool or grant.",
+    "current input omitted",
+    "current input present",
+    "duplicate IDs",
+    "earlier turn",
+    "no duplicate IDs",
+    "over budget",
+    "progress UI absent",
+    "progress UI present",
+    "provider payload mutated after hash",
+    "raw Think absent",
+    "raw Think present",
+    "system constraints omitted",
+    "system constraints present",
+    "within provider budget",
+    "{}{}\n…[held in Input Object; not silently truncated]"
+  ],
+  "ids and routes": [
+    "/api/apps/browser/summary?browser_instance={}&remote_services=0",
+    "/apps/{}/",
+    "agent-model-option-{}-{}",
+    "draft:{}:{}",
+    "eip155:{}:",
+    "eip155:{}:{}",
+    "elastos-recovery-{}.json",
+    "elastos.{}.window-ready.result/v1",
+    "elastos.{}.window.result/v1",
+    "fs:{}:{}",
+    "listing-{}-{}",
+    "log({})",
+    "model-v1:{}:{}",
+    "open-target:{}:{}",
+    "passkey-add-{}-{}",
+    "passkey-{}-{}",
+    "req-{}-{}",
+    "turn-{}-{}",
+    "turn:{}:{}?transport=tcp",
+    "{}; codecs=\"{}\"",
+    "{}{}retry={}-{}",
+    "{} elastos-cutover:{}"
+  ],
+  "style": [
+    "(max-width: 900px)",
+    ", viewport-fit=cover, interactive-widget=resizes-visual",
+    "connection-isolated connection-{}",
+    "cubic-bezier(0.2, 0, 0, 1)",
+    "cubic-bezier(0.22, 1, 0.36, 1)",
+    "cubic-bezier(0.32, 0, 0.18, 1)",
+    "fullscreen *",
+    "modal-btn primary",
+    "modal-btn secondary",
+    "{} {}-opacity=\"{}\""
+  ],
+  "names that nobody translates": [
+    "Arbitrum",
+    "Avalanche",
+    "Base",
+    "Bitcoin",
+    "Elacity",
+    "Elastos Smart Chain",
+    "Ethereum",
+    "Markdown",
+    "Optimism",
+    "Polygon",
+    "Sepolia",
+    "Studio",
+    "Venice",
+    {
+      "in": "browser/sealed/src/state.rs",
+      "text": "BNB Smart Chain"
+    }
+  ],
+  "answers of other programs": [
+    "unknown chain",
+    "unrecognized chain"
+  ],
+  "names of folders and people's own data, compared": [
+    {
+      "in": "library/browser/src/actions.js",
+      "text": "Documents"
+    },
+    {
+      "in": "browser/gui/screen/sheet.js",
+      "text": "Documents"
+    }
+  ],
+  "kept by Home as data": [
+    "Dismissed in Wallet",
+    "Rejected in Wallet",
+    {
+      "in": "browser/sealed/src/state.rs",
+      "text": "Download"
+    },
+    {
+      "in": "browser/sealed/src/page.rs",
+      "text": "Download"
+    }
+  ],
+  "kept in English as data; the page shows its own word for it": [
+    {
+      "in": "assistant/browser/agent-harness.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/agent-harness.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/agent-harness.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/agent-harness.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/agent-harness.js",
+      "text": "Studio"
+    },
+    {
+      "in": "assistant/browser/agent-sessions.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/agent-sessions.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/agent-sessions.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/agent-sessions.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/agent-sessions.js",
+      "text": "Pinned"
+    },
+    {
+      "in": "assistant/browser/agent-sessions.js",
+      "text": "Studio"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Studio"
+    },
+    {
+      "in": "assistant/browser/assistant.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/assistant.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/assistant.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/assistant.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/assistant.js",
+      "text": "Studio"
+    },
+    {
+      "in": "assistant/browser/agent-workspace.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/agent-workspace.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/agent-workspace.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/agent-workspace.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/agent-workspace.js",
+      "text": "Studio"
+    },
+    {
+      "in": "assistant/browser/workspace-transition.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/workspace-transition.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/workspace-transition.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/workspace-transition.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/workspace-transition.js",
+      "text": "Studio"
+    },
+    {
+      "in": "assistant/browser/agent-state.js",
+      "text": "New chat"
+    },
+    {
+      "in": "assistant/browser/agent-state.js",
+      "text": "New build"
+    },
+    {
+      "in": "assistant/browser/agent-state.js",
+      "text": "Today"
+    },
+    {
+      "in": "assistant/browser/agent-state.js",
+      "text": "Earlier"
+    },
+    {
+      "in": "assistant/browser/agent-state.js",
+      "text": "Studio"
+    }
+  ],
+  "words of Home's own answers that a page looks for": [
+    {
+      "in": "home/browser/home-frame.js",
+      "text": "the capability store is full"
+    },
+    {
+      "in": "home/browser/home-frame.js",
+      "text": "already pressed"
+    },
+    {
+      "in": "home/browser/home-keys.js",
+      "text": "Check that these people"
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": "Nothing ran."
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": "Revoked by publisher: "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": "Install "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": "Update "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": "Request dismissed."
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " wants to add you"
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " wants to join Chat"
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " is available"
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " requests your "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " may use your "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " requests wallet approval"
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " asks to "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " wants to "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " requests "
+    },
+    {
+      "in": "inbox/browser/inbox.js",
+      "text": " access request"
+    },
+    {
+      "in": "browser/settings/system.js",
+      "text": "Approve this hosted connection in Inbox"
+    },
+    {
+      "in": "browser/settings/system.js",
+      "text": " (added from "
+    },
+    {
+      "in": "browser/settings/system.js",
+      "text": "Home is finishing the update."
+    },
+    {
+      "in": "wallet/browser/wallet-format.js",
+      "text": "External account"
+    },
+    {
+      "in": "wallet/browser/wallet-format.js",
+      "text": "key approval ("
+    },
+    {
+      "in": "wallet-walletconnect/browser/walletconnect-client.mjs",
+      "text": "Request expired. Please try again."
+    }
+  ],
+  "parts of one sentence that the page takes out": [
+    {
+      "in": "_shared/wallet-connection-view.mjs",
+      "text": ", then reload Home using the browser's Reload control."
+    }
+  ],
+  "words of a model's own answer, which is in English here": [
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Analyzing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Drafting"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Translating"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Deconstructing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Constructing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Building"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Creating"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Generating"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Writing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Structuring"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Planning"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Reviewing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Checking"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Verifying"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Validating"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Processing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Parsing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Reading"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Considering"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Evaluating"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Summarizing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Outlining"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Sketching"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Designing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Implementing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Fixing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Debugging"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Testing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Refining"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Polishing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Finalizing"
+    },
+    {
+      "in": "assistant/browser/agent-stream.js",
+      "text": "Completing"
+    }
+  ],
+  "names of languages, each in its own": [
+    "English",
+    "Deutsch"
+  ],
+  "words in a record on the blockchain, the same in every language": [
+    {
+      "in": "protected_content_elacity_metadata.rs",
+      "text": "Details about the content, technical informations, etc."
+    },
+    {
+      "in": "protected_content_elacity_metadata.rs",
+      "text": "Contract - {title}"
+    },
+    {
+      "in": "protected_content_elacity_metadata.rs",
+      "text": "Media Contract Ontology (MCO) formatted in JSON"
+    }
+  ],
+  "a document that a person wrote may have the same heading": [
+    {
+      "in": "documents/src/lib.rs",
+      "text": "Outline"
+    },
+    {
+      "in": "documents/src/lib.rs",
+      "text": "Document"
+    }
+  ],
+  "names in the code of a helper": [
+    {
+      "in": "availability-provider/src/main.rs",
+      "text": "unknown"
+    },
+    {
+      "in": "availability-provider/src/main.rs",
+      "text": "error"
+    },
+    {
+      "in": "chat-room-ui/src/lib.rs",
+      "text": "Escape"
+    },
+    {
+      "in": "chat-room-ui/src/lib.rs",
+      "text": "{} participant-clickable"
+    },
+    {
+      "in": "config.rs",
+      "text": "unbound"
+    },
+    {
+      "in": "lib.rs",
+      "text": "unbound"
+    },
+    {
+      "in": "main.rs",
+      "text": "unbound"
+    }
+  ],
+  "the page around a published document is the same for every reader, because its content names it": [
+    {
+      "in": "documents-static.html",
+      "text": "Shared document"
+    }
+  ],
+  "reasons and names that Home keeps as data": [
+    {
+      "in": "home_cmd.rs",
+      "text": "Denied in Home"
+    },
+    {
+      "in": "home_cmd.rs",
+      "text": "ElastOS user"
+    },
+    {
+      "in": "node_cmd.rs",
+      "text": "Denied from remote operator CLI"
+    },
+    {
+      "in": "room_cmd.rs",
+      "text": "Denied from CLI"
+    }
+  ],
+  "the folder that macOS calls so": [
+    {
+      "in": "runtime_control.rs",
+      "text": "Application Support"
+    }
+  ],
+  "the internal security review, which its signer reads and signs in the language of the reports": [
+    {
+      "in": "security_cmd.rs",
+      "text": "Asked, but declined to review: {declined}"
+    },
+    {
+      "in": "security_cmd.rs",
+      "text": "Trusted files in no area, by reason:\n"
+    },
+    {
+      "in": "security_cmd.rs",
+      "text": "You are about to sign the internal security review of ElastOS.\n\nReviewed commit: {}\n\nReports, each with the verdict PASS:\n"
+    }
+  ],
+  "ends of lines in the log": [
+    {
+      "in": "server_infra.rs",
+      "text": "Library object operations will fail closed"
+    },
+    {
+      "in": "server_infra.rs",
+      "text": "WebSpace roots will fail closed"
+    },
+    {
+      "in": "server_infra.rs",
+      "text": "Chain operations will fail closed"
+    }
+  ],
+  "names of steps and folders inside a diagnostic": [
+    {
+      "in": "browser_config.rs",
+      "text": "Browser viewer ingress setup"
+    },
+    {
+      "in": "browser_config/preparation.rs",
+      "text": "Browser host retirement"
+    },
+    {
+      "in": "browser_config.rs",
+      "text": "Browser local Engine configuration"
+    },
+    {
+      "in": "browser_linux_windows.rs",
+      "text": "Browser Linux host setup"
+    },
+    {
+      "in": "browser_vm_image_windows.rs",
+      "text": "Browser local Engine image admission"
+    },
+    {
+      "in": "catalogue_release_cache_windows.rs",
+      "text": "Installed release catalogue verification"
+    },
+    {
+      "in": "verified_executable_windows.rs",
+      "text": "Verified executable start"
+    },
+    {
+      "in": "verified_executable_windows.rs",
+      "text": "Unchecked executable start"
+    },
+    {
+      "in": "setup.rs",
+      "text": "Runtime data root"
+    },
+    {
+      "in": "setup.rs",
+      "text": "Runtime managed tools parent"
+    },
+    {
+      "in": "update_controller.rs",
+      "text": "Home restart after signed archive repair"
+    },
+    {
+      "in": "update_controller.rs",
+      "text": "Home {} start"
+    },
+    {
+      "in": "update_controller.rs",
+      "text": "Home {version} {} start"
+    }
+  ],
+  "keys, classes, formats and names inside a program, and errors that only a log shows": [
+    {
+      "in": "chat-room/app/src/text.rs",
+      "text": "{}.{:02} GB"
+    },
+    {
+      "in": "assistant/browser/agent-context.js",
+      "text": "{}\n…[held in Input Object; not silently truncated]\n{}"
+    },
+    {
+      "in": "browser/gui/screen/browser-input-surface.js",
+      "text": "Dead"
+    },
+    {
+      "in": "browser/browser/browser-input-surface.js",
+      "text": "Dead"
+    },
+    {
+      "in": "chat-room/browser/chat-find.js",
+      "text": "chat find failed: {}"
+    },
+    {
+      "in": "chat-room/browser/friend-chat.js",
+      "text": "Files"
+    },
+    {
+      "in": "chat-room/app/guest/guest.js",
+      "text": "Browser"
+    },
+    {
+      "in": "browser/reading/documents.js",
+      "text": "Choice"
+    },
+    {
+      "in": "browser/reading/slides.js",
+      "text": "Choice"
+    },
+    {
+      "in": "browser/reading/documents.js",
+      "text": "Fallback"
+    },
+    {
+      "in": "browser/reading/slides.js",
+      "text": "Fallback"
+    },
+    {
+      "in": "browser/reading/grid.js",
+      "text": "grid-row first"
+    },
+    {
+      "in": "browser/reading/grid.js",
+      "text": "grid-cell number"
+    },
+    {
+      "in": "browser/reading/numbers.js",
+      "text": "General"
+    },
+    {
+      "in": "browser/reading/sheets.js",
+      "text": "General"
+    },
+    {
+      "in": "browser/reading/numbers.js",
+      "text": "h:mm AM/PM"
+    },
+    {
+      "in": "browser/reading/numbers.js",
+      "text": "h:mm:ss AM/PM"
+    },
+    {
+      "in": "browser/reading/package.js",
+      "text": "Relationships"
+    },
+    {
+      "in": "browser/reading/package.js",
+      "text": "Relationship"
+    },
+    {
+      "in": "browser/reading/package.js",
+      "text": "Id"
+    },
+    {
+      "in": "browser/reading/package.js",
+      "text": "Target"
+    },
+    {
+      "in": "browser/reading/package.js",
+      "text": "External"
+    },
+    {
+      "in": "browser/reading/package.js",
+      "text": "Type"
+    },
+    {
+      "in": "browser/reading/pages.js",
+      "text": "Link"
+    },
+    {
+      "in": "browser/reading/reading.js",
+      "text": "sheet slide"
+    },
+    {
+      "in": "browser/reading/reading.js",
+      "text": "reading plain"
+    },
+    {
+      "in": "browser/gui/desk/contents.js",
+      "text": "autoplay; fullscreen *"
+    },
+    {
+      "in": "browser/gui/desk/contents.js",
+      "text": "documents launch requires a selected document"
+    },
+    {
+      "in": "browser/gui/desk/contents.js",
+      "text": "v2 resident cap"
+    },
+    {
+      "in": "browser/gui/desk/contents.js",
+      "text": "v2 places are busy"
+    },
+    {
+      "in": "browser/gui/desk/contents.js",
+      "text": "v2 person share"
+    },
+    {
+      "in": "browser/gui/desk/contents.js",
+      "text": "runtime launch failed ("
+    },
+    {
+      "in": "browser/gui/desk/mount.js",
+      "text": "notification"
+    },
+    {
+      "in": "browser/gui/desk/paint.js",
+      "text": "window-resize-handle window-resize-handle-{}"
+    },
+    {
+      "in": "browser/gui/desk/pictures.js",
+      "text": "(max-width: 640px) 48px, 64px"
+    },
+    {
+      "in": "drawing-layers.js",
+      "text": "a[href], button, input, select, textarea, [tabindex]"
+    },
+    {
+      "in": "browser/gui/screen/paint.js",
+      "text": "s-badge s-tone-{}"
+    },
+    {
+      "in": "browser/gui/screen/paint.js",
+      "text": "s-text s-heading"
+    },
+    {
+      "in": "browser/gui/screen/paint.js",
+      "text": "s-text s-{}"
+    },
+    {
+      "in": "browser/gui/screen/rows.js",
+      "text": "s-row s-{}-row"
+    },
+    {
+      "in": "browser/gui/screen/service-display.js",
+      "text": "Backspace"
+    },
+    {
+      "in": "browser/gui/screen/surface.js",
+      "text": "s-pad-button s-pad-{}"
+    },
+    {
+      "in": "desk/areas.js",
+      "text": "a[href], button, input, select, textarea, iframe, [tabindex='0']"
+    },
+    {
+      "in": "desk/frames.js",
+      "text": "iframe, [data-frame]"
+    },
+    {
+      "in": "desk/here.js",
+      "text": "Inter"
+    },
+    {
+      "in": "home/browser/away-worker.js",
+      "text": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    },
+    {
+      "in": "home/browser/home-keys.js",
+      "text": "form > button:not([type])"
+    },
+    {
+      "in": "home/browser/home-link-status.js",
+      "text": "{}Name"
+    },
+    {
+      "in": "home/browser/home-link-status.js",
+      "text": "{}State"
+    },
+    {
+      "in": "home/browser/home-passphrase-words.js",
+      "text": "abbey acacia acorn acre actor adapt adobe adult afar agate agent agile agree aim air airy aisle alarm album alcove alder alert alive alley allow\nalmond aloe alone alpine alps amber amble ample amuse anchor angle animal anise ankle annex annual answer antler anvil apex apple apply april apron\narbor arch arctic area arena argue arise arm aroma array arrive arrow art artist ash asleep aspen atlas atom attic audio august aunt author autumn\navenue avid awake award awning axis axle azalea azure baby bacon badge badger bag bagel bake baker ball ballad balm balmy balsa bamboo banana band\nbandit banjo bank banner bar barge bark barley barn baron barrel basil basin basket bat batch bath baton batter bay bayou bazaar beach beacon bead\nbeagle beak beam bean bear beard beaver bed bee beech beef beet beetle belief bell bellow belt bench bend berry big bike bill bingo birch bird bison\nbit bite black blade blank blast blaze blend bless blimp blink bliss block bloom blouse blue bluff blunt board boast boat bobbin bobcat bold bolt bond\nbone bonnet bonsai bonus book boost boot booth borrow boss bottle bottom bounce bow bowl box boxer boy brace braid brain branch brand brass brave\nbread break breeze brew briar brick bridge brief bright brim bring brisk bronco bronze brook broom broth brown brush bubble bucket buckle bud buddy\nbudget buffet bugle build bulb bundle bunk bunny buoy burger burrow burst bus bush busy butter button buy buzz cab cabin cable cactus caddie cadet\ncafe cage cake calf call calm camel camera camp campus canal canary candle candy cane canine canoe canopy canter canvas canyon cape caper car carafe\ncard cargo carol carp carpet carry cart carton carve cashew cask castle casual cat catch cater cattle cave cavern cedar celery cellar cello cement\ncensus center cereal chain chair chalet chalk chance change chapel charm chart chase cheap check cheek cheer cheese chef cherry chess chest chew chick\nchild chili chime chin chip chisel choice choir choose chorus chose chrome chunk cider cinema cipher circle circus citrus city civic clam clap claret\nclass clay clean clear clever cliff climb cling clip cloak clock close cloth cloud clove clover club coach coal coast coat cobalt cobble cobra cocoa\ncode coffee coil coin cold collar collie color colt comb come comedy comet comfy comic conch condor cone copper copse copy coral cord core corgi cork\ncorn corner cornet cosmic cost cosy cotton couch cougar count county couple cousin cove cover cow coyote cozy crab cradle craft crane crate crater\ncrayon cream create creek crest crew crisp crocus crop cross crowd crown crumb crust cube cuckoo cup curl curry cursor curve custom cute cycle cymbal\ndahlia daily dairy daisy damson dance dancer dapper dapple daring dark dart dash data date dawn day dazzle debate debut decade decent deck decor deer\ndelta denim dense dental depot desert design desk detail detour device dew dial diary dice diesel diet dig digit dime diner dingo dinner direct dish\ndisk dive diver divide dock doctor dodge dog doll dollar domain dome domino donate donkey donor door dorm dose dot double dough dove dozen draft\ndragon drama draw dream dress drift drill drink drive drop drum dry duck duet dune dust duty dwell dynamo eager eagle ear early earn earth easel east\neasy eat eaves echo eclair edge edit eel egg eight elbow elf elk elm embark ember emblem emerge emu enamel encore energy engine enjoy enough enter\nentry envoy escape essay estate event exam excel exhale exit exotic export eye fable fabric face fade fair fairy faith falcon fall family famous fan\nfancy far farm farmer fast father faucet fauna favor fawn feast fedora feed feel fellow felt fence fender fennel fern ferret ferry fest fetch fever\nfiber fiddle field fierce fiesta fifty fig figure file fill film filter final finch fine finger finish fir fire firm fish fit five fix fjord flag\nflagon flair flame flap flare flash flask flat flavor flax fleck fleet flex flight fling flint flip float flock floor flora floral floss flow fluent\nfluffy fluid flute fly foam focus fog foil fold folder folio folk follow fond font food foot forage forest forge fork forum fossil fox frame fresco\nfresh friday friend frill fringe frog frond front frost froth fruit fudge fuel full fun fund funnel funny fur furrow future fuzzy gable gadget gala\ngalaxy gale gallon gallop game gander gap garage garden garlic garnet garter gas gate gather gauge gazebo gear gecko gem genius gentle gerbil geyser\ngiant gift giggle ginger girl glad glade glance glass gleam glen glide glider globe glory glossy glove glow glue gnome goal goat goblet gold golden\ngolf good goose gopher gorge gourd grab grace grain grand grant grape graph grass gravel gravy great green greet grid grill grin grip groove grotto\nground group grove grow growth guard guess guest guide guitar gulf gull gum guppy gust gym gypsum habit hail half hall halo ham hamlet hammer hamper\nhand handle handy happy harbor hardy harp hat hatch haven havoc hawk hay hazel head health heart hearth heat heath heavy hedge heel helium hello\nhelmet help hen herb herd hermit hero heron high hike hill hinge hint hippo hire hobby hockey hold hollow holly home honey honor hood hoof hook hoop\nhop hope horn hornet horse hose host hotel hour house hover huddle hue hug huge hull human humble hummus humor hunt hurdle hurry husk husky hut hybrid\nice icebox icicle icon idea ideal idle igloo image impact import inch index indigo indoor infant ink inlet inn inner inside invent invite iris iron\nisland item ivory ivy jackal jacket jade jaguar jam jar jasper jaunt jay jazz jeans jelly jersey jet jetty jewel jigsaw jingle job jockey jog join\njoke jolly joy joyful judge juggle juice juicy july jumbo jump june jungle junior jury kale kayak kebab keen kelp kennel kernel kettle key kick kidney\nkiln kilt kimono king kiosk kipper kit kite kitten kiwi knee knife knit know koala lace ladder lady lagoon lake lamb lamp lance land lane lap laptop\nlarch large lark laser lasso latch lather latte laugh laurel lava lavish lawn layer lazy lead leader leaf league lean learn lease ledge left leg\nlegacy legal legend legume lemon lend length lens lentil lesson letter level lever lichen lid life lift light lilac lily limb lime line linen lion lip\nliquid listen live lively lizard llama load loaf loan lobby local lock locket lodge loft log logic lone look loom loop lotion lotus loud lounge love\nlovely low loyal lucky lumber lunar lunch lung lupine lush luxury lynx lyric macaw magic magma magnet magpie mallet mallow malt mammal mango manor\nmantle map maple marble march margin marina mark market marmot maroon marsh marvel mask mason mast master match math meadow meal medal medley mellow\nmelody melon melt memo memory mentor menu mercy merge merit merry mesh metal meteor meter method metro middle mighty mild mile milk mill mimic mind\nmine miner mingle mini minnow mint minute mirror mist mitten mix mobile model modern modest mohair moist mole moment monday money monkey month mood\nmoon moose moral mosaic moss motel moth mother motion motor mound mount mouse mousse mouth movie mow mud muffin mug mule multi mural muscle museum\nmusic muslin mute myth nail name nap napkin narrow nation native nature navy neat neck nectar needle neon nephew nerve nest net newt nice nickel niece\nnimble nine noble nod noise nomad noodle noon north nose notch note notice nougat novel nudge number nurse nutmeg nylon oak oasis oat oath oblong oboe\nocean ochre octave office oil olive omega omelet onion onward onyx opal open opera optic option oracle orange orbit orchid order organ origin oriole\nosprey otter outfit oval oven owl owner oxygen oyster pack paddle paella page paint palace palm panda panel pantry papaya paper parade parcel park\nparka parlor parrot pasta paste pastel pastry patch path patio patrol pause pave paw peace peach peak peanut pear pearl pebble pecan pedal pen pencil\npepper perch petal pewter phase phone photo piano pick pickle picnic pie pier pigeon piglet pillar pillow pilot pin pinch pine pink pint pipe pirate\npitch pixel pizza place plaid plan planet plank plant plate play player plaza pledge plenty plow plug plume plump plus pocket pod poem poet polar pole\npolish polite pollen polo pond pony pool poplar poppy porch port portal poster potato pouch pound powder power praise press price pride prime print\nprism prize profit prompt proof proud prune public pueblo puffin pulp pulse puma pump pupil puppet puppy pure purple purse puzzle python quail quaint\nquake quart quartz queen quest quiche quick quiet quill quilt quince quirk quiver quiz quote rabbit race radar radio radish raft rail rain raisin rake\nrally ramp ranch random range ranger rapid rare rattle raven ravine ray reach ready real recipe record reed reef region relax relay relish remedy\nremote renew repair repeat reply report rescue rest result return reveal reward rhino rhyme rhythm ribbon rice rich ride ridge right ring ripple rise\nrival river road roast robe robin robot rock rocket rodeo roll roof room root rope rose rosy rotate round route rowan royal rubber ruby rudder rug\nrugby rule ruler rumble run runway rural rush russet rustic saddle safari safe sage sail sailor saint salad salmon salon salsa salt salute sample sand\nsandal sandy satin sauce saucer sauna save savory scale scarf scene scenic scent school scone scoop score scout screen script scroll scrub sculpt sea\nseal search season seat secret seed seek send senior sequel serene series serve sesame seven shade shadow shaft shake shanty shape share shark shawl\nshed sheep sheet shelf shell shield shift shine ship shirt shoe shop shore short shovel shower shrimp shrub shy siesta sight sign signal silent silk\nsilo silver simple sing single siren sister six sixty size skate sketch ski skiff skill skin skip skirt sky slate sled sleek sleep sleeve sleigh slice\nslide slim sling slope slow small smart smile smith smoke smooth snack snail snake snap sneeze snow snowy soap soccer social sock soda sofa soft soil\nsolar solid solo solve sonar song sonnet soon sorbet sorrel sort soul sound soup source south space spare spark speak speech speed spell sphere spice\nspider spin spiral spirit splash spoke sponge spoon sport spot spray spread spring sprout spruce square squash squid stable stack staff stage stair\nstamp stand star start state statue stay steady steak steam steel steep stem step stereo stew stick stitch stock stone stool stop storm story stove\nstraw stream street stride string stripe strong studio study stump sturdy style subway sugar suit summer summit sun sunday sunny sunset super supper\nsupply surf swamp swan sweet swift swim swing switch symbol syrup system table tablet tackle taco tail tailor talent talk tall tamale tango tank tape\ntarget tarot tart task taste tavern taxi tea teach team teapot temple tempo ten tender tennis tent tepee test text thank third thirty thorn thread\nthree thrive throne thumb thyme ticket tidal tide tidy tiger tile tilt timber tin tiny tip title toast today toffee toga token tomato tone tongue tool\ntooth top topaz topic torch total toucan touch tour towel tower town toy track trade trail train trait travel tray treat tree trek tribe trick trio\ntrip trophy tropic trot trout truck true trunk trust truth tuba tube tulip tuna tundra tune tunic tunnel turban turkey turn turnip turtle tutor tuxedo\ntweed twelve twenty twig twin twirl twist ultra uncle unfold union unique unit unite unity unlock upbeat update uphill uplift uproar urban urchin\nuseful usher vacant valid valley valve van vapor varied vase vast vault velvet vendor verb verse vessel vest viable video view villa vine vinyl viola\nviolet violin virtue visa vision visit visor vista vital vivid vocal voice volley volume voyage wafer waffle wage wagon wake walk wall wallet walnut\nwalrus waltz wander warm wash watch water wave wax wealth weave web well west whale wheat wheel whisk white wicker wide width wild willow win wind\nwindow wing winner winter wire wisdom wise witty wolf wombat wonder wood wool world worthy woven wrap wren wrist yacht yak yard yarn year yeast yellow\nyodel yoga yogurt yonder young youth zebra zenith zephyr zero zest zigzag zinc zipper zodiac zone zoo zoom"
+    },
+    {
+      "in": "home/browser/home-shell-host.js",
+      "text": "v2 resident cap"
+    },
+    {
+      "in": "home/browser/home-shell-host.js",
+      "text": "v2 places are busy"
+    },
+    {
+      "in": "home/browser/home-shell-host.js",
+      "text": "v2 person share"
+    },
+    {
+      "in": "home/browser/qr-code.js",
+      "text": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+    },
+    {
+      "in": "src/built_webspaces/space.rs",
+      "text": "This file brings the folder back to the WebSpace, also when it is empty.\n"
+    },
+    {
+      "in": "elastos-server/src/lasting.rs",
+      "text": "{name} {version}, a copy to keep\n\nThis folder holds an app for ElastOS as its maker signed it. It needs nobody\nto be opened: not its maker, no shop and no server.\n\nTo open it you need the ElastOS that made this copy, or a later one that still\nhas the command \"elastos lasting\":\n\n  elastos lasting check <this folder>\n  elastos lasting open <this folder>\n\nThe owner of that Home approves the maker's key and the app, as always. The\nfiles that you saved with the app are not in this folder.\n\nWhat is here\n\n{BUNDLE}/         the app: capsule.json describes it, the .wasm file is its program\n{SIGNATURE} the maker's signature\n{others}\nTo check it without ElastOS\n\n1. The app's name is made from its bytes: {cid}\n   It is the CID (version 1, base32) that IPFS gives the folder {BUNDLE}/ with\n   sha2-256, raw leaves, pieces of 262144 bytes and at most 174 links.\n2. The maker signed that name with Ed25519. The signed bytes are the SHA-256 of\n   the text elastos.capsule.bundle.v1, one zero byte, and the name.\n3. The maker's public key is in {SIGNATURE}: the part that begins with\n   z6Mk. After the z it is base58 of the bytes ed 01 and the 32 bytes of the key.\n   Home shows it as {key}, the first 8 bytes of its SHA-256.\n4. The program is a WebAssembly component. capsule.json names each interface it\n   was built for by the SHA-256 of its text.\n"
+    },
+    {
+      "in": "browser/settings/rights-section.js",
+      "text": "rights-icon rights-letter rights-{}"
+    },
+    {
+      "in": "screen/paint.js",
+      "text": "Files"
+    },
+    {
+      "in": "screen/mount.js",
+      "text": "Files"
+    },
+    {
+      "in": "src/app.js",
+      "text": "Files"
+    },
+    {
+      "in": "library/browser/src/events.js",
+      "text": "Files"
+    },
+    {
+      "in": "home/browser/away-worker.js",
+      "text": "Home has no {}"
+    },
+    {
+      "in": "browser/gui/screen/surface.js",
+      "text": "Tab"
+    },
+    {
+      "in": "browser/gui/screen/service-display.js",
+      "text": "Enter"
+    }
+  ],
+  "the frame around commands that a person types": [
+    {
+      "in": "src/dev_cmd.rs",
+      "text": "{error}\n{}\n  \"asks\": [{{\"resource\": \"localhost://Users/self/.AppData/<name>/*\", \"actions\": [\"read\", \"write\"]}}]\n{}\n  elastos capsule build --replace\n  elastos capsule sign\n  elastos capsule dev"
+    }
+  ],
+  "errors of a plain script that runs before the words are there": [
+    {
+      "in": "browser/browser/browser-restore-boot.js",
+      "text": "Browser display attach failed"
+    },
+    {
+      "in": "browser/browser/browser-restore-boot.js",
+      "text": "Browser summary failed"
+    }
+  ],
+  "the names that stand on the keys of a game console": [
+    {
+      "in": "screen/surface.js",
+      "text": "Select"
+    },
+    {
+      "in": "screen/surface.js",
+      "text": "Start"
+    }
+  ],
+  "what a wallet signs: another Home in another language checks the signature over exactly these words": [
+    {
+      "in": "server/src/paid_witness.rs",
+      "text": "Open the paid item {item} in the Home {home} until {day}. This moves no money and gives nothing away. The nodes that this app names see this wallet and when the app is opened."
+    }
+  ]
+}

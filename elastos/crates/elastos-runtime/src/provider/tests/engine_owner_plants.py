@@ -167,7 +167,7 @@ plant('engine-netns-confirm', R+'s4_unconfirmed_namespace_refuses_and_reaps_engi
     '        Some(_) => match engine_network(pid) {\n            Some(network) => network,\n            None => {\n                // Runtime confirms a private namespace before accepting the engine.\n                reap_unconfined(pid);\n                return Err(LaunchError::ChildFailed {\n                    pid,\n                    reason: "engine start refused: the private network namespace is unconfirmed"\n                        .into(),\n                });\n            }\n        },',
     '        Some(_) => engine_network(pid).unwrap_or(super::super::engine_plan::NetworkIsolation::Private),')], hosts=('linux',))
 
-# Round 3 process-creation and shared socket preparation rows.
+# Process-creation and shared socket preparation rows.
 CREATION = 'provider::seccomp_program::tests::s3_c_engine_and_provider_allow_threads_and_refuse_process_creation'
 THREAD_RULES = (Path(__file__).resolve().parents[1]/'seccomp_program.rs').read_text().split('fn thread_argument_rules(arch: AuditArch) -> Vec<Instruction> {',1)[1].split('\n}\n',1)[0]
 plant('engine-vfork', CREATION, [edit(P+'seccomp_program.rs', THREAD_RULES, '\n    measured_argument_rules(arch)')])

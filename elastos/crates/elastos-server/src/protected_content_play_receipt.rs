@@ -1,4 +1,5 @@
 //! Software release-prepared attestations; callers supply independently verified release facts.
+use crate::crypto::sign_in_domain;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,11 +80,12 @@ impl PlayReceipt {
 
 /// Load the existing Runtime identity; receipt signing never provisions an identity.
 pub fn sign(data_dir: &Path, payload: PlayReceipt) -> Result<SignedPlayReceipt> {
-    let (key, did) = elastos_identity::load_existing_did(data_dir)?;
+    let key = elastos_identity::existing_runtime_signer(data_dir)?;
     payload.validate()?;
-    ensure!(payload.issuer_did == did, "issuer_did");
+    ensure!(payload.issuer_did == key.did(), "issuer_did");
+    let canonical = canonical_bytes(&payload)?;
     let (signature, signer_did) =
-        crate::crypto::domain_separated_sign(&key, DOMAIN, &canonical_bytes(&payload)?);
+        sign_in_domain(&key.for_person(&payload.viewer_did), DOMAIN, &canonical)?;
     Ok(SignedPlayReceipt {
         payload,
         signature,

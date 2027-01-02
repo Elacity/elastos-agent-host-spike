@@ -5,7 +5,7 @@ use std::fs;
 struct Fixture {
     home: tempfile::TempDir,
     protection: elastos_runtime::auth::PrincipalRootProtectionV1,
-    key: crate::auth::reads::RootDataKey,
+    key: crate::auth::RootDataKey,
     uri: String,
     path: std::path::PathBuf,
     auth_dir: std::path::PathBuf,
@@ -108,7 +108,9 @@ fn row_a_explicit_key_reads_and_writes_with_auth_inaccessible() {
         .unwrap();
     let bytes = fs::read(&fixture.path).unwrap();
     assert_eq!(
-        auth::decrypt_protected_object(&fixture.key, &store.expected, &bytes)
+        fixture
+            .key
+            .open(&store.expected, &bytes)
             .unwrap()
             .as_slice(),
         b"store envelope"
@@ -189,11 +191,11 @@ fn row_b_wrong_key_bytes_preserve_file() {
         .store()
         .open_protected()
         .unwrap()
-        .read(&[99; 32])
+        .read(&[99u8; 32])
         .is_err());
     assert!(fixture
         .store()
-        .prepare_write(Some(&[99; 32]), b"wrong key")
+        .prepare_write(Some(&[99u8; 32]), b"wrong key")
         .is_err());
     assert!(fixture.store().prepare_write(None, b"missing key").is_err());
     assert_eq!(fs::read(&fixture.path).unwrap(), bytes);
@@ -320,6 +322,27 @@ fn legacy_plaintext_and_metadata_keep_the_existing_limits() {
         auth::MAX_MIGRATION_OBJECT_BYTES + 1
     );
     fixture.assert_auth_blocked();
+}
+
+#[test]
+fn long_object_paths_support_reads_and_replacement() {
+    let fixture = Fixture::new();
+    // The parent alone exceeds PATH_MAX on both macOS and Linux.
+    let dir = fixture.home.path().join("d".repeat(255));
+    fs::create_dir(&dir).unwrap();
+    let folders = format!("{}/", "x".repeat(255)).repeat(15);
+    let uri = format!("{}/{folders}file.zip", fixture.protection.localhost_root);
+    let path = rooted_localhost_fs_path(&dir, &uri).unwrap();
+    let mut store = fixture.store();
+    store.data_dir = &dir;
+    store.path = &path;
+    store.expected.object_uri = &uri;
+    store.expected.data_key_id = None;
+    for bytes in [b"first", b"again"] {
+        store.prepare_write(None, bytes).unwrap().replace().unwrap();
+        assert_eq!(store.content_bound().unwrap(), bytes.len() as u64);
+        assert_eq!(store.read_plaintext().unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -626,5 +649,37 @@ fn bounded_protected_read_caps_before_decrypt_and_after_growth() {
         .unwrap_err()
         .to_string()
         .contains("protected object exceeds size limit"));
+    fixture.assert_auth_blocked();
+}
+
+/// A plain file is sealed while it is read. What somebody saves at that moment
+/// is what the reader gets and what the disk keeps, and a file that somebody
+/// deletes does not come back.
+#[test]
+fn what_is_saved_while_a_plain_file_is_sealed_stays() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let sealed = |bytes: &[u8]| fixture.existing_envelope(bytes);
+    // The same length, so that only the bytes tell them apart.
+    for newer in [b"note two".to_vec(), sealed(b"note two")] {
+        fs::write(&fixture.path, b"note one").unwrap();
+        auth::before_the_next_object_commit(move |path| fs::write(path, newer).unwrap());
+        assert_eq!(store.open_or_seal(&fixture.key).unwrap(), b"note two");
+        let kept = store.open_protected().unwrap();
+        assert_eq!(kept.read(&fixture.key).unwrap().as_slice(), b"note two");
+    }
+    fs::write(&fixture.path, b"note one").unwrap();
+    auth::before_the_next_object_commit(|path| fs::remove_file(path).unwrap());
+    store.open_or_seal(&fixture.key).unwrap_err();
+    assert!(!fixture.path.exists(), "it was deleted");
+    let folder = fixture.path.parent().unwrap();
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+
+    fs::write(&fixture.path, b"note one").unwrap();
+    assert_eq!(store.open_or_seal(&fixture.key).unwrap(), b"note one");
+    assert!(store.check_legacy_plaintext(b"note one").is_ok());
+    assert!(store
+        .check_legacy_plaintext(&fs::read(&fixture.path).unwrap())
+        .is_err());
     fixture.assert_auth_blocked();
 }

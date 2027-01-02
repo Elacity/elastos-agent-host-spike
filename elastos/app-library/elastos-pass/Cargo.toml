@@ -1,0 +1,16 @@
+[package]
+name = "elastos-pass"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The check that a paid app makes for itself, of Home's proof that its person holds the pass."
+
+[dependencies]
+elastos-capsule-os = { path = "../../crates/elastos-capsule-os" }
+elastos-common = { path = "../../crates/elastos-common" }
+serde_json = "1.0"
+
+[dev-dependencies]
+ed25519-dalek = "3.0.0"
+elastos-capsule-os = { path = "../../crates/elastos-capsule-os", features = ["fake"] }

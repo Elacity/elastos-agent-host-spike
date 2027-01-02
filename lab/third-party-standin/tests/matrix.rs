@@ -222,8 +222,8 @@ fn hook1_registration_and_provides_sites_are_the_known_set_today() {
     // Carrier libraries to elastos://carrier or elastos://carrier/*.
     // admit_module_record and manifest_bytes_are_carrier read .provides
     // to decide the Carrier record check.
-    // validate_execution_metadata reads .provides. Change 6a72fb57d
-    // (CARRIER-1, merged in #2247) requires a carrier library to provide
+    // validate_execution_metadata reads .provides. It requires a carrier
+    // library to provide
     // elastos://carrier or elastos://carrier/*.
     expect_sites("registration", sites_json(&registrations));
     expect_sites("provides_readers", sites_json(&readers));
@@ -362,14 +362,17 @@ fn hook4_carrier_wire_limit_uses_are_the_known_set_today() {
         expression, "192 * 1024",
         "one wire maximum for every caller"
     );
-    let uses = ident_inventory(carrier, &name);
+    let gossip = "elastos/crates/elastos-server/src/carrier/gossip_state.rs";
+    let mut uses = ident_inventory(carrier, &name);
+    uses.extend(ident_inventory(gossip, &name));
     assert!(
         uses.iter()
             .any(|site| site.function == "serialize_gossip_wire_message"),
         "the serializer enforces the wire maximum"
     );
     let topic = join(&["topic_", "pattern"]);
-    let readers = ident_inventory(carrier, &topic);
+    let mut readers = ident_inventory(carrier, &topic);
+    readers.extend(ident_inventory(gossip, &topic));
     assert!(
         readers.is_empty(),
         "carrier has no production reader of a manifest topic pattern"
@@ -632,7 +635,7 @@ fn hook_declared_limits_are_descriptive_today() {
 }
 
 /// Provider network right: named hosts, and loopback. Lane: B3 follow-up
-/// rights. The row is WAITING. It waits for Sash's ruling and Rong's answer.
+/// rights. The row is WAITING. It waits for a decision of the maintainer.
 /// This test only checks that the row is in the table.
 #[test]
 fn hook_network_right_is_waiting() {

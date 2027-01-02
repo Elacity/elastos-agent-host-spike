@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { CONTENT, appIn, contentOf, desktopOf, isDrawn, shown } from "./lib/home-place.mjs";
 
 // Home gives its launch request 30 s (home-gui-shell.js). Give the whole
 // dock launch 60 s, including restoration, that request and the app handoff.
@@ -15,16 +16,28 @@ function launchBudget(timeout) {
   };
 }
 
-export async function readyInstalledDesktop(page, remaining = launchBudget(60000)) {
-  const shell = page.frameLocator("#active-shell-frame");
+// A new Home shows the New Desktop, a sealed app that Home draws. A Home that was updated can still show the earlier one.
+// Both have the same frame, windows and body marks; a control has a name in each. "Later" lies on the welcome of either.
+const either = (earlier, now) => `${earlier}, [data-id="${now}"]`;
+export const HOME_MENU = either("#toolbar-home", "bar.home"), HOME_SETTINGS = either("#identity-menu-system", "home.settings");
+export const STATUS_MENU = either("#toolbar-control-centre", "bar.status");
+export const ICONS_SWITCH = either("#control-centre-desktop-icons", "status.icons");
+const LATER = either("#setup-sheet-close", "wish.around"), MARK = either("#assistant-toggle", "dock.assistant");
+const dockApp = target => either(`.taskbar-item[data-target="${target}"]`, `dock.app.${target}`);
+
+/** The desktop once this person can use it. Home asks a person once what they would like to do first. In a new Home that
+    question can come a moment after the desktop stands there, and then it lies over all of it: `isNew` waits for it. */
+export async function readyInstalledDesktop(page, remaining = launchBudget(60000), { isNew = false } = {}) {
+  const shell = await desktopOf(page, { timeout: remaining() });
   // #desktop exists before the signed summary sets up the sheet and restores windows.
   await shell.locator('body[data-home-status="ready"][data-home-authority="signed"]:not([data-stage-reset])')
     .waitFor({ state: "visible", timeout: remaining() });
   await shell.locator("#desktop").waitFor({ state: "visible", timeout: remaining() });
-  const sheet = shell.locator("#setup-sheet");
-  if (await sheet.isVisible()) {
-    await shell.locator("#setup-sheet-close").click({ timeout: remaining() });
-    await sheet.waitFor({ state: "hidden", timeout: remaining() });
+  const later = shell.locator(LATER);
+  if (isNew) await later.waitFor({ state: "visible", timeout: remaining() });
+  if (await later.isVisible()) {
+    await later.click({ timeout: remaining() });
+    await later.waitFor({ state: "hidden", timeout: remaining() });
   }
   return shell;
 }
@@ -33,29 +46,43 @@ export async function readyInstalledDesktop(page, remaining = launchBudget(60000
 // checks. Dismiss it once within half of the remaining 60 s launch budget
 // (at most 5 s). Playwright waits for it to hide before sending the click.
 async function clickLaunchControl(page, control, remaining) {
-  const shell = page.frameLocator("#active-shell-frame");
-  const sheet = shell.locator("#setup-sheet");
+  // A handler belongs to the page, so an earlier Home's frame has to be named from there.
+  const desktop = await desktopOf(page, { timeout: remaining() });
+  const shell = desktop === page.mainFrame() ? desktop : page.frameLocator("#active-shell-frame");
+  const later = shell.locator(LATER);
   let dismissalError;
-  await page.addLocatorHandler(sheet, async () => {
+  await page.addLocatorHandler(later, async () => {
     // Playwright invokes the handler as an event. Surface errors on the launch.
-    try { await shell.locator("#setup-sheet-close").click({ timeout: Math.min(5000, remaining() / 2) }); }
+    try { await later.click({ timeout: Math.min(5000, remaining() / 2) }); }
     catch (error) { dismissalError = error; }
   }, { times: 1 });
   try {
     await control.click({ timeout: remaining() });
   } finally {
-    await page.removeLocatorHandler(sheet);
+    await page.removeLocatorHandler(later);
     if (dismissalError) throw dismissalError;
   }
 }
 
+// Assistant and Marketplace are sealed apps, whose screens Home draws. An element keeps the name that the app gave it in
+// data-id, and a row of a list in data-key.
+const roomHolder = shell => shell.locator(`iframe[data-route*="/screen.html?app=assistant"], [data-rail="room"][data-shown="true"] ${CONTENT}`)
+  .first();
+
+export const inScreen = (screen, id) => screen.locator(`[data-id="${id}"]`);
+export const questionField = room => room.getByRole("textbox", { name: /^Your (next )?question$/ });
+
+async function shownScreen(holder, remaining) {
+  await holder.waitFor({ state: "visible", timeout: remaining() });
+  const screen = await contentOf(holder, { timeout: remaining() });
+  assert(isDrawn(screen), "Home does not draw this app itself");
+  return shown(screen, { timeout: remaining() });
+}
+
 async function waitForInstalledAssistant(page, remaining) {
-  const iframe = page.frameLocator("#active-shell-frame").locator("#assistant-space-frame");
-  await iframe.waitFor({ state: "visible", timeout: remaining() });
-  const assistant = await (await iframe.elementHandle({ timeout: remaining() })).contentFrame();
-  await assistant.waitForURL(url => url.pathname.startsWith("/apps/assistant/"), { timeout: remaining() });
-  await assistant.locator('#agent-harness.is-visible[aria-hidden="false"]').waitFor({ state: "visible", timeout: remaining() });
-  return assistant;
+  const room = await shownScreen(roomHolder(await desktopOf(page, { timeout: remaining() })), remaining);
+  await questionField(room).waitFor({ state: "visible", timeout: remaining() });
+  return room;
 }
 
 export async function openAssistantFromMarketplace(page, button, setCheck, timeout = 60000) {
@@ -76,23 +103,26 @@ export async function openInstalledApp(page, target, timeout = 60000) {
 async function launchInstalledApp(page, target, remaining) {
   const shell = await readyInstalledDesktop(page, remaining);
   if (target === "assistant") {
-    if (!await shell.locator("#assistant-space-frame").isVisible()) {
-      await clickLaunchControl(page, shell.locator("#assistant-toggle"), remaining);
+    if (!await roomHolder(shell).isVisible()) {
+      await clickLaunchControl(page, shell.locator(MARK), remaining);
     }
     return waitForInstalledAssistant(page, remaining);
   }
   // The dock hides an active window and brings an inactive window forward.
-  const active = 'section.window.window-active[data-target="marketplace"] iframe.window-frame';
-  if (!await shell.locator(active).last().isVisible()) {
-    await clickLaunchControl(page, shell.locator('.taskbar-item[data-target="marketplace"]'), remaining);
+  const active = `section.window.window-active[data-target="marketplace"] ${CONTENT}`;
+  // After a sign-in Home brings back the windows of before. One that came while the Dock was pressed is hidden by that
+  // press, and a person presses again.
+  while (!await shell.locator(active).last().isVisible()) {
+    await clickLaunchControl(page, shell.locator(dockApp("marketplace")), remaining);
+    await shell.locator(active).last().waitFor({ state: "visible", timeout: Math.min(10000, remaining()) }).catch(() => {});
+    remaining();
   }
-  // The shell also reveals a slow frame on a timer. Only its load handler
-  // reports "load" after applying the window layout (shell-windows.js).
-  const iframe = shell.locator(active + '[data-frame-visible-cause="load"]').last();
-  await iframe.waitFor({ state: "visible", timeout: remaining() });
-  const frame = await (await iframe.elementHandle({ timeout: remaining() })).contentFrame();
-  await frame.waitForURL(url => url.pathname.startsWith("/apps/marketplace/"), { timeout: remaining() });
-  return frame;
+  // The earlier shell also reveals a slow frame on a timer. Only its load handler
+  // reports "load" after applying the window layout.
+  const loaded = `section.window.window-active[data-target="marketplace"] [data-ready="true"] ${CONTENT}`;
+  const market = await shownScreen(shell.locator(`${active}[data-frame-visible-cause="load"], ${loaded}`).last(), remaining);
+  assert.equal(await appIn(market), "marketplace", "the window shows Marketplace");
+  return market;
 }
 
 export async function openInstalledAssistant(page, homeUrl, timeout = 60000) {
@@ -110,37 +140,35 @@ export async function openInstalledAssistant(page, homeUrl, timeout = 60000) {
   return launchInstalledApp(page, "assistant", remaining);
 }
 
-// Crossing the phone boundary is one clean stage reset (shell-phone-stage.js):
-// it closes every open layer, the Assistant room included, before new input.
-// Resizes and waits until the reset has committed the new form factor.
+// A desktop that becomes a phone leaves the Assistant's room, in a scene that
+// comes a moment after the new form factor. Resizes and waits for both, or the
+// room is still seen, nobody opens it again, and then it is gone.
 export async function resizeInstalledHome(page, viewport, timeout = 30000) {
-  await page.setViewportSize(viewport);
+  const body = (await desktopOf(page, { timeout })).locator("body");
   const factor = viewport.width <= 640 ? "phone" : viewport.width <= 1100 ? "tablet" : "desktop";
-  await page.frameLocator("#active-shell-frame")
-    .locator(`body[data-form-factor="${factor}"]:not([data-stage-reset])`)
+  const leaves = factor === "phone" && await body.getAttribute("data-form-factor", { timeout }) !== "phone";
+  await page.setViewportSize(viewport);
+  await (await desktopOf(page, { timeout }))
+    .locator(`body[data-form-factor="${factor}"]${leaves ? ':not([data-space="room"])' : ""}`)
     .waitFor({ state: "attached", timeout });
 }
 
-// Reopens the Assistant room a stage reset closed; its frame and conversation
-// stay mounted. On a phone the Dock tucks under an open window, so the room's
-// own control is pressed directly.
+// Reopens the Assistant room a stage reset closed; its conversation stays. On a
+// phone the Dock tucks under an open window, so the room's own control is
+// pressed directly.
 export async function reopenInstalledAssistant(page, timeout = 30000) {
-  const shell = page.frameLocator("#active-shell-frame");
-  const iframe = shell.locator("#assistant-space-frame");
-  if (!await iframe.isVisible()) {
-    await shell.locator("#assistant-toggle").dispatchEvent("click");
+  const shell = await desktopOf(page, { timeout });
+  if (!await roomHolder(shell).isVisible()) {
+    await shell.locator(MARK).dispatchEvent("click");
   }
-  await iframe.waitFor({ state: "visible", timeout });
-  const assistant = await (await iframe.elementHandle()).contentFrame();
-  await assistant.locator('#agent-harness.is-visible[aria-hidden="false"]').waitFor({ state: "visible", timeout });
-  return assistant;
+  return waitForInstalledAssistant(page, launchBudget(timeout));
 }
 
-export async function returnInstalledHome(page, assistant, evidence, timeout = 10000) {
-  // Assistant owns the visible Home control while Home's dock is hidden.
-  await assistant.locator("#agent-shelf-flip-back").click({ timeout });
-  const shell = page.frameLocator("#active-shell-frame");
-  await shell.locator("#assistant-space").waitFor({ state: "hidden", timeout });
+export async function returnInstalledHome(page, evidence, timeout = 10000) {
+  const shell = await desktopOf(page, { timeout });
+  // The mark in the Dock leads into the room, and back.
+  if (await roomHolder(shell).isVisible()) await shell.locator(MARK).click({ timeout });
+  await roomHolder(shell).waitFor({ state: "hidden", timeout });
   await shell.locator("#desktop").waitFor({ state: "visible", timeout });
   assert.equal(await page.getAttribute("body", "data-home-status"), "ready");
   await page.screenshot({ path: join(evidence, "finite-home-recovery.png"), fullPage: true });
@@ -158,7 +186,7 @@ export async function openInstalledHomeKeys(page, action = "Set passphrase", tim
   // A new Home offers a passphrase. The journeys use one of their own.
   const own = dialog.getByRole("button", { name: "Write my own", exact: true });
   if (await own.isVisible()) await own.click();
-  const fields = dialog.locator("input:enabled");
+  const fields = dialog.locator("input:enabled:not([type=checkbox])").locator("visible=true");
   for (let index = 0; index < await fields.count(); index += 1) {
     await fields.nth(index).fill(passphrase);
   }

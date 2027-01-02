@@ -10,15 +10,15 @@
 //! counts (P10, P12). `falsifiers.json`'s `"about"` text only says what each
 //! falsifier plants, states no evidence status and points to that section.
 //!
-//! Task 026: two rulings from Rong (26 Oct), each in one exact sentence. Both
-//! engines are test-only and not endorsed, and the engine choice is Anders's;
+//! Task 026: two contract rules, each in one exact sentence. Both
+//! engines are test-only and not endorsed, and the production engine is a separate decision;
 //! every mention of endorsement in README, ADOPTION and `tools/src/run.rs`
 //! says "not endorsed". And task 022's hosting discovery is not the lab's
 //! import path (P10, P18): README says so before its per-engine answers, and
 //! ADOPTION says the same.
 //!
 //! Task 046: the import type gap. README's typed operations section and
-//! ADOPTION's "Gaps for Anders" each hold that gap as one exact sentence, and
+//! ADOPTION's "Integration gaps" each hold that gap as one exact sentence, and
 //! no line of README, ADOPTION or `tools/src/verify.rs` calls anything
 //! type-checked without saying "not". Task 065 retired the typed table (and
 //! task 031's README list test with it) and reworded the gap to the Bus
@@ -42,11 +42,11 @@ const OUTSIDE_BEFORE: &str = "outside the ";
 /// may hold. Each is matched as a whole word, ignoring case.
 const EVIDENCE_WORDS: [&str; 5] = ["pending", "hand-proven", "runner-caught", "R1", "R2"];
 
-/// Rong's engine ruling, held once by README and once by ADOPTION.
+/// The engine policy, held once by README and once by ADOPTION.
 const ENGINE_RULING: &str = "Both engines, wasmtime and wasmer, are test-only and not endorsed. \
-                             The engine choice is Anders's.";
+                             The engine choice belongs to Runtime.";
 
-/// Rong's ruling on task 022's discovery, held once by README's 022 section
+/// The host import rule, held once by README's 022 section
 /// and once by ADOPTION.
 const DISCOVERY_RULING: &str = "Discovery only: no engine-specific host-function route (a preload \
                                 module or a CLI flag) becomes the lab's import path; granted \
@@ -71,13 +71,13 @@ const ENGINE_LABEL: &str = "test-only, not endorsed";
 const OPERATIONS_SECTION: &str = "### Typed lab operations (M1 B4 lab half)";
 
 /// The import type gap (task 046, reworded by task 065), held once by
-/// README's typed operations section and once by ADOPTION's "Gaps for Anders".
+/// README's typed operations section and once by ADOPTION's "Integration gaps".
 const TYPE_GAP: &str = "Gap: the lab checks Bus interface names only, never their WIT types, so a \
                         linked Bus interface is not type-checked; this blocks the type half of \
                         M1 B4 (one permission model).";
 
-/// ADOPTION's section of gaps for Anders.
-const GAPS_SECTION: &str = "## Gaps for Anders";
+/// ADOPTION's section of integration gaps.
+const GAPS_SECTION: &str = "## Integration gaps";
 
 /// How the text of ADOPTION's import type gap item starts, after its number.
 const TYPE_GAP_ITEM_START: &str = "**Import Wasm types are not checked.**";

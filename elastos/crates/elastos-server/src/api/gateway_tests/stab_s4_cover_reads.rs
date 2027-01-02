@@ -192,6 +192,45 @@ async fn stab_s4_content_route_reads_a_cover_that_a_carrier_holder_serves() {
     assert_eq!(bytes, PNG);
 }
 
+/// A contact shared the same picture with somebody else on this Home, and it did
+/// not come: the file store failed, or nobody waited any longer. It is not here,
+/// so everybody still sees the cover.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cover_stays_there_when_the_same_file_did_not_come_for_somebody_else() {
+    use crate::library::{may_read_here, store_for_person};
+    const OTHER: &str = "person:local:other";
+    for given_up in [false, true] {
+        let home = reader_home().await;
+        let dir = home._dir.path();
+        let (stores, began) = tokio::sync::oneshot::channel();
+        let store = async {
+            stores.send(()).unwrap();
+            if given_up {
+                std::future::pending::<()>().await;
+            }
+            Err(anyhow::anyhow!("the file store did not answer"))
+        };
+        let coming = store_for_person(dir, COVER_CID, OTHER, store);
+        if given_up {
+            tokio::select! {
+                _ = coming => panic!("the file cannot come"),
+                began = began => began.unwrap(),
+            }
+        } else {
+            assert!(coming.await.is_err());
+        }
+        assert_eq!(
+            may_read_here(dir, COVER_CID, "person:local:me"),
+            Some(false)
+        );
+
+        let (status, bytes) = home.read(&format!("/content/{COVER_CID}")).await;
+        assert_eq!(status, StatusCode::OK, "given up: {given_up}");
+        assert_eq!(bytes, PNG);
+    }
+}
+
 /// Content by its address waits for the unlock like the rest of a Home.
 #[tokio::test]
 async fn a_locked_home_serves_no_content_by_its_address() {

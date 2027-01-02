@@ -170,17 +170,18 @@ Home retires late begin results and cancels pending sign-in completion responses
 Passkey owns the new session cookie when selected.
 
 WalletConnect begin also returns `attempt_token`, `instance_id` and
-`storage_revision`. Reuse Runtime's temporary connector transport: config,
-storage and relay-admission under `/api/apps/wallet-walletconnect/`, with
-`x-elastos-wallet-attempt`, `x-elastos-wallet-instance` and storage `If-Match`.
-Storage writes and new relay admissions require the current revision. A redeemed
-relay keeps its live ceremony and instance binding across SDK storage writes;
-retirement and expiry end its authority.
-The attempt credential reaches only WalletConnect setup and relay endpoints and
+`storage_revision`. Home's page sends `attempt_token` and `instance_id` to
+`POST /api/auth/wallet/signin/phone`. Runtime holds the temporary talk with the
+phone in memory. `connect` starts it once and returns the pairing picture and
+link. `look` reports the connection and waits briefly for news when `after` is
+given. `sign` asks the phone once to sign the exact message of the selection.
+Runtime ends the talk when the ceremony ends or expires. The earlier connector
+transport under `/api/apps/wallet-walletconnect/` remains for its callers.
+The attempt credential reaches only this temporary connection and
 ends at the ceremony deadline. The one Inbox internet grant remains necessary
 throughout use. The credential grants neither payment nor capsule launch authority.
-The SDK receives its minimum supported 300-second signature request expiry. Runtime and the
-Home flow enforce the shorter ceremony deadline and retire the transport frame.
+The phone receives a 300-second signature request expiry. Runtime and the
+Home flow enforce the shorter ceremony deadline and retire the connection.
 MetaMask and UniSat use the selected extension to sign; they receive no Runtime
 network authority. Wallet rejection, missing extension and account change return
 to the signer choice; a fresh attempt uses a fresh browser secret.
@@ -298,7 +299,7 @@ offers the available passkey, MetaMask or UniSat methods.
 Every account retains a passkey, so the person can sign in and open Inbox.
 
 WalletConnect enrollment shows the relay notice before pairing and passkey
-approval. The relay can see this computer's internet address. Signed-out pairing
+approval. The relay can see the address this computer connects from. Signed-out pairing
 also requires at least one compatible WalletConnect sign-in method on this Home.
 `has_relay_method` checks that condition before address selection and during
 relay use. Removing the final compatible method ends anonymous pairing attempts
@@ -323,7 +324,7 @@ returned approval intent through the existing approval bridge. Public signed-out
 sign-in keeps the same-origin Home boundary; other capsules receive a refusal.
 
 `GET /api/auth/passkey/status` returns `wallet_signin_available`,
-`walletconnect_signin_available`, `wallet_signin_connectors` (connector capsule IDs only),
+`walletconnect_signin_available`, `wallet_signin_connectors` (connector IDs only),
 and `wallet_signin_relay_notice`. Runtime derives these from the current methods.
 Account names, addresses, networks and method IDs stay in the authenticated list.
 
@@ -457,7 +458,7 @@ Runtime stores wallet sign-in authority in one file, `wallet-signin.json`.
 The journal keeps schema `elastos.auth.wallet-signin/v1`, `account_id`,
 `method_id`, and short connector values (`metamask`, `unisat`, `walletconnect`).
 The bounded, strict reader translates these names to `principal_id`,
-`proof_binding_id`, and connector capsule IDs (`wallet-metamask`, `wallet-unisat`,
+`proof_binding_id`, and connector IDs (`wallet-metamask`, `wallet-unisat`,
 `wallet-walletconnect`) in memory and rejects unknown connectors. Each changed
 transaction commits the journal with one atomic write. Unchanged reads preserve
 its file identity. Runtime removes a retired `wallet-signin-bindings.json` only

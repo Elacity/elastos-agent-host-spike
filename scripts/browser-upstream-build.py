@@ -21,6 +21,11 @@ CROSVM_PATCHED_FILES = (
 # reads use (the x86_64 block policy allows it): without it the sandboxed
 # block device of a qcow2 overlay boot dies with SIGSYS (#90, Jetson).
 CROSVM_AARCH64_BLOCK_POLICY = 'jail/seccomp/aarch64/block_device.policy'
+# Two calls of the kernel's vsock device have a number whose highest bit is set.
+# The C library of this static build passes such a number on as a negative one,
+# in 64 bits, and the pinned policy names only the short form: the sandboxed
+# device died with SIGSYS, and the machine ended while it started.
+CROSVM_AARCH64_VSOCK_POLICY = 'jail/seccomp/aarch64/vhost_vsock_device.policy'
 
 
 def source_header(member):
@@ -134,9 +139,20 @@ def allow_qcow_reads_in_aarch64_block_policy(source):
     policy.write_text(original.replace(marker, '\npread64: 1' + marker))
 
 
+def allow_vsock_calls_in_aarch64_policy(source):
+    policy = source / CROSVM_AARCH64_VSOCK_POLICY
+    text = policy.read_text()
+    for call in ('0x8008af00', '0xc008af12'):  # VHOST_GET_FEATURES, VHOST_GET_VRING_BASE
+        marker = 'arg1 == ' + call + ' || '
+        if text.count(marker) != 1:
+            raise ValueError('pinned crosvm aarch64 vsock policy changed')
+        text = text.replace(marker, marker + 'arg1 == 0xffffffff' + call[2:] + ' || ')
+    policy.write_text(text)
+
+
 def retain_crosvm_patched_sources(archive, recipe, source, work, patch_checksum, upstream):
     """Retain the final modified files beside the immutable original archives."""
-    files = (*CROSVM_PATCHED_FILES, CROSVM_AARCH64_BLOCK_POLICY,
+    files = (*CROSVM_PATCHED_FILES, CROSVM_AARCH64_BLOCK_POLICY, CROSVM_AARCH64_VSOCK_POLICY,
              'third_party/minijail/rust/minijail-sys/build.rs', '.cargo/config.toml')
     provenance = {
         'schema': 'elastos.crosvm-patched-source/v1',
@@ -441,6 +457,7 @@ def build_browser_native(recipe, payload, cache, upstream):
         else:
             patch_checksum = apply_crosvm_patch(source, recipe, cache, upstream)
             allow_qcow_reads_in_aarch64_block_policy(source)
+            allow_vsock_calls_in_aarch64_policy(source)
             dependency_root, dependency = inputs[1]
             minijail = extract(dependency, dependency_root, work / 'dependencies', upstream)
             destination = source / 'third_party/minijail'

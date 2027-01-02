@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -30,7 +31,7 @@ const server = createServer(async (req, res) => {
     }
     const match = pathname.match(/^\/apps\/([^/]+)\/(.+)$/);
     assert.ok(match, `Unexpected fixture request: ${pathname}`);
-    const capsuleRoot = resolve(root, "capsules", match[1], "browser");
+    const capsuleRoot = resolve(root, pageFolder(match[1]));
     const path = resolve(capsuleRoot, match[2]);
     assert.ok(path.startsWith(`${capsuleRoot}/`));
     const bytes = await readFile(path);

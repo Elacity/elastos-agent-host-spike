@@ -7,7 +7,7 @@ struct Fixture {
     principal_id: String,
     localhost_root: String,
     protection: PrincipalRootProtectionV1,
-    data_key: crate::auth::reads::RootDataKey,
+    data_key: crate::auth::RootDataKey,
 }
 
 impl Fixture {
@@ -797,4 +797,51 @@ fn migration_prepare_refuses_bytes_swapped_after_preflight() {
         .unwrap()
         .exists());
     assert_eq!(std::fs::read(&path).unwrap(), damaged);
+}
+
+/// A new passphrase encrypts what is there. The person's own files keep the
+/// rights that the person gave them; what Home keeps is for its owner only.
+#[cfg(unix)]
+#[test]
+fn a_file_that_a_new_passphrase_encrypts_keeps_its_rights() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("person:local:migration-rights");
+    let places = [
+        ("Documents/open.txt", 0o644, 0o644),
+        ("Documents/read-only.txt", 0o444, 0o444),
+        (".AppData/ElastOS/state.json", 0o644, 0o600),
+    ];
+    let objects = places.map(|(place, mode, _)| {
+        let uri = fixture.uri(place);
+        let path = fixture.path(&uri);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, place).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        PrincipalRootMigrationSelectionV1 {
+            object_uri: uri,
+            plaintext_sha256: sha256_label(place.as_bytes()),
+        }
+    });
+    let plan = PrincipalRootMigrationPlanV1 {
+        schema: PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA.to_string(),
+        principal_id: fixture.principal_id.clone(),
+        localhost_root: fixture.localhost_root.clone(),
+        objects: objects.into(),
+    };
+    let backup_dir = fixture.dir.path().join("backups").join("rights");
+    std::fs::create_dir_all(backup_dir.parent().unwrap()).unwrap();
+    let plan_sha256 = sha256_label(b"rights plan");
+    migrate_principal_root_objects_plan_locked(
+        fixture.dir.path(),
+        &plan,
+        &plan_sha256,
+        &backup_dir,
+    )
+    .unwrap();
+    for (place, _, kept) in places {
+        let path = fixture.path(&fixture.uri(place));
+        assert_ne!(std::fs::read(&path).unwrap(), place.as_bytes());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, kept, "{place}");
+    }
 }

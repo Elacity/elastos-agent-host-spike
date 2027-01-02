@@ -9,6 +9,7 @@ import {
   isBrowserErrorUrl,
   sameBrowserStreamTarget,
 } from "../capsules/browser/browser/browser-runtime-api.js";
+import { spoken } from "./words.mjs";
 
 const repoRoot = new URL("../", import.meta.url);
 const browserSource = [
@@ -27,7 +28,7 @@ const browserSource = [
   "capsules/browser/browser/browser-webrtc.js",
   "scripts/browser-selkies-control-service.mjs",
 ]
-  .map((path) => fs.readFileSync(new URL(path, repoRoot), "utf8"))
+  .map((path) => spoken(fs.readFileSync(new URL(path, repoRoot), "utf8")))
   .join("\n");
 function extractFunction(source, name) {
   const marker = `function ${name}(`;
@@ -70,10 +71,8 @@ const isAuthoritySessionErrorSource = extractFunction(
   browserSource,
   "isAuthoritySessionError",
 );
-const friendlyOpenErrorSource = extractFunction(
-  browserSource,
-  "friendlyOpenError",
-);
+const friendlyOpenErrorSource = ["websiteDidNotOpen", "friendlyOpenError"]
+  .map((name) => extractFunction(browserSource, name)).join("\n");
 const keysymForBrowserKeySource = extractFunction(
   browserSource,
   "keysymForBrowserKey",
@@ -297,11 +296,11 @@ execFileSync(process.execPath, ["--test", "--test-name-pattern=resize uses|click
     handlers = new Map();
     addEventListener(name, handler) { const list = this.handlers.get(name) || []; list.push(handler); this.handlers.set(name, list); }
   }
-  const media = [], peers = [], timers = new Map(), requests = [], recoveries = [];
+  const media = [], peers = [], timers = new Map(), requests = [], recoveries = [], said = [];
   class Media extends Events {
     muted = true; srcObject = null; videoWidth = 0; videoHeight = 0; hidden = true;
     constructor() { super(); media.push(this); }
-    play() { return Promise.resolve(); } pause() {}
+    plays = 0; play() { this.plays += 1; return Promise.resolve(); } pause() {}
   }
   class Stream { getTracks() { return []; } getAudioTracks() { return []; } addTrack() {} }
   class Peer extends Events {
@@ -309,7 +308,7 @@ execFileSync(process.execPath, ["--test", "--test-name-pattern=resize uses|click
     constructor(config) { super(); this.config = config; peers.push(this); }
     async setRemoteDescription() {} async setLocalDescription(value) { this.localDescription = value; }
     async createAnswer() { return { type: "answer", sdp: "v=0\r\n" }; }
-    async addIceCandidate() {} async getStats() { return new Map(); }
+    addTransceiver() {} async addIceCandidate() {} async getStats() { return new Map(); }
     close() { this.connectionState = "closed"; }
   }
   let timer = 0;
@@ -321,7 +320,7 @@ execFileSync(process.execPath, ["--test", "--test-name-pattern=resize uses|click
     friendlyOpenError: String, getCurrentDisplayMode: () => "webrtc_remote_display", getLastPageStatus: () => ({}),
     handleRemoteInputChannelMessage() {}, onRecoveryRequired: async (...args) => recoveries.push(args),
     remoteVideo: video, renderEmpty: {}, renderPanel: { focus() {} }, resetPageStatus() {},
-    setActiveBrowserPage() {}, setDisplayInput() {}, showStatus() {}, updateMetrics() {},
+    setActiveBrowserPage() {}, setDisplayInput() {}, showStatus(words) { said.push(words); }, updateMetrics() {},
   });
   const offer = { schema: "elastos.browser.webrtc-offer/v1", type: "offer", sdp: "v=0\r\n" };
   const session = { schema: "elastos.browser.display-session/v1", mode: "webrtc_remote_display", offerer: "engine", audio: true,
@@ -329,15 +328,61 @@ execFileSync(process.execPath, ["--test", "--test-name-pattern=resize uses|click
     media_transport: "runtime_relay", ice_servers: [] };
   await nodeAssert.rejects(display.connect({ ...session, mode: "runtime_frame" }, {}), /not ready/);
   nodeAssert.equal(peers.length, 0);
-  await display.connect(session, {});
+  // Every page of the Engine has a name of its own, and a cut keeps it.
+  const PAGE = { page_id: "page:one" };
+  await display.connect(session, PAGE);
   nodeAssert.ok(peers.every(peer => peer.config.iceTransportPolicy === "relay"));
   nodeAssert.ok(video.muted); video.srcObject = new Stream();
   display.unlockAudioFromGesture(); await new Promise(resolve => setImmediate(resolve));
   nodeAssert.equal(video.muted, false); nodeAssert.equal(media[1].muted, false);
+  nodeAssert.equal(recoveries.length, 0, "nothing has failed yet");
   const timeout = [...timers.values()].find(value => value.ms === 30000);
   nodeAssert.ok(timeout); timeout.fn(); await new Promise(resolve => setImmediate(resolve));
   nodeAssert.equal(recoveries.length, 1, "missing video returns failure to Runtime cleanup");
   nodeAssert.ok(requests.every(url => url === session.signaling_url), "failure uses only Runtime signaling, with no image-polling fallback");
+  // After a cut the same picture is connected anew, and its sound needs no second press.
+  await display.connect(session, PAGE);
+  nodeAssert.ok(video.muted, "a new connection begins without sound");
+  Object.assign(video, { srcObject: new Stream(), videoWidth: 320, videoHeight: 200 });
+  for (const ready of video.handlers.get("loadeddata")) ready();
+  await new Promise(resolve => setImmediate(resolve));
+  nodeAssert.equal(video.muted, false); nodeAssert.equal(media[1].muted, false, "the sound comes back by itself");
+  // The sound may come after the picture was refused it: then its own arrival asks once more.
+  const press = () => new Promise(resolve => setImmediate(resolve));
+  let refuse; media[1].play = () => new Promise((_resolve, reject) => { refuse = reject; });
+  await display.connect(session, PAGE); Object.assign(video, { srcObject: new Stream() });
+  for (const ready of video.handlers.get("loadeddata")) ready();
+  const plays = video.plays; said.length = 0;
+  refuse(new Error("no press")); await press();
+  nodeAssert.equal(media[1].muted, true, "refused, and silent again");
+  nodeAssert.ok(video.muted && video.plays > plays, "the picture that a refusal stopped goes on without sound");
+  nodeAssert.match(said.join(), /Click the page to enable audio/, "the page says again what brings the sound");
+  media[1].play = () => Promise.resolve();
+  for (const arrived of peers.at(-1).handlers.get("track")) arrived({ track: { kind: "audio", id: "late" } });
+  await press();
+  nodeAssert.equal(media[1].muted, false, "the sound that arrives later is heard");
+  // What an older connection still answers changes nothing about this one.
+  let late; media[1].play = () => new Promise((_resolve, reject) => { late ||= reject; });
+  await display.connect(session, PAGE); Object.assign(video, { srcObject: new Stream() });
+  for (const ready of video.handlers.get("loadeddata")) ready();
+  media[1].play = () => Promise.resolve();
+  await display.connect(session, PAGE); Object.assign(video, { srcObject: new Stream() });
+  for (const ready of video.handlers.get("loadeddata")) ready();
+  late(new Error("over")); await press();
+  nodeAssert.equal(media[1].muted, false, "a late answer changes nothing");
+  // Nor does its late yes: this one has no picture yet, and its sound is not on.
+  let allow; media[1].play = () => new Promise(resolve => { allow ||= resolve; });
+  await display.connect(session, PAGE); Object.assign(video, { srcObject: new Stream() });
+  for (const ready of video.handlers.get("loadeddata")) ready();
+  await display.connect(session, PAGE);
+  said.length = 0; allow(); await press();
+  nodeAssert.deepEqual(said, [], "a late yes says nothing about this connection");
+  media[1].play = () => Promise.resolve();
+  // Nobody has pressed into another page of this window.
+  await display.connect(session, { page_id: "page:another" }); Object.assign(video, { srcObject: new Stream() });
+  for (const ready of video.handlers.get("loadeddata")) ready();
+  await press();
+  nodeAssert.equal(media[1].muted, true, "another page is silent until it is pressed");
   display.close();
 }
 console.log(

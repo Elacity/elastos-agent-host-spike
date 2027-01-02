@@ -39,6 +39,8 @@ use sha2::{Digest, Sha256};
 
 mod beside;
 pub(crate) use beside::terminal_writer;
+#[cfg(unix)]
+pub(crate) use beside::updater_runs;
 pub use beside::{refuse_beside_system_update, update_can_roll_back};
 
 use crate::host_lock::FileLock;
@@ -57,6 +59,12 @@ const MAX_REFUSED: usize = 8;
 #[cfg(unix)]
 const LEASE_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_LEASE";
 const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
+
+/// Whether the update controller started this process, and not a person.
+pub(crate) fn opened_this_home() -> bool {
+    std::env::var(HOST_ENV).as_deref() == Ok("1")
+}
+
 #[cfg(unix)]
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
@@ -112,6 +120,7 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_RELAY_URL",
     "ELASTOS_RELAY_SPKI_SHA256",
     "ELASTOS_HOME_LOCK_IDLE_SECS",
+    "ELASTOS_CUSTODY_UI",
     "ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID",
     "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID",
@@ -153,10 +162,10 @@ fn browser_home_runtime(
         return Ok(None);
     }
     let (installed, digest) = crate::binaries::signed_runtime_install(data)?
-        .context("Controller Home needs a signed Runtime installation")?;
+        .context(say!("cli.controller_home_needs_a_signed_runtime"))?;
     anyhow::ensure!(
         installed == fs::canonicalize(&source.install_path)? && running.sha256 == digest,
-        "Controller Home does not match the signed Runtime installation"
+        say!("cli.controller_home_does_not_match_the_signed")
     );
     Ok(Some(installed))
 }
@@ -242,7 +251,7 @@ pub(crate) struct UpdaterFromBefore;
 #[cfg(unix)]
 impl std::fmt::Display for UpdaterFromBefore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Home has a passphrase now, so its updater needs a fresh start. Stop Home and start it again, then select Update.")
+        f.write_str(say!("cli.home_has_a_passphrase_now_so_its_updater"))
     }
 }
 
@@ -260,7 +269,7 @@ pub(crate) fn require_updater_for_passphrase(data: &Path) -> Result<()> {
         let receipt: Receipt = read_private_json(&data.join(DIRECTORY).join(RECEIPT))?;
         anyhow::ensure!(
             receipt.data_dir == fs::canonicalize(data)?,
-            "Controller receipt belongs to another Home"
+            say!("cli.controller_receipt_belongs_to_another_home")
         );
         validate_retained_receipt(&receipt)?;
         let started_with = semver::Version::parse(&receipt.trusted_source.installed_version)?;
@@ -306,19 +315,17 @@ fn accepted_binary(binary: &Path) -> Result<Option<crate::install_transaction::I
 }
 
 #[cfg(unix)]
-pub(crate) const UPDATE_UNFINISHED: &str =
-    "Home is finishing an update. Try again in a few minutes.";
+pub(crate) const UPDATE_UNFINISHED: &str = say!("cli.home_is_finishing_an_update_try_again_in_a");
 
 #[cfg(unix)]
-pub(crate) const UPDATE_UNCHECKED: &str = "Home cannot check whether an update is running, so it moved no key. The ElastOS program must be in the folder where it was installed, your account must own that folder, and not everybody may write to it. Correct that, then try again.";
+pub(crate) const UPDATE_UNCHECKED: &str = say!("cli.home_cannot_check_whether_an_update_is");
 
 // The installer owns this marker. The trusted source and the device key may
 // both be missing, so neither can determine whether a root is managed.
 #[cfg(unix)]
 fn managed_install(data: &Path) -> Result<bool> {
-    path_present(&data.join("managed-install")).context(
-        "Cannot check the managed installation marker. Check the data directory and retry setup.",
-    )
+    path_present(&data.join("managed-install"))
+        .context(say!("cli.cannot_check_the_managed_installation_marker"))
 }
 
 #[cfg(unix)]
@@ -329,14 +336,23 @@ fn require_legacy_home_launch(data: &Path) -> Result<()> {
     // No version has that service yet, so each refusal also names the way back.
     // The installer made the mark as an empty folder and left setup out.
     let mark = crate::install_transaction::shell_quote_path(&data.join("managed-install"));
-    let way_back = format!("To open Home without the system service, run: rmdir {mark} && elastos setup && elastos home --browser");
-    let setup = format!("Managed Home needs its trusted source. Ask your administrator to restore it and retry setup. {way_back}");
+    let way_back = format!(
+        say!("cli.to_open_home_without_the_system_service_run"),
+        mark = mark
+    );
+    let setup = format!(
+        say!("cli.managed_home_needs_its_trusted_source_ask_2"),
+        way_back = way_back
+    );
     let sources = load_trusted_sources(data).context(setup.clone())?;
     sources.default_source().context(setup)?;
 
     // The managed service client is introduced separately. A legacy controller
     // child flag cannot grant access to a managed root.
-    bail!("Managed Home requires the ElastOS system service, which this version does not have. Ask your administrator first if someone else manages this computer. {way_back}");
+    bail!(
+        say!("cli.managed_home_requires_the_elastos_system_2"),
+        way_back = way_back
+    );
 }
 
 /// Standalone Runtime commands use a separate root and identity.
@@ -344,7 +360,7 @@ fn require_legacy_home_launch(data: &Path) -> Result<()> {
 pub fn refuse_standalone_on_managed_install(data: &Path) -> Result<()> {
     anyhow::ensure!(
         !managed_install(data)?,
-        "This data directory belongs to managed Home. Use a separate data root for standalone serve or gateway."
+        say!("cli.this_data_directory_belongs_to_managed_home")
     );
     Ok(())
 }
@@ -368,10 +384,12 @@ pub fn resume_restart_recovery() -> Result<()> {
         return Ok(());
     };
     let data = fs::canonicalize(data)?;
+    #[cfg(unix)]
+    beside::finish_cut_update(&data, &binary)?;
     let Some(handoff) = restart_recovery_handoff(&data, &binary)? else {
         return Ok(());
     };
-    eprintln!("Finishing the interrupted Home restart.");
+    tell_error!("cli.finishing_the_interrupted_home_restart");
     Err(exec_controller(
         &handoff.controller,
         &handoff.receipt,
@@ -385,6 +403,18 @@ pub fn has_active_request(data: &Path) -> bool {
     path_present(&data.join(DIRECTORY).join(ACTIVE_REQUEST)).unwrap_or(true)
 }
 
+/// Which request that is. Each press on Update makes one of its own. Without a name:
+/// there is one, and nobody can read it.
+#[cfg(unix)]
+pub(crate) fn active_request(data: &Path) -> Option<String> {
+    has_active_request(data).then(|| {
+        let request = fs::read(data.join(DIRECTORY).join(ACTIVE_REQUEST));
+        let request = request.ok().and_then(|it| serde_json::from_slice(&it).ok());
+        let request: serde_json::Value = request.unwrap_or_default();
+        request["id"].as_str().unwrap_or_default().to_string()
+    })
+}
+
 /// What to do once the restored Home used up its starts for this update.
 pub(crate) fn previous_start_limit(data: &Path, request_id: &str) -> Option<String> {
     let directory = data.join(DIRECTORY);
@@ -395,9 +425,10 @@ pub(crate) fn previous_start_limit(data: &Path, request_id: &str) -> Option<Stri
 
 fn previous_start_limit_message(directory: &Path) -> String {
     format!(
-        "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
-        directory.join(RUNTIME_LOG).display(),
-        directory.join(RECOVERY_ATTEMPTS).display()
+        say!("cli.previousstartlimitexceeded_the_previous_home"),
+        PREVIOUS_START_ATTEMPTS = PREVIOUS_START_ATTEMPTS,
+        runtime_log = directory.join(RUNTIME_LOG).display(),
+        recovery_attempts = directory.join(RECOVERY_ATTEMPTS).display()
     )
 }
 
@@ -414,11 +445,7 @@ fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<Recover
     })? {
         return Ok(None);
     }
-    let kept = concat!(
-        "Home restart recovery needs its retained update controller. The recovery files are kept. Ask for help at ",
-        help_address!(),
-        "."
-    );
+    let kept = say!("cli.home_restart_recovery_needs_its_retained");
     check_controller_directory(&directory).context(kept)?;
     let lease = acquire_lease(&directory)?;
     let receipt_path = directory.join(RECEIPT);
@@ -444,7 +471,7 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
         validate_retained_receipt(&record)?;
         anyhow::ensure!(
             record.controller == controller,
-            "Controller path differs from receipt"
+            say!("cli.controller_path_differs_from_receipt")
         );
         crate::setup::verified_executable::VerifiedExecutable::prepare_with_any_room(
             controller,
@@ -665,7 +692,7 @@ fn read_refused_releases(directory: &Path) -> Result<Vec<RefusedRelease>> {
     let file: RefusedReleases = read_private_json(&path)?;
     anyhow::ensure!(
         file.schema == REFUSED_SCHEMA && file.releases.len() <= MAX_REFUSED,
-        "Refused release record is invalid."
+        say!("cli.refused_release_record_is_invalid")
     );
     Ok(file.releases)
 }
@@ -901,7 +928,7 @@ pub(crate) struct UpdateInProgress;
 
 impl std::fmt::Display for UpdateInProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Another Home update is in progress.")
+        f.write_str(say!("cli.another_home_update_is_in_progress"))
     }
 }
 
@@ -913,7 +940,7 @@ pub(crate) struct ApprovalReplaced;
 
 impl std::fmt::Display for ApprovalReplaced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Home approval was replaced by a later one.")
+        f.write_str(say!("cli.home_approval_was_replaced_by_a_later_one"))
     }
 }
 
@@ -945,7 +972,7 @@ fn owner_action_guard(data_dir: &Path) -> Result<(PathBuf, FileLock)> {
         if held {
             error.context(UpdateInProgress)
         } else {
-            error.context("Home could not lock the owner action.")
+            error.context(say!("cli.home_could_not_lock_the_owner_action"))
         }
     })?;
     Ok((directory, lock))
@@ -970,7 +997,7 @@ fn check_owner_effect(
         receipt.schema == "elastos.home-update-owner/v1"
             && receipt.request_sha256 == request_sha256
             && receipt.request == *request,
-        "Home approval intent changed."
+        say!("cli.home_approval_intent_changed")
     );
     Ok(())
 }
@@ -990,7 +1017,7 @@ pub(crate) fn reserve_owner_update(
             && effect_id.len() <= 256
             && !effect_id.chars().any(char::is_control)
             && valid_hash(request_sha256),
-        "Invalid Home approval effect."
+        say!("cli.invalid_home_approval_effect")
     );
     let (directory, _lock) = owner_action_guard(data_dir)?;
     let path = directory.join("owner-action.json");
@@ -998,7 +1025,7 @@ pub(crate) fn reserve_owner_update(
         let previous: OwnerActionReceipt = read_private_json(&path)?;
         anyhow::ensure!(
             previous.schema == "elastos.home-update-owner/v1",
-            "Unknown Home approval receipt."
+            say!("cli.unknown_home_approval_receipt")
         );
         if previous.effect_id == effect_id {
             return check_owner_effect(&directory, &previous, request, effect_id, request_sha256);
@@ -1010,7 +1037,10 @@ pub(crate) fn reserve_owner_update(
             return refuse_other_owner_action(&directory);
         }
     } else {
-        anyhow::ensure!(!recovered, "Home approval effect has no recovery receipt.");
+        anyhow::ensure!(
+            !recovered,
+            say!("cli.home_approval_effect_has_no_recovery_receipt")
+        );
     }
     write_private(
         &path,
@@ -1057,7 +1087,7 @@ pub(crate) fn owner_update_is_queued(
                     && (status.current_version == request.current_version
                         || status.current_version == request.new_version)
                     && status.update_phase().retains_owner_result(),
-                "Retained update result differs from the approved intent."
+                say!("cli.retained_update_result_differs_from_the")
             );
             return Ok(true);
         }
@@ -1086,6 +1116,31 @@ pub(crate) fn queue_owner_update(
     queue_update(data_dir, request)?;
     receipt.queued = true;
     write_private(&path, &receipt)
+}
+
+/// Home can end between sending a request and noting that it was sent. Whoever took
+/// the request notes it, because the updater's status goes when Home stops: a
+/// removal would then ask about an update that ended long ago.
+fn note_sent(directory: &Path, taken: &UpdateRequest) -> Result<()> {
+    let path = directory.join("owner-action.json");
+    let without_note = || -> Result<Option<OwnerActionReceipt>> {
+        if !path_present(&path)? {
+            return Ok(None);
+        }
+        let receipt: OwnerActionReceipt = read_private_json(&path)?;
+        let same = receipt.schema == "elastos.home-update-owner/v1" && receipt.request == *taken;
+        Ok((same && !receipt.queued).then_some(receipt))
+    };
+    if without_note()?.is_none() {
+        return Ok(());
+    }
+    let data_dir = directory.parent().context("controller data root missing")?;
+    let (_, _lock) = owner_action_guard(data_dir)?;
+    if let Some(mut receipt) = without_note()? {
+        receipt.queued = true;
+        write_private(&path, &receipt)?;
+    }
+    Ok(())
 }
 
 struct ControllerBootstrap {
@@ -1225,7 +1280,7 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     // from before signed archives leaves the provider folders and omits the
     // archives those providers must match. While that updater's journal remains,
     // repair waits; once the journal is gone the same repair runs in this process.
-    let opened_by_controller = std::env::var(HOST_ENV).as_deref() == Ok("1");
+    let opened_by_controller = opened_this_home();
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
@@ -1246,6 +1301,8 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
             );
         }
     } else {
+        #[cfg(unix)]
+        crate::first_update::put_away_if_over(&data, &binary);
         repair_signed_archives_after_cutover(&data, &binary, &source)
             .await
             .or_else(crate::setup::go_on_without_listed_apps)?;
@@ -1328,7 +1385,8 @@ fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
             "elastos home --browser"
         };
         error.context(format!(
-            "Home needs more free disk space. Free some disk space and run `{command}` again."
+            say!("cli.home_needs_more_free_disk_space_free_some"),
+            command = command
         ))
     } else {
         error
@@ -1479,8 +1537,7 @@ pub(crate) fn home_update_unsettled(data: &Path) -> bool {
 }
 
 #[cfg(unix)]
-const HOME_REPAIRED_LATE: &str =
-    "Home repaired its apps late. Stop Home and start it again to use them.";
+const HOME_REPAIRED_LATE: &str = say!("cli.home_repaired_its_apps_late_stop_home_and");
 
 /// What System says until this Home is started again after a late repair.
 #[cfg(unix)]
@@ -1664,59 +1721,15 @@ pub(crate) fn home_shutdown_started(_signal: tokio::signal::unix::SignalKind) {
     state.restart = None;
 }
 
-/// Home-ready wait plus the post-journal lock attempts. The v2 controller
-/// keeps the journal until this Home is ready, so a shorter budget gives up
-/// before that clear and leaves the providers unregistered.
-fn signed_archive_repair_budget() -> Duration {
-    READY_TIMEOUT + SIGNED_ARCHIVE_REPAIR_POLL * SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS
-}
-
-/// Repairs signed capsule archives once the update journal is gone.
-/// Returns true when an archive changed or a provider missed admission at boot.
-///
-/// The controller-opened Home calls this after `finish_restart` clears the
-/// journal. The gateway cutover calls this same function before a managed
-/// Runtime admits native components. Each archive is checked against its
-/// signed checksum before it is kept. Nothing unsigned is trusted. Admission
-/// refuses a folder that is changed after the repair.
-pub(crate) async fn repair_signed_archives_after_cutover(
-    data: &Path,
-    binary: &Path,
-    source: &TrustedSource,
-) -> Result<bool> {
-    if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
-        return Err(SignedArchiveJournalPending.into());
-    }
-    // Lock order: cutover_gate write, then InstallationGuard inside
-    // repair_installed_support. RestartArchives::publish_once uses the same
-    // order. Browser admission takes the gate for read. Hold the write guard
-    // across the support rewrite so a reader cannot observe a half-written
-    // capsules tree. The gate wait lasts until the current holder finishes;
-    // the installation lock wait is the flock inside repair_installed_support.
-    //
-    // Most updates leave nothing to repair, and finding that out reads every
-    // installed program. So look before taking the gate: pages open meanwhile.
-    // A look that finds a whole installation keeps the installation lock until
-    // the gate is taken, so nobody changes in between what it found. After any
-    // other look the repair checks all of it again under the gate. The order
-    // above cannot block this: an attempt at that lock never waits for it.
-    #[cfg(unix)]
-    let (_cutover_write, whole) = {
-        let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
-        match signed_archive_cutover_gate(&canonical) {
-            Some(gate) => {
-                let whole = installed_support_is_whole(data, binary, source).await?;
-                (Some(gate.write_owned().await), whole)
-            }
-            None => (None, None),
-        }
-    };
-    #[cfg(not(unix))]
-    let whole = None::<()>;
-    let repaired = whole.is_none() && repair_installed_support(data, binary, source).await?;
-    let boot = home_restart().boot.take_if(|boot| boot.data == data);
-    Ok(repaired || boot.is_some_and(|boot| boot.native_refused))
-}
+#[path = "update_controller/archive_repair.rs"]
+mod archive_repair;
+pub(crate) use archive_repair::repair_signed_archives_after_cutover;
+use archive_repair::{repair_signed_archives_beside_home, signed_archive_repair_budget};
+#[cfg(all(test, unix))]
+use archive_repair::{
+    repair_signed_archives_until, request_home_restart_after_archive_repair,
+    signed_archive_repair_should_wait,
+};
 
 fn schedule_signed_archive_repair_after_cutover(
     data: PathBuf,
@@ -1744,7 +1757,10 @@ fn schedule_signed_archive_repair_after_cutover(
         let mut state = home_restart();
         if let Err(error) = repaired {
             state.boot.take_if(|boot| boot.data == data);
-            eprintln!("Home could not repair signed archives after the update: {error:#}");
+            tell_error!(
+                "cli.home_could_not_repair_signed_archives_after",
+                error = format_args!("{:#}", error)
+            );
         }
         // Without a second start, this Home is the updated one.
         #[cfg(unix)]
@@ -1752,118 +1768,6 @@ fn schedule_signed_archive_repair_after_cutover(
             state.unsettled = None;
         }
     });
-}
-
-/// Repair reads and hashes every installed program without a pause. On a thread
-/// that answers requests, all of Home would stand still meanwhile, so it has a
-/// thread of its own. A Home that stops drops this future, and the repair then
-/// ends where it waits next: for the updater, a lock, a page or a download.
-async fn repair_signed_archives_beside_home(
-    data: PathBuf,
-    binary: PathBuf,
-    source: TrustedSource,
-    deadline: tokio::time::Instant,
-) -> Result<()> {
-    let (_home, home_stopped) = tokio::sync::oneshot::channel::<()>();
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime.block_on(async {
-            tokio::select! {
-                biased;
-                _ = home_stopped => Ok(()),
-                repaired = repair_signed_archives_until(&data, &binary, &source, deadline) => {
-                    repaired
-                }
-            }
-        })
-    })
-    .await?
-}
-
-async fn repair_signed_archives_until(
-    data: &Path,
-    binary: &Path,
-    source: &TrustedSource,
-    deadline: tokio::time::Instant,
-) -> Result<()> {
-    let mut lock_attempts = 0u32;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            bail!("{SIGNED_ARCHIVE_REPAIR_STOPPED}");
-        }
-        if crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
-            lock_attempts = 0;
-            tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
-            continue;
-        }
-        match repair_signed_archives_after_cutover(data, binary, source).await {
-            Ok(false) => return Ok(()),
-            Ok(true) => return request_home_restart_after_archive_repair(data, binary, source),
-            Err(error) if signed_archive_repair_should_wait(&error) => {
-                if !crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
-                    lock_attempts = lock_attempts.saturating_add(1);
-                    if lock_attempts > SIGNED_ARCHIVE_REPAIR_LOCK_ATTEMPTS {
-                        return Err(error);
-                    }
-                }
-                tokio::time::sleep(SIGNED_ARCHIVE_REPAIR_POLL).await;
-            }
-            // The rest of the repair is done and may need the second start,
-            // which also tries again to list the apps.
-            #[cfg(unix)]
-            Err(error) if error.is::<crate::setup::AppsNotListed>() => {
-                request_home_restart_after_archive_repair(data, binary, source)?;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Typed wait causes only. A lock message, a journal sentence, or any
-/// `WouldBlock` elsewhere in the chain is a real failure.
-fn signed_archive_repair_should_wait(error: &anyhow::Error) -> bool {
-    error.is::<crate::install_transaction::InstallationLockBusy>()
-        || error.is::<SignedArchiveJournalPending>()
-        || error.is::<crate::installed_release::PendingRecoveryOwner>()
-}
-
-fn request_home_restart_after_archive_repair(
-    data: &Path,
-    binary: &Path,
-    source: &TrustedSource,
-) -> Result<()> {
-    if std::env::var(HOME_ARCHIVE_REPAIR_RESTARTED).as_deref() == Ok("1") {
-        return Ok(());
-    }
-    let installed = crate::installed_release::read_without_migration(data, binary, source)?;
-    let checksum = format!("sha256:{}", installed.binary_sha256);
-    {
-        let mut slot = home_restart();
-        #[cfg(unix)]
-        if matches!(slot.signal, RestartSignal::Stopping | RestartSignal::Sent) {
-            return Ok(());
-        }
-        // System was told that the update is over, so its window may be loading.
-        // The apps on disk are whole; the next start of Home admits them.
-        #[cfg(unix)]
-        if slot
-            .unsettled
-            .as_ref()
-            .is_some_and(|(_, until)| tokio::time::Instant::now() >= *until)
-        {
-            slot.repaired_late = Some(data.to_path_buf());
-            eprintln!("{HOME_REPAIRED_LATE}");
-            return Ok(());
-        }
-        slot.restart = Some(SignedArchiveRepairRestart {
-            binary: binary.to_path_buf(),
-            checksum,
-        });
-        #[cfg(unix)]
-        slot.signal_if_ready()?;
-    }
-    Ok(())
 }
 
 /// Exec the admitted Home once, in this process, after archive repair.
@@ -1902,7 +1806,7 @@ fn restart_home_host_after_archive_repair(binary: &Path, checksum: &str) -> Resu
     }
     prepared.attach_std(&mut command, false)?;
     let error = command.exec();
-    Err(error).context("Home could not restart after signed archive repair")
+    Err(error).context(say!("cli.home_could_not_restart_after_signed_archive"))
 }
 
 #[cfg(not(unix))]
@@ -2043,23 +1947,26 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
     };
     #[cfg(unix)]
     let mut stop = crate::stop_request::StopSignals::listen()?;
-    #[cfg(unix)]
-    let result = tokio::select! {
-        result = async {
-            controller.reconcile_pending().await?;
-            controller.complete_reconciliation().await?;
-            controller.serve().await
-        } => result,
-        _ = stop.recv() => Ok(()),
-    };
-    #[cfg(windows)]
-    let result = async {
+    let serve = async {
         controller.reconcile_pending().await?;
         controller.complete_reconciliation().await?;
         controller.serve().await
+    };
+    #[cfg(unix)]
+    let result = tokio::select! {
+        result = serve => result,
+        _ = stop.recv() => Ok(()),
+    };
+    #[cfg(windows)]
+    let result = serve.await;
+    controller.end(result).await?;
+    // Retire the record under the lease so the installed icon can tell a clean exit.
+    if let Err(error) = fs::remove_file(controller.directory.join(STATUS)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "retiring controller status");
+        }
     }
-    .await;
-    controller.end(result).await
+    Ok(())
 }
 
 pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
@@ -2118,6 +2025,20 @@ pub(crate) fn publish_phase_for_test(data_dir: &Path, phase: &str, new_version: 
         total_bytes: None,
     };
     write_private(&directory.join(STATUS), &status).unwrap();
+}
+
+/// Why this Home stops, for the pages that are open: "update" and "restart"
+/// bring it back by themselves. The controller says "restarting" before it
+/// stops the Home that runs.
+pub(crate) fn why_home_leaves(data_dir: &Path) -> &'static str {
+    if matches!(status(data_dir), Ok(Some(status)) if status.phase == "restarting") {
+        return "update";
+    }
+    #[cfg(unix)]
+    if home_restart().restart.is_some() {
+        return "restart";
+    }
+    "stop"
 }
 
 pub(crate) fn has_queued_update(data_dir: &Path) -> Result<bool> {
@@ -2181,13 +2102,13 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
             let existing: UpdateRequest = read_private_json(&path)?;
             anyhow::ensure!(
                 existing == request,
-                "Another update is queued. Wait for it to finish."
+                say!("cli.another_update_is_queued_wait_for_it_to")
             );
             return Ok(());
         }
     }
-    let status = status(data_dir)?
-        .context("Start Home with the signed installed Runtime before updating.")?;
+    let status =
+        status(data_dir)?.context(say!("cli.start_home_with_the_signed_installed_runtime"))?;
     if status.id.as_deref() == Some(request.id.as_str()) {
         let owner: OwnerActionReceipt =
             read_private_json(&data_dir.join(DIRECTORY).join("owner-action.json"))?;
@@ -2198,13 +2119,13 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
                 && status.new_version.as_deref() == Some(request.new_version.as_str())
                 && (status.current_version == request.current_version
                     || status.current_version == request.new_version),
-            "Update recovery identity changed."
+            say!("cli.update_recovery_identity_changed")
         );
         return Ok(());
     }
     anyhow::ensure!(
         status.allows_update(),
-        "A Home update is already in progress."
+        say!("cli.a_home_update_is_already_in_progress")
     );
     anyhow::ensure!(
         request.id.len() == 32 && request.id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -2212,7 +2133,7 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
     );
     anyhow::ensure!(
         request.current_version == status.current_version,
-        "Installed release changed. Check the update again."
+        say!("cli.installed_release_changed_check_the_update")
     );
     anyhow::ensure!(
         crate::update::compare_release_versions(&request.current_version, &request.new_version)?
@@ -2226,16 +2147,16 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
     anyhow::ensure!(
         !path_present(&data_dir.join(DIRECTORY).join(ACTIVE_REQUEST))?
             && !InstallTransaction::has_pending_recovery(Path::new(&source.install_path)),
-        "An earlier update requires recovery. {}",
-        next_step(Path::new(&source.install_path))
+        say!("cli.an_earlier_update_requires_recovery_install"),
+        install_path = next_step(Path::new(&source.install_path))
     );
     publish_new_private(&data_dir.join(DIRECTORY).join(REQUEST), &request)
-        .context("Another update is queued. Wait for it to finish.")?;
+        .context(say!("cli.another_update_is_queued_wait_for_it_to"))?;
     News::tell(status.controller_pid);
     Ok(())
 }
 
-const CUT_REQUEST: &str = "The approved update was not saved completely, so it was not started. Approve it again in System.";
+const CUT_REQUEST: &str = say!("cli.the_approved_update_was_not_saved_completely");
 
 /// The queued request. An older version wrote it in place, so a power cut could
 /// leave a part of it, or zeros. Nothing began then: the part goes and Home
@@ -2279,7 +2200,7 @@ pub(crate) fn drop_cut_request(data_dir: &Path) -> Result<()> {
 /// request is left, and a new start retires that.
 fn next_step(binary: &Path) -> String {
     crate::install_transaction::recovery_instruction(binary)
-        .unwrap_or_else(|| "Run `elastos home --browser` to recover.".into())
+        .unwrap_or_else(|| say!("cli.run_elastos_home_browser_to_recover").into())
 }
 
 fn initial_ready_result(
@@ -2287,17 +2208,17 @@ fn initial_ready_result(
     installed_version: &str,
 ) -> Result<(&'static str, &'static str)> {
     let Some(request) = request else {
-        return Ok(("ready", "Home is ready."));
+        return Ok(("ready", say!("cli.home_is_ready")));
     };
     if installed_version == request.new_version {
-        Ok(("updated", "The update is complete. Home is ready."))
+        Ok(("updated", say!("cli.the_update_is_complete_home_is_ready")))
     } else if installed_version == request.current_version {
         Ok((
             "restored",
-            "The previous Runtime is ready. Check the update and approve it again.",
+            say!("cli.the_previous_runtime_is_ready_check_the"),
         ))
     } else {
-        bail!("Recovered Runtime version differs from the approved update.")
+        bail!(say!("cli.recovered_runtime_version_differs_from_the"))
     }
 }
 
@@ -2354,7 +2275,7 @@ impl Controller {
             }
         }
         if let Some(task) = self.carrier_close.as_mut() {
-            let result = task.await.context("Carrier cleanup task failed");
+            let result = task.await.context(say!("cli.carrier_cleanup_task_failed"));
             self.carrier_close = None;
             result??;
         }
@@ -2369,8 +2290,13 @@ impl Controller {
                 self.request
                     .as_ref()
                     .is_some_and(|request| request.id == active.id),
-                "Consumed update request identity changed."
+                say!("cli.consumed_update_request_identity_changed")
             );
+            // While the request is here no other approval can begin. The update has
+            // ended, also when the note finds no room.
+            if let Err(error) = note_sent(&self.directory, &active) {
+                tracing::warn!(error = %format!("{error:#}"), "noting that an update was sent");
+            }
             fs::remove_file(path)?;
             File::open(&self.directory)?.sync_all()?;
         }
@@ -2392,7 +2318,7 @@ impl Controller {
     fn publish_ready_result(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.child.is_some() && self.host_ready,
-            "Recovered Home is not ready."
+            say!("cli.recovered_home_is_not_ready")
         );
         let source = installed_source(&self.receipt.data_dir)?;
         let (phase, message) =
@@ -2421,9 +2347,9 @@ impl Controller {
         // Every earlier Home this controller owned has stopped by now.
         beside::refuse_taken_home_port(&self.receipt.data_dir)?;
         let generation = hex::encode(rand::random::<[u8; 16]>());
-        println!(
-            "Starting Home. This can take up to {} minutes on a slow computer.",
-            READY_TIMEOUT.as_secs() / 60
+        tell!(
+            "cli.starting_home_this_can_take_up_to_as_secs",
+            as_secs = READY_TIMEOUT.as_secs() / 60
         );
         async {
             self.spawn(
@@ -2441,7 +2367,7 @@ impl Controller {
                 self.readiness_now(),
             );
             note_while_starting(ready, |seconds| {
-                println!("Still starting Home ({seconds} s)...")
+                tell!("cli.still_starting_home_seconds_s", seconds = seconds)
             })
             .await
         }
@@ -2459,13 +2385,16 @@ impl Controller {
                 return anyhow::anyhow!(refusal);
             }
             error.context(format!(
-                "Home could not start. Check the startup log at {} before starting Home again.",
-                self.directory.join(RUNTIME_LOG).display()
+                say!("cli.home_could_not_start_check_the_startup_log_at"),
+                runtime_log = self.directory.join(RUNTIME_LOG).display()
             ))
         })?;
         self.publish_ready_result()?;
-        println!("Home: http://localhost:{BROWSER_HOME_PORT}/home/");
-        println!("Keep this terminal open. Press Ctrl+C to stop Home.");
+        tell!(
+            "cli.home_http_localhost_browser_home_port_home",
+            BROWSER_HOME_PORT = BROWSER_HOME_PORT
+        );
+        tell!("cli.keep_this_terminal_open_press_ctrl_c_to_stop");
         Ok(())
     }
 
@@ -2516,7 +2445,7 @@ impl Controller {
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
-        let start = process_start(pid).context("Home exited before readiness")?;
+        let start = process_start(pid).context(say!("cli.home_exited_before_readiness"))?;
         let client = crate::tls_provider::reqwest_loopback_client_builder()
             .timeout(Duration::from_secs(2))
             .build()?;
@@ -2528,18 +2457,20 @@ impl Controller {
                 clock.poll(&self.receipt.data_dir, generation, real_started);
             }
             if child.observed_exit()?.is_some() {
-                bail!("Home exited before it became ready.");
+                bail!(say!("cli.home_exited_before_it_became_ready"));
             }
             match process_start(pid) {
-                Some(current) if current != start => bail!("Home process generation changed."),
+                Some(current) if current != start => {
+                    bail!(say!("cli.home_process_generation_changed"))
+                }
                 Some(_) => {}
                 // macOS hides an exiting Home's start time before its exit is observable, so
                 // check again until the exit shows or the deadline passes.
                 None => {
                     if self.readiness_now() >= deadline {
                         bail!(
-                            "Home did not become ready within {} seconds.",
-                            budget.as_secs()
+                            say!("cli.home_did_not_become_ready_within_as_secs"),
+                            as_secs = budget.as_secs()
                         );
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2585,8 +2516,8 @@ impl Controller {
             }
             if self.readiness_now() >= deadline {
                 bail!(
-                    "Home did not become ready within {} seconds.",
-                    budget.as_secs()
+                    say!("cli.home_did_not_become_ready_within_as_secs"),
+                    as_secs = budget.as_secs()
                 );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2594,10 +2525,10 @@ impl Controller {
     }
 
     fn started_home_runs(&self) -> Result<()> {
-        let child = self.child.as_ref().context("Home host missing")?;
+        let child = self.child.as_ref().context(say!("cli.home_host_missing"))?;
         anyhow::ensure!(
             child.observed_exit()?.is_none(),
-            "Home ended before it was recorded as ready."
+            say!("cli.home_ended_before_it_was_recorded_as_ready")
         );
         Ok(())
     }
@@ -2626,7 +2557,7 @@ impl Controller {
         )?;
         anyhow::ensure!(
             crate::host_lock::active_host_process(&self.receipt.data_dir)?.is_none(),
-            "A Runtime still owns Home; retain recovery files."
+            say!("cli.a_runtime_still_owns_home_retain_recovery")
         );
         self.child = None;
         self.generation.clear();
@@ -2659,10 +2590,7 @@ impl Controller {
                 id: self.request.as_ref().map(|request| request.id.clone()),
                 phase: phase.into(),
                 current_version: source.installed_version,
-                new_version: self
-                    .request
-                    .as_ref()
-                    .map(|request| request.new_version.clone()),
+                new_version: self.request.as_ref().map(|r| r.new_version.clone()),
                 message: message.into(),
                 controller_pid: std::process::id(),
                 controller_start: process_start(std::process::id())
@@ -2693,10 +2621,16 @@ impl Controller {
         if let Err(error) = result {
             // The page shows a plain sentence. The reason goes to Home's log, which
             // stays when the terminal window is closed.
-            let reason = format!("The update did not finish: {error:#}");
+            let reason = format!(
+                say!("cli.the_update_did_not_finish_error"),
+                error = format_args!("{:#}", error)
+            );
             let log = open_private_log(&self.directory.join(RUNTIME_LOG));
             if let Err(error) = log.and_then(|mut log| Ok(writeln!(log, "{reason}")?)) {
-                eprintln!("Home's log could not be written: {error:#}");
+                tell_error!(
+                    "cli.homes_log_could_not_be_written_error",
+                    error = format_args!("{:#}", error)
+                );
             }
             eprintln!("{reason}");
         }
@@ -2708,7 +2642,7 @@ impl Controller {
             if let Some(request) = self.request.as_ref() {
                 forget_refused_release(&self.directory, request)?;
             }
-            self.publish("updated", "Home is up to date.")
+            self.publish("updated", say!("cli.home_is_up_to_date"))
         } else if self.host_ready
             && !InstallTransaction::has_pending_recovery(&self.receipt.binary)
             && status(&self.receipt.data_dir)?
@@ -2723,10 +2657,16 @@ impl Controller {
             self.publish("failed", failure.message())
         } else if self.host_ready && !InstallTransaction::has_pending_recovery(&self.receipt.binary)
         {
-            self.publish("restored", "The updated Home could not start. Your previous release is ready. Check the update again.")
+            self.publish(
+                "restored",
+                say!("cli.the_updated_home_could_not_start_your"),
+            )
         } else {
             let next = next_step(&self.receipt.binary);
-            self.publish("failed", &format!("Home could not restart. {next}"))
+            self.publish(
+                "failed",
+                &format!(say!("cli.home_could_not_restart_next"), next = next),
+            )
         }
     }
 
@@ -2738,11 +2678,11 @@ impl Controller {
             if self
                 .child
                 .as_ref()
-                .context("Home host missing")?
+                .context(say!("cli.home_host_missing"))?
                 .observed_exit()?
                 .is_some()
             {
-                bail!("Home stopped. Start Home again.");
+                bail!(say!("cli.home_stopped_start_home_again"));
             }
             if !self.process_request().await? {
                 return Ok(());
@@ -2763,8 +2703,8 @@ impl Controller {
             let request: UpdateRequest = read_private_json(&path)?;
             anyhow::ensure!(
                 !path_present(&self.directory.join(ACTIVE_REQUEST))?,
-                "An earlier update requires recovery. {}",
-                next_step(&self.receipt.binary)
+                say!("cli.an_earlier_update_requires_recovery_binary"),
+                binary = next_step(&self.receipt.binary)
             );
             // The walk holds this lock across a file replace and the marker write.
             let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
@@ -2774,7 +2714,7 @@ impl Controller {
             File::open(&self.directory)?.sync_all()?;
             drop(move_guard);
             self.request = Some(request);
-            let result = match self.publish("staging", "Checking the signed update.") {
+            let result = match self.publish("staging", say!("cli.checking_the_signed_update")) {
                 Ok(()) => self.apply().await,
                 refused => refused,
             };
@@ -2794,7 +2734,7 @@ impl Controller {
         // its window still holds the installation lock, it is not interrupted.
         let sentence = crate::install_transaction::recovery_instruction(binary).map(|sentence| {
             if crate::install_transaction::another_writer_works(binary) {
-                "An update is being installed in another window. Wait for it to end, then run `elastos home --browser`.".into()
+                say!("cli.an_update_is_being_installed_in_another").into()
             } else {
                 sentence
             }
@@ -2804,7 +2744,7 @@ impl Controller {
                 Err(error.context(sentence))
             }
             (Ok(()), Some(sentence)) => {
-                eprintln!("{sentence}");
+                eprintln!("{}", crate::words::again(sentence));
                 Ok(())
             }
             (ended, _) => ended,
@@ -2852,7 +2792,7 @@ impl Controller {
         let source = installed_source(&self.receipt.data_dir)?;
         anyhow::ensure!(
             owner_choice_matches_source(&request, &source),
-            "Update choice changed. Check the update again."
+            say!("cli.update_choice_changed_check_the_update_again")
         );
         let client = Arc::new(
             crate::carrier::CarrierClient::connect_trusted_source(&source, 15)
@@ -2934,7 +2874,7 @@ impl Controller {
             InstallTransaction::acquire(&self.receipt.data_dir, &self.receipt.binary)?;
         anyhow::ensure!(
             self.request.is_some(),
-            "Pending update has no consumed request; preserve its recovery owner."
+            say!("cli.pending_update_has_no_consumed_request")
         );
         // Before activation no new host has a start claim. Unchanged CLI files
         // recover in their journal namespace under both locks, then retire the request.
@@ -2942,7 +2882,7 @@ impl Controller {
             let offline = transaction.recovery_lock()?;
             anyhow::ensure!(
                 transaction.recover_before_restart()?,
-                "Pre-restart recovery state changed."
+                say!("cli.pre_restart_recovery_state_changed")
             );
             self.finish_request()?;
             drop(offline);
@@ -2955,17 +2895,17 @@ impl Controller {
                     .request
                     .as_ref()
                     .is_some_and(|request| request.id == record.plan.request_id),
-            "Pending recovery belongs to a different controller."
+            say!("cli.pending_recovery_belongs_to_a_different")
         );
         // A claim without a process receipt may still have a running child.
         if record.start_may_run_unrecorded() {
-            bail!("Home start was claimed without a process receipt. Recovery files are kept.");
+            bail!(say!("cli.home_start_was_claimed_without_a_process"));
         }
         // The pipe closes on controller death. A new owner proves exact generation absence.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while crate::host_lock::active_host_process(&self.receipt.data_dir)?.is_some() {
             if tokio::time::Instant::now() >= deadline {
-                bail!("Previous Home generation is still active. Retain recovery files.");
+                bail!(say!("cli.previous_home_generation_is_still_active"));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2973,7 +2913,7 @@ impl Controller {
             while !child::generation_gone(pid, start)? {
                 anyhow::ensure!(
                     tokio::time::Instant::now() < deadline,
-                    "Previous Home group is still active or changed. Retain recovery files."
+                    say!("cli.previous_home_group_is_still_active_or")
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -3079,7 +3019,10 @@ impl Controller {
             if updated >= PREVIOUS_START_ATTEMPTS {
                 return Err(error.context(previous_start_limit_message(&self.directory)));
             }
-            eprintln!("The previous Home did not start ({error:#}). Trying again.");
+            tell_error!(
+                "cli.the_previous_home_did_not_start_error_trying",
+                error = format_args!("{:#}", error)
+            );
         }
     }
 }
@@ -3141,7 +3084,7 @@ impl crate::update::RestartOwner for Controller {
         let request = self.request.as_ref().context("update request missing")?;
         anyhow::ensure!(
             previous_version == self.previous_version && candidate_version == request.new_version,
-            "Signed update differs from the approved versions."
+            say!("cli.signed_update_differs_from_the_approved")
         );
         Ok(RestartPlan {
             request_id: request.id.clone(),
@@ -3164,7 +3107,7 @@ impl crate::update::RestartOwner for Controller {
             let previous = record.phase == RestartPhase::PreviousStartClaimed;
             anyhow::ensure!(
                 previous || record.phase == RestartPhase::CandidateStartClaimed,
-                "Home start has no durable claim"
+                say!("cli.home_start_has_no_durable_claim")
             );
             let source = installed_source(&self.receipt.data_dir)?;
             let version = if previous {
@@ -3174,14 +3117,14 @@ impl crate::update::RestartOwner for Controller {
             };
             anyhow::ensure!(
                 &source.installed_version == version,
-                "Installed version differs from the start claim"
+                say!("cli.installed_version_differs_from_the_start")
             );
             let expected =
                 crate::installed_release::read_for_transaction(transaction, &source)?.binary_sha256;
             if previous {
                 anyhow::ensure!(
                     expected == record.plan.previous_binary_sha256,
-                    "Previous Runtime differs from verified rollback"
+                    say!("cli.previous_runtime_differs_from_verified")
                 );
             }
             if previous {
@@ -3203,7 +3146,7 @@ impl crate::update::RestartOwner for Controller {
             transaction.record_started(
                 &record.generation,
                 pid,
-                process_start(pid).context("Home exited during start")?,
+                process_start(pid).context(say!("cli.home_exited_during_start"))?,
             )?;
             let budget = READY_TIMEOUT;
             #[cfg(all(test, unix))]
@@ -3256,7 +3199,7 @@ pub(crate) fn verify_update_choice(
             && head["payload"]["latest_release_cid"].as_str() == Some(choice.release_cid.as_str())
             && head["payload"]["version"].as_str() == Some(choice.new_version.as_str())
             && head["payload"]["channel"].as_str() == Some(choice.channel.as_str()),
-        "Signed release differs from the owner update choice."
+        say!("cli.signed_release_differs_from_the_owner_update")
     );
     crate::update::verify_source_channel(source, &choice.channel)
 }
@@ -3273,20 +3216,18 @@ fn installed_source(data_dir: &Path) -> Result<TrustedSource> {
     load_trusted_sources(data_dir)?
         .default_source()
         .cloned()
-        .context("Installed trusted source is unavailable.")
+        .context(say!("cli.installed_trusted_source_is_unavailable"))
 }
 
 #[cfg(all(test, unix))]
 fn admit_installed_release(signed: &[u8], source: &TrustedSource, binary: &Path) -> Result<String> {
-    let expected = admit_release_digest(signed, source)?;
-    anyhow::ensure!(
-        crate::runtime_control::sha256_file(binary)? == expected,
-        "Installed Runtime differs from its signed release."
-    );
-    Ok(expected)
+    let digest = crate::runtime_control::sha256_file(binary)?;
+    admit_release_digest(signed, source, &digest)?;
+    Ok(digest)
 }
 
-fn admit_release_digest(signed: &[u8], source: &TrustedSource) -> Result<String> {
+/// The signed release names a program of this platform with this digest.
+fn admit_release_digest(signed: &[u8], source: &TrustedSource, digest: &str) -> Result<()> {
     let (release, _) = crate::crypto::verify_release_envelope_against_dids(
         signed,
         "elastos.release.v1",
@@ -3296,16 +3237,20 @@ fn admit_release_digest(signed: &[u8], source: &TrustedSource) -> Result<String>
     anyhow::ensure!(
         payload["schema"] == "elastos.release/v1"
             && payload["version"].as_str() == Some(source.installed_version.as_str()),
-        "Installed signed release version is incompatible."
+        say!("cli.installed_signed_release_version_is")
     );
     crate::update::verify_installed_channel(source, payload["channel"].as_str().unwrap_or(""))?;
-    let expected = payload["platforms"][crate::update::detect_release_platform()]["binary"]
-        ["sha256"]
-        .as_str()
-        .filter(|hash| valid_hash(hash))
-        .context("Signed controller Runtime checksum missing")?
-        .to_owned();
-    Ok(expected)
+    let platform = &payload["platforms"][crate::update::detect_release_platform()];
+    for program in crate::release_program::descriptors(platform) {
+        let expected = program["sha256"]
+            .as_str()
+            .filter(|hash| valid_hash(hash))
+            .context(say!("cli.signed_controller_runtime_checksum_missing"))?;
+        if expected == digest {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(say!("cli.controller_binary_differs_from_its_signed"))
 }
 
 fn validate_receipt(receipt: &Receipt) -> Result<()> {
@@ -3313,7 +3258,7 @@ fn validate_receipt(receipt: &Receipt) -> Result<()> {
     anyhow::ensure!(
         crate::running_executable::RunningExecutable::current()?.sha256
             == receipt.controller_sha256,
-        "Controller process differs from its signed receipt."
+        say!("cli.controller_process_differs_from_its_signed")
     );
     Ok(())
 }
@@ -3323,7 +3268,7 @@ fn validate_retained_receipt(receipt: &Receipt) -> Result<()> {
     anyhow::ensure!(
         controller_file_digest(&receipt.controller)?.as_deref()
             == Some(receipt.controller_sha256.as_str()),
-        "Controller binary differs from its signed receipt."
+        say!("cli.controller_binary_differs_from_its_signed")
     );
     Ok(())
 }
@@ -3335,15 +3280,10 @@ fn validate_retained_receipt_record(receipt: &Receipt) -> Result<()> {
             && receipt.binary.is_absolute()
             && receipt.controller == receipt.data_dir.join(DIRECTORY).join("runtime")
             && receipt.launch.sha256()? == receipt.launch_sha256,
-        "Installed controller receipt is incompatible."
+        say!("cli.installed_controller_receipt_is_incompatible")
     );
     let signed = BASE64.decode(&receipt.signed_controller_release)?;
-    let digest = admit_release_digest(&signed, &receipt.trusted_source)?;
-    anyhow::ensure!(
-        digest == receipt.controller_sha256,
-        "Controller binary differs from its signed receipt."
-    );
-    Ok(())
+    admit_release_digest(&signed, &receipt.trusted_source, &receipt.controller_sha256)
 }
 
 #[cfg(unix)]
@@ -3361,7 +3301,7 @@ fn open_controller_file(path: &Path) -> Result<Option<File>> {
             && metadata.uid() == unsafe { libc::geteuid() }
             && metadata.nlink() == 1
             && metadata.mode() & 0o7777 == 0o700,
-        "Retained controller file is unsafe."
+        say!("cli.retained_controller_file_is_unsafe")
     );
     Ok(Some(file))
 }
@@ -3385,7 +3325,7 @@ fn controller_file_digest(path: &Path) -> Result<Option<String>> {
     let Some(mut file) = open_controller_file(path)? else {
         return Ok(None);
     };
-    Ok(Some(crate::running_executable::sha256_of_all(&mut file)?))
+    Ok(Some(crate::running_executable::sha256_of_file(&mut file)?))
 }
 
 #[cfg(windows)]
@@ -3395,11 +3335,12 @@ fn controller_file_digest(_path: &Path) -> Result<Option<String>> {
     ))
 }
 
-pub(crate) const REFUSED_MESSAGE: &str = "This update was refused because the publisher's signed release is not valid for this Home. Your current version is unchanged.";
+pub(crate) const REFUSED_MESSAGE: &str = say!("cli.this_update_was_refused_because_the");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ApplyFailure {
     SourceUnavailable,
+    VersionCheckTimeout,
     NotEnoughSpace,
     /// A command in a terminal has the installation.
     AnotherWriter,
@@ -3413,13 +3354,14 @@ enum ApplyFailure {
 impl ApplyFailure {
     fn message(&self) -> &str {
         match self {
-            Self::SourceUnavailable => "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again.",
-            Self::NotEnoughSpace => "There is not enough free disk space for this update. Your current version is unchanged. Free some space and select Update again.",
-            Self::AnotherWriter => "Another window is changing this installation. Your current version is unchanged. Let it finish, then select Update again.",
-            Self::DownloadMismatch => "The downloaded update did not match what the publisher signed. Your current version is unchanged. Select Update again.",
+            Self::SourceUnavailable => say!("cli.home_could_not_reach_the_update_source_your"),
+            Self::VersionCheckTimeout => say!("cli.version_check_timed_out"),
+            Self::NotEnoughSpace => say!("cli.there_is_not_enough_free_disk_space_for_this"),
+            Self::AnotherWriter => say!("cli.another_window_is_changing_this_installation"),
+            Self::DownloadMismatch => say!("cli.the_downloaded_update_did_not_match_what_the"),
             Self::Refused => REFUSED_MESSAGE,
             Self::InstallerRequired(message) => message,
-            Self::Unknown => "The update could not be completed. Your current version is unchanged. Select Update again.",
+            Self::Unknown => say!("cli.the_update_could_not_be_completed_your"),
         }
     }
 }
@@ -3428,6 +3370,8 @@ impl ApplyFailure {
 fn classify_apply_failure(error: &anyhow::Error) -> ApplyFailure {
     if error.is::<crate::update::UpdateSourceUnavailable>() {
         ApplyFailure::SourceUnavailable
+    } else if error.is::<crate::update::VersionCheckTimeout>() {
+        ApplyFailure::VersionCheckTimeout
     } else if controller_space_error(error) {
         ApplyFailure::NotEnoughSpace
     } else if error.is::<crate::install_transaction::InstallationLockBusy>() {
@@ -3463,7 +3407,7 @@ pub(crate) fn controller_space_error(error: &anyhow::Error) -> bool {
 
 #[cfg(unix)]
 fn storage_full(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(libc::ENOSPC)
+    matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
 }
 
 #[cfg(windows)]
@@ -3502,12 +3446,12 @@ fn prepare_controller(
                 && existing
                     .as_deref()
                     .is_some_and(|hash| hash == receipt.controller_sha256 || hash == expected),
-            "Retained controller identity changed. Preserve its files for repair."
+            say!("cli.retained_controller_identity_changed_preserve")
         );
     } else if let Some(hash) = existing.as_deref() {
         anyhow::ensure!(
             hash == expected,
-            "Existing controller has no signed receipt. Preserve it for repair."
+            say!("cli.existing_controller_has_no_signed_receipt")
         );
     }
     if existing.as_deref() == Some(expected) {
@@ -3539,7 +3483,8 @@ pub fn try_claim_file_move(data_dir: &Path) -> Result<Option<FileMoveGuard>> {
 }
 
 /// An update prepare refuses with this sentence while pass two holds the file-move claim.
-pub const UPDATE_DURING_LOCALHOST_FILE_MOVE: &str = "Local app files are moving to the new key. Run this update again when that move finishes; this installation was not changed.";
+pub const UPDATE_DURING_LOCALHOST_FILE_MOVE: &str =
+    say!("cli.local_app_files_are_moving_to_the_new_key_run");
 
 /// Takes the claim pass two holds. A busy claim refuses so this prepare does not overlap a file replace.
 pub fn claim_file_move_for_update(data_dir: &Path) -> Result<FileMoveGuard> {
@@ -3644,8 +3589,8 @@ pub(crate) fn leave_old_place(data_dir: &Path) -> Result<()> {
     let binary = crate::binaries::installed_program(&source)?;
     anyhow::ensure!(
         !has_queued_update(data_dir)? && !InstallTransaction::has_pending_recovery(&binary),
-        "An update is still open from {}, where this Home was before. If you moved its folder, put it back there. Start Home there until the update is finished, then bring the folder here again. Nothing was changed.",
-        receipt.data_dir.display()
+        say!("cli.an_update_is_still_open_from_data_dir_where"),
+        data_dir = receipt.data_dir.display()
     );
     let _offline = crate::host_lock::acquire_host_process_lock(data_dir, "update", "offline")?;
     drop_receipt_from_elsewhere(data_dir, &binary)
@@ -3660,7 +3605,7 @@ pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>
     let receipt: Receipt = read_private_json(&path)?;
     anyhow::ensure!(
         receipt.data_dir == fs::canonicalize(data_dir)?,
-        "Controller writer receipt belongs to another data root."
+        say!("cli.controller_writer_receipt_belongs_to_another")
     );
     validate_retained_receipt(&receipt)?;
     Ok(Some(receipt.binary))
@@ -3689,7 +3634,7 @@ pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
     }
     anyhow::ensure!(
         receipt.data_dir == fs::canonicalize(data)?,
-        "Controller receipt belongs to another Home"
+        say!("cli.controller_receipt_belongs_to_another_home")
     );
     validate_retained_receipt(&receipt)?;
     let freezes_without_archives =
@@ -3758,26 +3703,26 @@ pub(crate) fn installed_host_binary(data_dir: &Path) -> Result<Option<PathBuf>> 
     let receipt: Receipt = read_private_json(&path)?;
     anyhow::ensure!(
         receipt.data_dir == fs::canonicalize(data_dir)?,
-        "Controller host receipt belongs to another data root."
+        say!("cli.controller_host_receipt_belongs_to_another")
     );
     validate_retained_receipt_record(&receipt)?;
     anyhow::ensure!(
         Path::new(&receipt.trusted_source.install_path).is_absolute()
             && fs::canonicalize(&receipt.trusted_source.install_path)? == receipt.binary,
-        "Controller host receipt belongs to another installed binary."
+        say!("cli.controller_host_receipt_belongs_to_another_2")
     );
     let existing = controller_launch_digest(&receipt.controller)?
-        .context("Retained controller binary is missing. Preserve its files for repair.")?;
+        .context(say!("cli.retained_controller_binary_is_missing"))?;
     if existing != receipt.controller_sha256 {
         let sources = load_trusted_sources(data_dir)?;
         let source = sources
             .default_source()
-            .context("Installed trusted source missing")?;
+            .context(say!("cli.installed_trusted_source_missing"))?;
         let installed =
             crate::installed_release::read_without_migration(data_dir, &receipt.binary, source)?;
         anyhow::ensure!(
             existing == installed.binary_sha256,
-            "Controller binary differs from its signed receipt and current installed release."
+            say!("cli.controller_binary_differs_from_its_signed_2")
         );
     }
     Ok(Some(receipt.binary))
@@ -3870,8 +3815,11 @@ fn home_already_opened(directory: &Path) -> String {
         (holder.pid == coords.pid && !coords.home_url.is_empty()).then_some(coords.home_url)
     });
     match address {
-        Some(url) => format!("Home already runs. Open {url} in your browser."),
-        None => "Home is starting or updating in another window. Keep that window open.".into(),
+        Some(url) => format!(
+            say!("cli.home_already_runs_open_url_in_your_browser"),
+            url = url
+        ),
+        None => say!("cli.home_is_starting_or_updating_in_another").into(),
     }
 }
 
@@ -3953,7 +3901,7 @@ fn copy_controller(binary: &Path, controller: &Path, expected: &str) -> Result<(
                 && metadata.uid() == unsafe { libc::geteuid() }
                 && metadata.nlink() == 1
                 && metadata.mode() & 0o7777 == 0o700,
-            "Controller copy scratch is unsafe; retain it for repair."
+            say!("cli.controller_copy_scratch_is_unsafe_retain_it")
         );
         fs::remove_file(&temporary)?;
         File::open(controller.parent().unwrap())?.sync_all()?;
@@ -3984,7 +3932,7 @@ fn copy_controller(binary: &Path, controller: &Path, expected: &str) -> Result<(
         output.sync_all()?;
         anyhow::ensure!(
             crate::runtime_control::sha256_file(&temporary)? == expected,
-            "Controller copy differs from the signed Runtime."
+            say!("cli.controller_copy_differs_from_the_signed")
         );
         if fs::symlink_metadata(controller).is_ok() {
             let file = OpenOptions::new()
@@ -3997,7 +3945,7 @@ fn copy_controller(binary: &Path, controller: &Path, expected: &str) -> Result<(
                     && metadata.uid() == unsafe { libc::geteuid() }
                     && metadata.nlink() == 1
                     && metadata.mode() & 0o7777 == 0o700,
-                "Existing controller is unsafe"
+                say!("cli.existing_controller_is_unsafe")
             );
         }
         fs::rename(&temporary, controller)?;
@@ -4088,7 +4036,8 @@ fn lost_rights(data_dir: &Path) -> Option<String> {
     let quoted = folder.replace('\'', "'\\''");
     let programs = PROGRAMS.map(|name| format!("! -path './{name}'")).join(" ");
     Some(format!(
-        "The files in {folder} have lost their access rights. A USB stick or a shared drive may not keep them. If you copied this folder there and back, set them again with this command, then start Home:\ncd '{quoted}' && chmod -R go-rwx . && find . -type f {programs} -exec chmod 600 {{}} +\n"
+        "{}\ncd '{quoted}' && chmod -R go-rwx . && find . -type f {programs} -exec chmod 600 {{}} +\n",
+        format_args!(say!("cli.the_files_in_folder_have_lost_their_access"), folder = folder)
     ))
 }
 
@@ -4346,7 +4295,7 @@ fn process_start(pid: u32) -> Option<String> {
 
 fn home_digest(data_dir: &Path) -> Result<String> {
     let path = crate::api::browser_capsules::installed_home_document(data_dir)
-        .context("Installed Home document is unavailable")?;
+        .context(say!("cli.installed_home_document_is_unavailable"))?;
     Ok(digest(&read_regular_bounded(&path, 2 * 1024 * 1024)?))
 }
 
@@ -4398,7 +4347,7 @@ async fn finalize_after_start_attempt(data_dir: &Path) -> Result<Option<usize>> 
     }
     let binary =
         crate::install_transaction::installed_binary(data_dir, installed_writer_binary(data_dir)?)?
-            .context("Migration backup cleanup needs an installed Runtime release.")?;
+            .context(say!("cli.migration_backup_cleanup_needs_an_installed"))?;
     let binary = fs::canonicalize(
         binary
             .parent()
@@ -4437,12 +4386,12 @@ async fn finalize_principal_root_migrations_after_ready(
 ) -> Result<usize> {
     anyhow::ensure!(
         data_dir.is_absolute() && binary.is_absolute(),
-        "Migration cleanup data and installed Runtime paths must be absolute."
+        say!("cli.migration_cleanup_data_and_installed_runtime")
     );
     if let Some((plan, backup)) = legacy {
         anyhow::ensure!(
             plan.is_absolute() && backup.is_absolute(),
-            "Legacy migration plan and backup paths must be absolute."
+            say!("cli.legacy_migration_plan_and_backup_paths_must")
         );
     }
     let writer = crate::install_transaction::InstallationGuard::acquire(
@@ -4452,17 +4401,20 @@ async fn finalize_principal_root_migrations_after_ready(
     )?;
     anyhow::ensure!(
         !InstallTransaction::has_pending_recovery(binary),
-        "Retain migration backups until release recovery and Home acceptance finish."
+        say!("cli.retain_migration_backups_until_release")
     );
     let source = installed_source(data_dir)?;
-    let installed = crate::installed_release::read_without_migration(data_dir, binary, &source)?;
+    // Reads the whole installed program and its files, while a person waits for the desktop.
+    let installed = crate::runtime_control::beside_the_requests(|| {
+        crate::installed_release::read_without_migration(data_dir, binary, &source)
+    })?;
     let coords: crate::runtime_control::RuntimeCoords = read_private_json(
         &crate::runtime_control::gateway_runtime_coord_path(data_dir),
     )?;
     if let Some((pid, generation)) = expected {
         anyhow::ensure!(
             pid == Some(coords.pid) && generation == coords.generation,
-            "Migration cleanup belongs to a different Home generation."
+            say!("cli.migration_cleanup_belongs_to_a_different_home")
         );
     }
     let start = process_start(coords.pid).context("accepted Home has exited")?;
@@ -4485,7 +4437,7 @@ async fn finalize_principal_root_migrations_after_ready(
     .await?;
     anyhow::ensure!(
         process_start(coords.pid).as_deref() == Some(start.as_str()),
-        "Home process changed during migration cleanup acceptance."
+        say!("cli.home_process_changed_during_migration_cleanup")
     );
     if let Some((plan, backup)) = legacy {
         crate::auth::reconcile_legacy_principal_root_migration(
@@ -4500,14 +4452,14 @@ async fn finalize_principal_root_migrations_after_ready(
 async fn response_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     anyhow::ensure!(
         response.status().is_success(),
-        "Home readiness request refused"
+        say!("cli.home_readiness_request_refused")
     );
     let mut response = response;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         anyhow::ensure!(
             bytes.len().saturating_add(chunk.len()) <= limit,
-            "Home readiness response is too large"
+            say!("cli.home_readiness_response_is_too_large")
         );
         bytes.extend_from_slice(&chunk);
     }
@@ -4564,14 +4516,21 @@ fn check_browser_home_port(data_dir: &Path, port: u16, output: impl Write) -> Re
 // Only the browser command needs to explain which launcher accepts --addr.
 pub(crate) fn browser_home_port_hint(error: &std::io::Error, mut output: impl Write) {
     if error.kind() == std::io::ErrorKind::AddrInUse {
-        let _ = writeln!(output, "elastos home --browser uses port {BROWSER_HOME_PORT}. For another address, use elastos gateway --addr localhost:8091.");
+        let _ = writeln!(
+            output,
+            say!("cli.elastos_home_browser_uses_port_browser_home"),
+            BROWSER_HOME_PORT = BROWSER_HOME_PORT
+        );
     }
 }
 
 pub(crate) fn port_in_use_error(port: u16) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::AddrInUse,
-        format!("Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address."),
+        format!(
+            say!("cli.port_port_is_in_use_perhaps_by_another_home"),
+            port = port
+        ),
     )
 }
 
@@ -4580,7 +4539,7 @@ fn approved_home_url(value: &str, port: u16) -> Result<url::Url> {
         ["localhost", "127.0.0.1", "[::1]"]
             .iter()
             .any(|host| value == format!("http://{host}:{port}/home/")),
-        "Home listener has not reported an approved readiness URL"
+        say!("cli.home_listener_has_not_reported_an_approved")
     );
     Ok(url::Url::parse(value)?)
 }
@@ -4605,7 +4564,7 @@ async fn prove_ready(
             && coords.generation == generation
             && coords.binary_sha256 == binary_sha256
             && !coords.attach_secret.is_empty(),
-        "Home readiness coordinates differ from the claimed host"
+        say!("cli.home_readiness_coordinates_differ_from_the")
     );
     let metadata: serde_json::Value = serde_json::from_slice(&read_regular_bounded(
         &data_dir.join("host-process.lock"),
@@ -4619,7 +4578,7 @@ async fn prove_ready(
                 metadata["role"].as_str(),
                 Some("gateway" | "gateway-public")
             ),
-        "Home host lock differs from the claimed generation"
+        say!("cli.home_host_lock_differs_from_the_claimed")
     );
     let home_url = approved_home_url(&coords.home_url, home_port)?;
     let base = crate::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url)?;
@@ -4628,7 +4587,7 @@ async fn prove_ready(
     )?;
     anyhow::ensure!(
         health["version"].as_str() == Some(version),
-        "Home health version differs from the signed release"
+        say!("cli.home_health_version_differs_from_the_signed")
     );
     let attached: serde_json::Value = serde_json::from_slice(
         &response_bytes(
@@ -4645,12 +4604,12 @@ async fn prove_ready(
         attached["token"]
             .as_str()
             .is_some_and(|token| !token.is_empty()),
-        "Home control identity refused the private attach secret"
+        say!("cli.home_control_identity_refused_the_private")
     );
     let served = response_bytes(client.get(home_url).send().await?, 2 * 1024 * 1024).await?;
     anyhow::ensure!(
         digest(&served) == home_sha256,
-        "Served Home differs from the installed capsule"
+        say!("cli.served_home_differs_from_the_installed")
     );
     Ok(())
 }
@@ -4687,6 +4646,11 @@ fn release_hook_does_not_read_the_low_space_fault_env() {
         .split("#[cfg(test)]\npub(crate) mod tests;")
         .next()
         .expect("production source");
+    let production = [
+        production,
+        include_str!("update_controller/archive_repair.rs"),
+    ]
+    .concat();
     let name = "ELASTOS_HOME_LOW_SPACE_FAULT";
     let debug_at = production
         .find("#[cfg(debug_assertions)]\nfn injected_home_low_space_fault")
@@ -4750,6 +4714,28 @@ fn cutover_boot_binary_is_unix_only() {
     assert!(
         production.contains("        #[cfg(unix)]\n        binary: Some(binary.clone()),"),
         "scheduled repair stores the runtime only on Unix"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_update_is_finished_only_on_unix() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    let finish = "beside::finish_cut_update(&data, &binary)?;";
+    let export = "pub(crate) use beside::updater_runs;";
+    assert!(production.contains(finish), "{finish}");
+    assert!(production.contains(export), "{export}");
+    assert!(
+        production.contains(&format!("    #[cfg(unix)]\n    {finish}")),
+        "the start of Home finishes a cut update only on Unix"
+    );
+    assert!(
+        production.contains(&format!("#[cfg(unix)]\n{export}")),
+        "updater_runs is exported only on Unix"
     );
 }
 

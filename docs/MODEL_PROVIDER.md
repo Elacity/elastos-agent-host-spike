@@ -86,8 +86,23 @@ pressure level, or an unreadable one, also refuses with `model_memory_unavailabl
 warning pressure does not. While a model loads or generates, the provider
 checks memory pressure and asks Runtime to release the engine at critical
 pressure. The provider reports `model_memory_critical` for the affected run.
-Runtime owns one active local engine per Home. The provider asks Runtime to
-release it after 60 s without requests and to start it on the next request.
+Runtime owns one active local engine per Home. The provider normally releases it
+after 60 seconds without requests. While Assistant shows the last completed local
+answer, it checks the run every 20 seconds for up to ten minutes. Assistant
+retries a temporary failure once after five seconds. Leaving the chat ends
+these checks. After the first minute the provider asks Runtime every five
+seconds if the model can stay ready.
+Home must be open and the device must have at least 20% of memory available,
+with a minimum of 2 GiB and no reported pressure. A new model ends this wait.
+The provider retries an unconfirmed release. A new question waits for the
+current release request to finish.
+
+On a Mac, if the engine has yet to listen after one third of the startup time,
+Runtime retries with the same graphics code. If that copy still gives no
+response halfway through the remaining time, Runtime uses the rest of the
+original interval to start without the copy. Once the engine listens, it can
+finish loading its model. Later slow starts get the full interval until the
+engine listens promptly again.
 Runtime owns engine start, health, memory admission, pressure and idle release,
 and reap. The provider owns
 journaling, token counting, protocol adaptation, and cancel/release signaling.
@@ -127,15 +142,56 @@ connection to its own sockets and hands it over.
 | Sockets | Its own Unix socket, in its own network namespace; it cannot connect out | Its own Unix socket; it cannot connect out |
 | Processes | Cannot run, start, signal or trace another | Cannot run, start or signal another |
 | Environment | Empty, or the path of its private library copies | Empty, or the name of its own graphics folder |
-| Working folder, core dumps | `/`, none | `/`, none |
+| Working folder, core dumps | Its private library copies (the provider: `/`), none | `/`, none |
 
 macOS does not show another process's core-dump limit, so on macOS a test
 engine reports that limit from inside its box. If Runtime is killed, both
 processes end, and the next Home start removes their private socket folders.
-The Linux engine uses the CPU only. So does the engine on a Mac that is itself a
+The Linux engine uses the processor only. So does the engine on a Mac that is itself a
 virtual machine: its graphics device was measured at a few tokens a second. The
 box does not limit how much memory or processor time the engine uses once it has
 started.
+
+### One engine for every x86-64 processor
+
+The Linux x86-64 engine is built the way its makers build theirs
+(`GGML_BACKEND_DL`, `GGML_CPU_ALL_VARIANTS`): the bundle holds one library,
+`libggml-cpu-*.so`, for each of 14 generations of processors. At each start the
+engine asks the processor what it can do and takes the best library that fits.
+The first one needs nothing that not every x86-64 processor has, so an old
+computer works as before, and nothing is downloaded for another processor.
+`scripts/verify-linux-engine.py` names all 14, and the build refuses a bundle in
+which one is missing.
+
+CI builds and tests this engine, and 3.0.0 is the first release that ships it. The one
+of 2.0.2 has one library for all processors, without AVX, and is many times slower on
+every x86-64 computer of the last ten years. What that means for a Home that updates
+from 2.0.2 with a model stands in [Skipped releases](VERSIONING.md#skipped-releases).
+
+The engine looks in two places: beside its program and in its working folder. Its
+box does not let it list the folder of the installed program. So Runtime starts it
+in the folder with its private library copies, which it may read and not write.
+Runtime has checked each of these files against the engine's receipt, also the ones
+for other processors: one changed library, and the engine does not start.
+
+The engine asks the processor and never the system. Some virtual computers show wide
+registers (AVX, AVX-512) and do not let programs use them, and Linux switches them off
+on a processor with a fault that needs newer microcode. There the best library would
+end the engine at its first calculation. So Runtime asks the system
+(`local_engine::processor`), and leaves out of the folder each library that needs what
+the system does not allow. The two without wide registers are always there.
+
+For its search the box allows two harmless calls: the name of the working folder (`getcwd`),
+and "close on exec" on a descriptor that the engine holds (`fcntl` with `F_SETFD` and
+`FD_CLOEXEC`), which the C++ library sets on a folder before it lists it.
+
+Libraries for different processors round differently. With the same question, model
+and seed, two computers can give answers that differ in some words. An answer can also
+differ from the one that the same computer gave with an earlier engine.
+
+The Linux ARM engine is built for one kind of processor: every one that Home admits
+has dot product and FP16, and the engine uses them. It does not use i8mm or SVE. The
+makers' list for ARM contains SME, which the compiler of Ubuntu 22.04 does not know.
 
 ### Kept graphics code on a Mac
 
@@ -185,8 +241,8 @@ namespace keeps abstract Unix sockets separate from host sockets. Runtime
 refuses engine start if namespace creation or ID mapping fails.
 
 The model provider gets such namespaces too. If the host refuses them, it starts
-without, so that it can say why the engine does not start. Its box refuses it every
-connection of its own, with a namespace or without.
+without, so that it can say why the engine does not start. It is as closed then:
+its filter refuses every socket and every connection, whatever the host gives.
 
 Ubuntu 23.10 and later, including stock Ubuntu 24.04, can restrict unprivileged
 user namespaces through AppArmor. After a permission failure, Runtime names this
@@ -213,19 +269,52 @@ payload hashes are verification facts rather than package identities. Runtime
 prepares and admits the package through the Content provider path in
 [Content capsule distribution](CONTENT_CAPSULE_DISTRIBUTION.md).
 
+### The way out for an online model
+
 A hosted web API is a Runtime-owned HTTPS interoperability edge on the Home
-that stores the credential. Runtime checks the exact owner route and sends the
-selected destination and credential through its broker. On macOS and Linux the
-installed provider cannot open an external socket itself; it reaches the broker
-through one private Unix socket, and Runtime answers there only the provider
-process it started. Runtime requires the owner's exact Inbox decision for each
-hosted connection, including saved operator connections. End saves the owner's
-decision before Runtime cancels admitted sends. Saved connections and their
-credentials remain available for owner management.
+that stores the credential. The model provider stays in its box on macOS and on
+Linux, with no connection to anything outside. It writes one request to Runtime
+on a private socket, and Runtime answers there only the provider process it
+started. On macOS its box names that socket. On Linux
+the provider inherits one private channel; Runtime opens the connection to that
+socket and hands it over there.
+
+Runtime checks the request against the run that a person or an agent started,
+and against the saved connection. Then it opens the connection to the address of
+the service that the owner chose, adds the key, and passes the answer back. The
+provider never sees the key or chooses an address. Runtime requires the owner's
+exact Inbox decision for each hosted connection, including saved operator
+connections, and the address on the owner's list in **System > Models > Web
+access**. End saves the owner's decision before Runtime cancels admitted sends.
+An approval that lasts ten minutes also ends when Home starts, and Inbox asks
+once more. The approval of a saved connection goes on until End.
+Saved connections and their credentials remain available for owner management.
+
+Runtime holds these limits outside the provider's box:
+
+| Limit | Value |
+| --- | --- |
+| Requests for one run | One. A second one for the same run is refused |
+| Requests of one connection in a day | The owner's choice in System; 500 for a new connection. A connection saved before this limit existed has none until its owner sets one. The day starts with the first request |
+| Input | The input of that run, byte for byte |
+| Output | The output cap of the offer, and 4 MiB in all |
+| Time | The run limit of the offer, and 5 seconds for the last bytes |
+
+Runtime counts a request on disk before it sends it. A count that it cannot read
+or keep refuses the request; the owner's next choice writes the list again.
+
+| Computer | Online models |
+| --- | --- |
+| macOS on Apple silicon | Yes |
+| Linux x86_64 or aarch64 with Landlock ABI 3 (Linux 6.2) or later | Yes |
+| The same without user namespaces | Yes. A local engine is refused there |
+| Linux with ABI 4 or ABI 6 | Yes. The kernel then closes TCP, or also signals and sockets without a file name, a second time |
+| Linux without Landlock, or with an older one | No. The model provider does not start, and System says so |
+| Another processor or system | No |
 
 Mac Runtime to Carrier to a Jetson or seed Runtime, then
 to that Runtime's model provider and backend, is service use. Ordinary capsules
-see only typed `elastos://model/*` resources. Publishing a paid hosted offer
+see only typed `localhost://model/*` resources. Publishing a paid hosted offer
 requires operator-owned quota, accounting, and data-policy facts.
 
 The OpenAI Responses API is one provider-internal hosted model adapter. It
@@ -333,12 +422,17 @@ created -> dispatched -> streaming -> completed
 ```
 
 The local models of a Home share one engine and answer one question at a time.
-A run for another local model waits behind the running answer. It then has the
-events `waiting` and `started`, and its `runtime_ms_limit` counts from its
-turn. After ten minutes without a turn it fails with `model_busy`. A second run
-for the same model is refused with `model_busy` before anything is sent.
-Assistant then asks again by itself for up to five minutes and says that another
-answer is running; Stop ends that.
+A run that finds the engine at work stands in line, in the order in which the
+runs came. It then has the events `waiting` and `started`, and its
+`runtime_ms_limit` counts from its turn. While it waits, `runs_events` also says
+in `ahead` how many runs are before it. After ten minutes without a turn it
+fails with `model_busy`. Eight runs can wait for one model, three of them from
+one app or agent of one person; the run that is being answered is not one of
+them, whoever asked it and whichever local model answers. One more is refused
+with `model_busy` before anything is sent and has no place in the line.
+Assistant then asks again by itself for up to five minutes, says that too many
+questions wait and that it asks only while the chat stays open; Stop ends that. An online model takes as
+many runs at once as its `concurrency_limit` says and refuses the next one.
 
 Every request reaches one terminal state. A provider must not leave the Agent
 Host or UI in `responding` after the backend stream has completed, failed, or
@@ -502,7 +596,8 @@ named instances without losing secrets.
 
 The on-disk operator form remains `providers/model-provider/config.json` with
 mode 0600 under parent mode 0700. Secrets live in Runtime-owned secret
-storage beside that provider root. That file is the provider boundary, not a
+storage beside that provider root. In a Home with a passphrase each secret is sealed
+with a key that only an open Home has, and a key in this file is sealed in its place. That file is the provider boundary, not a
 user-facing editor. Terminal, JSON, and key-file workarounds are not the
 product path. System supplies generic installed-capsule and secret
 management. The capsule UI is Add hosted model, Name, Provider, API key,

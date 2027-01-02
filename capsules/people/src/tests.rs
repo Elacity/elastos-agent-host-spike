@@ -1,9 +1,11 @@
 use super::*;
+use crate::view::{invite, invited};
 use elastos_capsule_os::fake::{drive, FakeHost};
 use elastos_capsule_os::{Block, Choice, Item, Span};
 
 const ME: &str = "did:key:z6MkMe";
 const ANNA: &str = "contact:aaaaaaaaaaaaaaaaaaaaaaaa";
+const ANNA_ID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
 const BO: &str = "This is Bo. Their ID ends in z6MkBo. If that is right, send the request.";
 
 fn contact(id: &str, name: &str, relationship: &str) -> Value {
@@ -157,7 +159,12 @@ fn joined(spans: &[Span]) -> String {
             text.clone()
         }
     };
-    spans.iter().map(text).collect()
+    read(&spans.iter().map(text).collect::<String>())
+}
+
+/// Home's page takes the marks around a name away.
+fn read(text: &str) -> String {
+    text.replace(['\u{2068}', '\u{2069}'], "")
 }
 
 fn words(block: &Block) -> String {
@@ -172,7 +179,7 @@ fn words(block: &Block) -> String {
         Block::Table(table) => table
             .1
             .iter()
-            .map(|row| row.join(" | "))
+            .map(|row| read(&row.join(" | ")))
             .collect::<Vec<_>>()
             .join("\n"),
         Block::List { items, .. } => {
@@ -286,6 +293,55 @@ fn a_refused_name_is_told_in_homes_words_and_the_old_one_stays() {
 }
 
 #[test]
+fn only_a_connected_friend_has_a_profile_id_to_copy() {
+    for relationship in ["connected", "requested", "removed"] {
+        let mut row = contact(ANNA, "Anna", relationship);
+        row["public_id"] = json!(ANNA_ID);
+        let mut it = Shown::new(picture("1", vec![row]));
+        assert!(!it.text().contains(ANNA_ID));
+        it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+        let page = it.page();
+        let ids: Vec<_> = page
+            .blocks()
+            .iter()
+            .filter_map(|block| match block {
+                Block::Code { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if relationship == "connected" {
+            assert_eq!(ids, [ANNA_ID]);
+        } else {
+            assert!(ids.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_friends_id_needs_a_key_and_is_clean_in_both_blocks() {
+    let show = |id: &str| {
+        let mut row = contact(ANNA, "Anna", "connected");
+        row["public_id"] = json!(id);
+        let mut it = Shown::new(picture("1", vec![row]));
+        it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+        it.page()
+    };
+    for id in ["did:key:", "did:key:other"] {
+        assert!(!show(id)
+            .blocks()
+            .iter()
+            .any(|b| matches!(b, Block::Code { .. })));
+    }
+    let page = show("did:key:z6Mk\u{202e}Bo");
+    assert!(page.blocks().iter().any(|block| {
+        matches!(block, Block::Paragraph { spans } if joined(spans) == "z6Mk\u{fffd}Bo")
+    }));
+    assert!(page.blocks().iter().any(|block| {
+        matches!(block, Block::Code { text } if text == "did:key:z6Mk\u{fffd}Bo")
+    }));
+}
+
+#[test]
 fn each_relationship_has_one_status_and_only_a_contact_can_be_removed() {
     let mut late = contact("contact:b", "Bo", "requested");
     late["undelivered"] = json!(true);
@@ -343,6 +399,96 @@ fn each_relationship_has_one_status_and_only_a_contact_can_be_removed() {
     }
 }
 
+/// A contact with a new key: the page says why nothing goes out, whom to ask
+/// and what to type, and sends just that contact's digits.
+#[test]
+fn a_contact_with_a_new_key_waits_for_the_digits() {
+    let anna = contact(ANNA, "Anna", "on_hold");
+    let bo = contact("contact:bbbbbbbbbbbbbbbbbbbbbbbb", "Bo", "connected");
+    let mut it = Shown::new(picture("1", vec![anna.clone(), bo.clone()]));
+    assert!(it.text().contains("[Anna · New key: confirm it]"));
+    it.press("person.bbbbbbbbbbbbbbbbbbbbbbbb");
+    assert!(!it.actions().iter().any(|it| it.starts_with("digits.")));
+    it.does(Event::Pressed("view.contacts".into()));
+    it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+    let actions = it.actions();
+    assert!(!actions.iter().any(|it| it.starts_with("open.")));
+    assert!(actions.contains(&"remove.aaaaaaaaaaaaaaaaaaaaaaaa".into()));
+    assert!(it.text().contains("do not ask in Chat"), "{}", it.text());
+
+    let field = "digits.aaaaaaaaaaaaaaaaaaaaaaaa";
+    it.will("confirm", refused("Type all 24 digits."));
+    let typed = it.types(field, "1234");
+    it.does_and_sees(typed, picture("1", vec![anna, bo.clone()]));
+    assert!(it.text().contains("Type all 24 digits."), "{}", it.text());
+    it.will("confirm", ok(json!({ "message": "That is Anna's key." })));
+    let typed = it.types(field, " 1111 2222 3333 4444 5555 6666 ");
+    let after = vec![contact(ANNA, "Anna", "connected"), bo];
+    it.does_and_sees(typed, picture("2", after));
+    assert_eq!(
+        it.asked("confirm"),
+        [
+            json!({ "contact": ANNA, "digits": "1234" }),
+            json!({ "contact": ANNA, "digits": "1111 2222 3333 4444 5555 6666" }),
+        ]
+    );
+    assert!(it.text().contains("That is Anna's key."), "{}", it.text());
+    assert!(!it.actions().contains(&field.into()));
+}
+
+/// Whoever exchanged their key hands out an ID in two parts. Both have to reach
+/// Home: the first part names the key, and no thief has it.
+#[test]
+fn an_id_in_two_parts_stays_whole() {
+    let id = "did:key:z6MkNew#z6MkBo";
+    for text in [id.to_string(), invite("Bo", id), format!("({id})")] {
+        assert_eq!(invited(&text), Some(id), "{text}");
+    }
+    assert_eq!(invited("did:key:z6MkNew#z6MkBo did:key:z6MkBo"), None);
+    let handed = |id: &str| wanted(json!({ "did": id }).to_string().as_bytes());
+    assert_eq!(handed(id).as_deref(), Some(id));
+    for bad in [
+        "did:key:z6MkNew#",
+        "did:key:z#z6MkBo",
+        "did:key:z6MkNew#z6#z7",
+    ] {
+        assert_eq!(handed(bad), None, "{bad}");
+    }
+}
+
+/// What Home says about a contact's new ID ends with what the person has to
+/// compare, so nothing of it is cut off, however long the name is.
+#[test]
+fn a_long_answer_of_home_is_shown_to_its_end() {
+    let name = "N".repeat(64);
+    let says = |what: &str| {
+        format!("{name} {what} Their ID ends in ta2doK, and the key in it ends in z6MkBo. If both are right, send the request.")
+    };
+    for who in [
+        says("is already a contact, but not with this key. Call them and ask whether it is theirs. You cannot write to each other until their Home shows it."),
+        says("is on hold until their new key is confirmed. Call them and ask whether it is the one in this ID."),
+        says("already asked to connect, but not with this key. Call them and ask which one is theirs."),
+    ] {
+        for new in [true, false] {
+            let mut it = Shown::new(picture("1", vec![]));
+            it.will("look", ok(json!({ "message": who, "new": new })));
+            let pasted = it.types("add", "did:key:z6MkNew#z6MkBo");
+            it.does(pasted);
+            assert!(it.text().contains(&who), "{}", it.text());
+        }
+    }
+    // More than Home allows in one text would end the app.
+    let mut it = Shown::new(picture("1", vec![]));
+    it.will("look", refused(&"\u{202e}é".repeat(400)));
+    let pasted = it.types("add", "did:key:z6MkNew#z6MkBo");
+    it.does(pasted);
+    assert!(
+        it.text().contains(&"\u{fffd}é".repeat(200)),
+        "{}",
+        it.text()
+    );
+}
+
 /// A request sent by ID, before this Home has their Profile.
 #[test]
 fn a_request_without_a_name_shows_its_status_once() {
@@ -351,6 +497,19 @@ fn a_request_without_a_name_shows_its_status_once() {
     assert_eq!(it.text().matches("Request sent").count(), 1);
     // A request is not a contact yet.
     assert!(it.text().contains("Contacts (0)"), "{}", it.text());
+
+    let mut rows = numbered(6);
+    rows.push(contact(ANNA, " ", "requested"));
+    let it = Shown::new(picture("2", rows));
+    assert!(it.text().contains("Contacts (6)"));
+    assert!(it.text().contains("Person 0 | Online now"), "{}", it.text());
+    assert!(it.text().contains("\n | Request sent"), "{}", it.text());
+    assert_eq!(
+        it.text().matches("Request sent").count(),
+        1,
+        "{}",
+        it.text()
+    );
 }
 
 /// A name that holds a mark for the direction of writing turns no words around:
@@ -371,7 +530,11 @@ fn a_name_from_outside_stays_in_its_place() {
         Block::ModalConfirm(asked) => Some(asked.1.clone()),
         _ => None,
     });
-    let pieces = ["Remove ", "invoice_\u{fffd}fdp.exe", " from People?"];
+    let pieces = [
+        "Remove ",
+        "\u{2068}invoice_\u{fffd}fdp.exe\u{2069}",
+        " from People?",
+    ];
     assert_eq!(asked.unwrap(), pieces.map(|text| Span::Plain(text.into())));
 }
 
@@ -407,6 +570,88 @@ fn removing_asks_first_and_removes_that_contact_only() {
 }
 
 #[test]
+fn a_change_that_succeeds_keeps_its_words_when_the_refresh_fails() {
+    let anna = contact(ANNA, "Anna", "connected");
+    let bo = contact("contact:bbbbbbbbbbbbbbbbbbbbbbbb", "Bo", "connected");
+    let mut it = Shown::new(picture("1", vec![anna, bo]));
+    it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+    it.will("remove", ok(json!({ "message": "Removed from People." })));
+    it.will("summary", Err(HostError::Timeout("deadline".into())));
+    it.does(Event::Confirmed("remove.aaaaaaaaaaaaaaaaaaaaaaaa".into()));
+    assert!(it.text().contains("Removed from People."), "{}", it.text());
+    assert!(
+        it.text().contains("What you see may be old."),
+        "{}",
+        it.text()
+    );
+    assert!(
+        it.text().contains("Anna"),
+        "the last picture stays: {}",
+        it.text()
+    );
+    for _ in 0..FAILURES {
+        it.does(Event::News(Err(HostError::Timeout("deadline".into()))));
+    }
+    assert!(it.text().contains("Removed from People."));
+    assert_eq!(it.text().matches(OLD).count(), 1);
+    it.does(Event::News(ok(picture("2", vec![]))));
+    assert!(!it.text().contains(OLD));
+}
+
+/// Whoever is blocked is no contact. They have a list, and a way out of it.
+#[test]
+fn blocked_people_stand_apart_and_are_let_in_again() {
+    const BO: &str = "contact:bbbbbbbbbbbbbbbbbbbbbbbb";
+    let anna = || contact(ANNA, "Anna", "connected");
+    let with = |seen: &str, contacts: Vec<Value>, all: usize, shown: bool| {
+        let mut picture = picture(seen, contacts);
+        picture["blocked"] = json!({ "all": all, "shown": shown });
+        picture
+    };
+    let blocked = || with("2", vec![contact(BO, "Bo", "blocked")], 1, true);
+    let mut it = Shown::new(with("1", vec![anna()], 1, false));
+    assert!(it.text().contains("Contacts (1)"), "{}", it.text());
+    assert!(!it.text().contains("Bo"), "{}", it.text());
+
+    it.will("summary", ok(blocked()));
+    it.press("view.blocked");
+    let asked = json!({ "find": "", "blocked": true });
+    assert_eq!(it.asked("summary").pop(), Some(asked));
+    assert!(it.text().contains("Blocked (1)"), "{}", it.text());
+    let person = "person.bbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(it.actions(), [person, "view.contacts"]);
+    let known: Value = serde_json::from_slice(&it.app.news().unwrap().call.params).unwrap();
+    assert_eq!(known, json!({ "seen": "2", "find": "", "blocked": true }));
+    // The answer to a question from before.
+    it.does(Event::News(ok(with("1", vec![anna()], 1, false))));
+    assert_eq!(it.actions(), [person, "view.contacts"]);
+
+    it.press(person);
+    let unblock = "unblock.bbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(it.actions(), [unblock, "view.blocked"]);
+    it.will("unblock", refused("Could not complete that. Try again."));
+    it.will("summary", ok(blocked()));
+    it.press(unblock);
+    assert!(it.text().contains("Could not complete"), "{}", it.text());
+    it.will("unblock", ok(json!({ "message": "You unblocked Bo." })));
+    it.will("summary", ok(with("3", vec![], 0, true)));
+    it.press(unblock);
+    assert_eq!(it.asked("unblock"), vec![json!({ "contact": BO }); 2]);
+    for told in ["You unblocked Bo.", "You have blocked nobody."] {
+        assert!(it.text().contains(told), "{told}: {}", it.text());
+    }
+    it.does(Event::Pressed(unblock.into()));
+    assert!(it.text().contains("not blocked") && it.asked("unblock").len() == 2);
+
+    let both = vec![anna(), contact(BO, "Bo", "connected")];
+    it.will("summary", ok(with("4", both, 0, false)));
+    it.press("view.contacts");
+    assert_eq!(it.asked("summary").pop(), Some(json!({ "find": "" })));
+    assert!(it.text().contains("Contacts (2)"), "{}", it.text());
+    assert!(!it.actions().contains(&"view.blocked".to_string()));
+}
+
+#[test]
 fn adding_by_id_shows_homes_answer_and_sends_one_request() {
     let mut it = Shown::new(picture("1", vec![]));
     for (answer, told) in [
@@ -429,6 +674,163 @@ fn adding_by_id_shows_homes_answer_and_sends_one_request() {
     }
     assert_eq!(it.asked("add"), vec![json!({ "id": "did:key:z6MkBo" }); 3]);
     assert_eq!(it.asked("look"), vec![json!({ "id": "did:key:z6MkBo" }); 3]);
+}
+
+/// With numbers on, the same field takes a number, and the person's own one is
+/// beside their ID. Falsifiers: show the number without `number`; keep the old
+/// words of the field.
+#[test]
+fn a_number_adds_somebody_and_the_own_one_is_shown() {
+    let mut it = Shown::new(picture("1", vec![]));
+    assert!(!it.text().contains("Number"), "{}", it.text());
+    let mut on = picture("2", vec![]);
+    on["numbers"] = json!(true);
+    it.does(Event::News(ok(on.clone())));
+    assert!(it.text().contains("type an Elastos Number"));
+    assert!(!it.text().contains("reach you by"), "{}", it.text());
+    on["number"] = json!("2718-2814");
+    on["seen"] = json!("3");
+    it.does(Event::News(ok(on)));
+    assert!(it.text().contains("2718-2814"), "{}", it.text());
+
+    // The end of the ID stands last, also after a long warning.
+    let who = "3141-5927 belongs to somebody who calls themselves Bo. Take care: it is nearly 3141-5972, the number of Somebody With A Long Name Of Sixty Letters Which Is As Long As It Gets. Their ID ends in aBcDeF. If that is right, send the request.";
+    let seen = json!({ "message": who, "new": true, "person": "ab12" });
+    it.will("look", ok(seen));
+    let typed = it.types("add", "3141 5927");
+    it.does(typed);
+    assert!(it.text().contains(who), "{}", it.text());
+    it.will("add", ok(json!({ "message": "Request sent." })));
+    it.will("summary", ok(picture("4", vec![])));
+    it.press("add.wanted");
+    // Home asks nobody by a number without the one who was seen.
+    assert_eq!(it.asked("look"), [json!({ "id": "3141 5927" })]);
+    let sent = json!({ "id": "3141 5927", "person": "ab12" });
+    assert_eq!(it.asked("add"), [sent]);
+}
+
+/// What a person typed is there to be mended, whatever Home could not do with
+/// it. Falsifiers: keep nothing in `text`, in `pressed` or in `rename`; keep it
+/// after it was used; ask for somebody whom Home did not name.
+#[test]
+fn what_home_could_not_use_stands_above_its_field() {
+    let mut on = picture("1", vec![]);
+    on["numbers"] = json!(true);
+    let mut it = Shown::new(on.clone());
+    // Home's page looks for the text right above the field.
+    let above = |it: &Shown, field: &str| {
+        let page = it.page();
+        let at = page
+            .blocks()
+            .iter()
+            .position(|it| action(it).as_deref() == Some(field));
+        match &page.blocks()[at.expect("the field") - 1] {
+            Block::Code { text } => Some(text.clone()),
+            _ => None,
+        }
+    };
+    let silent = || Err(HostError::Timeout("deadline".into()));
+    for (typed, answer) in [
+        ("1234 5687", refused("This number has a typing mistake.")),
+        ("1234-5678", refused("Nobody has this number.")),
+        ("3141 5927", silent()),
+    ] {
+        it.will("look", answer);
+        let event = it.types("add", typed);
+        it.does(event);
+        assert_eq!(above(&it, "add").as_deref(), Some(typed));
+        assert!(!it.actions().contains(&"add.wanted".to_string()));
+    }
+    // The person behind the number was seen, and it is another one by now.
+    let who = json!({ "message": BO, "new": true, "person": "ab12" });
+    it.will("look", ok(who.clone()));
+    let event = it.types("add", "3141 5927");
+    it.does(event);
+    it.will("add", refused("This number has changed since. Look again."));
+    it.will("summary", ok(on.clone()));
+    it.press("add.wanted");
+    let sent = json!({ "id": "3141 5927", "person": "ab12" });
+    assert_eq!(it.asked("add"), std::slice::from_ref(&sent));
+    assert!(it.text().contains("has changed since"), "{}", it.text());
+    assert_eq!(above(&it, "add").as_deref(), Some("3141 5927"));
+    // Another app names somebody. That uses nothing that the person typed.
+    it.will("look", ok(json!({ "message": BO, "new": true })));
+    it.does(Event::Message(
+        json!({ "did": "did:key:z6MkCy" }).to_string().into_bytes(),
+    ));
+    it.press("add.other");
+    assert_eq!(above(&it, "add").as_deref(), Some("3141 5927"));
+    // Used, it is gone, and so is the one who was seen.
+    it.will("look", ok(who));
+    let event = it.types("add", "3141 5927");
+    it.does(event);
+    it.will("add", ok(json!({ "message": "Request sent." })));
+    it.will("summary", ok(on.clone()));
+    it.press("add.wanted");
+    assert_ne!(above(&it, "add").as_deref(), Some("3141 5927"));
+    it.will("look", ok(json!({ "message": BO, "new": true })));
+    let event = it.types("add", "did:key:z6MkBo");
+    it.does(event);
+    it.will("add", ok(json!({ "message": "Request sent." })));
+    it.will("summary", ok(on.clone()));
+    it.press("add.wanted");
+    assert_eq!(
+        it.asked("add")[1..],
+        [sent, json!({ "id": "did:key:z6MkBo" })]
+    );
+
+    it.press("view.contacts");
+    it.press("view.profile");
+    for (answer, kept) in [
+        (refused("Choose another name."), Some("Me/You")),
+        (ok(json!({ "message": "Profile saved." })), None),
+    ] {
+        it.will("profile", answer);
+        it.will("summary", ok(on.clone()));
+        let event = it.types("name", "Me/You");
+        it.does(event);
+        assert_eq!(above(&it, "name").as_deref(), kept);
+    }
+    // A long one is all there, with a sign for what no screen takes.
+    let long = "Bo ".repeat(60);
+    let long = long.trim();
+    for (typed, shown) in [(long, long), ("Bo\nCy\u{202e}", "Bo Cy\u{fffd}")] {
+        // What Home says is all there too.
+        let why = format!("{}Choose another name.", "Not this one. ".repeat(20));
+        it.will("profile", refused(&why));
+        it.will("summary", ok(on.clone()));
+        let event = it.types("name", typed);
+        it.does(event);
+        assert_eq!(above(&it, "name").as_deref(), Some(shown));
+        assert!(it.text().contains(&why), "{}", it.text());
+    }
+}
+
+/// A friend with the same keeper finds somebody by the number alone. Falsifiers:
+/// leave the number out of the sentence; say it while Home does not know.
+#[test]
+fn nobody_is_told_that_only_the_invite_leads_to_them_when_a_number_does() {
+    let mut on = picture("1", vec![]);
+    on["numbers"] = json!(true);
+    for (number, unknown, told) in [
+        (
+            "",
+            false,
+            Some("Only people with your invite can find you."),
+        ),
+        (
+            "2718-2814",
+            false,
+            Some("Only people with your invite or your number can find you."),
+        ),
+        ("", true, None),
+    ] {
+        on["number"] = json!(number);
+        on["number_unknown"] = json!(unknown);
+        let text = Shown::new(on.clone()).text();
+        let said = text.lines().find(|line| line.starts_with("Only people"));
+        assert_eq!(said, told, "{text}");
+    }
 }
 
 /// Home knows of some IDs at once that there is nobody to ask.
@@ -534,7 +936,7 @@ fn the_invite_is_there_at_once_and_holds_the_id_in_a_message() {
     let text = it.text();
     for wanted in [
         "Invite someone you know",
-        "Let them scan this, or send it to them. Then you can write to each other.",
+        "Let them scan this, or send it. Accept their request in Inbox, then you can write.",
         "Owner invites you to write to each other on Home.",
         "Open People on your Home and paste this message:\ndid:key:z6MkMe",
         "Did you get an invite?",
@@ -563,6 +965,114 @@ fn the_invite_is_there_at_once_and_holds_the_id_in_a_message() {
             "{part}: {text}"
         );
     }
+}
+
+#[test]
+fn dismissing_an_invite_leaves_the_field_ready_for_somebody_else() {
+    for action in ["add.other", "view.contacts"] {
+        let mut it = Shown::new(picture("1", vec![]));
+        it.will("look", ok(json!({ "message": BO, "new": true })));
+        let event = it.types("add", &invite("Bo", "did:key:z6MkBo"));
+        it.does(event);
+        it.press(action);
+        if action == "view.contacts" {
+            it.press("view.add");
+        }
+        assert!(it.actions().contains(&"add".to_string()));
+        assert!(
+            !it.text().contains("did:key:z6MkBo"),
+            "{action}: {}",
+            it.text()
+        );
+        assert!(it.asked("add").is_empty());
+        if action == "add.other" {
+            it.does(Event::News(ok(picture("2", numbered(1)))));
+            assert!(it.actions().contains(&"view.add".to_string()));
+        }
+    }
+}
+
+#[test]
+fn a_failed_request_from_another_app_returns_its_id_instead_of_an_old_draft() {
+    let first = picture("1", vec![]);
+    let mut it = Shown::new(first.clone());
+    it.will("look", refused("This number has a typing mistake."));
+    let event = it.types("add", "1234 5687");
+    it.does(event);
+    let cy = "did:key:z6MkCy";
+    it.will("look", ok(json!({ "message": "This is Cy.", "new": true })));
+    it.does(Event::Message(
+        json!({ "did": cy }).to_string().into_bytes(),
+    ));
+    it.will("add", refused("Try again."));
+    it.will("summary", ok(first));
+    it.press("add.wanted");
+    assert_eq!(it.asked("add"), [json!({ "id": cy })]);
+    assert!(
+        it.page().blocks().windows(2).any(|pair| {
+            matches!(&pair[0], Block::Code { text } if text == cy)
+                && action(&pair[1]).as_deref() == Some("add")
+        }),
+        "{}",
+        it.text()
+    );
+}
+
+#[test]
+fn a_failed_request_returns_the_whole_invite_to_its_field() {
+    let mut it = Shown::new(picture("1", vec![]));
+    let pasted = invite("Bo", "did:key:z6MkBo");
+    it.will("look", ok(json!({ "message": BO, "new": true })));
+    let event = it.types("add", &pasted);
+    it.does(event);
+    it.will("add", refused("Try again."));
+    let after = picture("2", vec![contact(ANNA, "Anna", "connected")]);
+    it.will("summary", ok(after.clone()));
+    it.press("add.wanted");
+    assert!(it.actions().contains(&"add".to_string()));
+    it.does(Event::News(ok(after)));
+    let page = it.page();
+    let pair = page
+        .blocks()
+        .windows(2)
+        .find(|pair| action(&pair[1]).as_deref() == Some("add"))
+        .unwrap();
+    assert!(
+        matches!(&pair[0], Block::Code { text } if *text == pasted.replace('\n', " ")),
+        "{}",
+        it.text()
+    );
+}
+
+#[test]
+fn a_new_contact_does_not_close_the_request_being_checked() {
+    let mut it = Shown::new(picture("1", vec![]));
+    it.will("look", ok(json!({ "message": BO, "new": true })));
+    let event = it.types("add", "did:key:z6MkBo");
+    it.does(event);
+    let after = picture("2", vec![contact(ANNA, "Anna", "connected")]);
+    it.does(Event::News(ok(after.clone())));
+    assert!(it.text().contains(BO), "{}", it.text());
+    assert!(it.asked("add").is_empty());
+    it.will("add", ok(json!({ "message": "Request sent." })));
+    it.will("summary", ok(after));
+    it.press("add.wanted");
+    assert_eq!(it.asked("add"), [json!({ "id": "did:key:z6MkBo" })]);
+    assert!(it.text().contains("Anna"));
+}
+
+#[test]
+fn the_invite_screen_says_what_arrived_in_inbox() {
+    let mut it = Shown::new(picture("1", vec![]));
+    let mut after = picture("2", vec![]);
+    after["requests"] = json!(1);
+    it.does(Event::News(ok(after)));
+    assert!(
+        it.text().contains("1 contact request waiting in Inbox."),
+        "{}",
+        it.text()
+    );
+    assert!(it.actions().contains(&"open.inbox".to_string()));
 }
 
 #[test]
@@ -716,27 +1226,47 @@ fn a_home_without_public_offers_no_switch() {
 /// However many contacts and requests there are, a screen has room.
 #[test]
 fn every_number_of_contacts_fits_and_everybody_can_be_opened() {
-    for requests in [0, 2] {
-        for count in [0, 1, 4, 5, 6, 24, 25, 200] {
+    for (requests, blocked, shown) in [
+        (0, 0, false),
+        (2, 0, false),
+        (0, 3, false),
+        (2, 3, false),
+        (2, 3, true),
+    ] {
+        for count in [0, 1, 3, 4, 5, 6, 24, 25, 200] {
             let mut first = picture("1", numbered(count));
             first["requests"] = json!(requests);
+            first["blocked"] = json!({ "all": blocked, "shown": shown });
             let mut it = Shown::new(first);
             assert!(it.actions().len() <= 8, "{count}: {:?}", it.actions());
-            assert_eq!(it.text().contains("[Open Inbox]"), requests > 0);
+            // Who has no contact yet begins with the invitation. The list is one press away.
+            if it.text().starts_with("Invite someone you know") {
+                assert!(count == 0 && requests == 0, "{}", it.text());
+                it.press("view.contacts");
+            }
+            let (inbox, others) = (requests > 0 && !shown, blocked > 0 && !shown);
+            assert_eq!(it.text().contains("[Open Inbox]"), inbox);
+            assert_eq!(it.text().contains("[Blocked (3)]"), others);
             if count > 0 && !it.actions().iter().any(|it| it.starts_with("person.")) {
                 assert!(it.text().contains("Person 0 | Online now"), "{}", it.text());
-                let mut found = picture("1", vec![numbered(count).pop().unwrap()]);
-                (found["find"], found["contacts"]["all"]) = (json!("last"), json!(count));
+                let query = format!("Person {}", count - 1);
+                let rows = numbered(count)
+                    .into_iter()
+                    .filter(|row| row["name"].as_str().unwrap().contains(&query))
+                    .collect();
+                let mut found = picture("1", rows);
+                found["find"] = json!(query);
+                found["contacts"]["all"] = json!(count);
+                found["contacts"]["connected"] = json!(count);
                 found["requests"] = json!(requests);
-                let typed = it.types("find", " last ");
+                found["blocked"] = json!({ "all": blocked, "shown": shown });
+                let typed = it.types("find", &format!(" {query} "));
                 it.does_and_sees(typed, found);
-                assert_eq!(
-                    it.asked("summary").pop().unwrap(),
-                    json!({ "find": "last" })
-                );
+                assert_eq!(it.asked("summary").pop().unwrap(), wish((&query, shown)));
                 assert!(it.actions().len() <= 8, "{:?}", it.actions());
                 it.press(&format!("person.{:024x}", count - 1));
-                assert!(it.text().contains(&format!("Person {}", count - 1)));
+                assert_eq!(it.text().lines().next(), Some(query.as_str()));
+                assert!(it.actions().contains(&format!("remove.{:024x}", count - 1)));
             }
         }
     }
@@ -746,25 +1276,50 @@ fn every_number_of_contacts_fits_and_everybody_can_be_opened() {
 #[test]
 fn a_name_that_finds_many_opens_each_of_them() {
     for count in [4, 6, 7, 11, 23] {
-        let mut it = Shown::new(picture("1", numbered(30)));
-        let mut found = picture("2", numbered(count));
-        (found["find"], found["contacts"]["all"]) = (json!("person"), json!(30));
+        let mut all = numbered(30);
+        for row in &mut all[count..] {
+            row["name"] = json!("Other");
+        }
+        let mut it = Shown::new(picture("1", all.clone()));
+        let rows = all
+            .into_iter()
+            .filter(|row| {
+                let name = row["name"].as_str().unwrap();
+                name.to_lowercase().contains("person")
+            })
+            .collect();
+        let mut found = picture("2", rows);
+        found["find"] = json!("person");
+        found["contacts"]["all"] = json!(30);
+        found["contacts"]["connected"] = json!(30);
         found["requests"] = json!(1);
         let typed = it.types("find", "person");
         it.does_and_sees(typed, found);
+        assert_eq!(it.asked("summary").pop().unwrap(), wish(("person", false)));
         let mut opened = std::collections::BTreeSet::new();
-        for _ in 0..count {
+        for page in 0..count {
             let actions = it.actions();
             assert!(actions.len() <= 8, "{count}: {actions:?}");
-            opened.extend(
-                actions
-                    .iter()
-                    .filter(|it| it.starts_with("person."))
-                    .cloned(),
-            );
             assert!(it.text().contains("Show everybody"));
+            for action in actions.iter().filter(|a| a.starts_with("person.")) {
+                let key = &action["person.".len()..];
+                let number = usize::from_str_radix(key, 16).unwrap();
+                assert!(number < count && opened.insert(number));
+                it.press(action);
+                let title = format!("Person {number}");
+                assert_eq!(it.text().lines().next(), Some(title.as_str()));
+                assert!(it.actions().contains(&format!("open.chat-room.{key}")));
+                assert!(it.actions().contains(&format!("remove.{key}")));
+                it.press("view.contacts");
+                for _ in 0..page {
+                    it.press("more.people");
+                }
+            }
             if !actions.iter().any(|action| action == "more.people") {
                 assert!(count <= 6, "{count}: {actions:?}");
+                break;
+            }
+            if opened.len() == count {
                 break;
             }
             it.press("more.people");
@@ -803,6 +1358,21 @@ fn a_name_from_outside_cannot_break_the_screen() {
     let mut it = Shown::new(first);
     it.press("view.public");
     assert!(it.actions().len() <= 8);
+}
+
+#[test]
+fn a_name_cannot_turn_the_words_of_the_question_around() {
+    let mut it = Shown::new(picture(
+        "1",
+        vec![contact(ANNA, "invoice_\u{202e}fdp.exe", "connected")],
+    ));
+    it.press(&format!("person.{}", &ANNA[8..]));
+    let asked = it.text();
+    assert!(
+        asked.contains("Remove invoice_\u{fffd}fdp.exe from People?"),
+        "{asked}"
+    );
+    assert!(!asked.contains('\u{202e}'), "{asked}");
 }
 
 #[test]
@@ -927,6 +1497,7 @@ fn a_visitor_looks_at_people_and_asks_for_no_change() {
         Event::Pressed("refresh".into()),
         Event::Pressed(format!("visible.{}", key("ad:bo"))),
         Event::Confirmed(format!("remove.{}", key(ANNA))),
+        Event::Pressed(format!("unblock.{}", key(ANNA))),
     ] {
         it.app.state.told.clear();
         it.does(change.clone());
@@ -1029,6 +1600,7 @@ fn the_screens_of_the_layout_test_are_this_apps_own() {
         ],
     );
     some["id"] = json!("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+    some["contacts"]["rows"][0]["public_id"] = json!(ANNA_ID);
     some["requests"] = json!(1);
     some["contacts"]["undelivered"] = json!(true);
     some["public"] = json!({ "configured": true, "enabled": true, "status": "visible",
@@ -1063,6 +1635,22 @@ fn the_screens_of_the_layout_test_are_this_apps_own() {
     nobody["profile"]["name"] = json!(long);
     keep("invite", &Shown::new(nobody));
     keep("many", &Shown::new(picture("1", numbered(40))));
+    let mut blocked = picture(
+        "1",
+        vec![
+            contact(ANNA, long, "blocked"),
+            contact(
+                "contact:bbbbbbbbbbbbbbbbbbbbbbbb",
+                "ID ending in Gta2do",
+                "blocked",
+            ),
+        ],
+    );
+    blocked["blocked"] = json!({ "all": 2, "shown": true });
+    let mut it = Shown::new(blocked);
+    keep("blocked", &it);
+    it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+    keep("blocked-person", &it);
     let screens = Value::Object(screens);
     if std::env::var_os("UPDATE_PEOPLE_SCREENS").is_some() {
         println!("SCREENS {}", serde_json::to_string(&screens).unwrap());
@@ -1070,4 +1658,20 @@ fn the_screens_of_the_layout_test_are_this_apps_own() {
     }
     let kept: Value = serde_json::from_str(include_str!("../tests/screens.json")).unwrap();
     assert!(kept == screens, "the kept screens are older than the app");
+}
+
+#[test]
+fn friends_a_removed_contacts_old_card_stays_marked_until_people_refreshes() {
+    let anna = contact(ANNA, "Anna", "connected");
+    let mut it = Shown::new(picture("1", vec![anna]));
+    it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+    it.will("remove", ok(json!({"message": "Removed from People."})));
+    it.will("summary", Err(HostError::Timeout("deadline".into())));
+    it.does(Event::Confirmed("remove.aaaaaaaaaaaaaaaaaaaaaaaa".into()));
+    assert!(it.text().contains(OLD));
+    it.press("person.aaaaaaaaaaaaaaaaaaaaaaaa");
+    assert!(it.text().contains(OLD));
+    it.does(Event::News(ok(picture("2", vec![]))));
+    assert!(!it.text().contains(OLD));
+    assert!(!it.text().contains("Anna"));
 }

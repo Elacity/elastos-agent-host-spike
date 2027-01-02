@@ -44,7 +44,7 @@ test("an answer that arrives after F6 leaves the keyboard where the person took 
   await (await answered).finished();
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await focused(page), "browser-url");
-  assert.deepEqual(inputs, [{ type: "paste_text", text: "a" }]);
+  assert.deepEqual(inputs, [{ type: "paste_text", text: "a", press: { code: "KeyA", shift: false, repeat: false } }]);
   await context.close();
 });
 

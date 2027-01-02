@@ -1,7 +1,8 @@
 //! Pending capability request store
 //!
 //! Tracks capability requests that are awaiting user approval (grant/deny).
-//! Requests have a timeout and are cleaned up periodically.
+//! Requests have a timeout and are cleaned up periodically. The question of an
+//! app that went on without the answer has none: see [`PendingRequestStore::let_stand`].
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -145,6 +146,10 @@ pub struct PendingCapabilityRequest {
 
     /// Current status
     pub status: RequestStatus,
+
+    /// Its app went on, and has not heard an answer. The question stays, and so
+    /// does the answer, until the app asks for the same again.
+    pub stands: bool,
 }
 
 impl PendingCapabilityRequest {
@@ -186,6 +191,7 @@ impl PendingCapabilityRequest {
             requested_at,
             expires_at,
             status: RequestStatus::Pending,
+            stands: false,
         }
     }
 
@@ -216,6 +222,31 @@ impl PendingCapabilityRequest {
             _ => None,
         }
     }
+}
+
+/// Why the store cannot keep `request`, whose session has the requests `ids`.
+fn no_room_for(
+    request: &PendingCapabilityRequest,
+    requests: &HashMap<String, PendingCapabilityRequest>,
+    ids: Option<&Vec<String>>,
+) -> Option<&'static str> {
+    if request.resource.as_str().len() > MAX_CAPABILITY_RESOURCE_BYTES
+        || request.reason.len() > MAX_CAPABILITY_REASON_BYTES
+    {
+        return Some("Capability request exceeds maximum field size");
+    }
+    if requests.len() >= MAX_PENDING_REQUESTS {
+        return Some("Too many pending requests");
+    }
+    // Per-session rate limit: prevent one session from starving others.
+    // One whose time is over holds no place any more.
+    let pending = |id: &&String| {
+        let request = requests.get(*id);
+        request.is_some_and(PendingCapabilityRequest::is_pending)
+    };
+    (ids?.iter().filter(pending).count() >= MAX_PENDING_PER_SESSION).then_some(
+        "Many questions of this app wait in Inbox already. Answer some of them, then try again.",
+    )
 }
 
 /// Store for pending capability requests
@@ -298,28 +329,27 @@ impl PendingRequestStore {
             reason,
             self.timeout_secs,
         );
-        if let Some(reason) = self.no_room_for(&request).await {
+        // Evict expired if at the limit.
+        if self.requests.read().await.len() >= MAX_PENDING_REQUESTS {
+            self.cleanup_expired().await;
+            self.cleanup_old(0).await;
+        }
+        // Counted and kept in one step, so two that come together do not both
+        // take the last place.
+        let mut session_requests = self.session_requests.write().await;
+        let mut requests = self.requests.write().await;
+        let ids = session_requests.get(&session_id.0);
+        if let Some(reason) = no_room_for(&request, &requests, ids) {
             request.status = RequestStatus::Denied {
                 reason: reason.to_string(),
                 settled_by: Settler::Runtime,
             };
             return request;
         }
-
-        // Store request
-        {
-            let mut requests = self.requests.write().await;
-            requests.insert(request.id.0.clone(), request.clone());
-        }
-
-        // Add to session index
-        {
-            let mut session_requests = self.session_requests.write().await;
-            session_requests
-                .entry(session_id.0.clone())
-                .or_default()
-                .push(request.id.0.clone());
-        }
+        requests.insert(request.id.0.clone(), request.clone());
+        let ids = session_requests.entry(session_id.0.clone()).or_default();
+        ids.push(request.id.0.clone());
+        drop((requests, session_requests));
 
         // Audit
         self.audit_log
@@ -332,34 +362,6 @@ impl PendingRequestStore {
             });
 
         request
-    }
-
-    /// Why the store cannot keep `request`.
-    async fn no_room_for(&self, request: &PendingCapabilityRequest) -> Option<&'static str> {
-        if request.resource.as_str().len() > MAX_CAPABILITY_RESOURCE_BYTES
-            || request.reason.len() > MAX_CAPABILITY_REASON_BYTES
-        {
-            return Some("Capability request exceeds maximum field size");
-        }
-        // Evict expired if at the limit, and count again.
-        if self.requests.read().await.len() >= MAX_PENDING_REQUESTS {
-            self.cleanup_expired().await;
-            self.cleanup_old(0).await;
-            if self.requests.read().await.len() >= MAX_PENDING_REQUESTS {
-                return Some("Too many pending requests");
-            }
-        }
-        // Per-session rate limit: prevent one session from starving others
-        let session_requests = self.session_requests.read().await;
-        let requests = self.requests.read().await;
-        // One whose time is over holds no place any more.
-        let pending = |id: &&String| {
-            let request = requests.get(*id);
-            request.is_some_and(PendingCapabilityRequest::is_pending)
-        };
-        let ids = session_requests.get(&request.session_id.0)?;
-        (ids.iter().filter(pending).count() >= MAX_PENDING_PER_SESSION)
-            .then_some("Too many pending requests for this session")
     }
 
     /// Snapshot at most MAX_PENDING_REQUESTS rows before entering the picker
@@ -378,7 +380,7 @@ impl PendingRequestStore {
         resource: ResourceId,
         action: Action,
         reason: String,
-        issue: impl FnOnce() -> CapabilityToken,
+        issue: impl FnOnce() -> Result<CapabilityToken, &'static str>,
     ) -> Result<(RequestId, CapabilityToken), &'static str> {
         let busy = "the capability store is busy";
         // Under the delivery gate, take the session index then requests, both without waiting.
@@ -412,7 +414,7 @@ impl PendingRequestStore {
                 return Err("the capability store is full");
             }
         }
-        let token = issue();
+        let token = issue()?;
         let mut row = PendingCapabilityRequest::new_with_context(
             session.clone(),
             token.principal_did().map(str::to_string),
@@ -432,6 +434,63 @@ impl PendingRequestStore {
         let id = row.id.clone();
         requests.insert(id.0.clone(), row);
         Ok((id, token))
+    }
+
+    /// The app behind this question goes on, and the question stays: from now
+    /// on no time ends it, only an answer or the end of its app. An answer that
+    /// came at this moment is handed back, for this call to pass on. `None`
+    /// when there is no such request.
+    pub async fn let_stand(&self, request_id: &str) -> Option<RequestStatus> {
+        let mut requests = self.requests.write().await;
+        let request = requests.get_mut(request_id)?;
+        if request.is_pending() {
+            request.stands = true;
+            request.expires_at = SecureTimestamp::at(u64::MAX);
+        }
+        Some(request.status.clone())
+    }
+
+    /// The same app asks for the same again. It gets the question that stands,
+    /// or the person's answer to it, and nobody is asked twice. What the Runtime
+    /// itself ended is no answer of a person. The oldest comes first.
+    pub async fn take_up(
+        &self,
+        session_id: &SessionId,
+        principal_did: Option<&str>,
+        resource: &ResourceId,
+        action: Action,
+    ) -> Option<PendingCapabilityRequest> {
+        let session_requests = self.session_requests.read().await;
+        let ids = session_requests.get(&session_id.0)?;
+        let mut requests = self.requests.write().await;
+        let same = |request: &PendingCapabilityRequest| {
+            let settled_by = match &request.status {
+                RequestStatus::Denied { settled_by, .. } => *settled_by,
+                _ => Settler::Shell,
+            };
+            request.stands
+                && settled_by == Settler::Shell
+                && !matches!(request.status, RequestStatus::Expired)
+                && request.principal_did.as_deref() == principal_did
+                && request.resource == *resource
+                && request.action == action
+        };
+        let found = ids.iter().find(|id| requests.get(*id).is_some_and(same))?;
+        let request = requests.get_mut(found)?;
+        request.stands = false;
+        Some(request.clone())
+    }
+
+    /// Whoever asked is still there, so the time of the question begins anew.
+    pub async fn asker_is_there(&self, request_id: &str) {
+        let mut requests = self.requests.write().await;
+        let open = requests.get_mut(request_id).filter(|it| it.is_pending());
+        if let Some(request) = open.filter(|request| !request.stands) {
+            let again = SecureTimestamp::after_secs(self.timeout_secs);
+            if request.expires_at.is_before(&again) {
+                request.expires_at = again;
+            }
+        }
     }
 
     /// Get a request by ID
@@ -601,9 +660,10 @@ impl PendingRequestStore {
         // Clean up session index
         if !removed.is_empty() {
             let mut session_requests = self.session_requests.write().await;
-            for ids in session_requests.values_mut() {
+            session_requests.retain(|_, ids| {
                 ids.retain(|id| !removed.contains(id));
-            }
+                !ids.is_empty()
+            });
         }
 
         removed.len()
@@ -817,7 +877,7 @@ mod tests {
                 "Chosen file".into(),
                 || {
                     issued.set(issued.get() + 1);
-                    token(None)
+                    Ok(token(None))
                 },
             )
         };
@@ -897,7 +957,7 @@ mod tests {
                             None,
                         );
                         token.principal_did = person.map(str::to_string);
-                        token
+                        Ok(token)
                     },
                 )
                 .unwrap();
@@ -1272,7 +1332,7 @@ mod tests {
             Some("did:key:z6MkPerson")
         );
         assert!(
-            matches!(&rejected.status, RequestStatus::Denied { reason, .. } if reason == "Too many pending requests for this session")
+            matches!(&rejected.status, RequestStatus::Denied { reason, .. } if reason == "Many questions of this app wait in Inbox already. Answer some of them, then try again.")
         );
         assert!(store.get_request(rejected.id.as_str()).await.is_none());
         assert!(rejected.is_denied());
@@ -1418,6 +1478,62 @@ mod tests {
         assert_eq!(store.list_pending().await.len(), 1);
     }
 
+    /// Questions of one app that come at the same moment find the places that
+    /// are left, and no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn questions_that_come_together_take_no_more_places_than_there_are() {
+        for _ in 0..200 {
+            let store = Arc::new(create_test_store());
+            let start = Arc::new(tokio::sync::Barrier::new(16));
+            let ask = |number: usize, start: Option<Arc<tokio::sync::Barrier>>| {
+                let store = store.clone();
+                async move {
+                    if let Some(start) = start {
+                        start.wait().await;
+                    }
+                    let resource = format!("localhost://Users/self/Documents/{number}");
+                    let session = SessionId::from_string("one-app");
+                    let resource = ResourceId::new(resource);
+                    store.create_request(session, resource, Action::Read).await
+                }
+            };
+            for number in 1..MAX_PENDING_PER_SESSION {
+                assert!(ask(number, None).await.is_pending());
+            }
+            let together =
+                (0..16).map(|number| tokio::spawn(ask(100 + number, Some(start.clone()))));
+            let mut kept = 0;
+            for asked in together.collect::<Vec<_>>() {
+                kept += usize::from(asked.await.unwrap().is_pending());
+            }
+            assert_eq!(kept, 1, "one place was left");
+            assert_eq!(store.pending_count().await, MAX_PENDING_PER_SESSION);
+        }
+    }
+
+    /// An app that has gone leaves nothing behind once its questions are old.
+    #[tokio::test]
+    async fn a_session_without_questions_is_forgotten() {
+        let store = create_test_store();
+        let session = SessionId::from_string("gone");
+        let resource = ResourceId::new("localhost://Users/self/Documents/one");
+        let asked = store.create_request(session, resource, Action::Read).await;
+        let id = asked.id.to_string();
+        store
+            .deny_request_by(&id, "no", Settler::Shell)
+            .await
+            .unwrap();
+        store
+            .requests
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .requested_at = SecureTimestamp::at(1);
+        assert_eq!(store.cleanup_old(0).await, 1);
+        assert!(store.session_requests.read().await.is_empty());
+    }
+
     #[tokio::test]
     async fn test_expired_requests_do_not_hold_per_session_quota() {
         let store = create_test_store();
@@ -1477,5 +1593,31 @@ mod tests {
             store.get_request(expired.id.as_str()).await.unwrap().status,
             RequestStatus::Expired
         ));
+    }
+
+    /// Whoever looks after their question is there, and its time begins anew. One
+    /// whose time is over does not come back.
+    #[tokio::test]
+    async fn the_time_of_a_question_begins_anew_while_its_asker_looks() {
+        let store = create_test_store();
+        let session = SessionId::new();
+        let made = store.create_request(session, ResourceId::new("localhost://a"), Action::Read);
+        let id = made.await.id.to_string();
+        let set = async |at| {
+            store
+                .requests
+                .write()
+                .await
+                .get_mut(&id)
+                .unwrap()
+                .expires_at = at
+        };
+        let soon = SecureTimestamp::after_secs(5);
+        set(soon).await;
+        store.asker_is_there(&id).await;
+        assert!(soon.is_before(&store.get_request(&id).await.unwrap().expires_at));
+        set(SecureTimestamp::at(1)).await;
+        store.asker_is_there(&id).await;
+        assert!(store.get_request(&id).await.unwrap().is_expired());
     }
 }

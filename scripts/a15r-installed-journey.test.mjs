@@ -74,6 +74,7 @@ import {
   unitRowCommand,
   unitRowFailureReason,
 } from "./a15r-installed-journey-proof.mjs";
+import { spoken } from "./words.mjs";
 
 const agentA = "agent:v2:" + "a".repeat(32);
 const agentB = "agent:v2:" + "b".repeat(32);
@@ -346,7 +347,7 @@ test("user-area route row requires both reads refused", () => {
     own: { ...pair.own, runtime: "home-runtime-coords.json" },
     other: pair.other,
   }), false);
-  const routes = fs.readFileSync(new URL("../elastos/crates/elastos-server/src/api/routes.rs", import.meta.url), "utf8");
+  const routes = spoken(fs.readFileSync(new URL("../elastos/crates/elastos-server/src/api/routes.rs", import.meta.url), "utf8"));
   for (const line of U4_ISOLATION_NOT_COVERED) {
     assert.equal(line.includes("routes.rs:"), false);
     const named = line.match(/an_agents_guest_[a-z0-9_]+/);
@@ -411,8 +412,8 @@ test("create refusals keep their status and reason", () => {
 });
 
 test("create route replaced a caller-chosen mint", () => {
-  const agents = fs.readFileSync(new URL("../elastos/crates/elastos-server/src/agents.rs", import.meta.url), "utf8");
-  const route = fs.readFileSync(new URL("../elastos/crates/elastos-server/src/api/gateway.rs", import.meta.url), "utf8");
+  const agents = spoken(fs.readFileSync(new URL("../elastos/crates/elastos-server/src/agents.rs", import.meta.url), "utf8"));
+  const route = spoken(fs.readFileSync(new URL("../elastos/crates/elastos-server/src/api/gateway.rs", import.meta.url), "utf8"));
   const replacement = createReplacesMint(agents, route);
   assert.equal(replacement.ok, true);
   assert.deepEqual(replacement.fields, ["display_name", "agent_host", "request_id"]);
@@ -644,7 +645,7 @@ test("full mode notice names the missing agents-in-gateway route", () => {
   const sentence = "Nothing ran. A fresh passkey is needed.";
   const blocked = /\b(runtime mirror|projection|schema|derived facts?|capsules?|providers?|capabilit(?:y|ies)|affordances?|authority boundary|provider boundary|gate preview|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i;
   assert.equal(blocked.test(sentence), false);
-  const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/inbox.js", import.meta.url), "utf8");
+  const inbox = spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/inbox.js", import.meta.url), "utf8"));
   assert.match(inbox, /text\.startsWith\("Nothing ran\."\)/);
 });
 
@@ -858,7 +859,7 @@ test("installed page folders hash to the committed trees", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a15r-pages-"));
   const data = path.join(dir, "data");
   fs.mkdirSync(path.join(data, "capsules"), { recursive: true });
-  for (const folder of ["home", "system", "inbox", "home-gui"]) {
+  for (const folder of ["home", "system", "inbox", "home-desk"]) {
     const dest = path.join(data, "capsules", folder);
     fs.mkdirSync(dest);
     const archived = spawnSync("git", ["archive", "--format=tar", `HEAD:capsules/${folder}`], {

@@ -5,7 +5,6 @@ What a capsule built from the photo patterns shares, in one place, so no copy ca
 
 - `PATTERNS.md`: the checklist a new app must meet (kit item A8).
 - `KIT-REPORT.md`: what the second viewer needed, and so what is here.
-- `SHARED-REPORT.md`: moving the copies here, and what is still copied.
 - `CRATE-REPORT.md`: the links become a real crate; what moved, the one photo hash change, what is still copied.
 
 One build and one verify for every capsule:
@@ -156,11 +155,11 @@ CLI test also uses the network-isolated build; it skips with a stated reason onl
 an independent host probe finds OS isolation unavailable (as on a Mac inside a nested
 sandbox), and runs on a host Mac and on Linux with network namespaces available. Fixture keys and all test directories are removed after each test.
 
-The CTO reruns the full CLI test on the host Mac when the sandbox skips it.
+Rerun the full CLI test on the host Mac when the sandbox skips it.
 
 ### macOS/Linux CID parity gate
 
-The CTO builds the same release with `release.py` on the Mac and a Linux host,
+Build the same release with `release.py` on the Mac and a Linux host,
 using a separate spec for each host. The specs must have identical `revision`,
 `target`, `source_closure`, and `dependencies`, and identical compiler `release`,
 `commit-hash`, and `LLVM version`. Each host supplies its own `rustc_verbose` from
@@ -179,5 +178,5 @@ compares CIDs and verifies both detached claims. Signing keys can differ.
 Success prints the common CID and exits 0. A difference prints the first differing
 file entry and `refused: listing_mismatch`; CID differences receive `cid_mismatch`,
 and missing release paths receive `refused: missing_release: <path>`. Each refusal exits 1.
-The CTO runs and records the two-host proof by hand on this Mac and a Linux test VM.
+Run and record the two-host proof on macOS and a Linux test VM.
 Run the local gate tests with `python3 -I -B examples/capsule-kit/scripts/parity_test.py`.

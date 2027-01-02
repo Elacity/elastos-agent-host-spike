@@ -3,8 +3,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
-import { DESK, NEVER, PHONE, PHRASE, RESTARTED, fits, gate, openDoor } from "./lib/home-door-fixture.mjs";
+import { firstRequest } from "./lib/first-request.mjs";
+import { DESK, NEVER, PHONE, PHRASE, RESTARTED, fits, gate, openDoor, openSystem } from "./lib/home-door-fixture.mjs";
 import { bringPageToFront, pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { button, element, plain } from "./lib/app-screen-fixture.mjs";
+import { pointerSeen } from "./lib/home-pages-fixture.mjs";
+import { pressIcon } from "./lib/home-place.mjs";
+import { makeAppearanceRecord, makeSystemSummary } from "./system-uiux-fixture.mjs";
 
 const KEY = JSON.stringify({ schema: "elastos.wallet.recovery-key/v1", private_key_hex: "a-key-of-nobody" }, null, 2);
 const STAYS = "Something copied in Home may still be on this device's clipboard. Copy something else to replace it.";
@@ -12,17 +17,10 @@ const MINE = "copied in another program";
 const URI = `wc:${"a".repeat(64)}@2?relay-protocol=irn&symKey=${"b".repeat(64)}`;
 const SAM = { person: "person:local:two", name: "Sam" };
 
-// Wallet's window as far as it matters here: it asks Home to copy the recovery key.
-const wallet = `<!doctype html><title>App</title><button>Copy key</button><p></p><script type="module">
-  import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js";
-  const client = createHomeClipboardClient({ targetId: "wallet", homeOrigin: new URL(location.href).origin,
-    homeToken: new URLSearchParams(location.hash.slice(1)).get("home_token") });
-  client.start();
-  document.querySelector("button").onclick = () => client.writeText(${JSON.stringify(KEY)}, { purpose: "wallet.recovery-key" })
-    .then(() => "Copied", (error) => error.message).then((said) => { document.querySelector("p").textContent = said; });
-</script>`;
+// Wallet's window as far as it matters here: a button that copies the recovery key.
+const wallet = plain("Wallet", [element("key", "button", button("Copy key", { copies: KEY }))]);
 
-const ready = (desktop) => desktop.locator('body[data-home-status="ready"]').waitFor();
+const ready = (desktop) => desktop.locator('body[data-home-status="ready"] #desktop').waitFor();
 const picture = (page) => page.locator("#home-unlock-person:enabled");
 const line = (page) => page.locator("#home-unlock-copied");
 // What a person sees: all of the words are on the screen, and nothing lies over them.
@@ -42,7 +40,7 @@ const looks = (page) => page.evaluate(() => Number(sessionStorage.getItem("test.
 const settled = (page) => page.evaluate(() => fetch("/api/auth/passkey/status").then(() => fetch("/apps/home/home-copied.js")).then(() => {}));
 
 async function open(t, browser, { allowed = true, options = DESK, ...state } = {}) {
-  const view = await openDoor(t, browser, { ...RESTARTED, locked: false, session: "auth:1", signIns: 1, ownerElsewhere: true, window: wallet,
+  const view = await openDoor(t, browser, { ...RESTARTED, locked: false, session: "auth:1", signIns: 1, ownerElsewhere: true, screens: { wallet },
     layout: { taskbar: ["wallet"], desktop: {}, desktopLabels: {}, desktopHidden: [], desktopIconsVisible: true, firstWishDue: false }, ...state }, options);
   const { context, page, address } = view;
   // Every browser lets a page write after a press. Reading is what somebody has to allow.
@@ -65,23 +63,20 @@ async function open(t, browser, { allowed = true, options = DESK, ...state } = {
 // A press goes to what the browser has drawn.
 async function press(page, place) {
   await place.waitFor();
-  await page.screenshot();
+  await pointerSeen(place, { timeout: 10_000 });
   await place.click();
 }
 
 async function copyKey({ page, desktop }) {
-  const app = desktop.frameLocator(".window iframe");
-  if (!await app.getByRole("button", { name: "Copy key" }).isVisible()) {
-    await press(page, desktop.locator('.taskbar [data-target="wallet"], .desktop-workspace [data-target="wallet"]').first());
-  }
+  const app = desktop.locator('section.window[data-target="wallet"] .window-frame');
+  if (!await app.getByRole("button", { name: "Copy key" }).isVisible()) await pressIcon(desktop, "wallet");
   await press(page, app.getByRole("button", { name: "Copy key" }));
-  await press(page, page.getByRole("button", { name: "Copy secret" }));
-  await app.getByText("Copied", { exact: true }).waitFor();
+  await app.getByText("Copied.", { exact: true }).waitFor();
 }
 
 async function menu({ page, desktop }, entry) {
   await press(page, desktop.getByRole("button", { name: "ElastOS menu" }));
-  await press(page, desktop.locator(entry));
+  await press(page, desktop.locator(`[data-id="${entry}"]`));
 }
 // Home asks first while an app is open.
 async function agree({ page }, name) {
@@ -97,7 +92,7 @@ async function lock(view) {
 }
 async function signOut(view) {
   const again = view.page.waitForEvent("load");
-  await menu(view, "#identity-menu-sign-out");
+  await menu(view, "home.leave");
   await agree(view, "Sign Out");
   await again;
   await picture(view.page).waitFor();
@@ -202,14 +197,18 @@ test("what Home copied goes when that person goes", { timeout: 240_000 }, async 
         await lock(view);
       } else {
         // The desktop of a phone opens windows in another way. Home copies the same.
-        await page.evaluate(async (text) => (await import("/apps/home/home-clipboard-host.js?v=home-person-switch-3")).copyShownText(text), KEY);
+        await page.evaluate(async (text) => (await import("/apps/home/home-clipboard-host.js?v=home-31-1")).copyShownText(text), KEY);
         await endedElsewhere(view);
       }
       await says(page);
       assert.doesNotMatch(STAYS, NEVER);
       const field = page.getByRole("textbox", { name: "Home passphrase", exact: true });
       await field.waitFor();
-      for (const part of [line(page), field, page.locator("#home-unlock-greeting"), page.getByRole("button", { name: "Not me" }), done(page)]) await fits(page, part);
+      // The longest time of the day, whenever this runs.
+      const clock = page.locator("#home-unlock-time");
+      await clock.evaluate((node) => { node.textContent = "10:58 AM"; });
+      assert.equal(await clock.evaluate((node) => { const all = document.createRange(); all.selectNodeContents(node); return new Set([...all.getClientRects()].map((it) => Math.round(it.top))).size; }), 1, "the clock breaks");
+      for (const part of [clock, line(page), field, page.locator("#home-unlock-greeting"), page.getByRole("button", { name: "Not me" }), done(page)]) await fits(page, part);
       if (process.env.SMOKE_SCREENSHOTS) await page.screenshot({ path: `${process.env.SMOKE_SCREENSHOTS}/copied-${size}.png`, animations: "disabled" });
       assert.equal(await looks(page), 0);
       // The words go with this lock and come back with the next one, because the key is still there.
@@ -286,7 +285,7 @@ test("what Home copied goes also when the page is left, and from a tab that stoo
     await copyKey(view);
     assert.deepEqual([await clipboard(beside), Boolean(await print(beside))], [KEY, true]);
     const next = gate(home, "GET /apps/home/");
-    await menu(view, "#identity-menu-sign-out");
+    await menu(view, "home.leave");
     await agree(view, "Sign Out");
     await next.reached;
     assert.deepEqual([await clipboard(beside), await print(beside)], ["", null]);
@@ -298,7 +297,7 @@ test("what Home copied goes also when the page is left, and from a tab that stoo
   // Another tab stands at the sign-in picture all the time, and nobody looks at it.
   const withTab = async (t, options, { before } = {}) => {
     const view = await open(t, browser, options), { page, context, address } = view;
-    if (before) await page.evaluate(async (text) => (await import("/apps/home/home-clipboard-host.js?v=home-person-switch-3")).copyShownText(text), "an older copy");
+    if (before) await page.evaluate(async (text) => (await import("/apps/home/home-clipboard-host.js?v=home-31-1")).copyShownText(text), "an older copy");
     await lock(view);
     const tab = await context.newPage();
     tab.setDefaultTimeout(10_000);
@@ -341,7 +340,7 @@ test("what Home copied goes also when the page is left, and from a tab that stoo
 
   // While a form is open, another tab copies and its sign-in ends.
   const endsBehind = async (page) => {
-    await page.evaluate(async (text) => (await import("/apps/home/home-clipboard-host.js?v=home-person-switch-3")).copyShownText(text), KEY);
+    await page.evaluate(async (text) => (await import("/apps/home/home-clipboard-host.js?v=home-31-1")).copyShownText(text), KEY);
     await asks(page);
   };
   const comesBack = async (page) => {
@@ -357,12 +356,8 @@ test("what Home copied goes also when the page is left, and from a tab that stoo
   // A wallet on a phone can sign in here. Only the wallet's own answers are invented.
   const PHONE_WALLET = { status: { wallet_signin_connectors: ["wallet-walletconnect"], walletconnect_signin_available: true } };
   const phoneAnswers = async (page) => {
-    await page.route(/\/api\/auth\/(wallet\/signin|wallet-methods)\/begin$/, (route) => route.fulfill({ json: { ceremony_id: "phone", expires_at: Date.now() / 1000 + 180 } }));
-    await page.route("**/apps/wallet-walletconnect/signin-transport.html*", (route) => route.fulfill({ contentType: "text/html", body: `<!doctype html><script>
-      const tell = (data) => parent.postMessage({ type: "wallet-signin-transport-result", ...data }, "*");
-      onmessage = () => tell({ event: "pairing", uri: ${JSON.stringify(URI)}, qr: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" });
-      tell({ event: "ready" });
-    </script>` }));
+    await page.route(/\/api\/auth\/(wallet\/signin|wallet-methods)\/begin$/, (route) => route.fulfill({ json: { ceremony_id: "phone", expires_at: Date.now() / 1000 + 180, attempt_token: "phone", instance_id: "phone" } }));
+    await page.route("**/api/auth/wallet/signin/phone", (route) => route.fulfill({ json: { stage: "code", news: 0, uri: URI, qr: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" } }));
   };
   const pairs = async (page) => {
     await phoneAnswers(page);
@@ -515,7 +510,7 @@ test("the sign-in picture greets the owner and keeps nobody else's name", { time
       assert.equal(await page.locator("#home-unlock-monogram").innerText(), "e");
       assert.equal(await page.locator("#home-unlock-person").getAttribute("aria-label"), "Sign in");
       // Notices, search, recent files and windows stand in the desktop's own page, and that is gone.
-      assert.deepEqual(page.frames().map((frame) => new URL(frame.url(), view.address).pathname).filter((path) => /home-gui|quiet/.test(path)), []);
+      assert.equal(await page.locator("#home-desktop > *").count(), 0);
       await finds(view, []);
       assert.equal(await kept(page, "Sam"), false);
     });
@@ -584,6 +579,30 @@ test("the sign-in picture greets the owner and keeps nobody else's name", { time
 });
 
 // The switcher of a phone and the list of tabs show what a page showed last.
+test("what stands under Recovery in System goes with the window", { timeout: 120_000 }, async (t) => {
+  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
+  t.after(() => browser.close());
+  const view = await open(t, browser), system = await openSystem(view);
+  // The parts of the page itself: the test holds them after the window is gone.
+  const [password, again, asks, key, renewal] = await Promise.all(["#recovery-password", "#recovery-password-repeat", "#recovery-pending", "#ai-provider-key", "#identity-key-next"]
+    .map((at) => system.locator(at).elementHandle()));
+  await password.fill("a password of nobody");
+  await again.fill("a password of nobody");
+  const kit = { schema: "elastos.full-recovery-bundle/v1", principal_id: "person:local:other", localhost_root: "localhost://Users/other/" };
+  await system.locator("#recovery-import").setInputFiles({ name: "kit.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(kit)) });
+  await system.locator("#recovery-pending").waitFor();
+  await key.evaluate((node) => { node.value = "a key of nobody"; });
+  await renewal.evaluate((node) => {
+    const files = new DataTransfer();
+    files.items.add(new File(["{}"], "renewal.json"));
+    node.files = files.files;
+  });
+  await endedElsewhere(view);
+  assert.deepEqual([await password.evaluate((node) => node.value), await again.evaluate((node) => node.value), await asks.evaluate((node) => node.hidden),
+    await key.evaluate((node) => node.value), await renewal.evaluate((node) => node.files.length)], ["", "", true, "", 0]);
+  assert.deepEqual(view.errors, []);
+});
+
 test("a page that nobody looks at closes the windows when another tab ends the sign-in", { timeout: 120_000 }, async (t) => {
   const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   t.after(() => browser.close());
@@ -594,7 +613,7 @@ test("a page that nobody looks at closes the windows when another tab ends the s
     // For the driver every page is in view. A page behind another one does not look at Home by itself.
     await behind.addInitScript(() => { if (window.top === window) Object.defineProperty(document, "hidden", { get: () => window.isBehind === true }); });
     await behind.goto(address);
-    await ready(behind.frameLocator("#active-shell-frame"));
+    await ready(behind);
     await behind.waitForLoadState("networkidle");
     await behind.evaluate(() => { window.isBehind = true; document.dispatchEvent(new Event("visibilitychange")); });
     // After a minute it asks Home for no news either.
@@ -603,7 +622,7 @@ test("a page that nobody looks at closes the windows when another tab ends the s
     await view.page.bringToFront();
     await leave(view);
     await picture(behind).waitFor();
-    assert.equal(await behind.locator("#active-shell-frame").isVisible(), false);
+    assert.equal(await behind.locator("#home-desktop").isVisible(), false);
     assert.equal(await behind.title(), "Home · ElastOS");
   });
 });
@@ -612,12 +631,12 @@ test("a page that nobody looks at closes the windows when another tab ends the s
 async function late(page, path) {
   let open, arrived;
   const opened = new Promise((done) => { open = done; }), reached = new Promise((done) => { arrived = done; });
-  await page.route(`**${path}*`, async (route) => {
+  await firstRequest(page, `**${path}*`, async (route) => {
     const response = await route.fetch();
     arrived();
     await opened;
     await route.fulfill({ response }).catch(() => {}); // The page may have left the question.
-  }, { times: 1 });
+  });
   return { reached, open };
 }
 
@@ -630,13 +649,13 @@ test("a page that nobody looks at asks Home anew when another tab ends the sign-
     await behind.addInitScript(() => { if (window.top === window) Object.defineProperty(document, "hidden", { get: () => true }); });
     return { ...view, behind, opened: async () => {
       await behind.goto(view.address);
-      await ready(behind.frameLocator("#active-shell-frame"));
+      await ready(behind);
       await behind.waitForLoadState("networkidle");
     } };
   };
   const closes = async ({ behind }) => {
     await picture(behind).waitFor();
-    assert.equal(await behind.locator("#active-shell-frame").isVisible(), false);
+    assert.equal(await behind.locator("#home-desktop").isVisible(), false);
   };
   const look = (page) => page.evaluate(() => window.dispatchEvent(new Event("home:session-check")));
   const leaves = async (view) => { await view.page.bringToFront(); await lock(view); };
@@ -668,10 +687,10 @@ test("a page that nobody looks at asks Home anew when another tab ends the sign-
   await t.test("after a summary that already named nobody", async (t) => {
     const view = await start(t), { behind } = view;
     await view.opened();
-    await behind.route("**/api/apps/home/summary*", async (route) => {
+    await firstRequest(behind, "**/api/apps/home/summary*", async (route) => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...await response.json(), authority: { signed_in: false } } });
-    }, { times: 1 });
+    });
     await behind.evaluate(() => window.dispatchEvent(new Event("online")));
     await behind.locator('body[data-home-authority="unsigned"]').waitFor();
     await leaves(view);
@@ -682,7 +701,7 @@ test("a page that nobody looks at asks Home anew when another tab ends the sign-
     const view = await start(t), { behind } = view;
     await view.context.clock.install();
     await view.opened();
-    await behind.route("**/api/auth/passkeys", (route) => route.abort(), { times: 1 });
+    await firstRequest(behind, "**/api/auth/passkeys", (route) => route.abort());
     // After a minute it asks Home for no news either.
     await behind.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await view.context.clock.fastForward(61_000);
@@ -705,7 +724,7 @@ test("a page that nobody looks at asks Home anew when another tab ends the sign-
     const unanswered = path === "/api/auth/sessions/refresh";
     if (unanswered) {
       await view.context.clock.install();
-      await behind.route("**/api/auth/passkeys", (route) => route.abort(), { times: 1 });
+      await firstRequest(behind, "**/api/auth/passkeys", (route) => route.abort());
     }
     const failed = unanswered && behind.waitForEvent("requestfailed", (request) => request.url().endsWith("/api/auth/passkeys"));
     // Home takes long to start what apps need, so this page does not look at Home a second time.
@@ -725,6 +744,69 @@ test("a page that nobody looks at asks Home anew when another tab ends the sign-
       await failed;
       await view.context.clock.fastForward(11_000);
     }
+    await closes(view);
+  });
+});
+
+// System's real page in the real Home: what it tells Home, and what Home does then.
+test("the windows close at once when somebody removes the passkey they signed in with", { timeout: 120_000 }, async (t) => {
+  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
+  t.after(() => browser.close());
+  const MINE = "proof:passkey:one";
+  const start = async (t) => {
+    const key = { principal_id: "person:local:one", proof_binding_id: MINE, display_name: "Maya", role: "admin", current: true };
+    const view = await open(t, browser, {
+      layout: { taskbar: ["wallet", "system"], desktop: {}, desktopLabels: {}, desktopHidden: [], desktopIconsVisible: true, firstWishDue: false },
+      answers: {
+        "GET /api/apps/system/summary": () => makeSystemSummary(makeAppearanceRecord(), { proofBindingId: MINE }),
+        "GET /api/auth/passkeys": (_body, home) => home.session
+          ? { passkeys: [key, { ...key, proof_binding_id: "proof:passkey:two", current: false }] } : [401, ""],
+        // The Runtime ends every sign-in of this passkey before it answers. Its channel for news
+        // stays open and quiet, so nothing else tells Home either.
+        [`POST /api/auth/passkeys/${encodeURIComponent(MINE)}/revoke`]: (_body, home) => {
+          home.session = "";
+          home.hold["GET /api/apps/home/events"] = new Promise(() => {});
+          return { status: "revoked" };
+        },
+      },
+    });
+    const { page, desktop } = view;
+    await pressIcon(desktop, "wallet");
+    await desktop.getByRole("button", { name: "Copy key" }).waitFor();
+    const system = await openSystem(view, "account");
+    await press(page, system.locator(`[data-passkey-revoke="${MINE}"]`));
+    const remove = system.getByRole("dialog", { name: "Remove passkey?", exact: true }).getByRole("button", { name: "Remove passkey", exact: true });
+    await remove.waitFor();
+    // Home's last look was long ago, and from the next one on no time passes. Its own looks, one
+    // every ten seconds, all lie within the second after that one: only what System says closes the windows.
+    await page.evaluate(() => { const now = Date.now() + 2000; Date.now = () => now; });
+    return { ...view, remove };
+  };
+  const look = (page) => page.evaluate(() => window.dispatchEvent(new Event("home:session-check")));
+  const closes = async ({ page, home, errors }) => {
+    await picture(page).waitFor();
+    assert.equal(home.session, "");
+    assert.equal(await page.locator("#home-desktop").isVisible(), false);
+    assert.deepEqual(errors, []);
+  };
+
+  await t.test("right after Home looked", async (t) => {
+    const view = await start(t), { page } = view;
+    await Promise.all([page.waitForResponse("**/api/auth/passkeys"), look(page)]);
+    await settled(page);
+    await press(page, view.remove);
+    await closes(view);
+  });
+
+  await t.test("while an older look is under way", async (t) => {
+    const view = await start(t), { page } = view;
+    const older = await late(page, "/api/auth/passkeys");
+    await look(page);
+    await older.reached;
+    await press(page, view.remove);
+    await closes(view);
+    older.open();
+    await settled(page);
     await closes(view);
   });
 });

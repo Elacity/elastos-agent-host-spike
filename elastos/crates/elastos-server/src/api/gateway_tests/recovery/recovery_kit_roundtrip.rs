@@ -32,9 +32,10 @@ pub(super) fn creator_records(root: &Path) -> std::path::PathBuf {
 }
 
 pub(super) fn seed_creator_records(root: &Path, kit: &RecoveryKitV1, count: usize) -> Vec<Value> {
-    let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(kit).unwrap());
+    let data_key = crate::auth::recovery_kit_data_key(kit).unwrap();
+    let data_key = data_key.here().unwrap();
     let public_key =
-        derive_creator_recovery_public_key(&data_key, &kit.principal_id, &kit.localhost_root)
+        derive_creator_recovery_public_key(data_key, &kit.principal_id, &kit.localhost_root)
             .unwrap();
     let entries: Vec<_> = (0..count)
         .map(|index| {

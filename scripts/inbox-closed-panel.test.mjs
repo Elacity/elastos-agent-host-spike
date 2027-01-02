@@ -34,10 +34,10 @@ async function serve(entries, noted, view = "presentation=rail") {
     }
     // Home's own page: its style of the panel, and what it tells each app.
     if (pathname === "/home") {
-      return send(200, "text/html", `<!doctype html><link rel="stylesheet" href="/apps/home-gui/style.css">
+      return send(200, "text/html", `<!doctype html><link rel="stylesheet" href="/apps/home/gui/style.css">
         <aside id="inbox-rail" class="wallet-rail inbox-rail"><iframe class="wallet-rail-frame is-ready" sandbox="allow-scripts"
           src="/apps/inbox/?${view}&home_origin=${encodeURIComponent(origin)}#home_token=t"></iframe></aside>
-        <script type="module">import { bindCapsuleLayout } from "/apps/home-gui/shell-capsule-layout.js"; bindCapsuleLayout();</script>`);
+        <script type="module">import { bindCapsuleLayout } from "/apps/home/gui/shell-capsule-layout.js"; bindCapsuleLayout();</script>`);
     }
     if (pathname === "/api/apps/inbox/summary") {
       return send(200, "application/json", JSON.stringify({ wallet_session: false, notifications: { entries } }));
@@ -53,7 +53,7 @@ async function serve(entries, noted, view = "presentation=rail") {
     try {
       const [, app, name] = pathname.match(/^\/apps\/([a-z-]+)\/(.*)$/);
       return send(200, types[extname(name || "index.html")] || "application/octet-stream",
-        await readFile(new URL(`${app}/browser/${name || "index.html"}`, capsules)));
+        await readFile(new URL(`${app}/browser/${name || "index.html"}`, app === "inbox" ? new URL("./fixtures/former-pages/", import.meta.url) : capsules)));
     } catch {
       return send(404, "text/plain", "");
     }
@@ -230,4 +230,36 @@ test("a read or a dismiss is for the message that stood there, and one silent an
   await frame.getByRole("button", { name: "Dismiss", exact: true }).first().click();
   await until(() => asked.some(({ action_id: id }) => id === "notification-dismiss:direct-message:alma"), "Dismiss is asked for");
   assert.equal(asked.find(({ action_id: id }) => id.startsWith("notification-dismiss:")).seen, 7);
+});
+
+test("a box of Home that closes says to the app behind it that it is seen again", async () => {
+  // A box changes nothing but its own "open", and here no motion on the page ends beside it.
+  const server = await serve([]);
+  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });
+    page.setDefaultTimeout(5000);
+    await page.route("**/plain", (route) => route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0">
+      <section><iframe style="border:0;width:100vw;height:100vh" srcdoc="<script>window.heard = [];
+        addEventListener('message', ({ data }) => window.heard.push(data.layout.visible));</script>"></iframe></section>
+      <dialog><p></p></dialog>
+      <script type="module">import { bindCapsuleLayout } from "/apps/home/gui/shell-capsule-layout.js"; bindCapsuleLayout();</script>` }));
+    await page.goto(`http://127.0.0.1:${server.address().port}/plain`);
+    const app = page.frames().find((frame) => frame !== page.mainFrame());
+    const says = (visible) => app.waitForFunction((last) => window.heard.at(-1) === last, visible, { polling: 50 });
+    await says(true);
+    for (const words of ["Home asks", ""]) {
+      await page.evaluate((words) => {
+        if (words) document.querySelector("p").textContent = words;
+        document.querySelector("dialog").showModal();
+      }, words);
+      await says(false);
+      await page.evaluate(() => document.querySelector("dialog").close());
+      await says(true);
+    }
+  } finally {
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
 });

@@ -7,7 +7,7 @@ before(async () => { pages = await openAppPages(); });
 after(() => pages?.close());
 
 const entries = (page) => page.locator("#context-menu:not(.hidden) > .menu-entry > .menu-item .menu-item-label").allTextContents();
-const FOLDER = ["Sort By", "View", "Refresh", "Show Hidden", "New", "Upload Here"];
+const FOLDER = ["Sort By", "View", "Refresh", "Show Hidden", "New", "Upload Here", "What you share"];
 
 test("after a touch on a file, More starts with what can be done with it", async () => {
   const { context, page, item } = await openLibraryPage(pages, { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });

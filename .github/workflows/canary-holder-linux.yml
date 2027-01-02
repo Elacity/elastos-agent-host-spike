@@ -20,13 +20,15 @@ on:
       - elastos/crates/elastos-runtime/src/provider/registry.rs
       - elastos/crates/elastos-server/src/ipfs.rs
       - elastos/crates/elastos-server/src/carrier.rs
+      - elastos/crates/elastos-server/src/carrier/receipt_summaries.rs
+      - elastos/crates/elastos-server/src/carrier/holder_announcements.rs
+      - elastos/crates/elastos-server/src/carrier/gossip_cursor.rs
       - elastos/crates/elastos-server/src/library.rs
       - elastos/crates/elastos-server/src/content.rs
       - elastos/crates/elastos-server/src/server_infra.rs
       - elastos/crates/elastos-server/src/gateway_entry.rs
       - elastos/crates/elastos-server/src/gateway_cmd.rs
       - scripts/ci-free-disk.sh
-      - scripts/ci-swap-room.sh
       - scripts/holder-idle-ci.py
       - scripts/holder-idle-ci-test.py
       - scripts/holder-canary-fixture.py
@@ -65,43 +67,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.95.0
-      # The gateway step below builds the elastos-server lib-test, whose one rustc needs more
-      # memory than this 16 GB runner has. ci.yml caps the same compile in the same three steps;
-      # scripts/ci-release-policy-test.py keeps the copies equal.
-      - name: cap Rust compile memory below the runner's
-        # Only the 16 GB hosted runner needs it.
+      - name: free hosted runner disk
         if: runner.environment == 'github-hosted'
-        run: |
-          # Room on / first, so the swap file does not take disk the later steps need.
-          bash scripts/ci-free-disk.sh 60
-          if test -e /ci-swapfile || test -L /ci-swapfile; then
-            # Not ours: leave it alone, and the removal step below will too.
-            echo "::warning::/ci-swapfile already exists; no new swap, so the Rust compiles run uncapped"
-            exit 0
-          elif sudo fallocate -l 24G /ci-swapfile && sudo chmod 600 /ci-swapfile \
-              && sudo mkswap /ci-swapfile && sudo swapon /ci-swapfile; then
-            echo "CI_LIBTEST_SWAP=1" >> "$GITHUB_ENV"
-          else
-            # Only this step's own half-made file reaches here.
-            sudo swapoff /ci-swapfile 2>/dev/null || true
-            sudo rm -f /ci-swapfile
-            echo "::warning::could not add swap; the Rust compiles run uncapped (a 12 GB cap without swap OOM-kills the lib-test rustc)"
-            exit 0
-          fi
-          echo Y | sudo tee /sys/module/zswap/parameters/enabled >/dev/null \
-            || echo "::warning::could not enable zswap; swapped pages go straight to disk"
-          cg=/sys/fs/cgroup/ci-rust-compile
-          sudo mkdir "$cg"
-          echo 12G | sudo tee "$cg/memory.max" >/dev/null
-          echo max | sudo tee "$cg/memory.swap.max" >/dev/null
-          echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
-          swapon --show
-          free -m
-          df -h /
+        run: bash scripts/ci-free-disk.sh 60
       - name: build Runtime, IPFS provider and localhost provider from this source
         timeout-minutes: 40
         run: |
           set -euo pipefail
+          # As scripts/publish-release.sh: the program of a release has no symbols. With them it is larger than one file
+          # that Carrier brings at once (MAX_WHOLE_CONTENT_BYTES).
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
           # `--bin elastos` filters every selected package, so build localhost-provider on its own.
           cargo build --locked --release --manifest-path elastos/Cargo.toml -p elastos-server --bin elastos
           cargo build --locked --release --manifest-path elastos/Cargo.toml -p localhost-provider
@@ -112,31 +87,13 @@ jobs:
           if ldd "$build"/* | grep 'not found'; then exit 1; fi
           echo "HOLDER_BUILD=$build" >> "$GITHUB_ENV"
           echo "HOLDER_OUTPUT=$RUNNER_TEMP/holder-output" >> "$GITHUB_ENV"
-      - name: test the gateway role and private IPFS dispatch
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          python3 -I scripts/holder-idle-ci-test.py
-          for filter in runtime_host_role_init browser_home_public_mode_refuses_before_provider_setup public_gateway_ipfs_refresh; do
-            cargo test --locked --manifest-path elastos/Cargo.toml -p elastos-server --lib "$filter"
-          done
-          cargo test --locked --manifest-path elastos/Cargo.toml -p elastos-runtime private_ipfs_generic_and_remote_dispatch_rejected_before_transmission
-      - name: report Rust compile memory after every compile
-        if: always() && env.CI_COMPILE_CGROUP != ''
-        run: |
-          cg="$CI_COMPILE_CGROUP"
-          for f in memory.peak memory.swap.peak; do echo "$f $(cat "$cg/$f" 2>/dev/null || echo n/a)"; done
-          cat "$cg/memory.events" "$cg/memory.swap.events" 2>/dev/null || true
-          grep -E '^(zswap|zswapped|zswpout|zswpin) ' "$cg/memory.stat" || true
-          free -m
-          bash scripts/ci-swap-room.sh "$cg"
-      - name: remove the lib-test swap
-        if: always() && env.CI_LIBTEST_SWAP == '1'
-        run: |
-          if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
-          sudo rm -f /ci-swapfile
-          df -h /
+      # The gateway role, its IPFS refresh and the private IPFS dispatch also have tests in the crates. test-elastos,
+      # test-elastos-agents and test-elastos-programs (ci.yml) run each of them for the same commit. Compiling the
+      # server's tests here once more took longer than this job's own build. Whoever starts this workflow by hand, or
+      # sends a spark/ branch, which those jobs leave out, starts "ci" by hand for the same branch: that runs them.
+      - name: test both censuses of the holder
+        timeout-minutes: 10
+        run: python3 -I scripts/holder-idle-ci-test.py
       - name: seed the checksum-pinned isolated Kubo prerequisite
         run: |
           set -euo pipefail
@@ -335,6 +292,8 @@ jobs:
                       for part in ('ElastOS', 'SystemServices', 'Publisher', 'artifacts'):
                           seed = seed / part
                           seed.mkdir(mode=0o700, exist_ok=True)
+                      # What the Runtime knows a seed by: the installer that it hands out.
+                      (seed.parent / 'install.sh').write_text('#!/bin/sh\n')
                   runtime = home / '.local/bin/elastos'
                   shutil.copyfile(accepted / 'elastos', runtime)
                   runtime.chmod(0o700)
@@ -360,7 +319,8 @@ jobs:
                   processes.roots[str(runtime)] = {sha(runtime)}
                   http_port, carrier_port = port(), port(socket.SOCK_DGRAM)
                   (data / 'config.toml').write_text('carrier_bind_addr = "127.0.0.1:' + str(carrier_port) + '"\n'
-                      'gateway_public_publisher_bootstrap = true\ngateway_allowed_hosts = ["127.0.0.1"]\n')
+                      'gateway_public_publisher_bootstrap = true\ngateway_allowed_hosts = ["127.0.0.1"]\n'
+                      'same_computer_pipe = false\n')  # they stand for several computers
                   (data / 'config.toml').chmod(0o600)
                   holder_fixture.sign_install(home, data, runtime, env)
                   command(home, [str(runtime), 'node', 'info', '--json'], role + '-identity')

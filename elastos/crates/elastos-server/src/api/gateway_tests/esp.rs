@@ -41,6 +41,10 @@ fn write_esp_invoke_capsule(data_dir: &std::path::Path) {
         "ESP invocation contract test",
         None,
     );
+    let interfaces = ["elastos:core@0.1", "elastos:ui@0.3"].map(|id| {
+        let pin = elastos_common::wit_interface_sha256(id).unwrap();
+        (id.to_string(), json!(pin))
+    });
     let manifest = json!({
         "schema": "elastos.capsule/v1",
         "name": ESP_INVOKE_CAPSULE,
@@ -48,12 +52,12 @@ fn write_esp_invoke_capsule(data_dir: &std::path::Path) {
         "description": "ESP invocation contract test",
         "author": "elastos",
         "role": "app",
-        "type": "web-projection",
-        "runtime_abi": "elastos.runtime-projection/v1",
-        "bus_contract": "elastos.runtime-projection/v1",
-        "execution": "web-projection",
-        "projections": ["web", "affordances"],
-        "entrypoint": "browser/index.html",
+        "type": "wasm",
+        "runtime_abi": "elastos.component/v1",
+        "execution": "component",
+        "wit_interfaces": serde_json::Map::from_iter(interfaces),
+        "projections": ["facts", "affordances"],
+        "entrypoint": format!("{ESP_INVOKE_CAPSULE}.wasm"),
         "interfaces": [{
             "id": ESP_INVOKE_INTERFACE,
             "version": "0.1.0",
@@ -329,7 +333,7 @@ async fn esp_initialize_keeps_http_adapter_separate_from_authority_model() {
         .any(|invariant| invariant
             .as_str()
             .unwrap()
-            .contains("Future Carrier transport may expose the same schemas only by preserving the same Runtime gates")));
+            .contains("A future connection between Homes may offer the same schemas only with the same Runtime gates")));
 
     let negotiated = app
         .oneshot(
@@ -506,6 +510,8 @@ async fn esp_generic_invocation_executes_only_explicit_runtime_bindings() {
     assert_eq!(body["request_binding"]["preview"], json!({}));
     assert!(body["output"]["catalog"].is_object());
 
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let _runtime = start_fake_runtime(dir.path(), bus, "esp").await;
     let (status, launch) = invoke_esp_method_with_input(
         &app,
         &token,

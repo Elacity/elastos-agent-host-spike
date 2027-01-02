@@ -18,7 +18,7 @@ pub(super) async fn browser_wallet_read(
         .map_err(|_| {
             (
                 StatusCode::FORBIDDEN,
-                "Browser internet permission is required".into(),
+                "Browser needs permission for web access".into(),
             )
         })?;
     let request_id = browser_effect_request_id("chain-read", input.method.trim());

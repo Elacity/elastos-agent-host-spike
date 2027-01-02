@@ -7,9 +7,9 @@ use axum::response::{IntoResponse, Redirect, Response};
 use elastos_common::{CapsuleManifest, CapsuleRole, CapsuleType};
 use sha2::{Digest, Sha256};
 
-use super::capsule_inventory::{
-    installed_active_capsule_dir, installed_capsules_root, load_capsule_manifest, InstalledApps,
-};
+#[cfg(test)]
+use super::capsule_inventory::load_capsule_manifest;
+use super::capsule_inventory::{installed_capsules_root, InstalledApps};
 use super::gateway::{
     capsule_icon_variants, capsule_is_offered, content_type, is_trusted_home_shell_id,
     request_uses_tls, validate_file_path, GatewayState, HOME_CAPSULE_ID, HOME_CLI_SHELL_ID,
@@ -21,13 +21,6 @@ const BROWSER_VERSIONED_ASSET_CACHE_CONTROL: &str = "private, max-age=60, must-r
 const BROWSER_CAPSULE_COOP: &str = "same-origin";
 const BROWSER_CAPSULE_COEP: &str = "require-corp";
 const BROWSER_CAPSULE_DOCUMENT_CORP: &str = "cross-origin";
-/// sha256 of the inline retry in `capsules/system/browser/index.html`.
-/// Script-src has no unsafe-inline. The second hash is the same script with
-/// the leading newline removed, which some browsers hash instead.
-const SYSTEM_CUTOVER_RETRY_SCRIPT_HASH: &str = concat!(
-    "'sha256-6SMAyvqq2hjfRdIl0qkd8YG4s4NmqdD78qAExQMKd50=' ",
-    "'sha256-iRLx+r5z/L9V3WFd0tN+/Do8bl5SKRSl8C2XbAk1Gks='"
-);
 const BROWSER_CAPSULE_ASSET_CORP: &str = "cross-origin";
 const BROWSER_CAPSULE_OPAQUE_ORIGIN: &str = "null";
 
@@ -49,16 +42,34 @@ pub(crate) struct LaunchableBrowserCapsule {
     pub icon: Option<String>,
     /// True only for resident component capsules attached as a Home typed frame.
     pub typed_frame: bool,
+    /// Its screen is the larger one, which has windows of its own.
+    pub screen: bool,
+}
+
+pub(in crate::api) fn has_larger_screen(wit_interfaces: &BTreeMap<String, String>) -> bool {
+    wit_interfaces.contains_key("elastos:ui@0.3")
 }
 
 pub(in crate::api) fn is_typed_frame_contract(
     runtime_abi: Option<&elastos_common::CapsuleRuntimeAbi>,
-    bus_contract: Option<&str>,
     wit_interfaces: &BTreeMap<String, String>,
 ) -> bool {
     runtime_abi == Some(&elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
-        && (bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-            || !wit_interfaces.is_empty())
+        && (wit_interfaces.contains_key("elastos:ui@0.2") || has_larger_screen(wit_interfaces))
+}
+
+/// Home's own views can draw the desktop through home-view instead of UI.
+pub(in crate::api) fn has_typed_frame(manifest: &CapsuleManifest) -> bool {
+    let shell = manifest.role == CapsuleRole::Shell;
+    if shell && !is_trusted_home_shell_id(&manifest.name) {
+        return false;
+    }
+    is_typed_frame_contract(manifest.runtime_abi.as_ref(), &manifest.wit_interfaces)
+        || (shell
+            && manifest.runtime_abi == Some(elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
+            && manifest
+                .wit_interfaces
+                .contains_key(elastos_common::HOME_VIEW_PIN))
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +77,8 @@ pub(crate) struct ViewerBoundCapsule {
     pub name: String,
     /// Window behavior belongs to the resolved executable viewer.
     pub window_policy: Option<elastos_common::CapsuleWindowPolicy>,
+    /// So does its screen: the larger one, which Home draws, or a page.
+    pub screen: bool,
     pub description: Option<String>,
     pub viewer: String,
     pub entrypoint: String,
@@ -120,19 +133,65 @@ pub async fn serve_home_asset(
 
 /// Home's own apps that were web pages in an earlier version. Home shows their
 /// screens itself. An old address says so, also while files of the page are left.
-const NO_LONGER_A_PAGE: [&str; 5] = [
+const NO_LONGER_A_PAGE: [&str; 9] = [
+    "agent-host",
     "archive-manager",
     "documents",
     HOME_CLI_SHELL_ID,
+    super::gateway::HOME_GUI_SHELL_ID,
     "people",
     super::gateway::SHARING_APP,
+    super::gateway::WALLET_METAMASK_CAPSULE_ID,
+    super::gateway::WALLET_UNISAT_CAPSULE_ID,
 ];
 
 fn no_longer_a_page(app: &str) -> Option<Response> {
-    NO_LONGER_A_PAGE.contains(&app).then(|| {
-        let text = format!("web_projection_removed: {app}");
-        (StatusCode::NOT_FOUND, text).into_response()
-    })
+    NO_LONGER_A_PAGE.contains(&app).then(|| removed_page(app))
+}
+
+fn removed_page(app: &str) -> Response {
+    let text = format!("web_projection_removed: {app}");
+    (StatusCode::NOT_FOUND, text).into_response()
+}
+
+/// For the one page below. The page around it draws a window's buttons over it.
+const RELOAD_HOME_STYLE: &str =
+    ":root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;\
+    place-items:center;font:16px/1.5 system-ui,sans-serif;text-align:center;\
+    color:#1d1d1f;background:#f5f5f7}p{margin:0;padding:56px 24px;max-width:26em}\
+    @media(prefers-color-scheme:dark){body{color:#f5f5f7;background:#1d1d1f}}";
+
+/// Home's page of an earlier version still has System in a frame after an
+/// update, and that frame loads again. Nothing of today stands in a frame. The
+/// frame may not load Home's page itself, so it points to the button of that
+/// page: "Home was updated. Reload to finish." That page draws the buttons of the
+/// window over the frame, so the words stand in the middle. `languages`: those of
+/// the browser.
+fn reload_home(languages: Option<&str>) -> Response {
+    use base64::Engine as _;
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>ElastOS</title><style>{RELOAD_HOME_STYLE}</style>\
+         <p data-say=\"server.home_is_newer_than_this_page_reload_it\">\
+         Home was updated. Press Reload above, or load Home in your browser again.</p></html>"
+    );
+    let page = crate::words::page(&page, languages);
+    // This very style, and nothing else.
+    let hash = Sha256::digest(RELOAD_HOME_STYLE);
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    let policy = format!("default-src 'none'; style-src 'sha256-{hash}'");
+    let headers = [
+        ("content-type", "text/html; charset=utf-8"),
+        ("cache-control", "no-store"),
+        ("cross-origin-embedder-policy", BROWSER_CAPSULE_COEP),
+        (
+            "cross-origin-resource-policy",
+            BROWSER_CAPSULE_DOCUMENT_CORP,
+        ),
+        ("content-security-policy", policy.as_str()),
+    ];
+    (headers, page).into_response()
 }
 
 pub async fn serve_browser_app_root(AxumPath(app): AxumPath<String>) -> Response {
@@ -149,11 +208,24 @@ pub async fn serve_browser_app_index(
     State(state): State<GatewayState>,
     headers: axum::http::HeaderMap,
     AxumPath(app): AxumPath<String>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     // Old bookmarks return to the owning Home. Its launch path issues a fresh
     // Assistant token; an old Home Agent token keeps its original actor scope.
     if app == "home-agent" {
         return Redirect::to(&format!("{HOME_ROUTE}#")).into_response();
+    }
+    if app == super::gateway::SYSTEM_CAPSULE_ID {
+        let framed = headers
+            .get("sec-fetch-dest")
+            .is_some_and(|dest| dest != "document");
+        if framed {
+            let languages = headers.get(axum::http::header::ACCEPT_LANGUAGE);
+            return reload_home(languages.and_then(|it| it.to_str().ok()));
+        }
+        let place =
+            super::gateway::gateway_home_page::address(query.as_deref().unwrap_or_default());
+        return Redirect::to(&place).into_response();
     }
     serve_browser_capsule_path(&state.data_dir, &headers, &app, None).await
 }
@@ -235,6 +307,69 @@ fn if_none_match_contains(headers: &axum::http::HeaderMap, etag: &str) -> bool {
         })
 }
 
+/// Whether the browser takes gzip, and is reached over a line that is worth it. On this computer
+/// itself the bytes cost nothing, so they go out as they are.
+fn takes_packed_text(request_headers: &axum::http::HeaderMap) -> bool {
+    let takes_gzip = || {
+        let accepted = request_headers.get_all(axum::http::header::ACCEPT_ENCODING);
+        let accepted = accepted.iter().filter_map(|value| value.to_str().ok());
+        let mut names = accepted.flat_map(|value| value.split(',')).map(|name| {
+            let (name, weight) = name.split_once(';').unwrap_or((name, "q=1"));
+            let weight = weight
+                .trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.parse().ok());
+            (name.trim(), weight.unwrap_or(0.0_f32))
+        });
+        names.any(|(name, weight)| name.eq_ignore_ascii_case("gzip") && weight > 0.0)
+    };
+    request_uses_tls(request_headers) && takes_gzip()
+}
+
+/// A page's files are the same for everyone and hold nothing of a person, so their packed size
+/// tells nothing. Never use this for an answer about a person.
+async fn pack_page_file(
+    request_headers: &axum::http::HeaderMap,
+    relative_path: &str,
+    bytes: Vec<u8>,
+) -> (Vec<u8>, bool) {
+    let kind = content_type(relative_path);
+    let text = kind.starts_with("text/")
+        || ["javascript", "json", "xml", "wasm"]
+            .iter()
+            .any(|part| kind.contains(part));
+    if !text || bytes.len() < 1024 || !takes_packed_text(request_headers) {
+        return (bytes, false);
+    }
+    let packed = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let room = Vec::with_capacity(bytes.len() / 3);
+        let mut packer = flate2::write::GzEncoder::new(room, flate2::Compression::default());
+        match packer.write_all(&bytes).and_then(|()| packer.finish()) {
+            Ok(packed) if packed.len() < bytes.len() => (packed, true),
+            _ => (bytes, false),
+        }
+    });
+    packed.await.expect("packing bytes in memory does not fail")
+}
+
+/// What a cache on the way has to know of a page file's answer. There is none on this computer.
+fn tell_packing(
+    headers: &mut axum::http::HeaderMap,
+    request_headers: &axum::http::HeaderMap,
+    packed: bool,
+) {
+    if request_uses_tls(request_headers) {
+        headers.insert(axum::http::header::VARY, "accept-encoding".parse().unwrap());
+    }
+    if packed {
+        headers.insert(
+            axum::http::header::CONTENT_ENCODING,
+            "gzip".parse().unwrap(),
+        );
+    }
+}
+
 async fn serve_browser_capsule_path(
     data_dir: &Path,
     request_headers: &axum::http::HeaderMap,
@@ -245,7 +380,8 @@ async fn serve_browser_capsule_path(
 }
 
 /// Every page request comes through here, so each may check its app again after a change.
-/// A file whose check failed is an empty 404, with no bytes of the app.
+/// A failed check returns 404 without app bytes. Only the Home document can
+/// carry instructions for repairing its folder from a verified local copy.
 async fn serve_checked_capsule_asset(
     data_dir: &Path,
     request_headers: &axum::http::HeaderMap,
@@ -253,11 +389,23 @@ async fn serve_checked_capsule_asset(
     requested_path: Option<&str>,
     raw_query: Option<&str>,
 ) -> Response {
-    crate::setup::check_page_until_update_ends(data_dir, || {
+    let begun = std::time::Instant::now();
+    let answer = crate::setup::check_page_until_update_ends(data_dir, || {
         serve_browser_capsule_asset(data_dir, request_headers, app, requested_path, raw_query)
     })
     .await
-    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
+    .unwrap_or_else(|error| {
+        if app == HOME_CAPSULE_ID && matches!(requested_path, None | Some("index.html")) {
+            if let Some(advice) = error.downcast_ref::<crate::setup::HomePageRepair>() {
+                return (StatusCode::NOT_FOUND, advice.to_string()).into_response();
+            }
+        }
+        StatusCode::NOT_FOUND.into_response()
+    });
+    if answer.status().is_success() {
+        crate::speed::page_file(data_dir, begun.elapsed());
+    }
+    answer
 }
 
 async fn serve_browser_capsule_asset(
@@ -272,20 +420,35 @@ async fn serve_browser_capsule_asset(
         return Ok(gone);
     }
     if !super::gateway::capsule_is_offered_async(data_dir, app).await {
-        return Ok((StatusCode::NOT_FOUND, "Browser capsule not found").into_response());
+        return Ok((
+            StatusCode::NOT_FOUND,
+            say!("server.browser_capsule_not_found"),
+        )
+            .into_response());
     }
 
-    let admission = crate::setup::admit_browser_capsule_folder(data_dir, app).await?;
+    let admission = crate::setup::admit_browser_capsule_page(data_dir, app).await?;
     let data_dir = admission.data_dir();
-    let capsule = match resolve_browser_capsule(data_dir, app) {
+    let guest_page = guest_page(data_dir, app, requested_path);
+    let for_guests = guest_page.is_some();
+    let resolved = guest_page.map_or_else(|| resolve_browser_capsule(data_dir, app), Ok);
+    let capsule = match resolved {
         Ok(capsule) => capsule,
-        Err(_) if requested_path.is_some() => {
-            match resolve_declared_asset_capsule(data_dir, app, requested_path.unwrap()) {
-                Ok(capsule) => capsule,
-                Err(status) => return Ok((status, "Browser capsule not found").into_response()),
+        Err(status) => {
+            // A component keeps its declared icons when it replaces an older page.
+            if let Some(asset) = requested_path
+                .and_then(|path| resolve_declared_asset_capsule(data_dir, app, path).ok())
+            {
+                asset
+            } else if InstalledApps::read(data_dir)
+                .and_then(|apps| apps.app(app))
+                .is_some_and(|(_, manifest)| manifest.is_component_capsule())
+            {
+                return Ok(removed_page(app));
+            } else {
+                return Ok((status, say!("server.browser_capsule_not_found")).into_response());
             }
         }
-        Err(status) => return Ok((status, "Browser capsule not found").into_response()),
     };
 
     let relative_path = requested_path.unwrap_or(&capsule.entrypoint);
@@ -295,18 +458,25 @@ async fn serve_browser_capsule_asset(
 
     let installed_root = match tokio::fs::canonicalize(installed_capsules_root(data_dir)).await {
         Ok(path) => path,
-        Err(_) => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
+        Err(_) => return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response()),
     };
     let capsule_root = match tokio::fs::canonicalize(&capsule.root).await {
         Ok(path) if path.starts_with(&installed_root) => path,
-        _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
+        _ => return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response()),
     };
     if is_declared_content_icon_path(&capsule, app, relative_path)
         && strict_declared_content_icon_path(&capsule_root, relative_path)
             .await
             .is_err()
     {
-        return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
+        return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response());
+    }
+    // Home's page has parts, and none of them is a page of its own.
+    let part = ["settings/", "gui/"]
+        .iter()
+        .any(|folder| relative_path.starts_with(folder));
+    if app == HOME_CAPSULE_ID && part && relative_path.ends_with(".html") {
+        return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response());
     }
 
     // The connector's locked SDK is a sibling of browser/. This one asset has
@@ -316,17 +486,17 @@ async fn serve_browser_capsule_asset(
         && capsule.root.ends_with("browser")
     {
         let Some(root) = capsule.root.parent() else {
-            return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
+            return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response());
         };
         let root = match tokio::fs::canonicalize(root).await {
             Ok(path) if path.starts_with(&installed_root) => path,
-            _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
+            _ => return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response()),
         };
         if strict_declared_content_icon_path(&root, relative_path)
             .await
             .is_err()
         {
-            return Ok((StatusCode::NOT_FOUND, "File not found").into_response());
+            return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response());
         }
         root
     } else {
@@ -334,7 +504,7 @@ async fn serve_browser_capsule_asset(
     };
     let asset_path = match tokio::fs::canonicalize(asset_root.join(relative_path)).await {
         Ok(path) if path.starts_with(&asset_root) => path,
-        _ => return Ok((StatusCode::NOT_FOUND, "File not found").into_response()),
+        _ => return Ok((StatusCode::NOT_FOUND, say!("server.file_not_found")).into_response()),
     };
     let bytes = admission.read_asset(asset_path).await?;
     let resource_policy =
@@ -348,18 +518,22 @@ async fn serve_browser_capsule_asset(
         content_type(relative_path),
         "text/html; charset=utf-8" | "application/xhtml+xml" | "image/svg+xml"
     );
+    let shell = capsule.manifest.role == CapsuleRole::Shell;
     let referrer_policy = if app == HOME_CAPSULE_ID && relative_path == capsule.entrypoint {
         "same-origin"
     } else {
         "no-referrer"
     };
     let cache_control = browser_capsule_cache_control(relative_path, raw_query);
+    // Of the bytes that go out: packed and plain ones are two answers with a tag each.
+    let (bytes, packed) = pack_page_file(request_headers, relative_path, bytes).await;
     let etag = browser_capsule_versioned_static_asset(relative_path, raw_query)
         .then(|| browser_capsule_etag(&bytes));
     if let Some(etag) = etag.as_deref() {
         if if_none_match_contains(request_headers, etag) {
             let mut response = StatusCode::NOT_MODIFIED.into_response();
             let headers = response.headers_mut();
+            tell_packing(headers, request_headers, false);
             headers.insert("cache-control", cache_control.parse().unwrap());
             headers.insert("etag", etag.parse().unwrap());
             headers.insert(
@@ -385,7 +559,7 @@ async fn serve_browser_capsule_asset(
                     request_headers,
                     app,
                     relative_path == capsule.entrypoint,
-                    capsule.manifest.role == CapsuleRole::Shell,
+                    shell,
                 ) {
                     headers.insert("content-security-policy", policy.parse().unwrap());
                 }
@@ -406,6 +580,7 @@ async fn serve_browser_capsule_asset(
     )
         .into_response();
     let headers = response.headers_mut();
+    tell_packing(headers, request_headers, packed);
     if let Some(etag) = etag.as_deref() {
         headers.insert("etag", etag.parse().unwrap());
     }
@@ -415,18 +590,49 @@ async fn serve_browser_capsule_asset(
     );
     headers.insert("referrer-policy", referrer_policy.parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
-    if is_document {
+    if for_guests {
+        headers.insert(
+            "content-security-policy",
+            GUEST_PAGE_POLICY.parse().unwrap(),
+        );
+    } else if is_document {
         if let Some(policy) = shell_content_security_policy(
             request_headers,
             app,
             relative_path == capsule.entrypoint,
-            capsule.manifest.role == CapsuleRole::Shell,
+            shell,
         ) {
             headers.insert("content-security-policy", policy.parse().unwrap());
         }
     }
     Ok(response)
 }
+
+/// The one page of Chat: for people without a Home, who come with the link to
+/// the room of this Home. Chat itself has no page, so its address leads here.
+fn guest_page(data_dir: &Path, app: &str, requested: Option<&str>) -> Option<BrowserCapsule> {
+    const FOLDER: &str = "guest/";
+    if app != crate::collaboration_product::CHAT_ROOM_CAPSULE {
+        return None;
+    }
+    let (root, manifest) = InstalledApps::read(data_dir)?.app(app)?;
+    let theirs = match requested {
+        Some(path) => path.starts_with(FOLDER),
+        None => manifest.is_component_capsule(),
+    };
+    theirs.then(|| BrowserCapsule {
+        root,
+        entrypoint: format!("{FOLDER}index.html"),
+        manifest,
+    })
+}
+
+/// The policy of the page for guests. It is Home's own document, like the
+/// sign-in: it runs only its own script, shows only pictures that it was given
+/// and stands in no other page.
+const GUEST_PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    font-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self'; \
+    form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// `GET /launch/:id/page/*path`: a file of the page a kept launch was opened
 /// for, exactly as the start's walk read it from the bundle the content
@@ -459,6 +665,7 @@ pub async fn serve_launch_page(
     } else {
         BROWSER_CAPSULE_ASSET_CORP
     };
+    let (bytes, packed) = pack_page_file(&request_headers, &path, bytes).await;
     let mut response = (
         StatusCode::OK,
         [
@@ -472,6 +679,7 @@ pub async fn serve_launch_page(
     )
         .into_response();
     let headers = response.headers_mut();
+    tell_packing(headers, &request_headers, packed);
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
         BROWSER_CAPSULE_OPAQUE_ORIGIN.parse().unwrap(),
@@ -495,10 +703,15 @@ fn shell_content_security_policy(
     shell: bool,
 ) -> Option<String> {
     let home_source = home_document_origin(headers)?;
+    if app == crate::file_viewer::FILE_VIEWER_APP {
+        return Some(crate::file_viewer::page_rules(&home_source, entrypoint));
+    }
+    let in_tab = super::gateway::gateway_home_tab::is_tab_app(app);
     let is_home_host = app == super::gateway::HOME_CAPSULE_ID && entrypoint;
     // App documents are framed by the sandboxed shell. frame-ancestors checks
     // every ancestor and an opaque origin never matches, so apps cannot carry it.
-    let frame_ancestors = if is_home_host {
+    // An app with a tab of its own is in no frame at all.
+    let frame_ancestors = if is_home_host || in_tab {
         "; frame-ancestors 'none'".to_string()
     } else if shell {
         format!("; frame-ancestors {home_source}")
@@ -522,11 +735,18 @@ fn shell_content_security_policy(
             " blob:",
             "worker-src 'none'; media-src 'none'".to_string(),
         )),
+        "creator" => Some(("", " blob:", format!("media-src {home_source}"))),
+        "custody" => Some(("", "", format!("media-src {home_source}"))),
         _ => None,
     };
     if let Some((script_extra, img_extra, media)) = viewer_limits {
+        // The browser asks before it closes a tab with a draft in it.
+        let modals = match app {
+            "creator" | "custody" => " allow-modals",
+            _ => "",
+        };
         return Some(format!(
-            "sandbox allow-scripts allow-forms allow-downloads; default-src {home_source}; script-src 'self'{script_extra} {home_source}; style-src {home_source}; img-src {home_source} data:{img_extra}; connect-src {home_source}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+            "sandbox allow-scripts allow-forms{modals} allow-downloads; default-src {home_source}; script-src 'self'{script_extra} {home_source}; style-src {home_source}; img-src {home_source} data:{img_extra}; connect-src {home_source}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'{frame_ancestors}"
         ));
     }
     let (default_source, style_source) = if is_home_host {
@@ -542,6 +762,12 @@ fn shell_content_security_policy(
     } else {
         format!("{default_source} {}", home_websocket_origin(&home_source)?)
     };
+    // Home draws everything itself: its page has no frame, and none can be put in.
+    let frame_source = if is_home_host {
+        "'none'"
+    } else {
+        home_source.as_str()
+    };
     // No allow-popups: a new window escapes connect-src and frame-src. Home
     // opens web links for its apps (`home:open-external`).
     let sandbox = if is_home_host {
@@ -551,15 +777,11 @@ fn shell_content_security_policy(
     };
     let script_source = if is_home_host {
         "'self'".to_string()
-    } else if app == "system" && entrypoint {
-        // WebKit does not match 'self' after the sandbox makes the origin opaque.
-        // The hash is System's cutover retry. Other inline scripts stay refused.
-        format!("'self' 'wasm-unsafe-eval' {home_source} {SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}")
     } else {
         format!("'self' 'wasm-unsafe-eval' {home_source}")
     };
     Some(format!(
-        "{sandbox}default-src {default_source}; script-src {script_source}; style-src {style_source}; img-src {default_source} blob: data:; connect-src {connect_source}; frame-src {default_source}; object-src 'none'; base-uri 'none'; form-action {default_source}{frame_ancestors}"
+        "{sandbox}default-src {default_source}; script-src {script_source}; style-src {style_source}; img-src {default_source} blob: data:; connect-src {connect_source}; frame-src {frame_source}; object-src 'none'; base-uri 'none'; form-action {default_source}{frame_ancestors}"
     ))
 }
 
@@ -636,11 +858,23 @@ fn launchable_browser_capsules(
         .collect()
 }
 
-fn launchable_browser_capsule(
+/// The sealed Browser can use a remote engine on an x86-64 Linux Home.
+pub(in crate::api) fn browser_app_available(manifest: &CapsuleManifest, platform: &str) -> bool {
+    crate::setup::browser_available(platform)
+        || (platform == "linux-amd64"
+            && manifest.is_component_capsule()
+            && has_larger_screen(&manifest.wit_interfaces))
+}
+
+fn launchable_entry(
     data_dir: &Path,
-    (dir, manifest): (PathBuf, CapsuleManifest),
+    dir: &Path,
+    manifest: &CapsuleManifest,
     platform: &str,
-) -> Option<LaunchableBrowserCapsule> {
+) -> Option<()> {
+    if manifest.name == super::gateway::SHARING_APP {
+        return None;
+    }
     if !manifest.role.is_shell_launchable() || !capsule_is_offered(data_dir, &manifest.name) {
         return None;
     }
@@ -648,44 +882,52 @@ fn launchable_browser_capsule(
     if manifest.agent.is_some() {
         return None;
     }
-    if manifest.name == "browser" && !crate::setup::browser_available(platform) {
+    if manifest.name == "browser" && !browser_app_available(manifest, platform) {
         return None;
     }
-    let typed_frame = |manifest: &CapsuleManifest| {
-        manifest.is_component_capsule()
-            && is_typed_frame_contract(
-                manifest.runtime_abi.as_ref(),
-                manifest.bus_contract.as_deref(),
-                &manifest.wit_interfaces,
-            )
-    };
-    // An old page of these two is not offered either.
-    if ["documents", HOME_CLI_SHELL_ID].contains(&manifest.name.as_str()) && !typed_frame(&manifest)
+    // Only the component can open, even if a previous installation left a page.
+    if NO_LONGER_A_PAGE.contains(&manifest.name.as_str()) && !has_typed_frame(manifest) {
+        return None;
+    }
+    if page_entry(dir, manifest).is_none()
+        && (!has_typed_frame(manifest) || !dir.join(&manifest.entrypoint).is_file())
     {
         return None;
     }
-    // A view of Home is one of Home's own, never one that calls itself so.
-    let app_or_own_view =
-        manifest.role != CapsuleRole::Shell || is_trusted_home_shell_id(&manifest.name);
-    let manifest = match load_browser_capsule(&dir, &manifest.name) {
-        Some(capsule) => capsule.manifest,
-        None if typed_frame(&manifest) && app_or_own_view => {
-            if !dir.join(&manifest.entrypoint).is_file() {
-                return None;
-            }
-            manifest
-        }
-        None => return None,
-    };
+    Some(())
+}
+
+fn launchable_browser_capsule(
+    data_dir: &Path,
+    (dir, manifest): (PathBuf, CapsuleManifest),
+    platform: &str,
+) -> Option<LaunchableBrowserCapsule> {
+    launchable_entry(data_dir, &dir, &manifest, platform)?;
+    let typed_frame = has_typed_frame(&manifest);
     Some(LaunchableBrowserCapsule {
-        typed_frame: typed_frame(&manifest),
+        typed_frame,
         name: manifest.name,
         window_policy: manifest.window_policy,
         description: manifest.description,
         role: manifest.role,
         entrypoint: manifest.entrypoint,
         icon: manifest.icon,
+        screen: typed_frame && has_larger_screen(&manifest.wit_interfaces),
     })
+}
+
+/// The installed app that opens content: a page, or a sealed app that Home
+/// shows a screen of.
+fn installed_viewer((dir, manifest): (PathBuf, CapsuleManifest)) -> Option<CapsuleManifest> {
+    if page_entry(&dir, &manifest).is_none() {
+        let sealed = manifest.is_component_capsule()
+            && has_larger_screen(&manifest.wit_interfaces)
+            && dir.join(&manifest.entrypoint).is_file();
+        if !sealed {
+            return None;
+        }
+    }
+    (manifest.role == CapsuleRole::Viewer).then_some(manifest)
 }
 
 pub(crate) fn list_viewer_bound_capsules(data_dir: &Path, viewer: &str) -> Vec<ViewerBoundCapsule> {
@@ -702,13 +944,10 @@ fn viewer_bound_capsules(
     manifests: &[CapsuleManifest],
     viewer: &str,
 ) -> Vec<ViewerBoundCapsule> {
-    let Some(viewer_capsule) = apps
-        .app(viewer)
-        .and_then(|(dir, _)| load_browser_capsule(&dir, viewer))
-        .filter(|capsule| capsule.manifest.role == CapsuleRole::Viewer)
-    else {
+    let Some(viewer_manifest) = apps.app(viewer).and_then(installed_viewer) else {
         return Vec::new();
     };
+    let screen = has_larger_screen(&viewer_manifest.wit_interfaces);
     let root = installed_capsules_root(data_dir);
     manifests
         .iter()
@@ -724,7 +963,8 @@ fn viewer_bound_capsules(
         .cloned()
         .map(|manifest| ViewerBoundCapsule {
             name: manifest.name,
-            window_policy: viewer_capsule.manifest.window_policy,
+            window_policy: viewer_manifest.window_policy,
+            screen,
             description: manifest.description,
             viewer: viewer.to_string(),
             entrypoint: manifest.entrypoint,
@@ -749,11 +989,16 @@ pub(crate) fn list_all_viewer_bound_capsules(data_dir: &Path) -> Vec<ViewerBound
 
 /// The entry of [`list_all_viewer_bound_capsules`] for one piece of content.
 pub(super) fn viewer_bound_capsule_for(data_dir: &Path, name: &str) -> Option<ViewerBoundCapsule> {
-    let (_, manifest) = InstalledApps::read(data_dir)?.app(name)?;
-    let viewer = manifest.viewer?;
-    launchable_browser_capsule_for(data_dir, &viewer, &crate::setup::detect_platform())
-        .filter(|capsule| capsule.role == CapsuleRole::Viewer)?;
-    resolve_viewer_bound_capsule(data_dir, name, &viewer)
+    let apps = InstalledApps::read(data_dir)?;
+    let content = apps.app(name)?;
+    let viewer = apps.app(content.1.viewer.as_deref()?)?;
+    launchable_entry(
+        data_dir,
+        &viewer.0,
+        &viewer.1,
+        &crate::setup::detect_platform(),
+    )?;
+    content_with_viewer(content, installed_viewer(viewer)?)
 }
 
 pub(crate) fn resolve_viewer_bound_capsule(
@@ -761,18 +1006,24 @@ pub(crate) fn resolve_viewer_bound_capsule(
     name: &str,
     viewer: &str,
 ) -> Option<ViewerBoundCapsule> {
-    let candidate = installed_active_capsule_dir(data_dir, name)?;
-    let manifest = load_capsule_manifest(&candidate, name)?;
-    let viewer_capsule = resolve_browser_capsule(data_dir, viewer).ok()?;
+    let apps = InstalledApps::read(data_dir)?;
+    content_with_viewer(apps.app(name)?, installed_viewer(apps.app(viewer)?)?)
+}
+
+fn content_with_viewer(
+    (candidate, manifest): (PathBuf, CapsuleManifest),
+    viewer_manifest: CapsuleManifest,
+) -> Option<ViewerBoundCapsule> {
+    let viewer = viewer_manifest.name.as_str();
     if manifest.role == CapsuleRole::Content
         && manifest.capsule_type == CapsuleType::Data
         && manifest.viewer.as_deref() == Some(viewer)
         && candidate.join(&manifest.entrypoint).is_file()
-        && viewer_capsule.manifest.role == CapsuleRole::Viewer
     {
         return Some(ViewerBoundCapsule {
             name: manifest.name,
-            window_policy: viewer_capsule.manifest.window_policy,
+            window_policy: viewer_manifest.window_policy,
+            screen: has_larger_screen(&viewer_manifest.wit_interfaces),
             description: manifest.description,
             viewer: viewer.to_string(),
             entrypoint: manifest.entrypoint,
@@ -789,8 +1040,10 @@ pub(crate) fn is_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
 }
 
 fn resolve_browser_capsule(data_dir: &Path, app: &str) -> Result<BrowserCapsule, StatusCode> {
-    let candidate = installed_active_capsule_dir(data_dir, app).ok_or(StatusCode::NOT_FOUND)?;
-    load_browser_capsule(&candidate, app).ok_or(StatusCode::NOT_FOUND)
+    let (dir, manifest) = InstalledApps::read(data_dir)
+        .and_then(|apps| apps.app(app))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    browser_capsule(&dir, manifest).ok_or(StatusCode::NOT_FOUND)
 }
 
 fn resolve_declared_asset_capsule(
@@ -798,8 +1051,9 @@ fn resolve_declared_asset_capsule(
     app: &str,
     requested_path: &str,
 ) -> Result<BrowserCapsule, StatusCode> {
-    let candidate = installed_active_capsule_dir(data_dir, app).ok_or(StatusCode::NOT_FOUND)?;
-    let manifest = load_capsule_manifest(&candidate, app).ok_or(StatusCode::NOT_FOUND)?;
+    let (candidate, manifest) = InstalledApps::read(data_dir)
+        .and_then(|apps| apps.app(app))
+        .ok_or(StatusCode::NOT_FOUND)?;
     let requested_relative = requested_path.trim();
     if !declared_content_icon_paths(&manifest)
         .into_iter()
@@ -883,8 +1137,22 @@ fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsule> {
-    let manifest = load_capsule_manifest(dir, expected_name)?;
+    browser_capsule(dir, load_capsule_manifest(dir, expected_name)?)
+}
+
+fn browser_capsule(dir: &Path, manifest: CapsuleManifest) -> Option<BrowserCapsule> {
+    let (root, entrypoint) = page_entry(dir, &manifest)?;
+    Some(BrowserCapsule {
+        root,
+        entrypoint,
+        manifest,
+    })
+}
+
+// The inventory already read and validated this manifest for this lookup.
+fn page_entry(dir: &Path, manifest: &CapsuleManifest) -> Option<(PathBuf, String)> {
     // A name-only document lookup has no proof of the pinned closure.
     if manifest.has_pinned_requirements() {
         return None;
@@ -894,11 +1162,7 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
         && manifest.entrypoint.ends_with(".html")
         && dir.join(&manifest.entrypoint).is_file()
     {
-        return Some(BrowserCapsule {
-            root: dir.to_path_buf(),
-            entrypoint: manifest.entrypoint.clone(),
-            manifest,
-        });
+        return Some((dir.to_path_buf(), manifest.entrypoint.clone()));
     }
 
     if manifest.is_component_capsule() {
@@ -908,11 +1172,7 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
     let browser_root = dir.join("browser");
     let browser_entrypoint = browser_root.join("index.html");
     if browser_entrypoint.is_file() {
-        return Some(BrowserCapsule {
-            root: browser_root,
-            entrypoint: "index.html".to_string(),
-            manifest,
-        });
+        return Some((browser_root, "index.html".to_string()));
     }
 
     None
@@ -921,7 +1181,107 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
+
+    #[test]
+    fn an_installed_services_component_cannot_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let name = crate::api::gateway::SHARING_APP;
+        activate_test_capsule(home.path(), name);
+        let dir = home.path().join("capsules").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("capsule.json"),
+            include_str!("../../../../../capsules/services/capsule.json"),
+        )
+        .unwrap();
+        let manifest = load_capsule_manifest(&dir, name).unwrap();
+        assert!(has_typed_frame(&manifest));
+        fs::write(dir.join(&manifest.entrypoint), b"\0asm").unwrap();
+        let platform = crate::setup::detect_platform();
+        assert!(launchable_browser_capsule(home.path(), (dir, manifest), &platform).is_none());
+    }
+
+    #[test]
+    fn old_archive_and_agent_pages_are_neither_offered_nor_served() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, role) in [
+            ("archive-manager", "viewer"),
+            ("agent-host", "app"),
+            ("people", "app"),
+            (crate::api::gateway::SHARING_APP, "app"),
+        ] {
+            write_test_wasm_browser_capsule(home.path(), name, name, role);
+            let apps = InstalledApps::read(home.path()).unwrap();
+            let (dir, manifest) = apps.app(name).unwrap();
+            assert!(manifest.agent.is_none());
+            assert!(dir.join("browser/index.html").is_file());
+            let platform = crate::setup::detect_platform();
+            assert!(launchable_browser_capsule(home.path(), (dir, manifest), &platform).is_none());
+            assert_eq!(
+                no_longer_a_page(name).unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
+    /// The emulator was a page. One of an earlier version still opens, and the
+    /// address of a sealed one says that it is none any more.
+    #[tokio::test]
+    async fn the_old_address_of_a_sealed_app_says_so_and_an_old_page_still_opens() {
+        let home = tempfile::tempdir().unwrap();
+        let ask = |path| {
+            let none = axum::http::HeaderMap::new();
+            let home = home.path();
+            async move {
+                let answer = serve_browser_capsule_path(home, &none, "gba-emulator", path).await;
+                let status = answer.status();
+                let body = axum::body::to_bytes(answer.into_body(), 1024).await;
+                (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+            }
+        };
+        write_test_wasm_browser_capsule(home.path(), "gba-emulator", "Games", "viewer");
+        assert_eq!(ask(None).await.0, StatusCode::OK);
+        let installed = home.path().join("capsules/gba-emulator");
+        fs::remove_dir_all(installed.join("browser")).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../capsules/gba-emulator/capsule.json");
+        fs::copy(source, installed.join("capsule.json")).unwrap();
+        for path in [None, Some("index.html"), Some("mgba.js")] {
+            let gone = "web_projection_removed: gba-emulator".to_string();
+            assert_eq!(ask(path).await, (StatusCode::NOT_FOUND, gone), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app4_sealed_wallet_retires_pages_but_keeps_its_icon() {
+        let home = tempfile::tempdir().unwrap();
+        activate_test_capsule(home.path(), "wallet");
+        let dir = home.path().join("capsules/wallet");
+        fs::create_dir_all(dir.join("icons")).unwrap();
+        fs::write(
+            dir.join("capsule.json"),
+            include_str!("../../../../../capsules/_next/wallet/capsule.json"),
+        )
+        .unwrap();
+        fs::write(dir.join("wallet.component.wasm"), b"\0asm").unwrap();
+        fs::write(dir.join("icons/icon-32.png"), b"icon").unwrap();
+        let gone = "web_projection_removed: wallet";
+        let headers = test_request_headers();
+        for (path, status, expected) in [
+            (None, StatusCode::NOT_FOUND, gone),
+            (Some("index.html"), StatusCode::NOT_FOUND, gone),
+            (Some("browser/index.html"), StatusCode::NOT_FOUND, gone),
+            (Some("icons/icon-32.png"), StatusCode::OK, "icon"),
+        ] {
+            let response = serve_browser_capsule_path(home.path(), &headers, "wallet", path).await;
+            assert_eq!(response.status(), status, "{path:?}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, expected, "{path:?}");
+        }
+    }
 
     #[tokio::test]
     async fn component_capsule_web_path_is_named_404() {
@@ -960,51 +1320,40 @@ mod tests {
                 .join("../../../capsules")
                 .join(app);
             assert!(!source.join("browser").exists());
+            // The older desktop and the windows of browser wallets are gone altogether.
+            if app == super::super::gateway::HOME_GUI_SHELL_ID
+                || super::super::gateway::is_wallet_connector_capsule_id(app)
+            {
+                assert!(!source.exists());
+                continue;
+            }
             let manifest = load_capsule_manifest(&source, app).unwrap();
             assert!(manifest.is_component_capsule());
             assert!(load_browser_capsule(&source, app).is_none());
-            assert_eq!(declared_content_icon_paths(&manifest).len(), 4);
+            // Agent Host has no launcher icon.
+            let icons = if app == "agent-host" { 0 } else { 4 };
+            assert_eq!(declared_content_icon_paths(&manifest).len(), icons);
         }
     }
 
-    #[test]
-    fn system_document_csp_allows_only_its_cutover_retry_script() {
-        let page = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../capsules/system/browser/index.html");
-        let html = fs::read_to_string(page).unwrap();
-        let marker = "<script type=\"module\" data-system-cutover-retry>";
-        let start = html.find(marker).expect("cutover retry script");
-        let rest = &html[start + marker.len()..];
-        let script = &rest[..rest.find("</script>").expect("script end")];
-        let digest = sha2::Sha256::digest(script.as_bytes());
-        let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
-        let exact = format!("'sha256-{encoded}'");
-        let stripped = script
-            .strip_prefix('\n')
-            .expect("cutover retry script starts with a newline");
-        assert_ne!(stripped.len(), script.len());
-        let stripped_digest = sha2::Sha256::digest(stripped.as_bytes());
-        let stripped_encoded = base64::engine::general_purpose::STANDARD.encode(stripped_digest);
-        let stripped_exact = format!("'sha256-{stripped_encoded}'");
-        assert!(
-            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&exact),
-            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
-        );
-        assert!(
-            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&stripped_exact),
-            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
-        );
-        let policy =
-            shell_content_security_policy(&test_request_headers(), "system", true, false).unwrap();
-        assert!(policy.contains(&exact));
-        assert!(policy.contains(&stripped_exact));
-        assert!(policy.contains(SYSTEM_CUTOVER_RETRY_SCRIPT_HASH));
-        let asset =
-            shell_content_security_policy(&test_request_headers(), "system", false, false).unwrap();
-        assert!(!asset.contains("sha256-"));
-        let home =
-            shell_content_security_policy(&test_request_headers(), "home", true, false).unwrap();
-        assert!(!home.contains("sha256-"));
+    #[tokio::test]
+    async fn wallets_of_the_browser_have_no_page_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        for app in ["wallet-metamask", "wallet-unisat"] {
+            write_test_wasm_browser_capsule(dir.path(), app, "Wallet", "app");
+            let response =
+                serve_browser_capsule_path(dir.path(), &axum::http::HeaderMap::new(), app, None)
+                    .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{app}");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                format!("web_projection_removed: {app}")
+            );
+            let root = serve_browser_app_root(AxumPath(app.to_string())).await;
+            assert_eq!(root.status(), StatusCode::NOT_FOUND, "{app}");
+        }
     }
 
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;
@@ -1337,6 +1686,68 @@ mod tests {
         );
     }
 
+    /// A page of 1.7 MB of text took a phone on a poor line 9 s of loading. The same files go out
+    /// packed there, and as they are on this computer itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn page_text_is_packed_for_a_browser_that_is_not_on_this_computer() {
+        let data_dir = tempfile::tempdir().unwrap();
+        write_test_browser_capsule(data_dir.path(), "test-browser", "Browser test", "app");
+        let folder = data_dir.path().join("capsules/test-browser");
+        let text = "export const words = 'the same words again and again';\n".repeat(200);
+        fs::write(folder.join("browser.js"), &text).unwrap();
+        fs::write(folder.join("small.js"), "export {};\n").unwrap();
+        fs::write(folder.join("picture.png"), &text).unwrap();
+        let get = |host: &'static str, encodings: Option<&'static str>, file: &'static str| {
+            let data_dir = data_dir.path().to_owned();
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert("host", host.parse().unwrap());
+                if let Some(encodings) = encodings {
+                    headers.insert("accept-encoding", encodings.parse().unwrap());
+                }
+                let query = Some("v=browser-20260907c");
+                let answer = serve_checked_capsule_asset(
+                    &data_dir,
+                    &headers,
+                    "test-browser",
+                    Some(file),
+                    query,
+                )
+                .await;
+                assert_eq!(answer.status(), StatusCode::OK);
+                let names_it = answer.headers().contains_key("vary");
+                assert_eq!(names_it, host == "home.example");
+                let packed = answer.headers().get("content-encoding").cloned();
+                let etag = answer.headers().get("etag").cloned();
+                let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (packed, body, etag)
+            }
+        };
+        let away = "home.example";
+        let (packed, body, tag) = get(away, Some("gzip, deflate, br"), "browser.js").await;
+        assert_eq!(packed.unwrap(), "gzip");
+        assert!(body.len() * 10 < text.len());
+        let mut opened = String::new();
+        let mut reader = flate2::read::GzDecoder::new(body.as_ref());
+        std::io::Read::read_to_string(&mut reader, &mut opened).unwrap();
+        assert_eq!(opened, text);
+        for (host, encodings, file) in [
+            ("localhost:8090", Some("gzip, deflate, br"), "browser.js"),
+            (away, None, "browser.js"),
+            (away, Some("br, gzip;q=0"), "browser.js"),
+            (away, Some("gzip"), "small.js"),
+            (away, Some("gzip"), "picture.png"),
+        ] {
+            let (packed, body, other) = get(host, encodings, file).await;
+            assert!(packed.is_none(), "{host} {encodings:?} {file}");
+            assert_eq!(body, fs::read(folder.join(file)).unwrap());
+            assert_ne!(other, tag);
+        }
+    }
+
     /// DEMO-ISSUES A: the Elacity Player attaches every protected video
     /// through `URL.createObjectURL(MediaSource)` (player.js:1041-1043). Its
     /// document is served by the viewer branch, not the generic app path
@@ -1479,12 +1890,15 @@ mod tests {
     #[test]
     fn source_only_capsules_are_not_apps_or_viewer_content() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_test_components_manifest(data_dir.path(), &["browser", "gba-emulator", "gba-ucity"]);
+        write_test_components_manifest(
+            data_dir.path(),
+            &["browser", "gba-emulator", "gba-nonogram"],
+        );
 
         assert!(resolve_browser_capsule(data_dir.path(), "browser").is_err());
         assert!(resolve_browser_capsule(data_dir.path(), "gba-emulator").is_err());
         assert!(
-            resolve_viewer_bound_capsule(data_dir.path(), "gba-ucity", "gba-emulator").is_none()
+            resolve_viewer_bound_capsule(data_dir.path(), "gba-nonogram", "gba-emulator").is_none()
         );
         assert!(list_launchable_browser_capsules(data_dir.path()).is_empty());
     }
@@ -1588,39 +2002,38 @@ mod tests {
         assert_browser_admission_refusal(&home.data).await;
     }
 
-    /// Home starts Runtime as soon as it sets the shell iframe's URL. Publish
-    /// its coordinates between the two checks of the same script request.
+    /// Home starts Runtime as soon as its page asks for the desktop. Publish the
+    /// coordinates between the two checks of the same script request.
     #[cfg(unix)]
     #[tokio::test]
-    async fn installed_home_gui_serves_shell_script_while_runtime_publishes_coordinates() {
+    async fn installed_home_serves_the_desktop_while_runtime_publishes_coordinates() {
         use std::os::unix::fs::PermissionsExt;
 
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home-gui");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home");
         let archive = crate::setup::tests::pack_tree(&source, "pkg");
-        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
-            "home-gui", archive,
-        );
+        let (home, _) =
+            crate::setup::release_closure_tests::install_browser_admission_fixture("home", archive);
         let data = &home.data;
         fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
         crate::setup::wait_until_browser_stamps_are_stable(data);
         let headers = test_request_headers();
-        let page = serve_browser_capsule_path(data, &headers, "home-gui", None).await;
-        assert_eq!(page.status(), StatusCode::OK);
-        let script = "home-gui-shell.js";
-        let path = data.join("capsules/home-gui/browser").join(script);
+        let script = "gui/desk/here.js";
+        let served = serve_checked_capsule_asset(data, &headers, "home", Some(script), None).await;
+        assert_eq!(served.status(), StatusCode::OK);
+        let path = data.join("capsules/home/browser").join(script);
         let expected = fs::read(source.join("browser").join(script)).unwrap();
-        let admission = crate::setup::admit_browser_capsule_folder(data, "home-gui")
+        let admission = crate::setup::admit_browser_capsule_folder(data, "home")
             .await
             .unwrap();
         fs::write(crate::runtime_control::home_runtime_coord_path(data), b"{}").unwrap();
         let bytes = admission
             .read_asset(path.clone())
             .await
-            .expect("GET /apps/home-gui/home-gui-shell.js must survive Runtime startup");
+            .expect("GET /apps/home/gui/desk/here.js must survive Runtime startup");
         assert_eq!(bytes, expected);
 
         // A change to the root's own permissions still invalidates the read.
-        let admission = crate::setup::admit_browser_capsule_folder(data, "home-gui")
+        let admission = crate::setup::admit_browser_capsule_folder(data, "home")
             .await
             .unwrap();
         let original = fs::metadata(data).unwrap().permissions();
@@ -1633,7 +2046,7 @@ mod tests {
         let response = serve_checked_capsule_asset(
             data,
             &headers,
-            "home-gui",
+            "home",
             Some(script),
             Some("v=home-20261110a"),
         )
@@ -1653,14 +2066,15 @@ mod tests {
     async fn installed_system_page_opens_while_home_saves_sign_in_state() {
         use tower::ServiceExt;
 
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/system");
+        // Home draws its own page for System, and this is a part of it.
+        let part = "settings/page.js";
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home");
         let archive = crate::setup::tests::pack_tree(&source, "pkg");
-        let (home, _) = crate::setup::release_closure_tests::install_browser_admission_fixture(
-            "system", archive,
-        );
+        let (home, _) =
+            crate::setup::release_closure_tests::install_browser_admission_fixture("home", archive);
         let auth = home.data.join("ElastOS/System/Auth");
         fs::create_dir_all(&auth).unwrap();
-        let expected = fs::read(source.join("browser/index.html")).unwrap();
+        let expected = fs::read(source.join("browser").join(part)).unwrap();
         let router = crate::api::gateway::gateway_router(GatewayState {
             provider_registry: None,
             collaboration_chat_product_port: None,
@@ -1674,7 +2088,7 @@ mod tests {
             data_dir: home.data.clone(),
         });
         let page = || async {
-            let request = axum::http::Request::get("/apps/system/")
+            let request = axum::http::Request::get(format!("/apps/home/{part}"))
                 .header("host", "localhost")
                 .body(axum::body::Body::empty())
                 .unwrap();
@@ -1845,6 +2259,57 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    const REPAIR_ADVICE: &str = "The files for this page have changed. Stop Home and start it again to repair the page offline. Your files stay in place.";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_explains_offline_repair_only_with_a_verified_archive() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home");
+        let (home, row) = crate::setup::release_closure_tests::install_browser_admission_fixture(
+            "home",
+            crate::setup::tests::pack_tree(&source, "pkg"),
+        );
+        let data = &home.data;
+        let archive = crate::release_closure::archive_path(data, &row).unwrap();
+        let signed = fs::read(&archive).unwrap();
+        let stray = data.join("capsules/home/.DS_Store");
+        let headers = test_request_headers();
+        let read = |asset: Option<&'static str>| {
+            let headers = &headers;
+            async move {
+                let page = serve_browser_capsule_path(data, headers, "home", asset).await;
+                let status = page.status();
+                let bytes = axum::body::to_bytes(page.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, bytes.to_vec())
+            }
+        };
+        let original = (
+            StatusCode::OK,
+            fs::read(source.join("browser/index.html")).unwrap(),
+        );
+        let empty = (StatusCode::NOT_FOUND, Vec::new());
+        let advice = (StatusCode::NOT_FOUND, REPAIR_ADVICE.as_bytes().to_vec());
+        assert_eq!(read(None).await, original);
+        fs::write(&stray, b"Finder").unwrap();
+        assert_eq!(read(None).await, advice);
+        assert_eq!(read(Some("app.js")).await, empty);
+        let mut damaged = signed.clone();
+        damaged[0] ^= 1;
+        fs::write(&archive, damaged).unwrap();
+        assert_eq!(read(None).await, empty);
+        fs::remove_file(&archive).unwrap();
+        assert_eq!(read(None).await, empty);
+        fs::write(&archive, signed).unwrap();
+        assert_eq!(read(None).await, advice);
+        fs::remove_file(stray).unwrap();
+        assert_eq!(read(None).await, original);
+        fs::remove_file(archive).unwrap();
+        assert_eq!(read(None).await, empty);
+    }
+
     /// Host symlinks on release inputs are not a cache key. `/home/` still serves.
     /// The signed binary path stays a regular file: the release reader refuses a
     /// symlink there.
@@ -1909,10 +2374,13 @@ mod tests {
         .unwrap();
         let response = page().await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap()
+                .as_ref(),
+            REPAIR_ADVICE.as_bytes()
+        );
     }
 
     #[cfg(unix)]
@@ -2531,10 +2999,10 @@ mod tests {
     #[tokio::test]
     async fn trusted_shell_documents_allow_only_the_home_host_to_embed_them() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_test_wasm_browser_capsule(data_dir.path(), "home-gui", "Home GUI", "shell");
+        write_test_wasm_browser_capsule(data_dir.path(), "test-view", "Test view", "shell");
 
         {
-            let shell = "home-gui";
+            let shell = "test-view";
             let response =
                 serve_browser_capsule_path(data_dir.path(), &test_request_headers(), shell, None)
                     .await;
@@ -2564,13 +3032,13 @@ mod tests {
     #[tokio::test]
     async fn shell_tls_document_allows_only_its_same_origin_socket() {
         let data_dir = tempfile::tempdir().unwrap();
-        write_test_wasm_browser_capsule(data_dir.path(), "home-gui", "Home GUI", "shell");
+        write_test_wasm_browser_capsule(data_dir.path(), "test-view", "Test view", "shell");
         let mut headers = test_request_headers();
         headers.insert("host", "home.example.test".parse().unwrap());
         headers.insert("origin", "https://home.example.test".parse().unwrap());
 
         let response =
-            serve_browser_capsule_path(data_dir.path(), &headers, "home-gui", None).await;
+            serve_browser_capsule_path(data_dir.path(), &headers, "test-view", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let csp = response
             .headers()
@@ -2589,7 +3057,7 @@ mod tests {
             ("documents", true, false, ""),
             ("home", false, false, ""),
             (
-                "home-gui",
+                "test-view",
                 true,
                 true,
                 "; frame-ancestors http://localhost:61180",
@@ -2608,19 +3076,27 @@ mod tests {
     #[tokio::test]
     async fn viewer_documents_keep_their_stricter_policy_on_each_document_route() {
         let data_dir = tempfile::tempdir().unwrap();
-        for (app, script_extra, img_extra, media) in [
+        for (app, script_extra, img_extra, media, ancestors) in [
             (
                 "gba-emulator",
                 " 'wasm-unsafe-eval'",
                 "",
                 "worker-src 'none'; media-src 'none'",
+                "",
             ),
-            ("elacity-player", "", "", "media-src HOME blob:"),
+            (
+                "elacity-player",
+                "",
+                "",
+                "media-src HOME blob:",
+                "; frame-ancestors 'none'",
+            ),
             (
                 "elacity-reader",
                 " 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='",
                 " blob:",
                 "worker-src 'none'; media-src 'none'",
+                "; frame-ancestors 'none'",
             ),
         ] {
             write_test_wasm_browser_capsule(data_dir.path(), app, "Viewer", "viewer");
@@ -2639,7 +3115,7 @@ mod tests {
                 headers.insert("host", host.parse().unwrap());
                 headers.insert("origin", origin.parse().unwrap());
                 let media = media.replace("HOME", &origin);
-                let expected = format!("sandbox allow-scripts allow-forms allow-downloads; default-src {origin}; script-src 'self'{script_extra} {origin}; style-src {origin}; img-src {origin} data:{img_extra}; connect-src {origin}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
+                let expected = format!("sandbox allow-scripts allow-forms allow-downloads; default-src {origin}; script-src 'self'{script_extra} {origin}; style-src {origin}; img-src {origin} data:{img_extra}; connect-src {origin}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'{ancestors}");
                 for path in [None, Some("index.html"), Some("details.html")] {
                     let response =
                         serve_browser_capsule_path(data_dir.path(), &headers, app, path).await;
@@ -2647,6 +3123,28 @@ mod tests {
                     assert_eq!(response.headers()["content-security-policy"], expected);
                 }
             }
+        }
+    }
+
+    /// The page tests open the five pages under the rules of this list, and a
+    /// page has none of its own: Safari never matches 'self' there.
+    #[test]
+    fn the_five_pages_in_a_tab_have_the_rules_that_their_tests_use() {
+        let list = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../scripts/fixtures/tab-rules.json"
+        ));
+        let list: BTreeMap<String, String> = serde_json::from_str(list).unwrap();
+        assert_eq!(list.len(), 5);
+        for (app, rules) in list {
+            assert!(super::super::gateway::gateway_home_tab::is_tab_app(&app));
+            let served =
+                shell_content_security_policy(&test_request_headers(), &app, true, false).unwrap();
+            assert_eq!(
+                served,
+                rules.replace("HOME", "http://localhost:61180"),
+                "{app}"
+            );
         }
     }
 
@@ -3087,8 +3585,76 @@ mod tests {
             .any(|capsule| capsule.name == WALLET_WALLETCONNECT_CAPSULE_ID));
     }
 
-    /// The app for agents that ships with Home: installed like any other, and
-    /// not among those that a person opens. Without its agent part it would be.
+    /// Agent Host is installed with Home and is not among the apps to open. The
+    /// same app without its agent part is.
+    #[test]
+    fn the_app_of_an_agent_is_not_among_the_apps_to_open() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("capsules/agent-host");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("agent-host.component.wasm"), b"\0asm").unwrap();
+        let rows = include_str!("../../../../../components.json");
+        fs::write(home.path().join("components.json"), rows).unwrap();
+        let shipped = include_str!("../../../../../capsules/agent-host/capsule.json");
+        let mut manifest: serde_json::Value = serde_json::from_str(shipped).unwrap();
+        let mut offered = || {
+            fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+            manifest.as_object_mut().unwrap().remove("agent");
+            assert!(load_capsule_manifest(&folder, "agent-host").is_some());
+            let apps = list_launchable_browser_capsules(home.path());
+            apps.iter().any(|app| app.name == "agent-host")
+        };
+        assert!(!offered(), "with its agent part");
+        assert!(offered(), "without it");
+    }
+
+    #[test]
+    fn sealed_home_desk_opens_as_a_home_view_only() {
+        let root = tempfile::tempdir().unwrap();
+        activate_test_capsule(root.path(), "home-desk");
+        let dir = root.path().join("capsules/home-desk");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("capsule.json"),
+            include_str!("../../../../../capsules/home-desk/capsule.json"),
+        )
+        .unwrap();
+        fs::write(dir.join("home-desk.component.wasm"), b"\0asm").unwrap();
+        let mut manifest = load_capsule_manifest(&dir, "home-desk").unwrap();
+        assert!(!is_typed_frame_contract(
+            manifest.runtime_abi.as_ref(),
+            &manifest.wit_interfaces,
+        ));
+        let desk = launchable_browser_capsule_for(root.path(), "home-desk", "linux-amd64").unwrap();
+        assert!(desk.typed_frame);
+        assert!(!desk.screen);
+        let abi = manifest.runtime_abi.take();
+        assert!(!has_typed_frame(&manifest));
+        manifest.runtime_abi = abi;
+        manifest.name = "other-shell".into();
+        assert!(!has_typed_frame(&manifest));
+        manifest.name = "home-desk".into();
+        manifest.role = CapsuleRole::App;
+        assert!(!has_typed_frame(&manifest));
+    }
+
+    #[test]
+    fn only_a_screen_package_offers_a_frame() {
+        let abi = elastos_common::CapsuleRuntimeAbi::ElastosComponentV1;
+        let core = "elastos:core@0.1";
+        for names in [vec![core], vec![core, "elastos:modules@0.1"]] {
+            let pins = elastos_common::named_interfaces(&names);
+            assert!(!is_typed_frame_contract(Some(&abi), &pins));
+        }
+        for ui in ["elastos:ui@0.2", "elastos:ui@0.3"] {
+            let pins = elastos_common::named_interfaces(&[core, ui]);
+            assert!(is_typed_frame_contract(Some(&abi), &pins));
+            assert!(!is_typed_frame_contract(None, &pins));
+        }
+    }
+
+    /// The helper has no screen. Even one with a screen runs only as an agent
+    /// until its agent part is removed.
     #[test]
     fn an_app_for_agents_is_not_launchable() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -3097,10 +3663,19 @@ mod tests {
         let dir = data_dir.path().join("capsules/helper");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("helper.component.wasm"), b"\0asm").unwrap();
-        let mut manifest: serde_json::Value = serde_json::from_str(shipped).unwrap();
-        for (agent, listed) in [(true, false), (false, true)] {
+        let manifest: serde_json::Value = serde_json::from_str(shipped).unwrap();
+        for (agent, screen, listed) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
+            let mut manifest = manifest.clone();
             if !agent {
                 manifest.as_object_mut().unwrap().remove("agent").unwrap();
+            }
+            if screen {
+                manifest["wit_interfaces"] = serde_json::json!(elastos_common::app_interfaces());
             }
             fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
             assert!(load_capsule_manifest(&dir, "helper").is_some(), "{agent}");
@@ -3108,6 +3683,24 @@ mod tests {
             let found = found.iter().any(|capsule| capsule.name == "helper");
             assert_eq!(found, listed, "{agent}");
         }
+    }
+
+    #[test]
+    fn sealed_browser_can_use_a_remote_engine_on_linux_amd64() {
+        let root = tempfile::tempdir().unwrap();
+        activate_test_capsule(root.path(), "browser");
+        let dir = root.path().join("capsules/browser");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("capsule.json"),
+            include_str!("../../../../../capsules/browser/sealed/capsule.json"),
+        )
+        .unwrap();
+        fs::write(dir.join("browser.component.wasm"), b"\0asm").unwrap();
+        assert!(!crate::setup::browser_available("linux-amd64"));
+        let app = launchable_browser_capsule_for(root.path(), "browser", "linux-amd64").unwrap();
+        assert!(app.screen);
+        assert!(launchable_browser_capsule_for(root.path(), "browser", "darwin-amd64").is_none());
     }
 
     #[test]
@@ -3229,6 +3822,43 @@ mod tests {
         }
         fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
         assert!(resolve_browser_capsule(root.path(), "system").is_ok());
+    }
+
+    #[test]
+    fn page_and_launch_each_read_the_current_manifest_once() {
+        use crate::api::capsule_inventory::MANIFEST_READS;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let platform = crate::setup::detect_platform();
+        for title in ["First", "Changed"] {
+            write_test_browser_capsule(data, "notes", title, "app");
+            let before = MANIFEST_READS.get();
+            let page = resolve_browser_capsule(data, "notes").unwrap();
+            assert_eq!(page.manifest.description.as_deref(), Some(title));
+            assert_eq!(MANIFEST_READS.get() - before, 1);
+            let before = MANIFEST_READS.get();
+            let app = launchable_browser_capsule_for(data, "notes", &platform).unwrap();
+            assert_eq!(app.description.as_deref(), Some(title));
+            assert_eq!(MANIFEST_READS.get() - before, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_content_lookup_reads_one_inventory_and_both_manifests_once() {
+        use crate::api::capsule_inventory::{readings, MANIFEST_READS};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        write_test_browser_capsule(data, "viewer", "Viewer", "viewer");
+        write_test_viewer_capsule(data, "content", "viewer", "game.gba", "Content");
+        let inventories = readings(data);
+        let before = MANIFEST_READS.get();
+        let content = viewer_bound_capsule_for(data, "content").unwrap();
+        assert_eq!(content.viewer, "viewer");
+        assert_eq!(readings(data) - inventories, 1);
+        assert_eq!(MANIFEST_READS.get() - before, 2);
+        write_test_browser_capsule(data, "viewer", "Changed", "app");
+        assert!(viewer_bound_capsule_for(data, "content").is_none());
     }
 
     #[test]

@@ -135,9 +135,32 @@ pub(crate) fn listed_address_client_builder() -> reqwest::ClientBuilder {
 /// carries one of Home's tokens. It goes there directly: through no proxy of
 /// this computer's settings, and to no address that an answer names.
 pub fn reqwest_loopback_client_builder() -> reqwest::ClientBuilder {
+    #[cfg(test)]
+    LOOPBACK_CLIENTS.set(LOOPBACK_CLIENTS.get() + 1);
     reqwest_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+}
+
+/// One client of [`reqwest_loopback_client_builder`] for the short looks that
+/// Home repeats while it is open. Each look has two seconds and a connection of
+/// its own, as with a client made for that look alone.
+pub(crate) fn short_loopback_client() -> reqwest::Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest_loopback_client_builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .pool_max_idle_per_host(0)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many loopback clients this thread began to make.
+    pub(crate) static LOOPBACK_CLIENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Returns a `reqwest::blocking::ClientBuilder` preconfigured with the ElastOS
@@ -506,6 +529,7 @@ mod tests {
     }
 
     fn spawn_isolated_tls_child(test_name: &str, mode: &str, tls_pq: Option<&str>) {
+        use elastos_common::test_process::TestCommand as _;
         let exe = std::env::current_exe().expect("test binary");
         let mut command = std::process::Command::new(exe);
         command
@@ -517,7 +541,9 @@ mod tests {
         } else {
             command.env_remove("ELASTOS_TLS_PQ");
         }
-        let output = command.output().expect("isolated tls_provider test");
+        let output = command
+            .test_output()
+            .unwrap_or_else(|error| panic!("isolated tls_provider test: {error}"));
         let text = format!(
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1326,7 +1352,13 @@ fn bad_wrapped_with_later_provider() {
         for name in ["no_proxy", "NO_PROXY", "REQUEST_METHOD"] {
             child.env_remove(name);
         }
-        let output = child.env(HOME, home).output().await.unwrap();
+        let output = tokio::time::timeout(
+            elastos_common::test_process::LIMIT,
+            child.env(HOME, home).kill_on_drop(true).output(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("loopback client test timed out"))
+        .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && text.contains("1 passed"),
@@ -1472,6 +1504,10 @@ fn bad_wrapped_with_later_provider() {
         // on ring today. Any new crate (or duplicate crate version) pulling in
         // ring fails this test until reviewed or switched to aws-lc-rs.
         const ALLOWED_RING_DEPENDENTS: &[&str] = &[
+            // The envelope and the sign-in of WalletConnect: ChaCha20-Poly1305,
+            // HKDF and Ed25519, and no TLS. Its line to the relay is opened by
+            // elastos-server with process_provider().
+            "elastos-phone-wallet",
             // QUIC protocol crate under iroh; iroh/tls-ring enables rustls-ring
             // alongside rustls-aws-lc-rs while product Endpoint::builder calls
             // pass process_provider() explicitly.

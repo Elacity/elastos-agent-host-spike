@@ -222,6 +222,20 @@ fn places() -> Vec<Place> {
             "the running elastos program itself as browser front; no capsule bytes",
         ),
         place(
+            "elastos-server/src/key_keeper/home.rs",
+            "begin",
+            "spawn()".to_string(),
+            1,
+            "the running elastos program itself as key keeper; no capsule bytes",
+        ),
+        place(
+            "elastos-server/src/photo_reader.rs",
+            "start",
+            "spawn()".to_string(),
+            1,
+            "the running elastos program itself as photo reader; no capsule bytes",
+        ),
+        place(
             "elastos-server/src/protected_content_runtime/media_tool_start.rs",
             "run_version",
             "spawn()".to_string(),
@@ -251,13 +265,6 @@ fn places() -> Vec<Place> {
             1,
             "held descriptor; signed release or explicit source Home dev image",
         ),
-        place(
-            "elastos-server/src/carrier.rs",
-            "start_carrier_node_with_network",
-            "spawn()".to_string(),
-            1,
-            "Carrier network router; outside capsule start",
-        ),
         // Both serve paths retired the shell process. Keep the signed starts at zero.
         place(
             "elastos-server/src/main.rs",
@@ -281,11 +288,25 @@ fn places() -> Vec<Place> {
             "Browser setup helper; outside capsule start",
         ),
         place(
+            "elastos-server/src/first_update.rs",
+            "start_keeper",
+            "spawn()".to_string(),
+            1,
+            "the running program by its second name; the updater checked it",
+        ),
+        place(
             "elastos-server/src/update_controller/child.rs",
             "spawn_inner",
             "spawn()".to_string(),
             1,
             "held signed executable and owned update child process",
+        ),
+        place(
+            "elastos-server/src/computer_sleep.rs",
+            "start",
+            "spawn()".to_string(),
+            1,
+            "the system's own sleep tools, by fixed places; outside capsule start",
         ),
         place(
             "elastos-server/src/protected_content_config.rs",
@@ -377,10 +398,10 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            // The two model starts use spawn_confined_model. The scanner
-            // still labels that prefix as the plain spawn.
-            2,
-            "CID+DID+closure; model: confined macOS and Linux starts",
+            // The model start uses spawn_confined_model. The scanner still
+            // labels that prefix as the plain spawn.
+            1,
+            "CID+DID+closure; model: one confined start on macOS and Linux",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -440,7 +461,7 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "spawn_did_provider",
             [spawn.as_str(), "_confined"].concat(),
             1,
             "CID+DID+closure and confined storage",
@@ -475,7 +496,7 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/server_infra.rs",
-            "start_wallet_provider",
+            "spawn_wallet_provider",
             [spawn.as_str(), "_confined"].concat(),
             1,
             "CID+DID+closure and confined storage",
@@ -786,6 +807,41 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "the import",
     ),
     (
+        "elastos-component-worker/src/load.rs",
+        "answer",
+        "SpaceProgram",
+        2,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-abilities/src/lib.rs",
+        "change",
+        "prepare",
+        1,
+        "no app: the next list of parts, beside the one that counts",
+    ),
+    (
+        "elastos-abilities/src/program.rs",
+        "new",
+        "from_binary",
+        1,
+        "inside the confined worker, on the bytes Home sent: only it has this module",
+    ),
+    (
+        "elastos-compute/src/providers/space_program.rs",
+        "",
+        "SpaceProgram",
+        2,
+        "the type itself, which only the worker program makes",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "SpaceProgram",
+        1,
+        "the name the worker program uses",
+    ),
+    (
         "elastos-component-worker/src/resident.rs",
         "",
         "AppCode",
@@ -1053,6 +1109,13 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "elastos-compute/src/providers/component.rs",
+        "check_v2_startable",
+        "prepare",
+        1,
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
         "compile_ahead",
         "prepare",
         1,
@@ -1192,6 +1255,20 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "inside the confined worker; the part was admitted with its app",
     ),
     (
+        "elastos-compute/src/providers/space_program.rs",
+        "",
+        "compile_part",
+        1,
+        "the import",
+    ),
+    (
+        "elastos-compute/src/providers/space_program.rs",
+        "new",
+        "compile_part",
+        1,
+        "no app, and in Home itself: a WebSpace that people built, only with the owner's switch, their yes to this file and its operator's signature",
+    ),
+    (
         "elastos-server/src/api/agent_plane.rs",
         "app_provider",
         "app_provider",
@@ -1206,7 +1283,7 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "builds the provider; its Runtime admits each start",
     ),
     (
-        "elastos-server/src/api/gateway.rs",
+        "elastos-server/src/api/gateway_home_apps.rs",
         "app_checker",
         "app_provider",
         1,
@@ -1416,6 +1493,7 @@ const COMPILER_NAMES: &[&str] = &[
     "compile_component",
     "compile_app",
     "compile_part",
+    "SpaceProgram",
     "run_v1",
     "run_v1_app",
     "run_v2_guest",
@@ -1444,10 +1522,20 @@ const ENGINE_FILES: &[&str] = &[
     "elastos-compute/src/providers/component.rs",
     "elastos-compute/src/providers/component/access.rs",
     "elastos-compute/src/providers/component/app_bus.rs",
+    "elastos-compute/src/providers/component/call.rs",
+    "elastos-compute/src/providers/component/commands.rs",
+    "elastos-compute/src/providers/component/desk.rs",
+    "elastos-compute/src/providers/component/files.rs",
     "elastos-compute/src/providers/component/guest_clock.rs",
+    "elastos-compute/src/providers/component/handles.rs",
+    "elastos-compute/src/providers/component/larger.rs",
+    "elastos-compute/src/providers/component/messages.rs",
+    "elastos-compute/src/providers/component/people.rs",
     "elastos-compute/src/providers/component/worker.rs",
     "elastos-compute/src/providers/fuel_bucket.rs",
     "elastos-compute/src/providers/module_instantiate.rs",
+    "elastos-compute/src/providers/space_program.rs",
+    "elastos-abilities/src/program.rs",
 ];
 
 /// The code without the white space that Rust allows around `::` and `as` and
@@ -1552,10 +1640,12 @@ fn compiler_mentions(
     found
 }
 
-/// The sources of Home, the Runtime, the provider and the worker program.
+/// The sources of Home, the Runtime, the provider, the parts that describe
+/// themselves and the worker program.
 fn compiler_sources() -> BTreeMap<String, String> {
     sources_with(&[
         "elastos-compute/src/lib.rs",
+        "elastos-abilities/src/lib.rs",
         "elastos-component-worker/src/main.rs",
     ])
 }
@@ -1660,6 +1750,14 @@ fn an_added_way_to_a_compiler_is_found() {
             "use wasmtime::component::Component as C; C::new(&e, b);",
         ),
         ("api/gateway.rs", "provider.prepare(bytes, manifest);"),
+        (
+            "built_webspaces/space.rs",
+            "SpaceProgram::new(&sealed.wasm);",
+        ),
+        (
+            "../../elastos-abilities/src/sandbox.rs",
+            "Component::from_binary(&engine()?, program);",
+        ),
         (
             "main.rs",
             "ComponentProvider::prepare(&c, bytes, manifest);",

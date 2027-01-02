@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { browserWaitTimeoutMs } from "./lib/browser-wait-timeout.mjs";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
 import { observeCopiedFeedback } from "./lib/wallet-copy-feedback.mjs";

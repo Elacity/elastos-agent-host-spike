@@ -1,3 +1,4 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20261225a";
 
@@ -43,7 +44,7 @@ export function createWalletFlows({
       title,
       safe ? String(message ?? "") : publicWalletText(message),
       [],
-      [modalButton("Done", closeModal)],
+      [modalButton(say("wallet.done"), closeModal)],
       { surface: "modal" },
     );
   }
@@ -74,7 +75,7 @@ export function createWalletFlows({
     return Boolean(heroNode && heroBackNode && /^(Send|Receive)\b/i.test(String(title || "")));
   }
 
-  function openFlowModal(title, subtitle, nodes, actions = [modalButton("Cancel", closeModal, true)], options = {}) {
+  function openFlowModal(title, subtitle, nodes, actions = [modalButton(say("wallet.cancel"), closeModal, true)], options = {}) {
     const useAccounts = shouldUseAccountsFlip(title, options);
     const useHero = !useAccounts && shouldUseHeroFlip(title, options);
     const host = useAccounts ? accountsBackNode : useHero ? heroBackNode : modalNode;

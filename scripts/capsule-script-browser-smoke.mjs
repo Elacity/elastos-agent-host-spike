@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { describe } from 'node:test';
 import { createServer } from 'node:http';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from './product-smoke-browser.mjs';
 
@@ -46,15 +46,9 @@ try {
       assert.equal(await control.evaluate(() => globalThis.foreignScriptExecuted), true);
       await control.close();
       const page = await context.newPage();
-      const policies = new Map();
-      page.on('response', response => {
-        if (response.request().resourceType() === 'document') {
-          policies.set(new URL(response.url()).pathname, response.headers()['content-security-policy']);
-        }
-      });
       const host = await page.goto(`${origin}/home/`, { waitUntil: 'domcontentloaded' });
       assert.equal(host.status(), 200);
-      assert.equal(host.headers()['content-security-policy'], "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+      assert.equal(host.headers()['content-security-policy'], "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
       // Documents is a typed Bus v2 app; its web projection is a named refusal,
       // not a generic missing-capsule 404.
       for (const path of ['/apps/documents/', '/apps/documents/documents.js']) {
@@ -62,42 +56,43 @@ try {
         assert.equal(removed.status(), 404, `${path}: removed web projection status`);
         assert.equal(await removed.text(), 'web_projection_removed: documents', `${path}: named refusal`);
       }
-      for (const app of ['home-gui', 'library', 'gba-emulator', 'elacity-player']) {
+      // Home draws everything itself. A frame that somebody puts into its page stays empty, also for Home's own address:
+      // the page's rules refuse it, and the server is not even asked.
+      for (const inside of [`${origin}/healthz`, `${origin}/apps/elacity-player/`, `${origin}/home/`]) {
+        let asked = 0;
+        const counts = request => { if (request.url() === inside) asked += 1; };
+        page.on('request', counts);
+        const refused = await page.evaluate(url => new Promise(resolve => {
+          const timer = setTimeout(() => resolve(null), 5000);
+          document.addEventListener('securitypolicyviolation', event => {
+            if (event.effectiveDirective === 'frame-src') { clearTimeout(timer); resolve(event.effectiveDirective); }
+          }, { once: true });
+          const frame = document.createElement('iframe');
+          frame.className = 'planted-frame';
+          frame.src = url;
+          document.body.append(frame);
+        }), inside);
+        assert.equal(refused, 'frame-src', `${inside} in a frame of Home is refused by its rules`);
+        await page.waitForTimeout(300);
+        assert.equal(asked, 0, `${inside}: nobody asked the server for the content of the frame`);
+        assert.equal(await page.evaluate(() => {
+          try { return document.querySelector('.planted-frame').contentDocument?.body?.textContent || ''; } catch { return ''; }
+        }), '', 'the frame has content');
+        page.off('request', counts);
+        await page.evaluate(() => document.querySelector('.planted-frame').remove());
+      }
+      console.log(`BOUNDARY ${engine} home: no frame inside`);
+      // The five apps with a page of their own stand in a tab.
+      const rules = JSON.parse(await readFile(new URL('./fixtures/tab-rules.json', import.meta.url), 'utf8'));
+      // Custody is offered only where the owner has protected content on (home-tab-pages-smoke.mjs opens it).
+      for (const app of Object.keys(rules).filter(name => name !== 'custody')) {
+        const frame = await context.newPage();
         try {
-          if (app !== 'home-gui') {
-            const route = await page.evaluate(async ({ app, token, origin }) => {
-              const response = await fetch('/api/apps/home/launch', {
-                method: 'POST', signal: AbortSignal.timeout(10_000),
-                headers: { 'content-type': 'application/json', 'x-elastos-home-token': token },
-                body: JSON.stringify({ target: app, query: { home_origin: origin } }),
-              });
-              if (!response.ok) throw new Error(`launch ${app}: HTTP ${response.status}`);
-              return (await response.json()).route;
-            }, { app, token, origin });
-            // Preserve the product's nested opaque ancestors even if GUI
-            // scripts cannot boot, so a failure still reports every app.
-            const gui = page.frames().find(frame => frame.url().startsWith(`${origin}/apps/home-gui/`));
-            assert.ok(gui, 'Home GUI is the app frame owner');
-            await gui.evaluate(({ app, route }) => {
-              const iframe = document.createElement('iframe');
-              iframe.id = `script-check-${app}`;
-              iframe.style = 'position:fixed;inset:0;width:100%;height:100%;z-index:2147483647';
-              iframe.setAttribute('sandbox', 'allow-downloads allow-forms allow-modals allow-pointer-lock allow-scripts');
-              iframe.src = route;
-              document.body.append(iframe);
-            }, { app, route });
-          }
-          const frameDeadline = Date.now() + 10_000;
-          let frame;
-          while (!frame && Date.now() < frameDeadline) {
-            frame = page.frames().find(frame => frame.url().startsWith(`${origin}/apps/${app}/`));
-            if (!frame) await new Promise(resolve => setTimeout(resolve, 50));
-          }
-          assert.ok(frame, `${app}: product frame exists`);
-          await frame.waitForLoadState('domcontentloaded');
+          const served = await frame.goto(`${origin}/apps/${app}/`, { waitUntil: 'domcontentloaded' });
+          assert.equal(served.status(), 200);
           assert.equal(await frame.evaluate(() => self.origin), 'null', `${app}: opaque origin`);
-          const policy = policies.get(`/apps/${app}/`);
-          assert.ok(policy?.startsWith('sandbox allow-scripts allow-forms allow-downloads; '), `${app}: real sandbox header`);
+          const policy = served.headers()['content-security-policy'];
+          assert.equal(policy, rules[app].replaceAll('HOME', origin), `${app}: the rules of its page`);
           assert.ok(!policy.includes('allow-same-origin'), `${app}: sandbox keeps origin isolation`);
           // Observe a CSP violation as well as the absence of script effects.
           // CORS, COEP or an unavailable server alone cannot satisfy this check.
@@ -118,23 +113,15 @@ try {
           assert.equal(blocked.executed, false);
           assert.equal(foreignRequests, before, `${app}: foreign server received no script request`);
           console.log(`BOUNDARY ${engine} ${app}: origin null; foreign script blocked`);
-          await frame.waitForFunction(app => {
-            if (app === 'home-gui') return document.body.dataset.homeStatus === 'ready' && !!document.querySelector('#desktop');
-            if (app === 'gba-emulator') return document.body.dataset.emulatorAccessMode === 'shell' && document.body.dataset.emulatorHostMode === 'embedded';
-            // Launched with nothing chosen: the Player settles in its neutral
-            // state, which names where media comes from (not an error).
-            if (app === 'elacity-player') return document.querySelector('#player-status')?.dataset.state === 'info';
-            return typeof window.__libraryPerf === 'object' && !!document.querySelector('#library-shell') && !document.querySelector('#library-shell').classList.contains('hidden');
-          }, app);
-          if (app === 'elacity-player') {
-            assert.equal(await frame.locator('#player-status').textContent(), 'Open something from your Library to play it here.');
-          }
+          // Its own program runs. Without an opening it has nothing to show, and says so.
+          await frame.waitForFunction(() => /\S/.test(document.body.innerText) && performance.getEntriesByType('resource')
+            .some(({ name, responseStatus }) => /\.m?js(\?|$)/.test(name) && (responseStatus ?? 200) === 200));
           // DEMO-ISSUES A: under the policy Runtime serves, the Player's own
           // attach opens a MediaSource. Chromium takes it only as a blob: URL,
           // which the Player's media-src must allow.
           if (app === 'elacity-player' && engine === 'chromium') {
             const attached = await frame.evaluate(async () => {
-              const { attachMediaSource } = await import(document.querySelector('script[type="module"]').src);
+              const { attachMediaSource } = await import(document.querySelector('script[src*="player.js"]').src);
               const video = document.createElement('video');
               const mediaSource = new MediaSource();
               const objectUrl = attachMediaSource(video, mediaSource, URL);
@@ -151,9 +138,10 @@ try {
           assert.equal(await frame.evaluate(() => self.origin), 'null');
           console.log(`PASS ${engine} ${browser.version()} ${app}: scripts run; origin null; foreign script blocked`);
         } catch (error) {
-          // Playwright errors can include frame URLs; keep launch tokens private.
           failures.push(`${engine} ${app}: ${String(error.message).replace(/home_token=[^\s"'&]+/g, 'home_token=<redacted>')}`);
           console.error(`FAIL ${engine} ${app}: script/isolation regression`);
+        } finally {
+          await frame.close();
         }
       }
       if (process.env.ELASTOS_CAPSULE_SCRIPT_SCREENSHOTS) {
@@ -177,8 +165,6 @@ assert.deepEqual(failures, [], failures.join('\n'));
 process.env.WALLET_VIEW_BROWSER_SMOKE='1';
 let loaded = false;
 await describe('capsule script browser regressions', { concurrency: 2 }, async () => {
-  await import('./home-fullscreen-browser.test.mjs');
-
   // The Rust content-sandbox harness installs and requires Chromium and WebKit.
   await import('./wallet-connection-view-layout.test.mjs');
   // The bounded Rust smoke and standalone default run 48 origin cases.

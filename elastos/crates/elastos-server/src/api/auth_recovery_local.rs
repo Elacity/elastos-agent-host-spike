@@ -121,7 +121,7 @@ pub async fn remove_local_recovery_archives(
     if sha256.is_some() == input.all {
         return (
             StatusCode::BAD_REQUEST,
-            "Specify either sha256 or all=true when removing local Recovery Kits.",
+            say!("server.specify_either_sha256_or_all_true_when"),
         )
             .into_response();
     }
@@ -129,7 +129,7 @@ pub async fn remove_local_recovery_archives(
         if crate::recovery_kit_transfer::validate_archive_sha256(digest).is_err() {
             return (
                 StatusCode::BAD_REQUEST,
-                "Invalid Recovery Kit archive identifier.",
+                say!("server.invalid_recovery_kit_archive_identifier"),
             )
                 .into_response();
         }
@@ -186,7 +186,7 @@ pub async fn remove_local_recovery_archives(
             tracing::warn!(error = %err, "failed to remove local recovery kit");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not remove local Recovery Kit on this Home.",
+                say!("server.could_not_remove_local_recovery_kit_on_this"),
             )
                 .into_response();
         }
@@ -194,7 +194,7 @@ pub async fn remove_local_recovery_archives(
             tracing::warn!(error = %err, "failed to join local recovery kit removal task");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not remove local Recovery Kit on this Home.",
+                say!("server.could_not_remove_local_recovery_kit_on_this"),
             )
                 .into_response();
         }

@@ -1,29 +1,19 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { isTopQuestion } from "./home-top-question.js";
 import { formatBytes as formatSize } from "./byte-format.js?v=download-progress-20261112";
 import { rememberFocus } from "./home-focus.js";
 // Home opens an app's web link or shared file after the person sees the exact address
-// and chooses Open link (#430). App documents have no popup permission.
-//
-// One request at a time. The Runtime names the requesting app from its signed
-// launch and returns the one validated address; this sheet shows and opens that
-// same string. Only a trusted click on Home's own Open button opens it. When
-// this Home has the Browser app, the sheet says so when it appears and the click
-// opens the address there (in its one window); otherwise the click opens a new
-// tab synchronously, with no opener and no referrer. The destination is fixed
-// when the sheet appears, so the click never falls back to a tab later. The app
-// gets no reply, so it cannot learn what the person chose.
+// and presses Home's own button: nothing else opens it, and the app gets no reply.
+// The Runtime names the app from its signed launch and returns the one checked address.
+// Where it goes is fixed when the sheet appears: Browser's window, or a new tab without
+// opener and referrer, made in the click itself.
 
-// The file name a Chat post states for a shared file, fit to show and to
-// suggest when saving: no path separators, control characters or leading
-// dots, and at most 200 UTF-8 bytes, cut on a character boundary before the
-// extension. Only a title and default name; it never decides the type or the
-// app. The bound is what the Runtime can store: it writes a file through a
-// temporary ".<name>.<16 hex>.tmp" (auth.rs atomic_write) under the 255-byte
-// file-name limit, so a name may take 233 bytes, and 200 leaves room for the
-// "-2" a duplicate gets (documents.rs documents_reserve_import_file_name).
-// Chat (shared_file_display_name), Documents and Library apply the same rule;
-// documents-entrypaths.test.mjs checks the Home and Library names.
+// The name a Chat post gives a shared file, fit to show and to save under: no path, no
+// control characters, no leading dots, at most 200 UTF-8 bytes, cut before the extension.
+// It decides neither the type nor the app. 200, because the Runtime writes through
+// ".<name>.<16 hex>.tmp" within 255 bytes, and a second copy gets "-2". Chat, Documents and
+// Library have the same rule; documents-entrypaths.test.mjs checks it.
 export function sharedFileName(value) {
   if (typeof value !== "string" || /[/\\]/.test(value)) return "";
   const name = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/^[.\s]+/, "").trimEnd();
@@ -99,7 +89,7 @@ function validatedResult(result, appId, homeOrigin) {
 }
 
 const SHARED_RESULT_SCHEMA = "elastos.home.shared-content.result/v1";
-const CHECK_STATES = ["local", "available", "sender_offline", "not_contact", "not_here"];
+const CHECK_STATES = ["local", "available", "sender_offline", "not_contact", "not_here", "check_failed"];
 const GET_STATES = ["local", "sender_offline", "not_shared", "too_large", "mismatch", "timeout"];
 
 function validatedSharedResult(result, uri) {
@@ -150,7 +140,7 @@ export function requestHomeSharedContent({ context, data, prompt, fetchJson }) {
 // Text and binary shared files both open in Library with this cid and name.
 export async function openHomeSharedFile({ cid, name }, { openTarget, fetchLocal = globalThis.fetch, signal } = {}) {
   const response = await fetchLocal(`/content/${encodeURIComponent(cid)}`, { cache: "no-store", signal });
-  if (!response.ok) throw new Error("Could not read the local file");
+  if (!response.ok) throw new Error(say.english("home.could_not_read_the_local_file"));
   const sizeHeader = response.headers.get("content-length");
   const size = sizeHeader !== null && /^\d+$/.test(sizeHeader) && Number.isSafeInteger(Number(sizeHeader)) ? sizeHeader : undefined;
   await response.body?.cancel();
@@ -184,7 +174,7 @@ export function createHomeExternalLinkPrompt({
   cooldownMs = EXTERNAL_LINK_CANCEL_COOLDOWN_MS,
 } = {}) {
   if (!root || !appName || !host || !address || !openButton || !cancelButton || !windowRef) {
-    throw new TypeError("Home link sheet nodes are required");
+    throw new TypeError(say.english("home.home_link_sheet_nodes_are_required"));
   }
   let active = null;
   let returnFocus = null;
@@ -193,8 +183,9 @@ export function createHomeExternalLinkPrompt({
   let keyboardPress = null;
   const cooldownUntil = new Map();
   const shownOutside = elastosSheet.clean;
-  function showOutside(node, prefix, name, suffix) {
-    if (node) elastosSheet.fill(node, [prefix, { name }, suffix], windowRef.document);
+  // A sentence in parts: words of Home, and { name } for words from outside.
+  function showOutside(node, parts) {
+    if (node) elastosSheet.fill(node, parts, windowRef.document);
   }
 
   function hide() {
@@ -233,7 +224,7 @@ export function createHomeExternalLinkPrompt({
   function renderShared(request) {
     const value = request.result;
     const sender = value?.sender_display_name || "";
-    const name = shownOutside(sender) || "The sender";
+    const name = shownOutside(sender) || say("home.the_sender");
     const state = request.state;
     if (eyebrow) eyebrow.hidden = true;
     if (appName.parentElement) appName.parentElement.hidden = true;
@@ -243,36 +234,36 @@ export function createHomeExternalLinkPrompt({
     host.textContent = "";
     address.hidden = true;
     address.textContent = "";
-    if (state === "local") title.textContent = "Open this file?";
-    else if (state === "not_contact") title.textContent = "Only contacts can send you files";
-    else if (sender) showOutside(title, "Get this file from ", sender, "?");
-    else title.textContent = "Get this file?";
+    if (state === "local") title.textContent = say("home.open_this_file");
+    else if (state === "not_contact") title.textContent = say("home.only_contacts_can_send_you_files");
+    else if (sender) showOutside(title, say.parts("home.get_this_file_from_sender", { sender: { name: sender } }));
+    else title.textContent = say("home.get_this_file");
     const ready = ["local", "available", "getting"].includes(state);
     size.textContent = ready && value?.size_bytes !== undefined ? formatSize(value.size_bytes) : "";
     size.hidden = !size.textContent;
     const messages = {
-      sender_offline: `${name} is offline. Try again later.`,
-      not_contact: `Add ${shownOutside(sender) || "this person"} as a contact to get this file.`,
-      not_here: "This file isn't on your Home.",
-      not_shared: `${name} no longer shares this file.`,
-      too_large: "This file is too large to get.",
-      mismatch: "This file didn't match its link, so Home discarded it.",
-      timeout: "This took too long. Try again.",
-      check_failed: "Home could not check this file. Try again.",
-      get_failed: "Home could not get this file. Try again.",
-      open_failed: "Home could not open this file. Try again.",
+      sender_offline: say("home.sender_is_offline_try_again_later", { sender: name }),
+      not_contact: say("home.add_sender_as_a_contact_to_get_this_file", { sender: shownOutside(sender) || say("home.this_person") }),
+      not_here: say("home.this_file_isnt_on_your_home"),
+      not_shared: say("home.sender_no_longer_shares_this_file", { sender: name }),
+      too_large: say("home.this_file_is_too_large_to_get"),
+      mismatch: say("home.this_file_didnt_match_its_link_so_home"),
+      timeout: say("home.this_took_too_long_try_again"),
+      check_failed: say("home.home_could_not_check_this_file_try_again"),
+      get_failed: say("home.home_could_not_get_this_file_try_again"),
+      open_failed: say("home.home_could_not_open_this_file_try_again"),
     };
-    if (sender && state === "not_contact") showOutside(status, "Add ", sender, " as a contact to get this file.");
-    else if (sender && state === "sender_offline") showOutside(status, "", sender, " is offline. Try again later.");
-    else if (sender && state === "not_shared") showOutside(status, "", sender, " no longer shares this file.");
+    if (sender && state === "not_contact") showOutside(status, say.parts("home.add_sender_as_a_contact_to_get_this_file", { sender: { name: sender } }));
+    else if (sender && state === "sender_offline") showOutside(status, say.parts("home.sender_is_offline_try_again_later", { sender: { name: sender } }));
+    else if (sender && state === "not_shared") showOutside(status, say.parts("home.sender_no_longer_shares_this_file", { sender: { name: sender } }));
     else status.textContent = messages[state] || "";
     status.hidden = !status.textContent;
-    openButton.textContent = state === "local" ? "Open" : state === "available" ? "Get"
-      : state === "getting" ? "Getting…" : state === "checking" ? "Checking…" : "Try again";
+    openButton.textContent = state === "local" ? say("home.open") : state === "available" ? say("home.get")
+      : state === "getting" ? say("home.getting") : state === "checking" ? say("home.checking") : say("home.try_again");
     const actionable = ["local", "available", "sender_offline", "timeout", "check_failed", "get_failed", "open_failed"].includes(state);
     openButton.hidden = !actionable && !request.busy;
     openButton.disabled = request.busy || !actionable;
-    cancelButton.textContent = actionable || request.busy ? "Cancel" : "OK";
+    cancelButton.textContent = actionable || request.busy ? say("home.cancel") : "OK";
   }
 
   async function activateShared(request) {
@@ -291,7 +282,7 @@ export function createHomeExternalLinkPrompt({
       if (state === "available") {
         const result = await request.get(request.result.check_id, request.controller.signal);
         if (!current()) return;
-        if (!result || !hasExactKeys(result, ["state"]) || !GET_STATES.includes(result.state)) throw new Error("Invalid file result");
+        if (!result || !hasExactKeys(result, ["state"]) || !GET_STATES.includes(result.state)) throw new Error(say.english("home.invalid_file_result"));
         request.state = result.state;
         if (result.state === "local") {
           await openSharedFile({ ...request.result, name: request.name }, request.controller.signal);
@@ -301,7 +292,7 @@ export function createHomeExternalLinkPrompt({
       } else {
         const result = validatedSharedResult(await request.check(request.controller.signal, request.homeToken), request.uri);
         if (!current()) return;
-        if (!result) throw new Error("Invalid file check");
+        if (!result) throw new Error(say.english("home.invalid_file_check"));
         request.result = result;
         request.state = result.state === "sender_offline" ? "available" : result.state;
       }
@@ -465,19 +456,19 @@ export function createHomeExternalLinkPrompt({
         active.href = checked.href;
         active.destination = typeof openInBrowser === "function" && browserAvailable() === true ? "browser" : "tab";
         const inBrowser = active.destination === "browser";
-        if (eyebrow) { eyebrow.hidden = false; eyebrow.textContent = "Web link"; }
-        if (title) title.textContent = "Open this link?";
+        if (eyebrow) { eyebrow.hidden = false; eyebrow.textContent = say("home.web_link"); }
+        if (title) title.textContent = say("home.open_this_link");
         if (appName.parentElement) appName.parentElement.hidden = false;
-        if (asker) asker.textContent = inBrowser ? " wants to open this address in the Browser app." : " wants to open this address in your browser.";
-        showOutside(appName, "", checked.appTitle, "");
+        if (asker) asker.textContent = inBrowser ? ` ${say("home.wants_to_open_this_address_in_the_browser_app")}` : ` ${say("home.wants_to_open_this_address_in_your_browser")}`;
+        showOutside(appName, [{ name: checked.appTitle }]);
         host.hidden = false;
         host.textContent = checked.host;
         address.hidden = false;
         address.textContent = checked.href;
         if (size) size.hidden = true;
         if (status) status.hidden = true;
-        openButton.textContent = inBrowser ? "Open in Browser" : "Open link";
-        cancelButton.textContent = "Cancel";
+        openButton.textContent = inBrowser ? say("home.open_in_browser") : say("home.open_link");
+        cancelButton.textContent = say("home.cancel");
         openButton.hidden = false;
         openButton.disabled = false;
       }

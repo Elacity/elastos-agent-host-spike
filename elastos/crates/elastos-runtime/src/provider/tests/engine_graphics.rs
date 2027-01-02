@@ -107,7 +107,7 @@ async fn start(owner: &EngineOwner) -> (u64, Option<PathBuf>) {
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
     let shown = std::process::Command::new("/bin/ps")
         .args(["-wwE", "-o", "command=", "-p", &pid.to_string()])
-        .output()
+        .test_output()
         .unwrap();
     let shown = String::from_utf8(shown.stdout).unwrap();
     let folder = shown
@@ -202,38 +202,223 @@ async fn a_changed_result_or_an_unusable_folder_starts_the_engine_as_before() {
     first.release(Some("slot-a")).await.unwrap();
 }
 
+const STALL: &str = r#"struct stat info;
+        if (!stat(argument(argc, argv, "-m"), &info) && info.st_mtime < 1000) sleep(600);"#;
+
+fn stall_fixture(probe: &str, limit: Duration) -> (Fixture, fs::File) {
+    let mut fixture = fixture(0, probe);
+    let adapter = &mut fixture.config.extra["offers"][0]["adapter"];
+    adapter["settings"]["health_timeout_ms"] = serde_json::json!(limit.as_millis() as u64);
+    let model = fs::File::open(adapter["model"]["path"].as_str().unwrap()).unwrap();
+    (fixture, model)
+}
+
 #[tokio::test]
 async fn an_engine_that_ends_on_its_graphics_code_is_started_without() {
-    let fixture = fixture(0, "if (seen_graphics & 2) return 99;");
+    let probe = format!("if (seen_graphics & 2) return 99; {STALL}");
+    let (fixture, model) = stall_fixture(&probe, Duration::from_secs(9));
     let owner = owner(&fixture, this_mac).await;
     start(&owner).await;
     owner.release(Some("slot-a")).await.unwrap();
     wait_kept(&fixture, &owner).await;
     assert_eq!(start(&owner).await, (COLD, None));
     owner.release(Some("slot-a")).await.unwrap();
+    // Discarding the copy still leaves a compiler that can stall on the next cold start.
+    assert_eq!(stall_once(&fixture, &owner, model).await, COLD);
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_cold_start_retries_before_the_question_times_out() {
+    check_stalled_start(false).await;
+}
+
+#[tokio::test]
+async fn a_single_stall_keeps_graphics_for_the_retry_and_the_next_question() {
+    check_stalled_start(true).await;
+}
+
+async fn check_stalled_start(with_copy: bool) {
+    let (fixture, model) = stall_fixture(STALL, Duration::from_secs(9));
+    let owner = owner(&fixture, this_mac).await;
+    let made = if with_copy {
+        assert_eq!(start(&owner).await, (COLD, None));
+        owner.release(Some("slot-a")).await.unwrap();
+        Some(wait_kept(&fixture, &owner).await)
+    } else {
+        None
+    };
+    let seen = stall_once(&fixture, &owner, model).await;
+    assert_eq!(seen, if with_copy { WARM } else { COLD });
+    if with_copy {
+        assert_eq!(kept(&fixture, &owner).await, made);
+        owner.release(Some("slot-a")).await.unwrap();
+        assert_eq!(start(&owner).await.0, WARM);
+    }
+    owner.release(None).await.unwrap();
+}
+
+// Only the first process sees the old modification time.
+async fn stall_once(fixture: &Fixture, owner: &EngineOwner, model: fs::File) -> u64 {
+    model
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let change = async {
+        while !engines(&fixture.config.base_path).1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        model.set_modified(std::time::SystemTime::now()).unwrap();
+    };
+    let began = Instant::now();
+    let ((seen, _), ()) = tokio::time::timeout(Duration::from_secs(9), async {
+        tokio::join!(start(owner), change)
+    })
+    .await
+    .unwrap();
+    assert!(began.elapsed() >= Duration::from_secs(3));
+    seen
+}
+
+// The owner and the test share a current-thread executor. Each start gets a
+// different folder, so a previous engine cannot announce the next stall.
+thread_local! {
+    static STARTS: std::cell::RefCell<Option<mpsc::UnboundedSender<(PathBuf, Instant)>>> =
+        const { std::cell::RefCell::new(None) };
+    static WINDOW: std::cell::Cell<Option<oneshot::Sender<Instant>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::provider::engine_owner) fn observe_window(
+    launches: &std::collections::VecDeque<Instant>,
+) {
+    if let Some(tx) = WINDOW.take() {
+        assert_eq!(launches.len(), LAUNCHES.0);
+        let _ = tx.send(launches[0] + LAUNCHES.1);
+    }
+}
+
+pub(in crate::provider::engine_owner) fn observe_start(child: &Running) {
+    STARTS.with_borrow(|watch| {
+        if let (Some(tx), Some(folder)) = (watch, &child.graphics) {
+            let code = folder.plan(false).dir.join(engine_plan::Graphics::FOLDER);
+            let _ = tx.send((code.join("stalled"), child.deadline));
+        }
+    });
+}
+
+async fn pass_stalls(
+    mut starts: mpsc::UnboundedReceiver<(PathBuf, Instant)>,
+    end: std::time::Instant,
+) {
+    // Startup reserves two thirds for the retry, then half of what is left
+    // for the cold start. Advance only after each real child reports its stall.
+    for (keep, parts) in [(2_u32, 3_u32), (1, 2)] {
+        let (marker, deadline) = starts.recv().await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            while !marker.is_file() {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "missing stall marker");
+                std::thread::sleep(Duration::from_millis(5).min(left));
+            }
+        })
+        .await
+        .unwrap();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::advance(remaining - remaining * keep / parts).await;
+    }
+}
+
+// Blocking work inhibits Tokio's automatic advance. Give health probes and
+// reaps a tick, but spend at most 3 s of the 10 s window in a 60 s run.
+// The two explicit stall advances take another 5 1/3 s at most.
+async fn drive_launch_clock() {
+    let end = std::time::Instant::now() + START_WAIT;
+    while std::time::Instant::now() < end {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)))
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
 }
 
 #[tokio::test]
 async fn an_engine_that_hangs_on_its_graphics_code_is_started_without() {
-    let mut fixture = fixture(0, "if (seen_graphics & 2) sleep(600);");
+    let stall = STALL.replace("sleep(600)", r#"{ file("stalled", 1); sleep(600); }"#);
+    let probe = format!("if (seen_graphics & 2) {{ {stall} }}");
     let limit = Duration::from_secs(8);
-    fixture.config.extra["offers"][0]["adapter"]["settings"]["health_timeout_ms"] =
-        serde_json::json!(limit.as_millis() as u64);
+    let (fixture, model) = stall_fixture(&probe, limit);
+    let first = owner(&fixture, this_mac).await;
+    start(&first).await;
+    first.release(Some("slot-a")).await.unwrap();
+    wait_kept(&fixture, &first).await;
+    // Fill the rate window with two quick starts and the question that stalls.
     let owner = owner(&fixture, this_mac).await;
-    start(&owner).await;
-    owner.release(Some("slot-a")).await.unwrap();
-    wait_kept(&fixture, &owner).await;
-    // The same prompt gets its engine, and the next one does not hang again.
-    assert_eq!(start(&owner).await, (COLD, None));
+    tokio::time::pause();
+    tokio::select! {
+        () = drive_launch_clock() => panic!("launch window test timed out"),
+        () = check_launch_window(&fixture, &owner, model, limit) => {}
+    }
+}
+
+async fn check_launch_window(
+    fixture: &Fixture,
+    owner: &EngineOwner,
+    model: fs::File,
+    limit: Duration,
+) {
+    let began = Instant::now();
+    for _ in 0..2 {
+        assert_eq!(start(owner).await.0, WARM);
+        owner.release(Some("slot-a")).await.unwrap();
+    }
+    model
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    // The retry must leave time for the same question.
+    let (tx, starts) = mpsc::unbounded_channel();
+    STARTS.set(Some(tx));
+    let end = std::time::Instant::now() + limit;
+    let stalled = Instant::now();
+    let (answer, ()) = tokio::time::timeout(limit, async {
+        tokio::join!(start(owner), pass_stalls(starts, end))
+    })
+    .await
+    .unwrap();
+    STARTS.set(None);
+    assert_eq!(answer, (COLD, None));
+    assert!(stalled.elapsed() < limit);
+    assert!(std::time::Instant::now() < end);
     assert_eq!(
-        kept(&fixture, &owner).await,
+        kept(fixture, owner).await,
         None,
         "it would hang the next Home"
     );
     owner.release(Some("slot-a")).await.unwrap();
+    // A fourth question still waits for its turn.
+    let (tx, window) = oneshot::channel();
+    WINDOW.set(Some(tx));
+    let end = std::time::Instant::now() + limit;
     let again = Instant::now();
-    assert_eq!(start(&owner).await, (COLD, None));
+    let answer = tokio::time::timeout(limit, async {
+        let next = start(owner);
+        tokio::pin!(next);
+        // A slow launch alone cannot prove that the owner enforced the window.
+        let opens = tokio::select! {
+            biased;
+            _ = &mut next => panic!("fourth start did not wait"),
+            opens = window => opens.unwrap(),
+        };
+        assert!(opens >= began + LAUNCHES.1);
+        tokio::time::advance(opens.saturating_duration_since(Instant::now())).await;
+        next.await
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer, (COLD, None));
     assert!(again.elapsed() < limit);
+    assert!(std::time::Instant::now() < end);
+    assert!(began.elapsed() >= LAUNCHES.1);
     owner.release(Some("slot-a")).await.unwrap();
 }
 
@@ -246,7 +431,7 @@ fn engines(base: &str) -> (bool, bool) {
     };
     let shown = std::process::Command::new("/bin/ps")
         .args(["-axww", "-o", "command="])
-        .output()
+        .test_output()
         .unwrap();
     let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
     let own = || {
@@ -434,8 +619,15 @@ int main(void) {
 "#;
     fs::write(&source, text).unwrap();
     let mut build = std::process::Command::new("cc");
-    let built = build.arg(&source).arg("-o").arg(&large).status().unwrap();
+    let built = build
+        .arg(&source)
+        .arg("-o")
+        .arg(&large)
+        .test_status()
+        .unwrap();
     assert!(built.success());
+    // A failed wait removes its folder, so macOS checks it first.
+    elastos_common::first_check::let_macos_check([large.clone()]);
     for _ in 0..3 {
         // Its parent has ended, as a watcher that was ended first.
         // A file takes its answer: a pipe would stay open for as long as the large one lives.
@@ -670,7 +862,7 @@ async fn an_ended_making_is_gone_even_when_its_watcher_hangs() {
         let copies = fs::canonicalize(&fixture.config.base_path).unwrap();
         let shown = std::process::Command::new("/bin/ps")
             .args(["-axww", "-o", "pid=,ppid=,command="])
-            .output()
+            .test_output()
             .unwrap();
         let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
         let line = shown.lines().find(|line| {
@@ -785,7 +977,12 @@ int main(void) { char path[1024] = ""; confstr(_CS_DARWIN_USER_CACHE_DIR, path, 
 "#;
     fs::write(&source, text).unwrap();
     let mut build = std::process::Command::new("cc");
-    let built = build.arg(&source).arg("-o").arg(&ask).status().unwrap();
+    let built = build
+        .arg(&source)
+        .arg("-o")
+        .arg(&ask)
+        .test_status()
+        .unwrap();
     assert!(built.success());
     let folder = Folder::for_test(&this_mac().unwrap().cache).unwrap();
     let plan = folder.plan(false);
@@ -806,7 +1003,7 @@ int main(void) { char path[1024] = ""; confstr(_CS_DARWIN_USER_CACHE_DIR, path, 
         let mut boxed = std::process::Command::new("/usr/bin/sandbox-exec");
         boxed.args(["-p", rules]).arg(&ask).env_clear();
         boxed.env("DIRHELPER_USER_DIR_SUFFIX", &name);
-        let shown = boxed.output().unwrap();
+        let shown = boxed.test_output().unwrap();
         assert!(shown.status.success(), "{shown:?}");
         String::from_utf8(shown.stdout).unwrap()
     };

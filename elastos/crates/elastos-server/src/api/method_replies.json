@@ -1,0 +1,1994 @@
+[
+  {
+    "methods": ["chat-room/app/room.view"],
+    "replies": [
+      {"seen": "same"},
+      {
+        "seen": "live", "community": true, "state": "live", "detail": null, "unread": 0,
+        "find": "", "open": {}, "messages": {}, "gone": [], "unreadable": [],
+        "chats": {"total": 1, "in_block": 100, "blocks": ["a"]},
+        "people": {"total": 1, "in_block": 100, "blocks": ["b"]}
+      },
+      {
+        "seen": "waiting", "community": true, "state": "waiting", "detail": "Connecting",
+        "unread": null, "gone": ["old"], "unreadable": ["busy"]
+      }
+    ]
+  },
+  {
+    "methods": ["chat-room/app/message.send"],
+    "replies": [{"state": "sent", "at": 1}, {"state": "pending", "at": 2}, {"state": "delivered", "at": 3}]
+  },
+  {
+    "methods": ["documents/document.open", "file-viewer/file.open"],
+    "replies": [null]
+  },
+  {
+    "methods": ["inbox/sealed/requests.list"],
+    "replies": [{
+      "at": "page", "total": 2, "unread": 1, "attention": 1, "pending": 1, "next": 1,
+      "entries": [{
+        "id": "a", "app": "people", "kind": "request", "title": "Contact request",
+        "body": "Add Pat?", "severity": "attention", "read": false, "at": 1000,
+        "answers": [{"id": "accept"}], "mark": "m", "waits": true
+      }],
+      "over": [{"id": "b", "answer": "yes"}]
+    }]
+  },
+  {
+    "methods": ["library/sealed/objects.browse"],
+    "replies": [
+      {
+        "id": "localhost://files", "total": 1, "unsure": true,
+        "objects": [{"id": "file", "name": "Note.txt", "kind": "file", "media_type": "text/plain",
+                     "size": 1, "revision": "a", "viewers": [{"id": "documents"}]}]
+      },
+      {"objects": [], "total": 0, "unread": 1}
+    ]
+  },
+  {
+    "methods": ["library/sealed/object.open"],
+    "replies": [
+      {"library": "file", "viewer": "documents", "start": {"uri": "localhost://files/Note.txt"}},
+      {"library": "song", "name": "Song.mp3", "media_type": "audio/mpeg"}
+    ]
+  },
+  {
+    "methods": ["library/sealed/object.choose"],
+    "replies": [{
+      "type": "browser:file-picker-selection", "fileName": "Note.txt", "mimeType": "text/plain",
+      "blob": {}, "pickerId": "p", "requestId": "r", "documentNonce": "n", "deliveryId": "d"
+    }]
+  },
+  {
+    "methods": ["people/people.summary"],
+    "replies": [
+      {"seen": "same"},
+      {
+        "seen": "new", "find": "", "id": "me", "requests": 0, "in_community": true,
+        "numbers": true, "number_unknown": false, "number": "123", "profile": {"name": "Pat"},
+        "contacts": {"all": 1, "connected": 1, "found": 1, "undelivered": false, "rows": [{"id": "a"}]},
+        "blocked": {"all": 0}, "public": {"enabled": true}
+      }
+    ]
+  },
+  {
+    "methods": ["people/presence.read"],
+    "replies": [{
+      "schema": "elastos.people.presence.snapshot/v1", "configured": true, "as_of": 2, "online_count": 2,
+      "online": [
+        {"profile_did": "a", "display_name": "Al", "handle": "al", "last_seen_at": 1, "expires_at": 3},
+        {"profile_did": "b", "display_name": "Bo", "last_seen_at": 2, "expires_at": 4}
+      ]
+    }]
+  },
+  {
+    "methods": ["people/profile.update", "people/contacts.remove", "_next/people/contacts.remove", "_next/people/contacts.block"],
+    "replies": [{"message": "Done"}]
+  },
+  {
+    "methods": ["_next/people/profile.update"],
+    "replies": [{"name": "Pat", "message": "Saved"}]
+  },
+  {
+    "methods": ["_next/people/people.summary"],
+    "replies": [{
+      "at": "page", "total": 1, "found": 1, "requests": 1, "blocked": 0, "connected": 1,
+      "asking": [{"id": "request"}],
+      "contacts": [{"id": "a", "name": "Al", "status": "connected", "can_message": true, "online": true, "conversation": "c"}],
+      "nearby": [
+        {"id": "a", "name": "Al", "handle": "al", "status": "visible", "last_seen_at": 1},
+        {"id": "b", "name": "Bo", "handle": null, "status": "visible", "last_seen_at": 2}
+      ]
+    }]
+  },
+  {
+    "methods": ["_next/people/presence.read"],
+    "replies": [{
+      "at": "page", "total": 2, "found": 2,
+      "nearby": [
+        {"id": "a", "name": "Al", "handle": "al", "status": "visible", "last_seen_at": 1},
+        {"id": "b", "name": "Bo", "handle": null, "status": "visible", "last_seen_at": 2}
+      ]
+    }]
+  },
+  {
+    "methods": ["assistant/sealed/offers.list"],
+    "replies": [{
+      "schema": "elastos.model.offers-list/v1", "provider": "model", "protocol_version": "1",
+      "offers": [{
+        "id": "text", "title": "Text", "operation": "generate", "input_schemas": ["elastos.model.input.text/v2"],
+        "input_modalities": ["text"], "output_modalities": ["text"], "stream_output": true, "policy": {}
+      }],
+      "offer_revisions": {"text": "a"}
+    }]
+  },
+  {
+    "methods": [
+      "assistant/sealed/run.create", "assistant/sealed/run.get", "assistant/sealed/run.cancel",
+      "model-provider/runs_get", "model-provider/runs_create", "model-provider/runs_cancel"
+    ],
+    "replies": [
+      {
+        "schema": "elastos.model.run/v1", "run_id": "r", "offer_id": "text", "operation": "generate",
+        "status": "running", "sequence_cursor": 1
+      },
+      {
+        "schema": "elastos.model.run/v1", "run_id": "r", "offer_id": "text", "operation": "generate",
+        "status": "completed", "sequence_cursor": 2,
+        "terminal": {"status": "completed", "output": {"text": "Hello"}, "backend_report": {}}
+      },
+      {
+        "schema": "elastos.model.run/v1", "run_id": "s", "offer_id": "text", "operation": "generate",
+        "status": "failed", "sequence_cursor": 1, "terminal": {"status": "failed", "error": {"code": "unavailable"}}
+      }
+    ]
+  },
+  {
+    "methods": ["assistant/sealed/run.events", "model-provider/runs_events"],
+    "replies": [{
+      "schema": "elastos.model.run-events/v1", "run_id": "r", "next_cursor": 2, "has_more": false,
+      "events": [
+        {"schema": "elastos.model.run-event/v1", "sequence": 1, "kind": "text", "data": "Hello", "terminal": false},
+        {"schema": "elastos.model.run-event/v1", "sequence": 2, "kind": "completed", "data": {}, "terminal": true, "backend_report": {}}
+      ]
+    }]
+  },
+  {
+    "methods": ["marketplace/sealed/capsules.browse"],
+    "replies": [{
+      "items": [{"id": "a", "name": "Notes", "version": "1", "about": "Write", "paid": false,
+                 "state": "available", "needs": [{"name": "Files"}]}],
+      "looking": true, "services": [{"name": "Search"}], "webspaces": [{"name": "Site"}], "lists": "page"
+    }]
+  },
+  {
+    "methods": ["marketplace/sealed/capsule.install"],
+    "replies": [{"done": true, "said": "Installed"}, {"done": false, "waiting": true}, {"done": false, "review": true, "said": "Review"}]
+  },
+  {
+    "methods": ["marketplace/sealed/content.list", "object-provider/list_runtime_custody"],
+    "replies": [{"schema": "elastos.library.runtime-custody-listings/v1", "truncated": false, "listings": [{"mint_id": "m"}]}]
+  },
+  {
+    "methods": ["marketplace/sealed/content.import"],
+    "replies": [{"schema": "elastos.library.runtime-custody-import/v1", "listing_uri": "elastos://item", "mint_id": "m", "status": "verified"}]
+  },
+  {
+    "methods": ["marketplace/sealed/content.buy", "object-provider/buy"],
+    "replies": [{"schema": "elastos.library.runtime-custody-purchase/v1", "mint_id": "m", "content_id": "content:a", "cid": "item", "availability": {"status": "buyer_owned"}}]
+  },
+  {
+    "methods": [
+      "assistant/sealed/content.retention",
+      "marketplace/sealed/content.retention",
+      "system/content.retention"
+    ],
+    "replies": [
+      {"cid": "item", "admitted": false, "kept": false, "dispatch_ready": false, "dispatch_unavailable_reason": null, "offer_id": null},
+      {"cid": "item", "admitted": true, "kept": true, "dispatch_ready": false, "dispatch_unavailable_reason": "cache_budget_unavailable", "offer_id": null},
+      {"cid": "item", "admitted": true, "kept": true, "dispatch_ready": true, "dispatch_unavailable_reason": null, "offer_id": "model"}
+    ]
+  },
+  {
+    "methods": [
+      "assistant/sealed/content.reclaim",
+      "marketplace/sealed/content.use",
+      "marketplace/sealed/content.status",
+      "marketplace/sealed/content.cancel",
+      "marketplace/sealed/content.reclaim",
+      "system/content.use",
+      "system/content.status",
+      "system/content.cancel",
+      "system/content.reclaim"
+    ],
+    "replies": [
+      {
+        "operation_id": "a", "state": "reclaimed", "total_bytes": 10, "completed_bytes": 10,
+        "cancel_requested": false, "activation_pending": false, "failure_class": null, "cid": "item",
+        "admitted": false, "kept": false, "dispatch_ready": false, "dispatch_unavailable_reason": null, "offer_id": null
+      },
+      {
+        "operation_id": "b", "state": "admitted", "total_bytes": 10, "completed_bytes": 10,
+        "cancel_requested": false, "activation_pending": true, "failure_class": "activation_unavailable", "cid": "item",
+        "admitted": true, "kept": true, "dispatch_ready": false, "dispatch_unavailable_reason": "cache_budget_unavailable", "offer_id": null
+      },
+      {
+        "operation_id": "c", "state": "admitted", "total_bytes": 10, "completed_bytes": 10,
+        "cancel_requested": false, "activation_pending": false, "failure_class": null, "cid": "item",
+        "admitted": true, "kept": true, "dispatch_ready": true, "dispatch_unavailable_reason": null, "offer_id": "model"
+      }
+    ]
+  },
+  {
+    "methods": ["services/offers.list", "system/offers.list"],
+    "replies": [{"mine": [{"id": "a"}], "people": [{"name": "Al"}], "page": 0, "pages": 1, "total": 1, "set_up_here": ["a remote_exit"]}]
+  },
+  {
+    "methods": ["services/offer.change", "system/offer.change"],
+    "replies": [{}]
+  },
+  {
+    "methods": ["system/shells.list", "system/shell.switch"],
+    "replies": [{"active": "home", "views": [{"id": "home", "name": "Home", "about": "Desktop", "can_open": true}]}]
+  },
+  {
+    "methods": ["system/settings.update"],
+    "replies": [{"appearance": {"theme": "light", "accent": "blue", "accent_custom": "#4f7fff", "dock_auto_hide": false, "sounds": true, "focus_mode": false}}]
+  },
+  {
+    "methods": ["home-cli/shell.switch", "home-desk/shell.switch", "home/shell.switch"],
+    "replies": [
+      {
+        "schema": "elastos.home.active-shell/v1",
+        "active": "home-desk",
+        "candidates": [
+          {
+            "name": "home-desk",
+            "title": "Desktop",
+            "description": "Desktop",
+            "route": "/home/",
+            "role": "shell",
+            "launchable": true,
+            "trust_state": "trusted"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["home-cli/capsule.open", "home-desk/capsule.open"],
+    "replies": [
+      {
+        "target": "documents",
+        "title": "Documents",
+        "route": "",
+        "attach_kind": "component",
+        "role": "app",
+        "target_kind": "app",
+        "launch_status": null,
+        "launch_detail": null,
+        "capsule_id": null
+      },
+      {
+        "target": "documents",
+        "title": "Documents",
+        "route": "",
+        "attach_kind": "component",
+        "role": "app",
+        "target_kind": "app",
+        "launch_status": "launched",
+        "launch_detail": null,
+        "capsule_id": "documents"
+      },
+      {
+        "target": "library",
+        "title": "Library",
+        "route": "",
+        "attach_kind": "screen",
+        "role": "app",
+        "target_kind": "app",
+        "launch_status": "launched",
+        "launch_detail": null,
+        "capsule_id": "library",
+        "app": "library",
+        "run": "library",
+        "window": 0,
+        "app_token": "right"
+      }
+    ]
+  },
+  {"methods": ["did-provider/get_nickname"], "replies": [{"nickname": "Alex"}]},
+  {"methods": ["did-provider/set_nickname"], "replies": [{"nickname": "Sam"}]},
+  {"methods": ["archive-manager/archive.open"], "replies": [null]},
+  {
+    "methods": ["archive-manager/entry.extract"],
+    "replies": [
+      {
+        "folder": "Documents",
+        "written": 2,
+        "skipped": 0,
+        "blocked": 1,
+        "first_blocked": {"path": "item", "reason": "blocked"},
+        "stopped": false,
+        "why": null
+      },
+      {
+        "folder": "Documents",
+        "written": 1,
+        "skipped": 0,
+        "blocked": 0,
+        "first_blocked": null,
+        "stopped": false,
+        "why": "Copy interrupted"
+      }
+    ]
+  },
+  {"methods": ["media-viewer/file.open"], "replies": [null]},
+  {"methods": ["gba-emulator/game.open", "gba-nonogram/asset.open"], "replies": [null]},
+  {
+    "methods": ["helper/task.plan"],
+    "replies": [
+      {
+        "schema": "elastos.inspect.action-request/v1",
+        "status": "pending",
+        "plan_id": "one",
+        "request_ids": ["one", "two", "three"],
+        "steps": [
+          {
+            "scheme": "localhost",
+            "operation": "read",
+            "request": {"path": "localhost://UsersAI/self/Documents/task.txt"}
+          },
+          {"scheme": "model", "operation": "ask", "request": {"question": "Write a draft", "from_steps": [1]}},
+          {
+            "scheme": "localhost",
+            "operation": "write",
+            "request": {"path": "localhost://UsersAI/self/Documents/draft-abcdefgh.md", "content": {"from_step": 2}}
+          }
+        ],
+        "id": "helper",
+        "principal_id": "owner",
+        "requester_id": "helper",
+        "created_at": 1
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/roots", "creator/library.roots"],
+    "replies": [
+      {
+        "roots": [
+          {
+            "schema": "elastos.library.root/v1",
+            "id": "documents",
+            "label": "Documents",
+            "uri": "localhost://Users/self/Documents",
+            "kind": "directory"
+          },
+          {
+            "schema": "elastos.library.root/v1",
+            "id": "trash",
+            "label": "Trash",
+            "uri": "localhost://Users/self/.Trash",
+            "kind": "directory",
+            "metadata": {"schema": "elastos.library.trash-root/v1", "empty": false, "item_count": 1}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/list"],
+    "replies": [
+      {"uri": "localhost://files", "objects": [{"name": "Note.txt"}], "total": 1},
+      {"uri": "localhost://files", "objects": [], "later": true},
+      {
+        "uri": "localhost://files",
+        "objects": [{"name": "Note.txt"}],
+        "total": 1,
+        "object": {"uri": "localhost://WebSpaces"}
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/stat", "creator/library.stat"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        }
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/read"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "encoding": "base64",
+        "data": "QQ=="
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/download"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "encoding": "base64",
+        "data": "QQ==",
+        "filename": "task.txt"
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "encoding": "base64",
+        "data": "QQ=="
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/write"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        }
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "receipt": {"status": "ok"}
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/mkdir"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "Drafts",
+          "kind": "folder",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        }
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "Drafts",
+          "kind": "folder",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "receipt": {"status": "ok"}
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/rename"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        }
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "links_left_behind": 1,
+        "stopped_in": ["old"]
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/move"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        }
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "links_left_behind": 1,
+        "stopped_in": ["old"]
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/restore"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        }
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "links_left_behind": 1,
+        "stopped_in": ["old"]
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/trash"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "original_uri": "localhost://Users/self/Documents/task.txt"
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "links_left_behind": 1,
+        "stopped_in": ["old"],
+        "original_uri": "localhost://Users/self/Documents/task.txt"
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/copy"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "links_left_out": 0
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/delete_permanently"],
+    "replies": [
+      {"deleted_uri": "localhost://Users/self/.Trash/task.txt"},
+      {"deleted_uri": "localhost://Users/self/.Trash/task.txt", "receipt": {"status": "ok"}}
+    ]
+  },
+  {"methods": ["object-provider/empty_trash"], "replies": [{"deleted_count": 1, "kept": ["Drafts"]}]},
+  {
+    "methods": ["object-provider/status"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "published": null
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "published": {"cid": "bafyfile", "published_at": 1}
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/events"],
+    "replies": [
+      {
+        "schema": "elastos.library.events/v1",
+        "events": [
+          {
+            "schema": "elastos.library.event/v1",
+            "event_id": "1",
+            "op": "write",
+            "uri": "localhost://Users/self/Documents/task.txt",
+            "at": 1,
+            "details": {
+              "object": {
+                "uri": "localhost://Users/self/Documents/task.txt",
+                "schema": "elastos.library.object/v1",
+                "name": "task.txt",
+                "kind": "file",
+                "size": 1,
+                "mime": "text/plain",
+                "created_at": 1,
+                "modified_at": 1,
+                "revision": "1",
+                "availability": "local",
+                "published": false,
+                "shared": false,
+                "capabilities": ["read"]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/publish", "creator/content.protect_and_list"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "available"},
+        "content_security": {"mode": "plain"},
+        "published_at": 1
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "available"},
+        "content_security": {"mode": "plain"},
+        "published_at": 1,
+        "listing_uri": "elastos://bafylisting"
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "available"},
+        "content_security": {"mode": "plain"},
+        "published_at": 1,
+        "listing_uri": null
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/unpublish"],
+    "replies": [
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "available"},
+        "unpublished_at": 2
+      },
+      {
+        "object": null,
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "not_provided"},
+        "availability": {"status": "withdrawn"},
+        "unpublished_at": 2
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/repair"],
+    "replies": [
+      {
+        "object": null,
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "local_pinned"}
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "available"}
+      },
+      {
+        "object": {
+          "uri": "localhost://Users/self/Documents/task.txt",
+          "schema": "elastos.library.object/v1",
+          "name": "task.txt",
+          "kind": "file",
+          "size": 1,
+          "mime": "text/plain",
+          "created_at": 1,
+          "modified_at": 1,
+          "revision": "1",
+          "availability": "local",
+          "published": false,
+          "shared": false,
+          "capabilities": ["read"]
+        },
+        "uri": "elastos://bafyfile",
+        "cid": "bafyfile",
+        "receipt": {"status": "local_pinned"},
+        "availability": {"status": "available"},
+        "content_security": {"mode": "plain"},
+        "published_at": 1
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/open_viewer", "elacity-player/viewer.open", "elacity-reader/viewer.open"],
+    "replies": [
+      {
+        "schema": "elastos.library.runtime-custody-viewer/v1",
+        "mint_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "viewer_session_handle": "0202020202020202020202020202020202020202020202020202020202020202",
+        "content_kind": "media",
+        "expires_at": 100,
+        "mime_type": "video/mp4",
+        "codecs": "avc1",
+        "segment_count": 2,
+        "has_init_segment": true,
+        "read_ahead_segments": 1
+      },
+      {
+        "schema": "elastos.library.runtime-custody-viewer/v2",
+        "mint_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "viewer_session_handle": "0202020202020202020202020202020202020202020202020202020202020202",
+        "content_kind": "media",
+        "expires_at": 100,
+        "renditions": [{"mime_type": "video/mp4", "codecs": "avc1", "segment_count": 2, "rendition": "video"}],
+        "read_ahead_segments": 1
+      },
+      {
+        "schema": "elastos.library.runtime-custody-viewer/v1",
+        "mint_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "viewer_session_handle": "0202020202020202020202020202020202020202020202020202020202020202",
+        "content_kind": "object",
+        "expires_at": 100,
+        "content_type": "text/plain",
+        "plaintext_bytes": 1,
+        "chunk_count": 1,
+        "chunk_plaintext_bytes": 1048576,
+        "read_ahead_segments": 1
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/read_viewer", "elacity-player/viewer.read", "elacity-reader/viewer.read"],
+    "replies": [
+      {
+        "mint_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "viewer_session_handle": "0202020202020202020202020202020202020202020202020202020202020202",
+        "schema": "elastos.library.runtime-custody-viewer-part/v1",
+        "encoding": "base64",
+        "data": "QQ=="
+      },
+      {
+        "mint_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "viewer_session_handle": "0202020202020202020202020202020202020202020202020202020202020202",
+        "schema": "elastos.library.runtime-custody-viewer-part/v1",
+        "encoding": "base64",
+        "data": "QQ==",
+        "chunk_index": 0,
+        "content_kind": "object"
+      }
+    ]
+  },
+  {
+    "methods": ["object-provider/close_viewer", "elacity-player/viewer.close", "elacity-reader/viewer.close"],
+    "replies": [
+      {
+        "schema": "elastos.library.runtime-custody-viewer/v1",
+        "mint_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "closed": true,
+        "close_result": "closed"
+      }
+    ]
+  },
+  {
+    "methods": ["ipfs-provider/add_bytes"],
+    "replies": [{"cid": "bafyfile"}, {"cid": "bafyfile", "stored_root": "bafyroot"}]
+  },
+  {"methods": ["ipfs-provider/add_path"], "replies": [{"cid": "bafyfile"}]},
+  {
+    "methods": ["ipfs-provider/add_directory"],
+    "replies": [{"cid": "bafyroot", "file_cids": {"assets/data.bin": "bafkfile"}}]
+  },
+  {"methods": ["ipfs-provider/get_bytes"], "replies": [{"data": "QQ=="}]},
+  {
+    "methods": ["ipfs-provider/cat"],
+    "replies": [
+      {"data": "QQ=="},
+      {
+        "data": "QQ==",
+        "_runtime_applied_range": {"schema": "elastos.provider.applied-range/v1", "cid": "bafyfile", "path": "", "start": 0, "end": 0}
+      },
+      {
+        "data": "e30=",
+        "_runtime_complete_metadata": {
+          "schema": "elastos.provider.complete-metadata/v1",
+          "cid": "bafyfile",
+          "path": "_elastos_object.json",
+          "max_bytes": 32,
+          "actual_bytes": 2,
+          "completed": true
+        }
+      }
+    ]
+  },
+  {"methods": ["ipfs-provider/cat_to_path"], "replies": [null]},
+  {
+    "methods": ["ipfs-provider/ls"],
+    "replies": [{"entries": [{"name": "task.txt", "hash": "bafyfile", "size": 1, "type": "file"}]}]
+  },
+  {
+    "methods": ["ipfs-provider/download_directory"],
+    "replies": [{"files": ["task.txt"], "errors": ["draft.txt: unavailable"]}]
+  },
+  {"methods": ["ipfs-provider/pin"], "replies": [null]},
+  {"methods": ["ipfs-provider/unpin"], "replies": [null]},
+  {
+    "methods": ["ipfs-provider/ensure_started"],
+    "replies": [
+      {"state": "ready", "peer_id": "peer", "swarm_addrs": ["/ip4/127.0.0.1/tcp/4001"]},
+      {
+        "state": "ready",
+        "peer_id": "peer",
+        "swarm_addrs": ["/ip4/127.0.0.1/tcp/4001"],
+        "runtime_store_mode": "public",
+        "swarm_port": 4001,
+        "preferred_swarm_port": 4001,
+        "preferred_port_busy": false
+      },
+      {
+        "state": "ready",
+        "peer_id": "peer",
+        "swarm_addrs": ["/ip4/127.0.0.1/tcp/4001"],
+        "runtime_store_mode": "public",
+        "swarm_port": null,
+        "preferred_swarm_port": 4001,
+        "preferred_port_busy": false
+      }
+    ]
+  },
+  {
+    "methods": ["ipfs-provider/health"],
+    "replies": [
+      {"healthy": true, "state": "ready", "api_port": 5001, "gateway_port": 8080},
+      {"healthy": false, "state": "error", "reason": "health_check_failed"}
+    ]
+  },
+  {
+    "methods": ["ipfs-provider/status"],
+    "replies": [
+      {
+        "state": "ready",
+        "peer_id": "peer",
+        "swarm_addrs": ["/ip4/127.0.0.1/tcp/4001"],
+        "version": "0.1.0",
+        "api_endpoint": "http://127.0.0.1:5001",
+        "kubo_pid": 1,
+        "gateway_endpoint": "http://127.0.0.1:8080"
+      },
+      {
+        "version": "0.1.0",
+        "state": "cold",
+        "api_endpoint": null,
+        "kubo_pid": null,
+        "peer_id": null,
+        "swarm_addrs": null,
+        "gateway_endpoint": null
+      },
+      {
+        "state": "ready",
+        "peer_id": "peer",
+        "swarm_addrs": ["/ip4/127.0.0.1/tcp/4001"],
+        "version": "0.1.0",
+        "api_endpoint": "http://127.0.0.1:5001",
+        "kubo_pid": 1,
+        "runtime_store_mode": "public",
+        "swarm_port": 4001,
+        "preferred_swarm_port": 4001,
+        "preferred_port_busy": false,
+        "last_error": null
+      },
+      {
+        "version": "0.1.0",
+        "state": "cold",
+        "api_endpoint": null,
+        "kubo_pid": null,
+        "peer_id": null,
+        "swarm_addrs": null,
+        "runtime_store_mode": "public",
+        "swarm_port": null,
+        "preferred_swarm_port": 4001,
+        "preferred_port_busy": false,
+        "last_error": "Stopped"
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/networks"],
+    "replies": [
+      {
+        "networks": [
+          {
+            "id": "evm",
+            "display_name": "Example",
+            "kind": "evm_json_rpc",
+            "chain_id": 1,
+            "native_symbol": "ETH",
+            "provider": "node",
+            "mainnet": true,
+            "explorer_url": null,
+            "configured": true,
+            "rights_methods": []
+          },
+          {
+            "id": "btc",
+            "display_name": "Example",
+            "kind": "bitcoin_core_rpc",
+            "chain_id": null,
+            "native_symbol": "BTC",
+            "provider": "node",
+            "mainnet": true,
+            "explorer_url": null,
+            "configured": true,
+            "rights_methods": []
+          },
+          {
+            "id": "ela",
+            "display_name": "Example",
+            "kind": "mainchain_rest",
+            "chain_id": null,
+            "native_symbol": "ELA",
+            "provider": "node",
+            "mainnet": true,
+            "explorer_url": null,
+            "configured": true,
+            "rights_methods": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/status"],
+    "replies": [
+      {
+        "network": {
+          "id": "evm",
+          "display_name": "Example",
+          "kind": "evm_json_rpc",
+          "chain_id": 1,
+          "native_symbol": "ETH",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "chain_id_hex": "0x1",
+        "block_number_hex": "0x3",
+        "block_number": 3
+      },
+      {
+        "network": {
+          "id": "evm",
+          "display_name": "Example",
+          "kind": "evm_json_rpc",
+          "chain_id": 1,
+          "native_symbol": "ETH",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "chain_id_hex": "0x1",
+        "block_number_hex": "0x",
+        "block_number": null
+      },
+      {
+        "network": {
+          "id": "btc",
+          "display_name": "Example",
+          "kind": "bitcoin_core_rpc",
+          "chain_id": null,
+          "native_symbol": "BTC",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "chain": "main",
+        "block_height": 3,
+        "headers": 4,
+        "best_block_hash": "abc",
+        "initial_block_download": true,
+        "verification_progress": 0.75
+      },
+      {
+        "network": {
+          "id": "btc",
+          "display_name": "Example",
+          "kind": "bitcoin_core_rpc",
+          "chain_id": null,
+          "native_symbol": "BTC",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "chain": null,
+        "block_height": null,
+        "headers": null,
+        "best_block_hash": null,
+        "initial_block_download": null,
+        "verification_progress": null
+      },
+      {
+        "network": {
+          "id": "ela",
+          "display_name": "Example",
+          "kind": "mainchain_rest",
+          "chain_id": null,
+          "native_symbol": "ELA",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "block_height": 3,
+        "best_block_hash": "abc",
+        "timestamp": 1,
+        "tx_count": 1
+      },
+      {
+        "network": {
+          "id": "ela",
+          "display_name": "Example",
+          "kind": "mainchain_rest",
+          "chain_id": null,
+          "native_symbol": "ELA",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "block_height": 4,
+        "best_block_hash": "def",
+        "timestamp": null,
+        "tx_count": null
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/block_number"],
+    "replies": [
+      {"network": "evm", "block_number_hex": "0x3", "block_number": 3},
+      {"network": "evm", "block_number_hex": "0x", "block_number": null},
+      {"network": "btc", "block_height": 3},
+      {"network": "btc", "block_height": null}
+    ]
+  },
+  {
+    "methods": ["chain-provider/sync_health"],
+    "replies": [
+      {
+        "network": {
+          "id": "evm",
+          "display_name": "Example",
+          "kind": "evm_json_rpc",
+          "chain_id": 1,
+          "native_symbol": "ETH",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "synced": false,
+        "syncing": true,
+        "sync": {"currentBlock": "0x3"}
+      },
+      {
+        "network": {
+          "id": "btc",
+          "display_name": "Example",
+          "kind": "bitcoin_core_rpc",
+          "chain_id": null,
+          "native_symbol": "BTC",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "synced": false,
+        "syncing": true,
+        "block_height": 3,
+        "headers": 4,
+        "initial_block_download": true,
+        "verification_progress": 0.75
+      },
+      {
+        "network": {
+          "id": "btc",
+          "display_name": "Example",
+          "kind": "bitcoin_core_rpc",
+          "chain_id": null,
+          "native_symbol": "BTC",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "synced": false,
+        "syncing": true,
+        "block_height": null,
+        "headers": null,
+        "initial_block_download": true,
+        "verification_progress": null
+      },
+      {
+        "network": {
+          "id": "ela",
+          "display_name": "Example",
+          "kind": "mainchain_rest",
+          "chain_id": null,
+          "native_symbol": "ELA",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "synced": true,
+        "syncing": false,
+        "block_height": 4,
+        "best_block_hash": "abc",
+        "backend": "remote_rest"
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/balance"],
+    "replies": [
+      {
+        "network": "evm",
+        "address": "0x1111111111111111111111111111111111111111",
+        "native_symbol": "ETH",
+        "block": "latest",
+        "balance_hex": "0x1"
+      },
+      {
+        "network": "btc",
+        "address": "example",
+        "native_symbol": "BTC",
+        "balance_sats": 2,
+        "confirmed_sats": 3,
+        "mempool_sats": -1
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/transaction"],
+    "replies": [
+      {
+        "network": "evm",
+        "hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "transaction": null
+      },
+      {
+        "network": "evm",
+        "hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "transaction": {"blockNumber": "0x3"}
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/receipt"],
+    "replies": [
+      {
+        "network": "evm",
+        "hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt": null
+      },
+      {
+        "network": "evm",
+        "hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt": {"blockNumber": "0x3"}
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/proof"],
+    "replies": [
+      {
+        "schema": "elastos.chain.proof/v1",
+        "network": "evm",
+        "proof_kind": "status",
+        "subject": "sample",
+        "evidence_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "created_at": 1
+      }
+    ]
+  },
+  {
+    "methods": ["chain-provider/node_lifecycle"],
+    "replies": [
+      {
+        "schema": "elastos.chain.node_lifecycle/v1",
+        "network": {
+          "id": "evm",
+          "display_name": "Example",
+          "kind": "evm_json_rpc",
+          "chain_id": 1,
+          "native_symbol": "ETH",
+          "provider": "node",
+          "mainnet": true,
+          "explorer_url": null,
+          "configured": true,
+          "rights_methods": []
+        },
+        "managed": false,
+        "control_available": false,
+        "control_reason": "node lifecycle control requires an operator-approved supervisor",
+        "action": "status",
+        "state": "remote_backend",
+        "first_seen_at": 1,
+        "updated_at": 1
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.node_card.read"],
+    "replies": [
+      {
+        "run_by": "Alex",
+        "location": "London",
+        "home_id": "home",
+        "provides": ["storage"],
+        "local": false,
+        "fingerprint": "abcd",
+        "fingerprint_full": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {"refused": "bad_card"}
+    ]
+  },
+  {
+    "methods": ["custody/custody.node_card.fetch"],
+    "replies": [
+      {
+        "card": "card",
+        "view": {
+          "run_by": "Alex",
+          "location": "London",
+          "home_id": "home",
+          "provides": ["storage"],
+          "local": false,
+          "fingerprint": "abcd",
+          "fingerprint_full": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.pool.check"],
+    "replies": [
+      {
+        "checks": [
+          {"id": "card", "result": "pass", "names": [], "detail": null},
+          {"id": "run_by", "result": "advice", "names": ["London"], "detail": "Alex"}
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.pool.verify"],
+    "replies": [
+      {
+        "fingerprint": "abcd",
+        "fingerprint_full": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verified": true,
+        "checked_at": 1
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.pool.notify"],
+    "replies": [
+      {
+        "fingerprint_full": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "members": [
+          {"share": 1, "state": "delivered", "recipient_name": "Alex"},
+          {"share": 2, "state": "refused", "code": "refused"}
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.pool.read"],
+    "replies": [
+      {
+        "fingerprint": "abcd",
+        "fingerprint_full": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "cards_kept": true,
+        "term": {"start": 1, "end": 15724801, "days": 182},
+        "threshold": {"required": 2, "total": 2},
+        "members": [
+          {
+            "share": 1,
+            "run_by": "Alex",
+            "location": "London",
+            "home_id": "home",
+            "provides": ["storage"],
+            "this_home": false,
+            "registered": true
+          },
+          {
+            "share": 2,
+            "run_by": null,
+            "location": null,
+            "home_id": null,
+            "provides": [],
+            "this_home": false,
+            "registered": false
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.pool.health"],
+    "replies": [
+      {
+        "status": "at_risk",
+        "online": 1,
+        "required": 1,
+        "total": 2,
+        "checked_at": 1,
+        "members": [
+          {"share": 1, "state": "online", "detail": null, "route": "direct"},
+          {"share": 2, "state": "not_answering", "detail": "Unavailable"}
+        ]
+      }
+    ]
+  },
+  {"methods": ["custody/custody.node.register"], "replies": [{"share": 1, "registered": true}]},
+  {
+    "methods": ["custody/custody.offer.read"],
+    "replies": [
+      {
+        "enabled": true,
+        "run_by": "Alex",
+        "location": "London",
+        "provides": ["storage"],
+        "holds_custody_state": false,
+        "messages_enabled": true
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.offer.set"],
+    "replies": [
+      {
+        "enabled": true,
+        "run_by": "Alex",
+        "location": "London",
+        "provides": ["storage"],
+        "holds_custody_state": false,
+        "messages_enabled": true
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.nodes.find"],
+    "replies": [
+      {
+        "contacts": [
+          {
+            "profile_did": "profile",
+            "name": "Alex",
+            "status": "offering",
+            "run_by": "Alex",
+            "location": "London",
+            "provides": ["storage"],
+            "request": "waiting"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.node_requests.send"],
+    "replies": [
+      {
+        "request_id": "one",
+        "request_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipient_profile_did": "profile",
+        "recipient_home": "home",
+        "recipient_name": "Alex",
+        "term_days": 182,
+        "created_at": 1,
+        "expires_at": 2,
+        "state": "waiting"
+      },
+      {
+        "request_id": "one",
+        "request_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipient_profile_did": "profile",
+        "recipient_home": "home",
+        "recipient_name": "Alex",
+        "term_days": 182,
+        "created_at": 1,
+        "expires_at": 2,
+        "state": "declined",
+        "code": "declined",
+        "decided_at": 2
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.node_requests.dismiss"],
+    "replies": [
+      {
+        "request_id": "one",
+        "request_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipient_profile_did": "profile",
+        "recipient_home": "home",
+        "recipient_name": "Alex",
+        "term_days": 182,
+        "created_at": 1,
+        "expires_at": 2,
+        "state": "dismissed",
+        "decided_at": 2
+      }
+    ]
+  },
+  {
+    "methods": ["custody/custody.known_pools.read"],
+    "replies": [
+      {
+        "pools": [
+          {
+            "pool": "pool",
+            "address": "address",
+            "sequence": 1,
+            "members": 3,
+            "servers": 3,
+            "expires_at": 2,
+            "fetched_at": 1
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "methods": ["browser/page.open", "browser/sealed/page.open"],
+    "replies": [
+      {
+        "schema": "elastos.browser.open-accepted/v1",
+        "status": "pending",
+        "open_id": "open1",
+        "status_url": "/api/apps/browser/open/open1"
+      },
+      {
+        "schema": "elastos.browser.open-result/v1",
+        "url": "https://example.org/",
+        "target": "tls://example.org:443",
+        "guarantee_level": "mechanism_microvm",
+        "stream_session": {"stream_id": "stream:example"},
+        "engine_page": {"page_id": "page:one"},
+        "runtime_cleanup": {"schema": "elastos.browser.cleanup-handle/v1", "id": "cleanup"}
+      }
+    ]
+  },
+  {"methods": ["browser/page.navigate", "browser/sealed/page.navigate"], "replies": [{}]},
+  {
+    "methods": ["browser/page.input", "browser/sealed/page.input"],
+    "replies": [
+      {"schema": "elastos.browser.input-result/v1", "page_id": "page:one", "accepted": true},
+      {
+        "schema": "elastos.browser.input-result/v1",
+        "page_id": "page:one",
+        "accepted": false,
+        "code": "tab_gone",
+        "reason": "This tab is closed",
+        "direct_network": false
+      },
+      {
+        "schema": "elastos.browser.input-result/v1",
+        "page_id": "page:one",
+        "accepted": true,
+        "width": 800,
+        "height": 600,
+        "actual_url": null,
+        "title": "A page",
+        "can_go_back": false,
+        "can_go_forward": false,
+        "tabs": {"front": "tab:1"}
+      },
+      {
+        "schema": "elastos.browser.input-result/v1",
+        "page_id": "page:one",
+        "accepted": true,
+        "tab": "tab:2",
+        "actual_url": "https://example.org/"
+      },
+      {
+        "schema": "elastos.browser.input-result/v1",
+        "page_id": "page:one",
+        "accepted": true,
+        "download": {"from": 0, "size": 6, "part": "aW52b2lj"}
+      }
+    ]
+  },
+  {
+    "methods": ["browser/page.close", "browser/sealed/page.close"],
+    "replies": [
+      {
+        "schema": "elastos.browser.close-result/v1",
+        "page_id": "page:one",
+        "cleanup_id": "cleanup",
+        "closed": true,
+        "terminal_effects": {
+          "page_absent": true,
+          "child_absent": true,
+          "vm_absent": true,
+          "route_absent": true,
+          "socket_absent": true
+        },
+        "cleanup": {
+          "schema": "elastos.browser.runtime-session-cleanup/v1",
+          "ok": true,
+          "action": "released_exact_runtime_browser_ownership"
+        }
+      },
+      {
+        "schema": "elastos.browser.close-result/v1",
+        "page_id": "page:one",
+        "cleanup_id": "cleanup",
+        "closed": true,
+        "terminal_effects": {
+          "page_absent": true,
+          "child_absent": true,
+          "vm_absent": true,
+          "route_absent": true,
+          "socket_absent": true
+        },
+        "cleanup": {
+          "schema": "elastos.browser.runtime-session-cleanup/v1",
+          "ok": true,
+          "action": "released_exact_runtime_browser_ownership"
+        },
+        "browser_instance": "browser:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "profile_durability": "proved",
+        "transport_proof": {"verified": true}
+      },
+      {
+        "schema": "elastos.browser.close-result/v1",
+        "page_id": "page:one",
+        "cleanup_id": "cleanup",
+        "closed": false,
+        "terminal_effects": {"page_absent": true},
+        "cleanup": {"schema": "elastos.browser.runtime-session-cleanup/v1", "ok": true, "action": "already_absent"},
+        "already_closed": true
+      }
+    ]
+  },
+  {
+    "methods": ["browser/display.attach", "browser/sealed/display.attach"],
+    "replies": [
+      {
+        "schema": "elastos.browser.display-attach-result/v1",
+        "page_id": "page:test",
+        "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "previous_display_generation": "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "display_generation": "display:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "initial_offer": {
+          "schema": "elastos.browser.webrtc-offer/v1",
+          "type": "offer",
+          "sdp": "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n",
+          "candidates": []
+        },
+        "audio_offer": {
+          "schema": "elastos.browser.webrtc-offer/v1",
+          "type": "offer",
+          "sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+          "candidates": []
+        }
+      },
+      {
+        "schema": "elastos.browser.webrtc-answer/v1",
+        "type": "answer",
+        "sdp": "v=0\r\ns=ElastOS Browser Test\r\n"
+      },
+      {
+        "schema": "elastos.browser.webrtc-signal-ack/v1",
+        "page_id": "page:test",
+        "type": "end_of_candidates",
+        "accepted": true,
+        "display_generation": "display:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  {"methods": ["browser/exit.select", "browser/sealed/exit.select"], "replies": [{}]},
+  {
+    "methods": ["browser/profile.reset", "browser/sealed/profile.reset"],
+    "replies": [
+      {
+        "schema": "elastos.browser.profile-reset/v1",
+        "status": "ok",
+        "profile": {
+          "schema": "elastos.browser.profile/v1",
+          "scope": "active_principal",
+          "reset": "whole_profile",
+          "storage": "principal_owned_profile_disk",
+          "storage_posture": "principal_owned_reset_scoped_unprotected",
+          "protected_storage": false,
+          "encrypted": false,
+          "recoverable": false,
+          "recovery": "not_recovery_kit_packaged",
+          "uri": "localhost://Users/self/BrowserProfiles/default/profile.ext4"
+        },
+        "removed_profile_disk": true
+      }
+    ]
+  },
+  {"methods": ["browser/sealed/tab.open"], "replies": [{}, {"tab": "tab:2"}]},
+  {"methods": ["browser/sealed/download.read"], "replies": [{"size": 6, "from": 0, "part": "aW52b2lj"}]},
+  {
+    "methods": ["model-provider/offers_list"],
+    "replies": [
+      {
+        "schema": "elastos.model.offers-list/v1",
+        "provider": "model-provider",
+        "protocol_version": "elastos.model-provider/v1",
+        "offers": [
+          {
+            "id": "local",
+            "operation": "text.generate",
+            "title": "Local",
+            "input_schemas": ["elastos.model.input.text/v2"],
+            "input_modalities": ["text/plain"],
+            "output_modalities": ["text/plain"],
+            "stream_output": true,
+            "policy": {
+              "schema": "elastos.model.policy/v1",
+              "concurrency_limit": 1,
+              "input_bytes_limit": 8192,
+              "inline_output_bytes_limit": 8192,
+              "event_bytes_limit": 8192,
+              "runtime_ms_limit": 30000,
+              "retention_secs": 60,
+              "cancel_settlement_timeout_ms": 1000
+            },
+            "context": {"context_window_tokens": 256, "max_output_tokens": 64}
+          },
+          {
+            "id": "hosted",
+            "operation": "text.generate",
+            "title": "Hosted",
+            "input_schemas": ["elastos.model.input.text/v2"],
+            "input_modalities": ["text/plain"],
+            "output_modalities": ["text/plain"],
+            "stream_output": true,
+            "policy": {
+              "schema": "elastos.model.policy/v1",
+              "concurrency_limit": 1,
+              "input_bytes_limit": 8192,
+              "inline_output_bytes_limit": 8192,
+              "event_bytes_limit": 8192,
+              "runtime_ms_limit": 30000,
+              "retention_secs": 60,
+              "cancel_settlement_timeout_ms": 1000
+            },
+            "hosted": {
+              "placement": "hosted",
+              "backend_provider_label": "Example",
+              "selection_mode": "pinned",
+              "requested_selector": "example",
+              "privacy_policy_ref": "private",
+              "terms_ref": "example",
+              "provider_request_policy": "single_dispatch_no_retry",
+              "upstream_routing_fallback_assertion": "operator_asserted_disabled"
+            }
+          }
+        ],
+        "offer_revisions": {"local": "a", "hosted": "b"}
+      }
+    ]
+  }
+]

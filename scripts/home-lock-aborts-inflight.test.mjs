@@ -1,3 +1,4 @@
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -318,11 +319,11 @@ function signedSummary() {
     identity: { profile: { display_name: "Verified Person" } },
     active_shell: {
       schema: "elastos.home.active-shell/v1",
-      active: "home-gui",
-      candidates: [{ name: "home-gui", launchable: true, title: "Home GUI" }],
+      active: "home-desk",
+      candidates: [{ name: "home-desk", launchable: true, title: "Home GUI" }],
     },
     runtime: { version: "lock-abort-test" },
-    targets: [{ target: "system" }, { target: "home-gui" }],
+    targets: [{ target: "system" }, { target: "wallet" }, { target: "home-gui" }],
   };
 }
 
@@ -367,6 +368,7 @@ globalThis.fetch = async (url, init = {}) => {
     }
     if (!launchIgnoresAbort && init?.signal?.aborted) throw abortError();
     const target = JSON.parse(init.body).target;
+    if (target === "home-desk") return jsonResponse(VIEW);
     if (launchAsComponent) {
       return jsonResponse({
         target,
@@ -514,7 +516,7 @@ async function lockSignedHome(shellWindow, requestId) {
   const shellRoot = elementForSelector("#active-shell-root");
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  const shellRoute = "/apps/home-gui/#home_token=home-gui-token";
+  const shellRoute = "/apps/home/gui/#home_token=home-gui-token";
   shellFrame.dataset.route = shellRoute;
   shellFrame.src = shellRoute;
   shellFrame.contentWindow = shellWindow;
@@ -570,7 +572,7 @@ test("locking Home aborts in-flight refresh and passkey prompts", async () => {
   const { getHomeAuthorityToken } = await import(
     "../capsules/home/browser/shell-core.js?v=home-wallpaper-20261030b"
   );
-  await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
+  await import("../capsules/home/browser/home-shell-host.js?v=home-31-1");
   await waitUntil(
     () => getHomeAuthorityToken() === "trusted-home-host-token",
     "signed-in Home did not keep its authority token",
@@ -586,7 +588,7 @@ test("locking Home aborts in-flight refresh and passkey prompts", async () => {
   const shellRoot = elementForSelector("#active-shell-root");
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  shellFrame.dataset.route = "/apps/home-gui/#home_token=home-gui-token";
+  shellFrame.dataset.route = "/apps/home/gui/#home_token=home-gui-token";
   shellFrame.src = shellFrame.dataset.route;
   shellFrame.contentWindow = shellWindow;
 
@@ -612,7 +614,7 @@ test("locking Home aborts in-flight refresh and passkey prompts", async () => {
   await unlockSignedHome();
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  shellFrame.dataset.route = "/apps/home-gui/#home_token=home-gui-token";
+  shellFrame.dataset.route = "/apps/home/gui/#home_token=home-gui-token";
   shellFrame.src = shellFrame.dataset.route;
   shellFrame.contentWindow = shellWindow;
   await launchSystem(shellWindow, shellMessages, "launch-system-1");
@@ -656,7 +658,7 @@ test("locking Home aborts in-flight refresh and passkey prompts", async () => {
   await unlockSignedHome();
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  shellFrame.dataset.route = "/apps/home-gui/#home_token=home-gui-token";
+  shellFrame.dataset.route = "/apps/home/gui/#home_token=home-gui-token";
   shellFrame.src = shellFrame.dataset.route;
   shellFrame.contentWindow = shellWindow;
   await launchSystem(shellWindow, shellMessages, "launch-system-2");
@@ -701,7 +703,7 @@ async function restoreShell(shellWindow) {
   const shellRoot = elementForSelector("#active-shell-root");
   shellRoot.hidden = false;
   shellRoot.dataset.target = "home-gui";
-  shellFrame.dataset.route = "/apps/home-gui/#home_token=home-gui-token";
+  shellFrame.dataset.route = "/apps/home/gui/#home_token=home-gui-token";
   shellFrame.src = shellFrame.dataset.route;
   shellFrame.contentWindow = shellWindow;
 }
@@ -759,6 +761,55 @@ test("locking Home drops a late passkey question from before the lock", async ()
     completesBefore,
     "a passkey question from before the lock still completed",
   );
+});
+
+test("the box about web access comes with its question, and never for an app that closed or over a locked Home", async () => {
+  const shellMessages = [], answers = [];
+  const shellWindow = { postMessage(payload) { shellMessages.push(payload); } };
+  const appWindow = { postMessage(payload) { answers.push(payload); } };
+  const box = elementForSelector("#home-web-access");
+  const begins = () => requests.filter(({ url }) => url === "/api/auth/passkey-step-up/begin").length;
+  await unlockSignedHome();
+  await restoreShell(shellWindow);
+  const open = async (requestId) => {
+    dispatchMessage(shellWindow, { type: "home:launch-target", requestId, target: "wallet", query: {}, homeToken: "home-gui-token" });
+    await waitUntil(() => shellMessages.some((message) => message?.requestId === requestId && message.result?.route), "Home did not launch Wallet");
+    dispatchMessage(appWindow, { type: "home:app-ready", homeToken: "wallet-token" });
+  };
+  const ask = (requestId, request = { hosts: ["one.example"] }) => dispatchMessage(appWindow, {
+    type: "elastos.home.passkey-step-up.request/v1", requestId, homeToken: "wallet-token", operation: "web-access.allow", request });
+  const answer = async (requestId) => {
+    await waitUntil(() => answers.some((message) => message.requestId === requestId), `${requestId}: no answer`);
+    return answers.find((message) => message.requestId === requestId);
+  };
+  const refused = "Web access was not allowed.";
+  const before = begins();
+
+  await open("wallet-closes");
+  ask("closed");
+  dispatchMessage(appWindow, { type: "home:app-retired", homeToken: "wallet-token" });
+  assert.equal((await answer("closed")).error, refused);
+
+  await open("wallet-locks");
+  ask("locked");
+  dispatchMessage(shellWindow, { type: "home:request-unlock", requestId: "lock-web-access", homeToken: "home-gui-token" });
+  assert.equal((await answer("locked")).error, refused);
+  await waitUntil(() => elementForSelector("#home-unlock").hidden === false, "lock request did not show the lock screen");
+  assert.equal(box.open, false, "the box stood over a locked Home");
+  assert.equal(begins(), before, "a passkey was asked for an app that was gone");
+
+  await unlockSignedHome();
+  await restoreShell(shellWindow);
+  await open("wallet-stays");
+  ask("unreadable", { hosts: [] });
+  assert.equal((await answer("unreadable")).error, refused);
+  assert.equal(begins(), before);
+  ask("allowed");
+  const { stepUpToken, error } = await answer("allowed");
+  assert.equal(error, undefined);
+  assert.ok(stepUpToken);
+  assert.equal(box.querySelector("#home-web-access-copy").textContent, "Wallet asks to use this address:");
+  assert.equal(begins(), before + 1);
 });
 
 test("locking Home drops a terminal approval and never sends approve", async () => {
@@ -917,7 +968,7 @@ test("locking Home drops a publisher approval and never sends approve", async ()
 });
 
 test("locking Home drops an in-flight app start and never shows the app", async () => {
-  await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
+  await import("../capsules/home/browser/home-shell-host.js?v=home-31-1");
   const shellWindow = { postMessage() {} };
   const shellMessages = [];
   shellWindow.postMessage = (payload) => {
@@ -965,7 +1016,7 @@ test("locking Home drops an in-flight app start and never shows the app", async 
 });
 
 test("a launch reply that arrives after lock never shows the app", async () => {
-  await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
+  await import("../capsules/home/browser/home-shell-host.js?v=home-31-1");
   const shellWindow = { postMessage() {} };
   const shellMessages = [];
   shellWindow.postMessage = (payload) => {

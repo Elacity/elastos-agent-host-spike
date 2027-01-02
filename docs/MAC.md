@@ -27,12 +27,11 @@ managed executable pair. The host tool instructions above apply to source-home
 development.
 
 Then get the repo and build/install the source-home runtime into an isolated
-Mac test home. Replace `upstream/RELEASE-dev` below with the development ref
-named in the owning GitHub issue:
+Mac test home. Set `DEVELOPMENT_REF` to the development ref named in the owning GitHub issue.
 
 ```bash
 mkdir -p "$HOME/Code"
-git clone --branch upstream/RELEASE-dev https://github.com/elastos/elastos-runtime.git "$HOME/Code/elastos-runtime"
+git clone --branch "${DEVELOPMENT_REF:?Set DEVELOPMENT_REF first}" https://github.com/elastos/elastos-runtime.git "$HOME/Code/elastos-runtime"
 cd "$HOME/Code/elastos-runtime"
 
 export MAC_TEST_HOME="$HOME/elastos-mac-test-home"

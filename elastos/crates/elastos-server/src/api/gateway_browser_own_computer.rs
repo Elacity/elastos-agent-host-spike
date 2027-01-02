@@ -76,7 +76,7 @@ pub(super) async fn read_wallet_request(
     .context("Browser Wallet request took too long")?
 }
 
-const REFUSED: &str = "Browser reaches this computer only for its page's Wallet calls";
+const REFUSED: &str = say!("server.browser_reaches_this_computer_only_for_its");
 
 /// The head as it is sent on, the length of its body, and the key in it.
 fn checked_wallet_head(

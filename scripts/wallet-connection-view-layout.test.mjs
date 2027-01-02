@@ -44,9 +44,9 @@ for (const engine of ['chromium','webkit']) test(`extension_request_feedback_in_
       if(url.pathname==='/geometry'){
         const width=Number(url.searchParams.get('width')),height=Number(url.searchParams.get('height'));
         assert([[320,220],[360,624]].some(([w,h])=>w===width&&h===height));
-        return route.fulfill({contentType:'text/html',body:`<!doctype html><link rel="stylesheet" href="/capsules/home-gui/browser/style.css"><body style="margin:0"><div class="window window-active" style="left:0;top:0;width:${width}px;height:${height}px"><div class="window-head"></div><div class="window-body window-body-frame"><iframe class="window-frame is-ready" src="/fixture"></iframe></div></div>`});
+        return route.fulfill({contentType:'text/html',body:`<!doctype html><link rel="stylesheet" href="/capsules/home/browser/gui/style.css"><body style="margin:0"><div class="window window-active" style="left:0;top:0;width:${width}px;height:${height}px"><div class="window-head"></div><div class="window-body window-body-frame"><iframe class="window-frame is-ready" src="/fixture"></iframe></div></div>`});
       }
-      if(url.pathname==='/fixture')return route.fulfill({contentType:'text/html',body:'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/capsules/wallet-metamask/browser/elastos-ui.css"><link rel="stylesheet" href="/capsules/_shared/wallet-connection-view.css"></head><body class="el-app" style="margin:0"><div id="mount"></div></body></html>'});
+      if(url.pathname==='/fixture')return route.fulfill({contentType:'text/html',body:'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/capsules/wallet-walletconnect/browser/elastos-ui.css"><link rel="stylesheet" href="/capsules/_shared/wallet-connection-view.css"></head><body class="el-app" style="margin:0"><div id="mount"></div></body></html>'});
       if(url.pathname.startsWith('/connection-'))return route.fulfill({body:await readFile(resolve(root,'capsules/_shared',url.pathname.slice(1))),contentType:'image/png'});
       assert(url.pathname.startsWith('/capsules/'));
       const path=resolve(root,'.'+url.pathname);assert(path.startsWith(root+'/capsules/'));

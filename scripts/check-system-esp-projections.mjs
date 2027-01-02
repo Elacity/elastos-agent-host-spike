@@ -8,10 +8,10 @@ import {
   provenanceView,
   requestBindingView,
 } from "../elastos/esp/index.ts";
-import * as systemEsp from "../capsules/system/browser/esp-projections.mjs";
+import * as systemEsp from "../capsules/home/browser/settings/esp-projections.mjs";
 
 const adapterSource = readFileSync(
-  new URL("../capsules/system/browser/esp-projections.mjs", import.meta.url),
+  new URL("../capsules/home/browser/settings/esp-projections.mjs", import.meta.url),
   "utf8",
 );
 

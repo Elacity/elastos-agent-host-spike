@@ -2,7 +2,7 @@
 //! it runs inside a capsule, and no Runtime admission or launch path uses it.
 //!
 //! [`bundle_identity`] is how every lab tool names a bundle. It is
-//! cc-capsule-identity's lab CID function, exported here once and unchanged:
+//! capsule-identity's lab CID function, exported here once and unchanged:
 //! that lane owns the hash, the walk and the manifest check, and this crate
 //! adds no rule of its own. Callers treat the result as an opaque value:
 //! they compare it and print it, and leave its encoding to that lane.
@@ -13,7 +13,7 @@
 //! new bundle of the two and prints its lab CID.
 //!
 //! [`verify`] is wc-004's one verify path: a checked bundle's in-memory name
-//! signature, through cc-capsule-identity, then the cx-wasm-audit crate's
+//! signature, through capsule-identity, then the wasm-audit crate's
 //! `audit` of the checked entrypoint module. It is a lab check, never an
 //! admission or launch decision.
 //!

@@ -98,3 +98,28 @@ test("no public text names a branch of our work", () => {
     .filter((path) => /(?<![.\w/])claude\/[a-z0-9]/.test(publicText(path)));
   assert.deepEqual(named, []);
 });
+
+test("people see host requirements before they install Home or build an app", () => {
+  const home = publicText("website/elastos/index.html");
+  for (const path of ["website/elastos/index.html", "website/elastos/developers/start.html"]) {
+    const page = publicText(path);
+    const install = page.indexOf("curl -fsSL");
+    assert.ok(install > 0, path);
+    const before = page.slice(0, install);
+    for (const requirement of [/Apple silicon/, /Linux 6\.2 or newer/, /Landlock/]) {
+      assert.match(before, requirement, path);
+    }
+  }
+  assert.match(home, /Browser[^<]*Linux ARM64[^<]*KVM/);
+  assert.match(home.slice(0, home.indexOf('id="get-first"')), /class="action-note">[^<]*Apple silicon[^<]*Landlock/);
+  assert.doesNotMatch(publicText("website/elastos/site.js"), /Every other Linux|For every Mac/i);
+  assert.doesNotMatch(publicText("website/elastos/developers/start.html"), /takes a minute or two/i);
+  assert.doesNotMatch(home, /any website|first (?:app|one) in ten minutes/i);
+});
+
+test("the developer pages distinguish the timed script and the test chain from a person's results", () => {
+  const start = publicText("website/elastos/developers/start.html");
+  assert.doesNotMatch(start, /Your first app in ten minutes/i);
+  assert.match(start, /script[^<.]*ten minutes/i);
+  assert.match(publicText("website/elastos/developers/paid.html"), /test chain/i);
+});

@@ -11,6 +11,7 @@ pub(in crate::api) struct AttemptTransport {
     deadline: Instant,
     values: BTreeMap<String, serde_json::Value>,
     cancel_expiry: watch::Sender<bool>,
+    phone: phone::attempt::Kept,
 }
 impl Drop for AttemptTransport {
     fn drop(&mut self) {
@@ -94,6 +95,31 @@ pub(in crate::api) async fn require_attempt(
     Ok(context)
 }
 
+pub(super) fn kept<'a>(
+    inner: &'a mut Inner,
+    context: &crate::auth::wallet_signin::AttemptContext,
+) -> anyhow::Result<(&'a mut phone::attempt::Kept, Instant)> {
+    let store = inner
+        .attempts
+        .get_mut(&context.ceremony_id)
+        .filter(|store| store.instance == context.instance_id)
+        .ok_or(crate::auth::wallet_signin::Refused)?;
+    Ok((&mut store.phone, store.deadline))
+}
+
+/// The words that the phone of this attempt signs.
+pub(in crate::api) async fn selected(
+    state: &GatewayState,
+    result: &crate::auth::wallet_signin::BeginResult,
+    address: String,
+    chain: u64,
+) {
+    let mut inner = state.walletconnect.inner.lock().await;
+    let store = inner.attempts.get_mut(&result.ceremony_id);
+    if let Some(store) = store.filter(|store| store.instance == result.instance_id) {
+        store.phone.selected(address, chain, result.message.clone());
+    }
+}
 pub(super) async fn deadline(state: &GatewayState, id: &str) -> anyhow::Result<Instant> {
     state
         .walletconnect
@@ -317,6 +343,7 @@ async fn install(
             deadline,
             values: BTreeMap::new(),
             cancel_expiry,
+            phone: Default::default(),
         },
     );
     drop(inner);
@@ -366,7 +393,7 @@ impl AttemptCapacity {
 }
 impl std::fmt::Display for AttemptCapacity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Wallet connection attempts are busy. Try again later.")
+        f.write_str(say!("server.wallet_connection_attempts_are_busy_try_again"))
     }
 }
 impl std::error::Error for AttemptCapacity {}
@@ -375,7 +402,7 @@ impl std::error::Error for AttemptCapacity {}
 pub(in crate::api) struct AttemptConfiguration;
 impl std::fmt::Display for AttemptConfiguration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Wallet connector configuration is unavailable")
+        f.write_str(say!("server.wallet_connector_configuration_is_unavailable"))
     }
 }
 impl std::error::Error for AttemptConfiguration {}
@@ -567,6 +594,7 @@ pub(in crate::api) async fn admission(state: &GatewayState, headers: &HeaderMap)
     let result = async {
         let context = require_attempt(state, headers).await?;
         verify_sdk(state).await.map_err(|_| AttemptConfiguration)?;
+        anyhow::ensure!(!sealed_walletconnect(&state.data_dir), AttemptConfiguration);
         let mut inner = state.walletconnect.inner.lock().await;
         let current = self::context(state, headers)?;
         let store = inner
@@ -685,6 +713,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(remaining),
                 values: BTreeMap::new(),
                 cancel_expiry,
+                phone: Default::default(),
             },
         );
     }

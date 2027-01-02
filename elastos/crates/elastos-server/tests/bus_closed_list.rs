@@ -380,7 +380,7 @@ fn closed_list_row_error(columns: &[&str], row: &str) -> Option<String> {
     if columns.len() != 8 {
         return Some(format!("invalid closed-list row: {row}"));
     }
-    if columns[1] != "wit" && columns[1] != "mapped" {
+    if !matches!(columns[1], "wit" | "mapped") {
         return Some(format!("closed-list layer must be wit or mapped: {row}"));
     }
     if !matches!(
@@ -405,7 +405,10 @@ fn closed_list_row_error(columns: &[&str], row: &str) -> Option<String> {
 fn closed_list(layer: &str) -> BTreeMap<String, BTreeSet<String>> {
     let contract = bus_v2_contract();
     let mut result = BTreeMap::<String, BTreeSet<String>>::new();
-    for row in contract.lines().filter(|line| line.starts_with('|')) {
+    let table = contract
+        .lines()
+        .skip_while(|line| !line.starts_with("| Layer |"));
+    for row in table.take_while(|line| line.starts_with('|')) {
         let columns = table_columns(row);
         if is_closed_list_header(&columns) {
             continue;
@@ -444,144 +447,64 @@ fn check_closed(actual: &BTreeMap<String, BTreeSet<String>>, layer: &str) -> boo
     *actual == closed_list(layer)
 }
 
-fn bus_v2_wit() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit-bus-v2/elastos-bus-v2.wit");
-    fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+fn package(pin: &str) -> &'static str {
+    let package = elastos_common::pinned_wit_package(pin).expect("a pinned package");
+    std::str::from_utf8(package.wit_bytes).unwrap()
 }
 
-fn world_imports(wit: &str) -> Result<BTreeSet<String>, String> {
-    let Some(after) = wit.split("world product-capsule-v2 {").nth(1) else {
-        return Err("missing world product-capsule-v2".to_owned());
-    };
-    let world = after.split('}').next().unwrap();
-    let mut imports = BTreeSet::new();
-    for part in world.split("import ").skip(1) {
-        let name = part.split(';').next().unwrap_or("").trim();
-        if name.is_empty() {
-            return Err("world import has no interface name".to_owned());
-        }
-        if !imports.insert(name.to_owned()) {
-            return Err(format!("duplicate world import {name}"));
-        }
-    }
-    if imports.is_empty() {
-        return Err("world product-capsule-v2 imports nothing".to_owned());
-    }
-    Ok(imports)
+/// Every package that an app can name, as its text stands here.
+fn packages() -> Vec<(&'static str, String)> {
+    let all = elastos_common::PINNED_WIT_PACKAGES.iter();
+    all.map(|it| (it.pin_id, package(it.pin_id).to_owned()))
+        .collect()
 }
 
-/// `%resource` is an escaped field name. `resource-uri` is one identifier
-/// split at the hyphen. Neither is a resource, constructor, static, func, or
-/// async item.
-fn is_bare_wit_keyword(body: &[Token], index: usize, keyword: &str) -> bool {
-    let token = &body[index];
-    if token.quoted || token.value != keyword {
-        return false;
-    }
-    if index > 0 {
-        let previous = body[index - 1].value.as_str();
-        if previous == "%" || previous == "-" {
-            return false;
-        }
-    }
-    body.get(index + 1).is_none_or(|next| next.value != "-")
-}
-
-fn wit_item_errors(interface: &str, body: &[Token], keywords: &[&str]) -> Vec<String> {
-    let mut errors = Vec::new();
-    for (index, _) in body.iter().enumerate() {
-        for keyword in keywords {
-            if is_bare_wit_keyword(body, index, keyword) {
-                errors.push(format!(
-                    "interface {interface} has `{keyword}` outside the closed list"
-                ));
-            }
-        }
-    }
-    errors
-}
-
-fn wit_function_names(body: &[Token]) -> BTreeSet<String> {
-    let mut functions = BTreeSet::new();
-    for (index, token) in body.iter().enumerate() {
-        if token.value == ":"
-            && body
-                .get(index + 1)
-                .is_some_and(|next| next.value == "func" || next.value == "async")
-        {
-            let start = (0..index)
-                .rev()
-                .find(|cursor| matches!(body[*cursor].value.as_str(), ";" | "}" | "{"))
-                .map_or(0, |cursor| cursor + 1);
-            assert!(functions.insert(
-                body[start..index]
-                    .iter()
-                    .map(|token| token.value.as_str())
-                    .collect::<String>()
-            ));
-        }
-    }
-    functions
-}
-
-/// Functions of each world import.
+/// The functions of each interface of `packages`, by its whole name.
 ///
-/// A `resource`, `constructor`, or `static` item in an imported interface is
-/// an error. A callable item in `interface types` (`func`, `async`, `static`,
-/// `resource`, or `constructor`) is an error. The caller compares a successful
-/// map with the `wit` rows.
-fn wit_operations(wit: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let imports = world_imports(wit)?;
-    let input = tokens(wit);
-    let mut actual = BTreeMap::new();
-    let mut errors = Vec::new();
-    let mut saw_types = false;
-    for (index, part) in input.windows(3).enumerate() {
-        if part[0].value != "interface" {
-            continue;
+/// A right and a person are the two resources: only Home makes one. Another one
+/// (with its constructor and static functions) would be a second way into the
+/// host, so it is an error. So is a function in an interface
+/// `types`, and a world other than the one of core, which says what every app
+/// exports, and the one that names all of the larger screen in one line.
+fn wit_operations(
+    packages: &[(&str, String)],
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    // Start with the encoder's WIT resolver and an empty component.
+    let component = wit_component::decode(&wasm_encoder::Component::HEADER).unwrap();
+    let mut resolve = component.resolve().clone();
+    let mut interfaces = BTreeMap::new();
+    for (pin, wit) in packages {
+        let package = resolve
+            .push_str("package.wit", wit)
+            .map_err(|error| format!("{pin}: {error}"))?;
+        let worlds: Vec<_> = resolve.packages[package].worlds.keys().cloned().collect();
+        let expected: &[&str] = match *pin {
+            "elastos:core@0.1" => &["core"],
+            "elastos:ui@0.3" => &["app-screen"],
+            _ => &[],
+        };
+        if worlds != expected {
+            return Err(format!("unexpected world in {pin}"));
         }
-        let name = &part[1].value;
-        if name != "types" && !imports.contains(name) {
-            continue;
-        }
-        let body = enclosed(&input, index + 2, "{", "}");
-        if name == "types" {
-            if saw_types {
-                errors.push("duplicate interface types".to_owned());
+        for (name, id) in &resolve.packages[package].interfaces {
+            let interface = &resolve.interfaces[*id];
+            for (item, ty) in &interface.types {
+                let handle = *pin == "elastos:core@0.1" && name == "handles";
+                let agreed = handle && matches!(item.as_str(), "grant" | "person");
+                if resolve.types[*ty].kind.as_str() == "resource" && !agreed {
+                    return Err(format!("unexpected resource {name}.{item} in {pin}"));
+                }
             }
-            saw_types = true;
-            errors.extend(wit_item_errors(
-                name,
-                body,
-                &["func", "async", "static", "resource", "constructor"],
-            ));
-            continue;
-        }
-        let form_errors = wit_item_errors(name, body, &["resource", "constructor", "static"]);
-        if !form_errors.is_empty() {
-            errors.extend(form_errors);
-            continue;
-        }
-        let functions = wit_function_names(body);
-        if actual.insert(name.clone(), functions).is_some() {
-            errors.push(format!("duplicate imported interface {name}"));
-        }
-    }
-    if errors.is_empty() {
-        for name in &imports {
-            if !actual.contains_key(name) {
-                errors.push(format!("imported interface {name} was not found"));
+            if name == "types" && !interface.functions.is_empty() {
+                return Err(format!("the types of {pin} contain a function"));
             }
-        }
-        if !saw_types {
-            errors.push("missing interface types".to_owned());
+            interfaces.insert(
+                resolve.id_of(*id).unwrap(),
+                interface.functions.keys().cloned().collect(),
+            );
         }
     }
-    if errors.is_empty() {
-        Ok(actual)
-    } else {
-        Err(errors.join("; "))
-    }
+    Ok(interfaces)
 }
 
 #[test]
@@ -597,135 +520,134 @@ fn closed_inventory_has_zero_open_rows() {
     assert!(closed_list_row_error(&table_columns(row), row).is_some());
 }
 
-fn messaging_wit() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit");
-    fs::read_to_string(path).unwrap()
-}
-
-fn messaging_interfaces(wit: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    // Start with the encoder's WIT resolver and an empty component. This
-    // dependency package has no world of its own.
-    let component = wit_component::decode(&wasm_encoder::Component::HEADER).unwrap();
-    let mut resolve = component.resolve().clone();
-    let package = resolve
-        .push_str("package.wit", wit)
-        .map_err(|e| e.to_string())?;
-    if !resolve.packages[package].worlds.is_empty() {
-        return Err("unexpected world in messaging package".to_owned());
-    }
-    let mut interfaces = BTreeMap::new();
-    for (name, id) in &resolve.packages[package].interfaces {
-        let interface = &resolve.interfaces[*id];
-        for (item, ty) in &interface.types {
-            if resolve.types[*ty].kind.as_str() == "resource" {
-                return Err(format!("unexpected messaging resource {name}.{item}"));
-            }
-        }
-        if name == "types" && !interface.functions.is_empty() {
-            return Err("messaging types contains a function".to_owned());
-        }
-        interfaces.insert(
-            resolve.id_of(*id).unwrap(),
-            interface.functions.keys().cloned().collect(),
-        );
-    }
-    Ok(interfaces)
+/// The packages with one of them changed.
+fn with_change(pin: &str, from: &str, to: &str) -> Vec<(&'static str, String)> {
+    let mut all = packages();
+    let (_, wit) = all.iter_mut().find(|(id, _)| *id == pin).unwrap();
+    assert!(wit.contains(from), "{pin} has no {from:?}");
+    *wit = wit.replacen(from, to, 1);
+    all
 }
 
 #[test]
-fn messaging_rejects_an_added_world() {
-    let wit = messaging_wit();
-    messaging_interfaces(&wit).unwrap();
-    let changed = format!("{wit}\nworld extra {{ import inbox; }}");
+fn a_package_rejects_an_added_world() {
+    wit_operations(&packages()).unwrap();
+    let start = "interface inbox {";
+    let changed = with_change(
+        "elastos:messaging@0.1",
+        start,
+        &format!("world extra {{ import inbox; }} {start}"),
+    );
     assert_eq!(
-        messaging_interfaces(&changed).unwrap_err(),
-        "unexpected world in messaging package"
+        wit_operations(&changed).unwrap_err(),
+        "unexpected world in elastos:messaging@0.1"
     );
 }
 
+/// An extra function changes the list. A resource, its static functions and a
+/// function beside the types never get that far, in any package.
 #[test]
-fn messaging_rejects_unlisted_items() {
-    let wit = messaging_wit();
-    let inbox = "elastos:messaging/inbox@0.1.0";
+fn packages_reject_unlisted_items() {
     let expected = closed_list("wit");
-    assert_eq!(messaging_interfaces(&wit).unwrap()[inbox], expected[inbox]);
-    let extra = wit.replace("interface inbox {", "interface inbox { extra: func();");
-    assert_ne!(
-        messaging_interfaces(&extra).unwrap()[inbox],
-        expected[inbox]
-    );
-    for (interface, item, error) in [
-        (
-            "types",
-            "extra: async func();",
-            "messaging types contains a function",
-        ),
-        (
-            "types",
-            "resource handle;",
-            "unexpected messaging resource types.handle",
-        ),
-        (
-            "inbox",
-            "resource handle { open: static func(); }",
-            "unexpected messaging resource inbox.handle",
-        ),
+    for (pin, interface) in [
+        ("elastos:messaging@0.1", "inbox"),
+        ("elastos:core@0.1", "clock"),
+        ("elastos:core@0.1", "handles"),
+        ("elastos:ui@0.2", "ui"),
     ] {
         let start = format!("interface {interface} {{");
-        let changed = wit.replace(&start, &format!("{start} {item}"));
-        assert_eq!(messaging_interfaces(&changed).unwrap_err(), error);
+        let extra = with_change(pin, &start, &format!("{start} extra: func();"));
+        let extra = wit_operations(&extra).unwrap();
+        assert!(!check_closed(&extra, "wit"), "{pin}");
+        let name = |name: &&String| name.contains(&format!("/{interface}@"));
+        let name = extra.keys().find(name).unwrap();
+        assert_ne!(extra[name], expected[name]);
+
+        let resource = "resource handle { constructor(); open: static func() -> handle; }";
+        let changed = with_change(pin, &start, &format!("{start} {resource}"));
+        assert_eq!(
+            wit_operations(&changed).unwrap_err(),
+            format!("unexpected resource {interface}.handle in {pin}")
+        );
+    }
+    // An app that could make a right would need no yes.
+    let start = "resource grant {";
+    let made = format!("{start} constructor();");
+    let made = wit_operations(&with_change("elastos:core@0.1", start, &made)).unwrap();
+    assert!(!check_closed(&made, "wit"));
+    for pin in ["elastos:messaging@0.1", "elastos:core@0.1"] {
+        let start = "interface types {";
+        let changed = with_change(pin, start, &format!("{start} extra: async func();"));
+        assert_eq!(
+            wit_operations(&changed).unwrap_err(),
+            format!("the types of {pin} contain a function")
+        );
+        let changed = with_change(pin, start, &format!("{start} resource handle;"));
+        assert_eq!(
+            wit_operations(&changed).unwrap_err(),
+            format!("unexpected resource types.handle in {pin}")
+        );
     }
 }
 
 #[test]
 fn layer_1_interfaces_and_operations_closed() {
-    let wit = bus_v2_wit();
-    let imports = world_imports(&wit).expect("world product-capsule-v2 imports");
-    let mut expected = closed_list("wit");
-    assert!(!imports.contains("credentials"));
-    assert!(!expected.contains_key("credentials"));
-    assert!(!tokens(&wit)
+    let mut actual = wit_operations(&packages()).expect("the pinned packages");
+    // Home calls this one. An app cannot import it.
+    let lifecycle = actual.remove("elastos:core/lifecycle@0.1.0").unwrap();
+    assert_eq!(lifecycle, BTreeSet::from(["run".to_owned()]));
+    // What may be imported is the table that build, install and start read.
+    let importable: BTreeSet<_> = elastos_common::PINNED_WIT_PACKAGES
         .iter()
-        .any(|token| token.value == "credentials"));
-    // KIT-2 unit 1 adds the world interface `modules` with two operations.
-    // `inputs` returns the admitted bundle bytes: root, dependencies, and
-    // trusted creators. `instantiate` takes one child-module name, its bytes,
-    // and an input. The closed inventory names `inputs` and `instantiate`.
-    // The host answers only for an app whose signed parts it admitted. This row
-    // records that interface.
-    let mut messaging = messaging_interfaces(&messaging_wit()).expect("messaging WIT");
-    assert_eq!(
-        messaging.remove("elastos:messaging/types@0.1.0"),
-        Some(BTreeSet::new())
-    );
-    let mut callable = imports.clone();
-    callable.extend(messaging.keys().cloned());
-    assert_eq!(callable, expected.keys().cloned().collect());
-    // Only the Bus interfaces belong to the product-capsule-v2 world.
-    expected.remove("elastos:messaging/inbox@0.1.0");
-    assert_eq!(imports, expected.keys().cloned().collect());
-    let mut actual = wit_operations(&wit).expect("wit operations");
-    actual.extend(messaging);
-    assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");
-    let source = source_tokens("component.rs");
-    let start = source
-        .iter()
-        .position(|t| t.value == "ALLOWED_BUS_V2_IMPORTS")
-        .unwrap();
-    let open = (start..source.len())
-        .find(|i| source[*i].value == "[")
-        .unwrap();
-    // Skip the type's [&str] group and read the initializer.
-    let open = (open + 1..source.len())
-        .find(|i| source[*i].value == "[")
-        .unwrap();
-    let mut admitted: BTreeSet<_> = imports
-        .iter()
-        .map(|name| format!("elastos:bus/{name}@2.0.0"))
+        .flat_map(|it| {
+            let (package, version) = it.package_name.split_once('@').unwrap();
+            it.imports
+                .iter()
+                .map(move |name| format!("{package}/{name}@{version}"))
+        })
         .collect();
-    admitted.insert("elastos:bus/types@2.0.0".to_owned());
-    assert_eq!(quoted(enclosed(&source, open, "[", "]")), admitted);
+    assert_eq!(importable, actual.keys().cloned().collect());
+    // Types alone reach nothing, so the list has no row for them.
+    let types: Vec<_> = (actual.iter().filter(|(_, calls)| calls.is_empty()))
+        .map(|(name, _)| name.split(['/', '@']).nth(1).unwrap().to_owned())
+        .collect();
+    assert_eq!(types, ["types", "types", "elements", "types"]);
+    actual.retain(|_, calls| !calls.is_empty());
+    assert!(!actual.keys().any(|name| name.contains("credentials")));
+    assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");
+}
+
+/// The list of names in docs/BUS_V2.md and the one that Home goes by.
+#[test]
+fn the_general_call_reaches_what_the_contract_says() {
+    let contract = bus_v2_contract();
+    let (_, section) = contract
+        .split_once("## What the general call reaches")
+        .expect("the section about the general call");
+    let (section, _) = section.split_once("\n## ").unwrap();
+    let rows = section.lines().filter(|line| line.starts_with("| `"));
+    let names: BTreeSet<&str> = rows
+        .flat_map(|row| table_columns(row)[1].split('`').skip(1).step_by(2))
+        .filter(|name| !name.contains(':'))
+        .collect();
+    assert_eq!(names.len(), 15, "{names:?}");
+    let reached = |name: &str| {
+        let written = [
+            format!("localhost://{name}/x"),
+            format!("elastos://{name}/x"),
+        ];
+        written.map(|uri| elastos_common::localhost::is_in_the_general_call(&uri))
+    };
+    for name in &names {
+        assert!(reached(name).contains(&true), "{name}");
+    }
+    // Everything else that the resource map knows, and what has an interface.
+    let others = mapped_pairs().into_keys().filter(|name| {
+        !names.contains(name.as_str()) && !matches!(name.as_str(), "localhost" | "webspace")
+    });
+    for name in others.chain(["core", "ui", "modules", "ElastOS", "MyWebSite"].map(String::from)) {
+        assert_eq!(reached(&name), [false, false], "{name}");
+    }
 }
 
 #[test]
@@ -754,52 +676,6 @@ fn extra_mapped_operation_fails_closed_list() {
     let mut missing = mapped_pairs();
     missing.get_mut("availability").unwrap().remove("status");
     assert!(!check_closed(&missing, "mapped"));
-}
-
-/// An unlisted resource constructor and a static func are host items. The
-/// same parser Layer 1 uses must reject them, and it must reject a callable
-/// item inside `interface types`.
-#[test]
-fn extra_wit_resource_and_static_fail_closed_list() {
-    let wit = bus_v2_wit();
-    assert!(wit_operations(&wit).is_ok());
-    let changed = wit.replacen(
-        "interface clock {",
-        "interface clock { resource handle { constructor(); open: static func() -> handle; }",
-        1,
-    );
-    assert_ne!(changed, wit);
-    let error = match wit_operations(&changed) {
-        Ok(actual) => {
-            panic!("unlisted resource constructor and static func were skipped: {actual:?}")
-        }
-        Err(error) => error,
-    };
-    assert!(
-        error.contains("resource"),
-        "resource item was skipped: {error}"
-    );
-    assert!(
-        error.contains("constructor"),
-        "resource constructor was skipped: {error}"
-    );
-    assert!(error.contains("static"), "static func was skipped: {error}");
-    let types_changed = wit.replacen(
-        "interface types {",
-        "interface types { resource handle { constructor(); open: static async func(); }",
-        1,
-    );
-    assert_ne!(types_changed, wit);
-    let types_error = match wit_operations(&types_changed) {
-        Ok(actual) => panic!("callable item in interface types was skipped: {actual:?}"),
-        Err(error) => error,
-    };
-    for keyword in ["func", "async", "static", "resource", "constructor"] {
-        assert!(
-            types_error.contains(keyword),
-            "interface types callable `{keyword}` was skipped: {types_error}"
-        );
-    }
 }
 
 #[test]
@@ -835,9 +711,7 @@ fn doc_section<'a>(doc: &'a str, title: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// P2-3 (8 Dec 2026): Sash and the CTO decided Bus addressing, so the doc keeps
-/// it off the OPEN list, records the decision, and names `carrier` / `call`
-/// as planned: not shipped, so neither the WIT nor the resource map has it.
+/// Addressing is defined, and both the interface and resource map include the call.
 #[test]
 fn bus_v2_doc_lists_no_open_addressing_decision() {
     let doc = bus_v2_contract();
@@ -866,9 +740,9 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
         assert!(!addressing, "addressing is decided, not OPEN: {item}");
     }
 
-    let decision = doc_section(&doc, "Addressing decision (8 December 2026)").join("\n");
+    let decision = doc_section(&doc, "Addressing decision").join("\n");
     for needle in [
-        "Sash and the CTO",
+        "Runtime resolves the address. A short number is an alias, not a destination.",
         "any issuer",
         "shape only",
         "resolver chosen by the DID method",
@@ -879,7 +753,9 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
         "checked against that key",
         "endpoint_matches_peer",
         "Routing addresses never reach the guest",
-        "The capsule keeps the DID; grants and audit record it",
+        // The app has a handle and Home the DID.
+        "an app holds a person as a handle, and Home knows whose it is",
+        "Grants\n  and audit record the DID",
         "Agent ids are not Bus addresses",
         "Home's DID",
     ] {
@@ -898,27 +774,16 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
     );
 
     let planned = doc_section(&doc, "Planned operations");
+    // Each planned operation needs a check here that fails when it ships.
     assert!(
-        planned
-            .iter()
-            .any(|line| line.starts_with("- `carrier` / `call`") && line.contains("2026-12-08")),
-        "planned carrier call row is missing: {planned:?}"
+        !planned.iter().any(|line| line.starts_with(['-', '|'])),
+        "an operation is planned, and nothing here notices when it ships: {planned:?}"
     );
-    assert!(
-        !planned.iter().any(|line| line.starts_with('|')),
-        "planned operations are bullets, not closed-inventory rows"
-    );
-    let wit = wit_operations(&bus_v2_wit()).expect("wit operations");
-    assert!(
-        !wit.get("carrier").is_some_and(|ops| ops.contains("call")),
-        "carrier call shipped in WIT: move it to the closed inventory"
-    );
-    assert!(
-        !mapped_pairs()
-            .get("carrier")
-            .is_some_and(|ops| ops.contains("call")),
-        "carrier call is mapped: move it to the closed inventory"
-    );
+    // The one that was planned has shipped: the table has it in both layers.
+    let shipped = BTreeSet::from(["ask", "next", "answer"].map(str::to_owned));
+    let wit = wit_operations(&packages()).expect("the pinned packages");
+    assert_eq!(wit["elastos:carrier/call@0.1.0"], shipped);
+    assert_eq!(mapped_pairs()["connections"], shipped);
 }
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
@@ -945,11 +810,14 @@ fn declared_versus_mapped_open() {
     // archive_entries, archive_preview_entry, and archive_extract_entries are
     // mapped and absent from the object-provider manifest.
     // The local Assistant bridge owns get and put without a provider manifest.
-    // The Runtime owns messaging send and next_event, so no manifest does.
+    // The Runtime owns messaging send, next_event, look_up and shown, and the three
+    // calls between two people's apps, so no manifest does.
     // Home answers services list and change itself, for its own Sharing app,
-    // and the eight of people, for its own People app.
-    // `object/buy_offer` of 2.1 is in no manifest either.
-    assert_eq!(mapped_only.len(), 63);
+    // system look and change for its own System app, the ten of people for
+    // its own People app and the 30 of chat for its own Chat app. It owns launch
+    // load and keep too: the saved games of one start. `object/buy_offer` of 2.1 is
+    // in no manifest either.
+    assert_eq!(mapped_only.len(), 104);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -968,7 +836,7 @@ fn is_file_operation(scheme: &str, op: &str) -> bool {
     }
 }
 
-/// Rong's WebSpace-files question: count file operations against every other
+/// Count file operations against every other
 /// Runtime-owned pair. This is a measured share, not an ABI decision.
 #[test]
 fn file_operations_first() {
@@ -986,13 +854,16 @@ fn file_operations_first() {
     // v2.0.2: `object/download_owned_copy` joins the file operations;
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
     // operations. The three archive object operations are file operations.
-    assert_eq!(file.len(), 65);
+    // So are load and keep of a saved game.
+    assert_eq!(file.len(), 67);
     // Assistant get and put operate on the caller's workspace, outside WebSpace.
-    // Messaging send and next_event name a person, not a file.
-    // Services list and change are about what a person shares, not a file, and
-    // the eight of people are about whom they know.
+    // The four of messaging are about a person and a message, not a file. So are the
+    // three calls between two people's apps.
+    // Services list and change are about what a person shares, system look and
+    // change about how a Home is set up, the ten of people about whom they
+    // know, and the 30 of chat about a conversation. None names a file.
     // `object/buy_offer` pays for one item of a seller; it is no file either.
-    assert_eq!(all.len() - file.len(), 109);
+    assert_eq!(all.len() - file.len(), 148);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1008,6 +879,8 @@ fn third_party_operation_open() {
     // (elastos/capsules/localhost-provider), found by the repository walk.
     let internal = [
         "assistant",
+        "chat",
+        "connections",
         "launch",
         "content",
         "inspect",
@@ -1015,11 +888,15 @@ fn third_party_operation_open() {
         "peer",
         "people",
         "services",
+        "system",
     ];
     assert!(!first_party.contains_key("assistant"));
+    assert!(!first_party.contains_key("chat"));
+    assert!(!first_party.contains_key("connections"));
     assert!(!first_party.contains_key("messaging"));
     assert!(!first_party.contains_key("people"));
     assert!(!first_party.contains_key("services"));
+    assert!(!first_party.contains_key("system"));
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1258,10 +1135,11 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Of the 28 pairs, `assistant/get` and `assistant/put` use the local workspace
+/// Of the 61 pairs, `assistant/get` and `assistant/put` use the local workspace
 /// bridge directly. The generic builder cannot dispatch either operation. Nor
-/// can it dispatch `services/list` and `services/change` or the eight of
-/// `people`: Home answers those itself, for its own Sharing and People apps.
+/// can it dispatch `services/list`, `services/change`, `system/look`,
+/// `system/change` or the nine of `people` or the 30 of `chat`: Home answers those itself,
+/// for its own Sharing, System, People and Chat apps.
 /// Retiring `drm` (7), `key` (7), `decrypt` (6) and `rights` (4) previously
 /// reduced the gap from 40 to 16. Those schemes shared the nine-operation
 /// `read_only_provider_action` helper with smaller builders. `did` 6
@@ -1277,7 +1155,7 @@ fn not_dispatchable(
 /// the action map does not classify them, and the Message grant list does
 /// not name them. `list_peers` stays on that list. The three archive object
 /// operations are dispatchable, so they stay outside this gap. The mapped
-/// pair count is 173.
+/// pair count is 212.
 #[test]
 fn mapped_but_not_dispatchable_today() {
     let table = mapped_pairs();
@@ -1302,6 +1180,42 @@ fn mapped_but_not_dispatchable_today() {
         ("assistant", ["get", "put"].as_slice()),
         ("browser-engine", ["readiness"].as_slice()),
         (
+            "chat",
+            [
+                "access",
+                "access_change",
+                "access_link",
+                "add_contact",
+                "cancel_invite",
+                "delete_message",
+                "file_keep",
+                "file_look",
+                "file_part",
+                "file_post",
+                "file_read",
+                "file_send",
+                "file_start",
+                "find",
+                "friend_file",
+                "keep_text",
+                "mark_unread",
+                "news",
+                "person_id",
+                "place",
+                "quiet_hours",
+                "refuse_guest",
+                "remove_guest",
+                "rows",
+                "send",
+                "shared_get",
+                "shared_look",
+                "show_me",
+                "unsent",
+                "web_door",
+            ]
+            .as_slice(),
+        ),
+        (
             "did",
             [
                 "chat_completions",
@@ -1316,11 +1230,13 @@ fn mapped_but_not_dispatchable_today() {
         (
             "people",
             [
-                "add", "look", "profile", "public", "refresh", "remove", "request", "summary",
+                "add", "confirm", "look", "profile", "public", "refresh", "remove", "request",
+                "summary", "unblock",
             ]
             .as_slice(),
         ),
         ("services", ["change", "list"].as_slice()),
+        ("system", ["change", "look"].as_slice()),
         (
             "webspace",
             [
@@ -1338,8 +1254,9 @@ fn mapped_but_not_dispatchable_today() {
     })
     .collect();
     // object_resource dispatches all three archive operations. Only the
-    // local Assistant bridge dispatches assistant/get and assistant/put.
-    assert_eq!(pairs(&table).len(), 174);
-    assert_eq!(total, 28);
+    // local Assistant bridge dispatches assistant/get and assistant/put. The
+    // bridge dispatches the three calls between two people's apps.
+    assert_eq!(pairs(&table).len(), 215);
+    assert_eq!(total, 62);
     assert_eq!(gap, expected);
 }

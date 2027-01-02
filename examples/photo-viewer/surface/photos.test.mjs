@@ -137,6 +137,14 @@ test("it renders only playlist items, in position order", async () => {
   assert.deepEqual(urls.revoked, ["blob:photos/0", "blob:photos/1"]);
 });
 
+test("Photos plays a local launch from the album named by the manifest", () => {
+  const names = JSON.parse(source("../capsule.json")).asks.map(ask => ask.resource);
+  assert.ok(names.includes("localhost://launch/content/*"));
+  assert.ok(names.includes("localhost://launch/output/*"));
+  const photo = item(0, { uri: "localhost://launch/content/images/01.png" });
+  assert.equal(readPlaylist(playlist([photo])).slides[0].path, "images/01.png");
+});
+
 test("it asks only for plain paths inside the launched set", async () => {
   const odd = `${LAUNCH_CONTENT}images/a b#?.png`;
   const list = playlist([

@@ -4,14 +4,22 @@
 //! A product adapter implements [`AccessGate`] and is installed on the Runtime.
 //! With no adapter installed, [`DenyAllAccessGate`] refuses every check.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::paid_witness::{WitnessAsk, WitnessYes};
 use async_trait::async_trait;
+use elastos_common::owned_copy::OwnedCopyName;
 use elastos_common::{AccessPolicy, AccessProof};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 /// How long a proof stays valid after the ownership check it reports.
-const PROOF_SECONDS: u64 = 60;
+pub(crate) const PROOF_SECONDS: u64 = 60;
+
+/// How often Home looks for one proof. A look whose date does not fit the
+/// clock is not signed. When the computer sets its clock between the look and
+/// the signature, only the date is wrong, so Home looks a second time.
+pub(crate) const LOOKS_FOR_A_PROOF: usize = 2;
 
 /// Who is asking, for which paid item, and in which session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +36,8 @@ pub struct AccessGrant {
     pub holder_did: String,
     pub block: u64,
     pub checked_at: u64,
+    /// Which copy the person holds, when the copies of the item have numbers.
+    pub copy: Option<OwnedCopyName>,
 }
 
 /// Why a paid capsule does not start. The text is for the person who was refused.
@@ -38,8 +48,15 @@ pub enum AccessDenial {
     NoVerifiedWallet,
     UnsupportedChain(String),
     OwnershipDenied,
+    /// The item has numbered copies, and this person has none to open now.
+    NoCopy,
     /// The owner has not allowed an address that the check has to ask.
     WebAccess(String),
+    /// The app believes other nodes, and they want the yes of the wallet.
+    WalletYes,
+    /// The same app, and only a wallet that is a contract holds the item. It
+    /// has no key whose signature the nodes could check without asking it.
+    ContractWallet,
     Unavailable(String),
 }
 
@@ -62,7 +79,14 @@ impl std::fmt::Display for AccessDenial {
                 write!(formatter, "this Home has no rights check for chain {chain}")
             }
             Self::OwnershipDenied => formatter.write_str("this person does not hold the paid item"),
+            Self::NoCopy => formatter.write_str("this person has no copy that opens now"),
             Self::WebAccess(reason) => write!(formatter, "{WEB_ACCESS}{reason}"),
+            Self::WalletYes => {
+                formatter.write_str(say!("server.the_wallet_with_the_pass_has_to_say_yes_first"))
+            }
+            Self::ContractWallet => {
+                formatter.write_str(say!("server.a_wallet_that_is_a_contract_cannot_say_yes"))
+            }
             Self::Unavailable(reason) => {
                 write!(formatter, "the rights check is unavailable: {reason}")
             }
@@ -81,7 +105,10 @@ impl AccessDenial {
             Self::PrincipalRequired => "access_sign_in",
             Self::NoVerifiedWallet => "access_no_wallet",
             Self::OwnershipDenied => "access_not_held",
+            Self::NoCopy => "access_no_copy",
             Self::WebAccess(_) => "access_web",
+            Self::WalletYes => "access_wallet_yes",
+            Self::ContractWallet => "access_contract_wallet",
             Self::Unavailable(_) => "access_unchecked",
         }
     }
@@ -100,6 +127,9 @@ impl AccessDenial {
             Self::PrincipalRequired,
             Self::NoVerifiedWallet,
             Self::OwnershipDenied,
+            Self::NoCopy,
+            Self::WalletYes,
+            Self::ContractWallet,
             Self::WebAccess("allow it in System > Models > Web access".into()),
             Self::Unavailable("try again".into()),
         ]
@@ -121,6 +151,9 @@ impl AccessDenial {
             Self::PrincipalRequired,
             Self::NoVerifiedWallet,
             Self::OwnershipDenied,
+            Self::NoCopy,
+            Self::WalletYes,
+            Self::ContractWallet,
         ]
         .into_iter()
         .find(|known| known.to_string() == text)
@@ -132,6 +165,18 @@ impl AccessDenial {
 #[async_trait]
 pub trait AccessGate: Send + Sync {
     async fn check_access(&self, query: &AccessQuery) -> Result<AccessGrant, AccessDenial>;
+
+    /// For an app that names witnesses in its manifest: their proofs for one
+    /// challenge. Without a challenge, whether they can be asked at all, which
+    /// Home finds out before it starts the app.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn ask_witnesses(
+        &self,
+        _query: &AccessQuery,
+        _ask: Option<&WitnessAsk>,
+    ) -> Result<Vec<WitnessYes>, AccessDenial> {
+        Err(AccessDenial::NotConfigured)
+    }
 }
 
 /// Fail closed. An MIT-only build, and any Runtime with no rights adapter
@@ -166,13 +211,33 @@ impl InstalledGate {
     /// launch is never too slow for the app that asks again.
     pub(crate) async fn check(&self, query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
         let gate = Arc::clone(&*self.0.read().await);
-        tokio::time::timeout(
-            crate::api::gateway::HOME_LAUNCH_LIMIT,
-            gate.check_access(query),
-        )
+        in_time(gate.check_access(query)).await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn ask_witnesses(
+        &self,
+        query: &AccessQuery,
+        ask: Option<&WitnessAsk>,
+    ) -> Result<Vec<WitnessYes>, AccessDenial> {
+        let gate = Arc::clone(&*self.0.read().await);
+        in_time(gate.ask_witnesses(query, ask)).await
+    }
+}
+
+async fn in_time<T>(
+    check: impl std::future::Future<Output = Result<T, AccessDenial>>,
+) -> Result<T, AccessDenial> {
+    tokio::time::timeout(crate::api::gateway::HOME_LAUNCH_LIMIT, check)
         .await
         .unwrap_or_else(|_| Err(AccessDenial::Unavailable("it took too long".into())))
-    }
+}
+
+/// The witnesses' proofs for one challenge that the app has not taken yet.
+#[derive(Default)]
+struct Waiting {
+    nonce: Vec<u8>,
+    proofs: std::collections::VecDeque<serde_json::Value>,
 }
 
 /// A launch that passed the check. While its app runs, every proof the app
@@ -184,7 +249,7 @@ pub(crate) struct PaidLaunch {
     salt: [u8; 32],
     holder: String,
     /// One question at a time, so an app cannot flood the check.
-    asking: Mutex<()>,
+    asking: Mutex<Waiting>,
 }
 
 impl PaidLaunch {
@@ -193,13 +258,19 @@ impl PaidLaunch {
         query: AccessQuery,
     ) -> Result<Self, AccessDenial> {
         let grant = gate.check(&query).await?;
+        if !query.policy.witnesses.is_empty() {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            gate.ask_witnesses(&query, None).await?;
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            return Err(AccessDenial::NotConfigured);
+        }
         let salt = rand::random();
         Ok(Self {
             gate,
             query,
             holder: holder_of(&salt, &grant.holder_did),
             salt,
-            asking: Mutex::new(()),
+            asking: Mutex::default(),
         })
     }
 
@@ -221,28 +292,85 @@ impl PaidLaunch {
 
     /// Check ownership now and sign what it found over the app's challenge,
     /// with the key of the Home at `home`.
+    ///
+    /// An app that names witnesses gets their proofs instead, one for every
+    /// call with the same challenge. Home's own word would not open it.
     pub(crate) async fn prove(
         &self,
         home: PathBuf,
         nonce: Vec<u8>,
     ) -> Result<serde_json::Value, AccessDenial> {
-        let Ok(_one) = self.asking.try_lock() else {
+        let Ok(mut waiting) = self.asking.try_lock() else {
             return Err(AccessDenial::Unavailable("a check is still open".into()));
         };
-        let grant = self.gate.check(&self.query).await?;
-        let holder = holder_of(&self.salt, &grant.holder_did);
-        // The app was opened for this holder and no other.
-        if holder != self.holder {
-            return Err(AccessDenial::OwnershipDenied);
+        if waiting.nonce == nonce {
+            return next_proof(&mut waiting);
         }
-        let item_id = self.query.policy.canonical_item_id();
-        let session = self.query.session.clone().unwrap_or_default();
-        tokio::task::spawn_blocking(move || sign(home, item_id, session, holder, grant, nonce))
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| AccessDenial::Unavailable("Home could not sign the proof".into()))
+        for _ in 0..LOOKS_FOR_A_PROOF {
+            let grant = self.gate.check(&self.query).await?;
+            let holder = holder_of(&self.salt, &grant.holder_did);
+            // The app was opened for this holder and no other.
+            if holder != self.holder {
+                return Err(AccessDenial::OwnershipDenied);
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if !self.query.policy.witnesses.is_empty() {
+                let proofs = self.witnessed(&nonce).await?;
+                *waiting = Waiting { nonce, proofs };
+                return next_proof(&mut waiting);
+            }
+            // The number of a copy is signed with the item it is a copy of.
+            let item_id = match &grant.copy {
+                Some(copy) => copy.to_string(),
+                None => self.query.policy.canonical_item_id(),
+            };
+            let session = self.query.session.clone().unwrap_or_default();
+            let (home, nonce) = (home.clone(), nonce.clone());
+            let checked_at = grant.checked_at;
+            let signed = tokio::task::spawn_blocking(move || {
+                sign(home, item_id, session, holder, grant, nonce)
+            });
+            if let Some((proof, signature)) = signed.await.ok().flatten() {
+                return Ok(proof_json(&proof, &signature, checked_at));
+            }
+        }
+        Err(AccessDenial::Unavailable(
+            say!("server.home_could_not_sign_the_proof").into(),
+        ))
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PaidLaunch {
+    /// What the witnesses signed for this start and this challenge.
+    async fn witnessed(
+        &self,
+        nonce: &[u8],
+    ) -> Result<std::collections::VecDeque<serde_json::Value>, AccessDenial> {
+        let ask = WitnessAsk {
+            holder: self.holder.clone(),
+            nonce: hex::encode(nonce),
+        };
+        let session = self.query.session.clone().unwrap_or_default();
+        let said = self.gate.ask_witnesses(&self.query, Some(&ask)).await?;
+        let proofs = said.iter().filter_map(|said| {
+            let (proof, signature) = said.proof(&self.query.policy, &ask, &session)?;
+            let checked_at = crate::paid_witness::checked_at(&said.said);
+            Some(proof_json(&proof, &signature, checked_at))
+        });
+        Ok(proofs.collect())
+    }
+}
+
+/// The app has to ask with a new challenge when it has taken them all.
+fn next_proof(waiting: &mut Waiting) -> Result<serde_json::Value, AccessDenial> {
+    waiting.proofs.pop_front().ok_or_else(|| {
+        AccessDenial::Unavailable("nobody else answered this question of the app".into())
+    })
+}
+
+fn proof_json(proof: &AccessProof, signature: &[u8], checked_at: u64) -> serde_json::Value {
+    serde_json::json!({"proof": proof, "signature": signature, "checked_at": checked_at})
 }
 
 fn holder_of(salt: &[u8; 32], holder_did: &str) -> String {
@@ -253,18 +381,22 @@ fn holder_of(salt: &[u8; 32], holder_did: &str) -> String {
     format!("holder:{}", hex::encode(hash.finalize()))
 }
 
-fn sign(
+/// Signs with the key of the Home at `home`, for its own apps and as a witness.
+pub(crate) fn sign(
     home: PathBuf,
     item_id: String,
     session: String,
     holder: String,
     grant: AccessGrant,
     nonce: Vec<u8>,
-) -> Option<serde_json::Value> {
-    use ed25519_dalek::Signer;
-    let (key, signer_did) = elastos_identity::load_existing_did(&home).ok()?;
+) -> Option<(AccessProof, [u8; 64])> {
+    let key = elastos_identity::existing_runtime_signer(&home).ok()?;
+    let signer_did = key.did().to_string();
     let checked_at = grant.checked_at;
+    // No proof outlasts a loan.
+    let lent_until = grant.copy.and_then(|copy| copy.lent_until);
     let expires_at = checked_at.checked_add(PROOF_SECONDS)?;
+    let expires_at = lent_until.map_or(expires_at, |until| expires_at.min(until));
     // The challenge cannot extend the ownership decision.
     let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
     if now < checked_at || now >= expires_at {
@@ -279,10 +411,8 @@ fn sign(
         signer_did,
         nonce,
     };
-    let signature = key.sign(&proof.canonical_bytes().ok()?).to_bytes();
-    Some(serde_json::json!({
-        "proof": proof, "signature": signature.as_slice(), "checked_at": checked_at,
-    }))
+    let signature = key.sign_statement(&proof.canonical_bytes().ok()?).ok()?;
+    Some((proof, signature))
 }
 
 #[cfg(test)]
@@ -295,6 +425,7 @@ mod tests {
             chain: "base".to_string(),
             contract: "0x1111111111111111111111111111111111111111".to_string(),
             item_id: "42".to_string(),
+            witnesses: Vec::new(),
         }
     }
 
@@ -334,7 +465,10 @@ mod tests {
             AccessDenial::NoVerifiedWallet,
             AccessDenial::UnsupportedChain("base".to_string()),
             AccessDenial::OwnershipDenied,
+            AccessDenial::NoCopy,
             AccessDenial::WebAccess("allow chain.example".to_string()),
+            AccessDenial::WalletYes,
+            AccessDenial::ContractWallet,
             AccessDenial::Unavailable("the check did not answer".to_string()),
         ];
         for denial in samples {
@@ -365,6 +499,7 @@ mod tests {
                 holder_did: format!("did:example:{}", query.principal_id),
                 block: self.block,
                 checked_at: 9,
+                copy: None,
             })
         }
     }
@@ -448,6 +583,7 @@ mod tests {
             holder_did: holder.into(),
             block: 5,
             checked_at,
+            copy: None,
         };
         let script = Arc::new(ScriptedGate(Mutex::new(Ok(grant("did:example:a", now)))));
         let gate = InstalledGate::default();
@@ -487,6 +623,53 @@ mod tests {
             *script.0.lock().unwrap() = answer;
             let refusal = prove().await.unwrap_err().to_string();
             assert!(refusal.contains(why), "{refusal}");
+        }
+    }
+
+    /// Each look has the date that stands next in the list, and the last one stays.
+    #[cfg(unix)]
+    struct DatedGate(Mutex<Vec<u64>>);
+
+    #[cfg(unix)]
+    #[async_trait]
+    impl AccessGate for DatedGate {
+        async fn check_access(&self, _query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
+            let mut dates = self.0.lock().unwrap();
+            let checked_at = match dates.len() {
+                1 => dates[0],
+                _ => dates.remove(0),
+            };
+            Ok(AccessGrant {
+                holder_did: "did:example:a".into(),
+                block: 5,
+                checked_at,
+                copy: None,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_clock_that_was_set_during_a_check_locks_no_app() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        // A clock that was a minute ahead, or two behind, is set right after the look. One that is then more than
+        // half a minute behind the chain gets no second look: the chain helper takes no block from so far ahead.
+        for wrong in [now + 60, now - 120] {
+            let gate = InstalledGate::default();
+            let dated = Arc::new(DatedGate(Mutex::new(vec![now, wrong, now])));
+            gate.set(dated.clone()).await;
+            let paid = PaidLaunch::open(gate, sample_query()).await.ok().unwrap();
+            let answer = paid.prove(home.path().into(), vec![9; 32]).await.unwrap();
+            // The proof has the date of the second look, never the wrong one.
+            assert_eq!(answer["checked_at"], now);
+            assert_eq!(answer["proof"]["expires_at"], now + PROOF_SECONDS);
+            // One more look and no third: a clock that stays wrong ends it.
+            *dated.0.lock().unwrap() = vec![wrong, wrong, now];
+            let refusal = paid.prove(home.path().into(), vec![8; 32]).await;
+            assert!(refusal.is_err());
+            assert_eq!(*dated.0.lock().unwrap(), [now]);
         }
     }
 }

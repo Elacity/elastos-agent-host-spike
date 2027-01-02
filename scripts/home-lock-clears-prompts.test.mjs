@@ -1,3 +1,4 @@
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -237,8 +238,8 @@ globalThis.fetch = async (url, init = {}) => {
       identity: { profile: { display_name: "Verified Person" } },
       active_shell: {
         schema: "elastos.home.active-shell/v1",
-        active: "home-gui",
-        candidates: [{ name: "home-gui", launchable: true, title: "Home GUI" }],
+        active: "home-desk",
+        candidates: [{ name: "home-desk", launchable: true, title: "Home GUI" }],
       },
       runtime: { version: "lock-test" },
       targets: [{ target: "system" }],
@@ -252,11 +253,8 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (url === "/api/apps/home/launch") {
     const target = JSON.parse(init.body).target;
-    return jsonResponse({
-      target,
-      attach_kind: "iframe",
-      route: "/apps/home-gui/#home_token=surviving-shell-token",
-    });
+    assert.equal(target, "home-desk");
+    return jsonResponse(VIEW);
   }
   if (url === "/api/home/cli-mint/waiting") {
     if (mintWait) await mintWait;
@@ -285,7 +283,7 @@ test("locking Home hides prompts, stops pollers, and clears the authority token"
   const { getHomeAuthorityToken } = await import(
     "../capsules/home/browser/shell-core.js?v=home-wallpaper-20261030b"
   );
-  await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
+  await import("../capsules/home/browser/home-shell-host.js?v=home-31-1");
   await waitUntil(
     () => getHomeAuthorityToken() === "trusted-home-host-token",
     "signed-in Home did not keep its authority token",
@@ -306,7 +304,7 @@ test("locking Home hides prompts, stops pollers, and clears the authority token"
   const shellFrame = elementForSelector("#active-shell-frame");
   const shellRoot = elementForSelector("#active-shell-root");
   shellRoot.dataset.target = "home-gui";
-  const shellRoute = "/apps/home-gui/#home_token=surviving-shell-token";
+  const shellRoute = "/apps/home/gui/#home_token=surviving-shell-token";
   shellFrame.dataset.route = shellRoute;
   shellFrame.src = shellRoute;
   const shellWindow = { postMessage() {} };
@@ -316,6 +314,8 @@ test("locking Home hides prompts, stops pollers, and clears the authority token"
   publisherPrompt.hidden = false;
   clipboardPrompt.hidden = false;
   transactionDialog.open = true;
+  const typed = ["#home-recovery-password", "#home-owner-recovery-code"].map(elementForSelector);
+  for (const field of typed) field.value = "typed before the lock";
 
   let releaseMint;
   mintWait = new Promise((resolve) => {
@@ -379,6 +379,7 @@ test("locking Home hides prompts, stops pollers, and clears the authority token"
   assert.equal(clipboardPrompt.hidden, true, "Home prompt stayed above the lock screen");
   assert.equal(transactionDialog.open, false, "an open dialog stayed above the lock screen");
   assert.equal(getHomeAuthorityToken(), "", "locking Home kept the authority token");
+  assert.deepEqual(typed.map((field) => field.value), ["", ""], "the sign-in form kept what was typed before the lock");
   const mintPollsBefore = requests.filter((request) =>
     request.url === "/api/home/cli-mint/waiting"
     || request.url.startsWith("/api/home/publisher-trust/"),

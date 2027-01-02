@@ -31,7 +31,7 @@ Debian snapshot date. The snapshot is immutable, so its dependencies are fixed t
 ## Why one platform
 
 A native Mac build and a native Linux build of the same commit differ. The
-reviewer's Mac built P1 (`ca5560aa`) to `e2a4c798…638a`, 221,287 bytes, while
+second Mac built P1 (`ca5560aa`) to `e2a4c798…638a`, 221,287 bytes, while
 cloud built `9cf68749…`, 221,286 bytes.
 
 Cargo hashes `rustc -vV` into each crate's `-C metadata`, and that output
@@ -52,7 +52,7 @@ the host triple has to be the same, so the platform is pinned.
 | --- | --- | --- |
 | `ca5560aa` | P1 | `9cf6874985454b5be310a68ea28493d8b3cac6a7a914d5831c4500bb3d17bade` |
 | `8fc30615` | P1b (guest unchanged to `3ecb8ae9`) | `add93842bb7253bdab18d27067d0976558913fda6bd354f772f04c5e9fc9dd22` |
-| `claude/photo-kit-crate` | the kit's shared crate (the one planned hash change), in the container | [recorded-hashes.txt](../../capsule-kit/repro/recorded-hashes.txt) |
+| Shared guest crate | the kit's shared crate (the one planned hash change), in the container | [recorded-hashes.txt](../../capsule-kit/repro/recorded-hashes.txt) |
 | `30f2619c` | C3c-c, the photo core opens a launched set; built without Docker (below) | [recorded-hashes.txt](../../capsule-kit/repro/recorded-hashes.txt) |
 
 All were built in this container in cloud. The guest code moved into the kit's crate

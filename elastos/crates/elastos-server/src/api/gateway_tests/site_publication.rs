@@ -247,6 +247,132 @@ async fn test_root_serves_mywebsite_when_staged() {
 }
 
 #[tokio::test]
+async fn staged_home_downloads_reach_the_public_gateway() {
+    use elastos_common::test_process::TestCommand as _;
+    let dir = tempfile::tempdir().unwrap();
+    let site = elastos_common::localhost::my_website_root_path(dir.path());
+    let downloads = site.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for name in ["index.html", "site.js"] {
+        std::fs::copy(repo.join("website/elastos").join(name), site.join(name)).unwrap();
+    }
+    let files = [
+        "elastos-home-3.1.0-mac.dmg",
+        "elastos-home-3.1.0-linux-amd64.deb",
+    ];
+    for name in files {
+        std::fs::write(downloads.join(name), name).unwrap();
+    }
+    let built = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(repo.join("scripts/home-icon/package.py"))
+        .args(["index", "--version", "3.1.0", "--output"])
+        .arg(downloads)
+        .test_output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let app = gateway_router(test_state(dir.path()));
+    let read = |path: String| {
+        let router = app.clone();
+        async move {
+            let policy = match path.as_str() {
+                "/" | "/index.html" => {
+                    "sandbox allow-scripts allow-forms allow-popups allow-downloads; connect-src 'none'"
+                }
+                _ => "sandbox allow-scripts allow-forms allow-popups; connect-src 'none'",
+            };
+            let response = router
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-security-policy"], policy);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    assert!(read("/".into()).await.contains("./site.js"));
+    assert!(read("/index.html".into()).await.contains("./site.js"));
+    assert!(read("/site.js".into())
+        .await
+        .contains("./downloads/home.js"));
+    let list = read("/downloads/home.js".into()).await;
+    for name in files {
+        assert!(list.contains(name));
+        assert_eq!(read(format!("/downloads/{name}")).await, name);
+    }
+
+    std::fs::write(site.join("index.html"), "<html>older site</html>").unwrap();
+    assert_eq!(
+        gateway_get(&app, "/downloads/home.js").await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn only_the_published_home_index_allows_downloads_from_the_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    serve_as_seed(dir.path());
+    write_bundle_site_head(dir.path());
+    let index = include_bytes!("../../../../../../website/elastos/index.html");
+    let mut changed = index.to_vec();
+    *changed.last_mut().unwrap() = b' ';
+    assert_ne!(changed.as_slice(), index.as_slice());
+    let listing = br#"offer({"schema":"elastos.home-downloads/v1"});"#;
+    let content = "sandbox allow-scripts allow-forms allow-popups; connect-src 'none'";
+    let downloads =
+        "sandbox allow-scripts allow-forms allow-popups allow-downloads; connect-src 'none'";
+    for (bytes, site_policy) in [(index.as_slice(), downloads), (changed.as_slice(), content)] {
+        let (state, _holder) = verified_store_state(
+            dir.path(),
+            &[
+                (TEST_CIDV1, "index.html", bytes),
+                (TEST_CIDV1, "downloads/home.js", listing),
+            ],
+        )
+        .await;
+        let app = gateway_router(state);
+        for (path, policy) in [
+            ("/".to_string(), site_policy),
+            ("/index.html".to_string(), site_policy),
+            (format!("/s/{TEST_CIDV1}/"), content),
+            (format!("/ipfs/{TEST_CIDV1}/index.html"), content),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                policy,
+                "{path}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], bytes, "{path}");
+        }
+        let (status, body) = gateway_get(&app, "/downloads/home.js").await;
+        if bytes == index.as_slice() {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_slice(), listing.as_slice());
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_healthz_200() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
@@ -1799,6 +1925,121 @@ async fn an_ordinary_home_serves_its_local_store_over_http_only_to_its_own_sessi
         .await
         .unwrap();
     assert_eq!(&body[..], b"a file Bob shared");
+}
+
+/// Ann and Bo have accounts on this Home. A file that Ann shares is not here for
+/// Bo, however its address is written, until a contact sends it to him too. One
+/// that nobody is noted for stays readable for both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_file_is_served_only_to_the_people_of_this_home_that_it_is_for() {
+    use crate::content::SharedContentGet;
+    const BYTES: &[u8] = b"a file Ann shares";
+    let hash = *cid::Cid::try_from(TEST_CIDV1).unwrap().hash();
+    let written_otherwise = cid::Cid::new_v0(hash).unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        (TEST_CIDV1, "", BYTES),
+        (TEST_CIDV1, "index.html", BYTES),
+        (written_otherwise.as_str(), "", BYTES),
+    ];
+    let (state, _holder) = verified_store_state(dir.path(), &files).await;
+    let app = gateway_router(state);
+    let ann = passkey_authority_with_name(dir.path(), Some("ann"));
+    let guest = crate::auth::RuntimePrincipalRole::Guest;
+    let bo = passkey_authority_with_name_role(dir.path(), Some("bo"), guest);
+    let paths = [
+        format!("/content/{TEST_CIDV1}"),
+        format!("/ipfs/{TEST_CIDV1}"),
+        format!("/s/{TEST_CIDV1}/"),
+        format!("/s/{TEST_CIDV1}/index.html"),
+        format!("/content/{written_otherwise}"),
+    ];
+    let reads = |person: &TestPasskeyAuthority, reads: bool, when: &'static str| {
+        let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, person);
+        let requests = paths.clone().map(|path| {
+            let request = test_browser_request("localhost:61180", "null")
+                .uri(&path)
+                .header("x-elastos-home-token", &token);
+            (path, request.body(Body::empty()).unwrap())
+        });
+        let app = app.clone();
+        async move {
+            for (path, request) in requests {
+                let answer = app.clone().oneshot(request).await.unwrap();
+                let status = answer.status();
+                let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+                let body = body.await.unwrap();
+                assert_eq!(status == StatusCode::OK, reads, "{when} {path}: {status}");
+                assert_eq!(body == BYTES, reads, "{when} {path}");
+                assert!(reads || status == StatusCode::NOT_FOUND, "{when} {path}");
+            }
+        }
+    };
+    reads(&ann, true, "nobody is noted").await;
+    reads(&bo, true, "nobody is noted").await;
+
+    let (home, publisher) = (dir.path(), &ann.principal_id);
+    crate::library::publish_cid_for_contacts_for_test(home, publisher, TEST_CIDV1);
+    reads(&ann, true, "Ann shares it").await;
+    reads(&bo, false, "Ann shares it").await;
+
+    let came = async { Ok(SharedContentGet::Local) };
+    let got = crate::library::store_for_person(home, TEST_CIDV1, &bo.principal_id, came).await;
+    assert_eq!(got.unwrap(), SharedContentGet::Local);
+    reads(&ann, true, "it came for Bo").await;
+    reads(&bo, true, "it came for Bo").await;
+
+    crate::library::break_published_index_for_test(home);
+    reads(&ann, false, "the notes are unreadable").await;
+    reads(&bo, false, "the notes are unreadable").await;
+}
+
+/// Only a file that the file store says is not here loses its note. One that is
+/// here, one that nobody can tell about, and one that somebody shares now stay
+/// what they were for everybody else.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_file_that_is_not_here_loses_its_note() {
+    for case in ["not here", "here", "no answer", "shared now"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file: (&str, &str, &[u8]) = (TEST_CIDV1, "", b"a file for somebody else");
+        let files = if case == "here" { vec![file] } else { vec![] };
+        let (state, holder) = verified_store_state(home, &files).await;
+        if case == "no answer" {
+            let registry = state.provider_registry.as_ref().unwrap();
+            registry.unregister_sub_provider("ipfs").await.unwrap();
+        }
+        let app = gateway_router(state);
+        let bo = passkey_authority_with_name(home, Some("bo"));
+        let token = app_token_for_authority(home, LIBRARY_CAPSULE_ID, &bo);
+        if case == "shared now" {
+            let ann = "person:local:ann";
+            crate::library::publish_cid_for_contacts_for_test(home, ann, TEST_CIDV1);
+        } else {
+            let failed = async { Err(anyhow::anyhow!("the file store failed")) };
+            let ann = "person:local:ann";
+            let got = crate::library::store_for_person(home, TEST_CIDV1, ann, failed).await;
+            assert!(got.is_err());
+        }
+        let may_read = || crate::library::may_read_here(home, TEST_CIDV1, &bo.principal_id);
+        assert_eq!(may_read(), Some(false), "{case}");
+
+        let request = test_browser_request("localhost:61180", "null")
+            .uri(format!("/content/{TEST_CIDV1}"))
+            .header("x-elastos-home-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let status = app.oneshot(request).await.unwrap().status();
+        // Whoever may read it here is also led to the Homes that have it.
+        let asked = holder.reads.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        assert_eq!(asked, case == "not here", "{case}: {status}");
+        assert!(asked || status == StatusCode::NOT_FOUND, "{case}: {status}");
+        // Nor does a look at a file that is shared now open it once that ends.
+        crate::library::withdraw_cid_for_test(home, TEST_CIDV1);
+        assert_eq!(may_read(), Some(asked), "{case}");
+    }
 }
 
 #[tokio::test]

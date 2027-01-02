@@ -6,13 +6,16 @@ import socket
 
 from v3home import own_port
 
+# These Homes stand for Homes on two computers, so they keep the way that such Homes have. How two Homes on one computer
+# talk is tried in same_computer.py.
+TWO_COMPUTERS = "same_computer_pipe = false\n"
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes meet on this machine only
 
 
 def fixed_address(home):
     """Give this Home a direct address that stays the same when it starts again."""
     port = own_port(socket.SOCK_DGRAM)  # nobody else is given it while this Home is stopped
-    (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n')
+    (home.data / "config.toml").write_text(f'carrier_bind_addr = "127.0.0.1:{port}"\n' + TWO_COMPUTERS)
 
 
 def fixed_home(case, name, edit=None):

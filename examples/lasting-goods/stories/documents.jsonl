@@ -1,0 +1,12 @@
+{"start": {"person": "person:shelf", "app": "documents", "session": "session:shelf", "device": "device:shelf"}}
+{"event": {"message": {"text": "localhost://Users/self/Documents/letter.md"}}}
+"call"
+{"answer": {"granted": {"id": "right:letter", "person_did": null}}}
+"call"
+{"answer": {"invoked": {"status": "ok", "audit": null, "bytes": {"text": "# To the reader in 2046\n\nThis page was written with **ElastOS 3.0**. If you can read it, the promise held.\n\n## What lasts\n\n1. A file of your own\n2. An app that needs *nobody*\n\n> A book does not ask its printer whether it may be opened.\n\n```\nbytes in, bytes out\n```\n\n---\n\nYours, the shelf\n"}}}}
+"screen"
+{"event": {"pressed": "view.outline"}}
+"screen"
+{"event": {"pressed": "view.document"}}
+"screen"
+{"event": "closed"}

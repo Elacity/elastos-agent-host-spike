@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iroh::Endpoint;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 
 use super::{
@@ -16,6 +16,41 @@ use super::{
     OPERATOR_UPDATE_CLOSE_TIMEOUT,
 };
 use crate::carrier::decode_ticket_endpoints;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OperatorSourceStatus {
+    pub name: String,
+    pub installed_version: String,
+    pub channel: String,
+    #[serde(default)]
+    pub gateway: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OperatorNodeStatus {
+    pub did: String,
+    pub runtime_running: bool,
+    #[serde(default)]
+    pub runtime_kind: Option<String>,
+    #[serde(default)]
+    pub runtime_version: Option<String>,
+    #[serde(default)]
+    pub api_url: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub source: Option<OperatorSourceStatus>,
+    #[serde(default)]
+    pub peer_count: Option<usize>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub connect_ticket: Option<String>,
+    #[serde(default)]
+    pub running_capsules: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
 
 /// The operation signals this owner on completion or cancellation. Its separate
 /// task retains the close future until the short-lived endpoint has drained.
@@ -100,6 +135,7 @@ pub(crate) struct OperatorCardProbe {
 
 pub(super) struct OperatorClient {
     pub(super) conn: iroh::endpoint::Connection,
+    own: crate::carrier::sealed_stream::Own,
     /// Closes the short-lived endpoint when the request ends, or in the
     /// background when the caller drops the request, as an expired wait does.
     endpoint_drain: Option<OperatorCarrierDrain>,
@@ -135,6 +171,7 @@ impl OperatorClient {
         drains: Option<&mut Vec<OperatorCarrierDrain>>,
     ) -> Result<Self> {
         let (endpoint, addr) = Self::dial_short_lived(addr, relay_mode).await?;
+        let own = crate::carrier::sealed_stream::Own::of(&endpoint);
         let drain = operator_endpoint_drain(&endpoint);
         let local_drain = match drains {
             Some(list) => {
@@ -156,6 +193,7 @@ impl OperatorClient {
         match connected {
             Ok(conn) => Ok(Self {
                 conn,
+                own,
                 endpoint_drain: local_drain,
             }),
             Err(error) => {
@@ -264,18 +302,18 @@ impl OperatorClient {
         action: &str,
         args: serde_json::Value,
     ) -> Result<OperatorResponsePayload> {
-        let (signing_key, requester_did) = elastos_identity::load_or_create_did(data_dir)?;
+        let signing_key = elastos_identity::runtime_signer(data_dir)?;
         let request_payload = OperatorRequestPayload {
             version: 1,
             request_id: random_request_id(),
-            requester_did,
+            requester_did: signing_key.did().to_string(),
             target_did: peer.did.clone(),
             ts: now_ts(),
             action: action.to_string(),
             args,
         };
         let request = sign_envelope(&signing_key, OPERATOR_REQUEST_DOMAIN, &request_payload)?;
-        let response_bytes = self.send_request(&request).await?;
+        let response_bytes = self.send_request_from(data_dir, &request).await?;
         let response = verify_response_envelope(&response_bytes, &peer.did)?;
 
         if response.request_id != request_payload.request_id {
@@ -288,9 +326,15 @@ impl OperatorClient {
         Ok(response)
     }
 
-    pub(super) async fn send_request<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
+    /// Asks for the Home `data_dir`, whose switch says whether to seal.
+    pub(super) async fn send_request_from<T: Serialize>(
+        &self,
+        data_dir: &Path,
+        value: &T,
+    ) -> Result<Vec<u8>> {
         let connect = Duration::from_secs(OPERATOR_CONNECT_TIMEOUT_SECS);
-        let (mut send, recv) = tokio::time::timeout(connect, self.conn.open_bi()).await??;
+        let opened = crate::carrier::sealed_stream::open_from(data_dir, &self.own, &self.conn);
+        let (mut send, recv) = tokio::time::timeout(connect, opened).await??;
         super::send_json_line(&mut send, value).await?;
 
         let line = crate::carrier::read_peer_line(

@@ -11,9 +11,10 @@ trap cleanup EXIT
 
 cd "$repo_root"
 
-cargo build --quiet --manifest-path elastos/tools/browser-vm-runtime-relay/Cargo.toml
+vm_runtime_relay_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-vm-runtime-relay/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-vm-runtime-relay/Cargo.toml --target-dir "$vm_runtime_relay_target"
 
-relay_bin="$repo_root/elastos/tools/browser-vm-runtime-relay/target/debug/browser-vm-runtime-relay"
+relay_bin="$vm_runtime_relay_target/debug/browser-vm-runtime-relay"
 guest_socket="$tmp_dir/guest-relay.sock"
 host_socket="$tmp_dir/host-bridge.sock"
 host_proof="$tmp_dir/host-proof.json"

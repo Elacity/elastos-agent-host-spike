@@ -1,5 +1,5 @@
 {
-  "about": "Audit crate falsifiers, proved by hand in the lab workspace while canonical runner gap R1 is pending. Paths are relative to examples/agent-host/. Every caught entry must build and all its named tests must run and fail. F-CWA0c expects Cargo to refuse the nested workspace under --locked. Restore each changed file byte-identical before the next entry.",
+  "about": "Audit crate falsifiers, proved by hand in the lab workspace while canonical runner gap R1 is pending. Paths are relative to capsules/agent-host/. Every caught entry must build and all its named tests must run and fail. F-CWA0c expects Cargo to refuse the nested workspace under --locked. Restore each changed file byte-identical before the next entry.",
   "falsifiers": [
     {
       "id": "F-CWA0a",

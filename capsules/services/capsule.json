@@ -7,7 +7,10 @@
   "window_policy": "single",
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
-  "bus_contract": "elastos:bus@2.0.0",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.2": "22a057ab77e0e97813e41d865f99f3220ae433ac1f3a804e09a9dc929f05c235"
+  },
   "execution": "component",
   "author": "elastos",
   "entrypoint": "services.component.wasm",
@@ -20,21 +23,56 @@
       "methods": [
         {
           "id": "offers.list",
-          "description": "List what a person shares and what their contacts could share",
+          "description": "Read the services you share and the offers from your contacts. No charge, sharing or deletion.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
           "resource": "localhost://services/offers",
-          "operation": "list"
+          "operation": "list",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "page": {"type": "integer", "minimum": 0},
+              "person": {"type": ["string", "null"]},
+              "max": {"type": ["integer", "null"], "minimum": 0}
+            },
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "mine": {"type": "array", "items": {"type": "object"}},
+              "people": {"type": "array", "items": {"type": "object"}},
+              "page": {"type": "integer", "minimum": 0},
+              "pages": {"type": "integer", "minimum": 0},
+              "total": {"type": "integer", "minimum": 0},
+              "set_up_here": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["mine", "people", "page", "pages", "total", "set_up_here"]
+          }
         },
         {
           "id": "offer.change",
-          "description": "Share something, stop sharing it, or ask a contact for something",
+          "description": "Change what you share or ask a contact for a service. Home can send the request or withdraw it. Sharing a paid model can incur charges. It deletes nothing.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
           "resource": "localhost://services/offers",
-          "operation": "change"
+          "operation": "change",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "offer_id": {"type": "string"},
+              "section": {"type": "string", "enum": ["mine", "others", "catalog"]},
+              "selected": {"type": "boolean"},
+              "terms_ack": {"type": ["string", "null"]},
+              "model_offer_id": {"type": ["string", "null"]},
+              "model_offer_revision": {"type": ["string", "null"]}
+            },
+            "required": ["offer_id", "section", "selected"],
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
       ]
     }
@@ -51,6 +89,5 @@
   "resources": {
     "memory_mb": 16,
     "gpu": false
-  },
-  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
+  }
 }

@@ -6,7 +6,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const browserRoot = resolve(root, "capsules/gba-emulator/browser");
+const browserRoot = resolve(root, "examples/gba-viewer/page/browser");
 const jsPath = resolve(browserRoot, "mgba.js");
 const wasmPath = resolve(browserRoot, "mgba.wasm");
 const upstreamModule = "wasi_snapshot_preview1";

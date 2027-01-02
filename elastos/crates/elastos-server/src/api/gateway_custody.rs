@@ -1207,14 +1207,12 @@ pub(super) async fn approve_custody_request(
         return Err(CustodyRefusal::new("changed").into());
     }
     let messages = custody_messages(state)?;
+    let ticket = NodeTicket::Carrier(state.carrier_endpoint.clone());
     let host = NodeHost {
         data_dir,
         registry: state.provider_registry.as_ref(),
         outbox: &messages,
-        ticket: state
-            .carrier_endpoint
-            .as_ref()
-            .map(crate::carrier::local_carrier_connect_ticket),
+        ticket: ticket.read().await,
     };
     // A Home that could not answer refuses before the approval is spent.
     custody_consent::check_approval(&host, &profile_did, request_id, now_ts())?;
@@ -1233,18 +1231,18 @@ pub(super) async fn approve_custody_request(
     deliver_decisions_soon(messages);
     Ok(if approved.needs_restart {
         format!(
-            "Approved. Restart this Home to start serving {} as a custody node.",
-            approved.owner_name
+            say!("server.approved_restart_this_home_to_start_serving"),
+            owner_name = approved.owner_name
         )
     } else if approved.copies_pending {
         format!(
-            "Approved. This Home holds {}'s key shares. It accepts copies of the pool's files after its next check.",
-            approved.owner_name
+            say!("server.approved_this_home_holds_owner_name_s_key"),
+            owner_name = approved.owner_name
         )
     } else {
         format!(
-            "Approved. This Home is now a custody node for {}.",
-            approved.owner_name
+            say!("server.approved_this_home_is_now_a_custody_node_for"),
+            owner_name = approved.owner_name
         )
     })
 }
@@ -1273,7 +1271,7 @@ pub(super) async fn decline_custody_request(
     )?;
     drop(write);
     deliver_decisions_soon(messages);
-    Ok("Declined the custody request.".to_string())
+    Ok(say!("server.declined_the_custody_request").to_string())
 }
 
 fn custody_messages(
@@ -1387,12 +1385,7 @@ pub(super) fn install_custody_consent(state: &GatewayState) {
         return;
     };
     let messages = discovery.custody_message_service();
-    let endpoint = state.carrier_endpoint.clone();
-    let ticket: NodeTicket = Arc::new(move || {
-        endpoint
-            .as_ref()
-            .map(crate::carrier::local_carrier_connect_ticket)
-    });
+    let ticket = NodeTicket::Carrier(state.carrier_endpoint.clone());
     messages.set_handler(Arc::new(
         NodeConsentHandler::new(Arc::new(messages.downgrade()), ticket)
             .resuming_decisions(state.data_dir.clone())
@@ -1435,4 +1428,33 @@ mod tests {
         assert_eq!(json["code"], "no_pool");
         assert!(json.get("fix").is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn method_examples_custody() {
+    use crate::api::method_examples::{check, check_output};
+    check("custody", "custody.node_card.read", |v| {
+        serde_json::from_value::<CustodyCardReadRequest>(v).is_ok()
+    });
+    check("custody", "custody.node_card.fetch", |v| {
+        serde_json::from_value::<CustodyCardFetchRequest>(v).is_ok()
+    });
+    check("custody", "custody.pool.check", |v| {
+        serde_json::from_value::<CustodyCheckRequest>(v).is_ok()
+    });
+    check("custody", "custody.offer.set", |v| {
+        serde_json::from_value::<CustodyOfferRequest>(v).is_ok()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let card = custody_pool_setup::read_card(dir.path(), "");
+    check_output(
+        "custody/custody.node_card.read",
+        &[serde_json::to_value(card).unwrap()],
+    );
+    let offer = custody_consent::read_offer(dir.path(), None).unwrap();
+    check_output(
+        "custody/custody.offer.read",
+        &[serde_json::to_value(offer).unwrap()],
+    );
 }

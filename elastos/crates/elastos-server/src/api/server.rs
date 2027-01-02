@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 
+use crate::api::browser_door::BrowserDoor;
 use crate::api::handlers::docs::DocsState;
 use crate::api::handlers::identity::IdentityState;
 use crate::api::handlers::{self, CapabilityState};
@@ -243,7 +244,11 @@ pub(crate) async fn refuse_while_home_is_locked(
     };
     let locked = tokio::task::spawn_blocking(move || crate::shared_files::home_is_locked(&home));
     if locked.await.unwrap_or(true) {
-        return (axum::http::StatusCode::LOCKED, "Unlock Home first.").into_response();
+        return (
+            axum::http::StatusCode::LOCKED,
+            say!("server.unlock_home_first"),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -251,7 +256,7 @@ pub(crate) async fn refuse_while_home_is_locked(
 /// The same for what a running app shows and hears. A lock stops the apps, but
 /// one that is still ending, or did not stop, may not show a person's things.
 /// A frame can wait for a change, so the question comes again before the answer.
-async fn refuse_frames_while_home_is_locked(
+pub(super) async fn refuse_frames_while_home_is_locked(
     State(runtime): State<Arc<Runtime>>,
     request: Request<axum::body::Body>,
     next: Next,
@@ -267,7 +272,11 @@ async fn refuse_frames_while_home_is_locked(
             return answer;
         }
     }
-    (axum::http::StatusCode::LOCKED, "Unlock Home first.").into_response()
+    (
+        axum::http::StatusCode::LOCKED,
+        say!("server.unlock_home_first"),
+    )
+        .into_response()
 }
 
 /// The same for the one shell route that gives a grant. A locked Home still
@@ -291,6 +300,7 @@ pub(crate) fn shell_capability_routes(
     Router::new()
         .route("/api/capability/pending", get(handlers::list_pending))
         .route("/api/capability/requests", get(handlers::session_requests))
+        .route("/api/capability/apps", get(handlers::app_rights))
         .route("/api/capability/grant", post(handlers::grant_request))
         .route("/api/capability/deny", post(handlers::deny_request))
         // Revoke endpoints. Home keeps its own record of what a person allowed
@@ -319,6 +329,14 @@ pub(crate) fn resident_frame_routes(
     Router::new()
         .route("/api/residents/frame", get(routes::resident_frame))
         .route("/api/residents/press", post(routes::resident_press))
+        .route(
+            "/api/residents/desk",
+            get(routes::resident_desk)
+                .post(routes::resident_desk_turn)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    elastos_home_desk::MAX_TURN,
+                )),
+        )
         .route(
             "/api/residents/frame/change",
             post(routes::resident_frame_change).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -388,6 +406,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let attach_secret_present = attach_secret.is_some();
     if let Some(home) = data_dir.as_deref() {
         crate::runtime::wire_home_runtime(home, &runtime.plan_book);
+        runtime.serve_screens(home);
     }
     // Runtime keeps this control API on its own configured origin.
     // Browser capsules use the gateway launch boundary.
@@ -656,7 +675,10 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // without them does not mount it, so that build has no agent selector.
     let mut capsule_mgmt_routes = Router::new()
         .route("/api/capsules", get(routes::list_capsules))
-        .route("/api/capsules", post(routes::launch_capsule))
+        .route(
+            "/api/capsules",
+            post(routes::launch_capsule).layer(axum_middleware::from_fn(crate::speed::timed)),
+        )
         .route(
             "/api/capsules/prepare",
             post(routes::prepare_capsules).layer(open_app.clone()),
@@ -718,8 +740,16 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let home_runtime = runtime.clone();
 
     // One read of a resident's stored frame. The shell is the attach shell.
-    let frame_routes =
-        resident_frame_routes(runtime, session_registry.clone(), attach_shells.clone());
+    let frame_routes = resident_frame_routes(
+        runtime.clone(),
+        session_registry.clone(),
+        attach_shells.clone(),
+    )
+    .merge(super::screen_routes::routes(
+        runtime,
+        session_registry.clone(),
+        attach_shells.clone(),
+    ));
 
     let home_key_routes = match home_key_dir {
         Some(dir)
@@ -739,10 +769,11 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
                 // The last standalone route clone drops the set and aborts its
                 // watcher. The gateway owns its watcher separately.
                 let mut idle = tokio::task::JoinSet::new();
-                idle.spawn(crate::home_key_custody::watch_sessions(
-                    dir,
-                    home_key_registry,
-                ));
+                idle.spawn(async move {
+                    let registry = home_key_registry.clone();
+                    crate::home_opens_itself::open_at_start(dir.clone(), registry).await;
+                    crate::home_key_custody::watch_sessions(dir, home_key_registry).await;
+                });
                 routes.layer(Extension(Arc::new(idle)))
             };
             routes
@@ -848,7 +879,8 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
             if let Some(tx) = ready_tx {
                 let _ = tx.send(());
             }
-            axum_server::bind_rustls(socket_addr, tls_config)
+            BrowserDoor::for_anybody()
+                .before_tls(axum_server::bind_rustls(socket_addr, tls_config))
                 .handle(connections.clone())
                 .serve(app.into_make_service())
                 .await?;
@@ -866,7 +898,10 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
             if let Some(tx) = ready_tx {
                 let _ = tx.send(());
             }
-            axum_server::Server::<std::net::SocketAddr>::from_listener(listener)
+            // People on other computers may come here too.
+            let server = axum_server::Server::<std::net::SocketAddr>::from_listener(listener);
+            BrowserDoor::for_anybody()
+                .before(server)
                 .handle(connections.clone())
                 .serve(app.into_make_service())
                 .await?;
@@ -900,6 +935,7 @@ fn runtime_api_origin_allowed(origin: &HeaderValue, control_origin: &str) -> boo
 pub(crate) mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use elastos_common::test_process::TestCommand as _;
 
     /// The test server: the router `elastos serve` builds, on the given
     /// Runtime, sessions and capability state, with no optional route group.
@@ -1214,7 +1250,15 @@ pub(crate) mod tests {
         );
         let child = owned.0.as_mut().unwrap();
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let received = port_path.with_extension("term");
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !received.is_file() {
+                assert!(child.try_wait().unwrap().is_none(), "listener exited");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(
             child.try_wait().unwrap().is_none(),
             "agent listener process exited on the host signal\n{}",
@@ -1329,7 +1373,7 @@ pub(crate) mod tests {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture"])
                 .env(CHILD, "1")
-                .status()
+                .test_status()
                 .unwrap();
             assert!(status.success());
             return;
@@ -1367,11 +1411,12 @@ pub(crate) mod tests {
         );
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("the host can watch SIGTERM");
+        let port_file = std::env::var_os("ELASTOS_AGENT_LISTENER_PORT").unwrap();
+        let port_path = std::path::PathBuf::from(port_file);
+        let received = port_path.with_extension("term");
         tokio::spawn(async move {
-            loop {
-                if term.recv().await.is_none() {
-                    break;
-                }
+            while term.recv().await.is_some() {
+                std::fs::write(&received, []).unwrap();
             }
         });
         let dir = tempfile::tempdir().unwrap();
@@ -1425,11 +1470,7 @@ pub(crate) mod tests {
             ready.ok().and_then(Result::ok).is_some(),
             "the agent listener did not become ready"
         );
-        std::fs::write(
-            std::env::var_os("ELASTOS_AGENT_LISTENER_PORT").unwrap(),
-            port.to_string(),
-        )
-        .unwrap();
+        std::fs::write(port_path, port.to_string()).unwrap();
         let owner = tokio::task::spawn_blocking(|| {
             use std::io::BufRead;
             let mut line = String::new();
@@ -1816,7 +1857,7 @@ pub(crate) mod tests {
                 .arg("--exact")
                 .arg(std::thread::current().name().unwrap())
                 .env("ELASTOS_TEST_ISOLATED", "1")
-                .output()
+                .test_output()
                 .unwrap();
             assert!(
                 child.status.success()

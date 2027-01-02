@@ -1,5 +1,5 @@
 # Guest-side Bus v2 proof. Its own workspace: outside the ElastOS workspace,
-# CI and release lists. See handoff/BUS2-PROOF-DESIGN.md.
+# CI and release lists.
 [workspace]
 resolver = "2"
 members = ["host", "guests/photo", "guests/resident", "guests/busy", "guests/start-loop"]

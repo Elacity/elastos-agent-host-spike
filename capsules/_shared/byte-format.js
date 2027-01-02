@@ -1,4 +1,5 @@
 // Decimal file sizes. A transfer keeps the unit selected by its total.
+import "./words.js";
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 const count = value => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
 function rank(bytes, rounding = Math.round) {
@@ -8,10 +9,15 @@ function rank(bytes, rounding = Math.round) {
 }
 function inUnit(bytes, unit, rounding = Math.round) {
   const precision = unit === 3 ? 100 : 10;
-  return `${unit ? (rounding(bytes * precision / 1000 ** unit) / precision).toFixed(unit === 3 ? 2 : 1) : Math.floor(bytes)} ${UNITS[unit]}`;
+  const amount = unit ? rounding(bytes * precision / 1000 ** unit) / precision : Math.floor(bytes);
+  const digits = unit === 0 ? 0 : unit === 3 ? 2 : 1;
+  const number = amount.toLocaleString(elastosWords.locale(), {
+    useGrouping: false, minimumFractionDigits: digits, maximumFractionDigits: digits,
+  });
+  return `${number} ${UNITS[unit]}`;
 }
 export function formatBytes(value, rounding = Math.round) {
-  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) || Number(value) < 0) return "Size unknown";
+  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) || Number(value) < 0) return say("shared.size_unknown");
   const bytes = count(value);
   return inUnit(bytes, rank(bytes, rounding), rounding);
 }
@@ -25,5 +31,5 @@ export function formatBytesOf(completed, total) {
     const step = 1000 ** unit / precision;
     received = inUnit(Math.max(0, (Math.round(bytes / step) - 1) * step), unit);
   }
-  return `${received} of ${size}`;
+  return say("shared.received_of_size", { received, size });
 }

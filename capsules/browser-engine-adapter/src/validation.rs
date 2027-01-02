@@ -139,7 +139,12 @@ pub(super) fn validate_viewport(viewport: ViewportRequest) -> Result<(), String>
     Ok(())
 }
 
-pub(super) fn validate_browser_profile(profile: &BrowserProfileDescriptor) -> Result<(), String> {
+/// The disk is called encrypted exactly when the launch brings its key.
+pub(super) fn validate_browser_profile(
+    profile: &BrowserProfileDescriptor,
+    transport: Option<&VzTransportLaunchContext>,
+) -> Result<(), String> {
+    let sealed = transport.is_some_and(|launch| launch.secret.get("profile_disk_key").is_some());
     if profile.schema != "elastos.browser.profile/v1" {
         return Err("unsupported Browser profile schema".to_string());
     }
@@ -151,12 +156,12 @@ pub(super) fn validate_browser_profile(profile: &BrowserProfileDescriptor) -> Re
     }
     if profile.storage_posture != "principal_owned_reset_scoped_unprotected"
         || profile.protected_storage
-        || profile.encrypted
+        || profile.encrypted != sealed
         || profile.recoverable
         || profile.recovery != "not_recovery_kit_packaged"
     {
         return Err(
-            "Browser profile storage posture must be principal-owned, reset-scoped, unprotected, unencrypted, and unrecoverable".to_string(),
+            "Browser profile storage posture must be principal-owned, reset-scoped, unprotected, encrypted exactly when its key comes with it, and unrecoverable".to_string(),
         );
     }
     if profile.reset != "whole_profile" {

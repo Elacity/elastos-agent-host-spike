@@ -295,7 +295,7 @@ async fn content_sandbox_site_files_and_admitted_bundle_preserve_provenance() {
         .unwrap();
     assert_eq!(home.status(), StatusCode::OK);
     assert_eq!(home.headers().get("content-security-policy").unwrap(),
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
     let health = app
         .oneshot(
             Request::builder()
@@ -462,11 +462,14 @@ fn write_frontdoor_browser_fixture(data_dir: &std::path::Path, repo: &std::path:
         &repo.join("capsules/home/browser"),
         &data_dir.join("capsules/home/browser"),
     );
+    // Chat is a sealed app. Its address shows the page for guests, which lies beside it.
     copy_operator_site(
-        &repo.join("capsules/chat-room/browser"),
-        &data_dir.join("capsules/chat-room/browser"),
+        &repo.join("capsules/chat-room/app/guest"),
+        &data_dir.join("capsules/chat-room/guest"),
     );
+    // A web page of an app of an earlier kind. Home opens none, and its address still answers.
     let root = data_dir.join("capsules/assistant/browser");
+    write_test_browser_capsule(data_dir, "assistant", "viewer", "Test app page", None);
     let html = "<!doctype html><title>Hostile app fixture</title><script src=\"./probe.js\" defer></script><a id=\"escape\" href=\"/apps/assistant/extra.html\" target=\"_blank\">Open app document</a>";
     for name in ["index.html", "extra.html"] {
         std::fs::write(root.join(name), html).unwrap();
@@ -508,7 +511,7 @@ appProbe.ready = true;
     write_test_browser_capsule(
         data_dir,
         "marketplace",
-        "app",
+        "viewer",
         "Test Marketplace capsule",
         Some("<!doctype html><title>Marketplace fixture</title><script src=\"./probe.js\" defer></script>"),
     );
@@ -516,12 +519,6 @@ appProbe.ready = true;
     std::fs::copy(
         root.join("probe.js"),
         data_dir.join("capsules/marketplace/browser/probe.js"),
-    )
-    .unwrap();
-    // Home GUI mounts app windows from its own sandboxed shell document.
-    std::fs::write(
-        data_dir.join("capsules/home-gui/browser/index.html"),
-        "<!doctype html><title>Shell fixture</title><iframe id=\"assistant\" src=\"/apps/assistant/\"></iframe><iframe id=\"marketplace\" src=\"/apps/marketplace/\"></iframe>",
     )
     .unwrap();
 }
@@ -602,23 +599,21 @@ async fn content_sandbox_browser_capsule_scripts() {
     // its security headers. Only unused WASM entrypoints are test placeholders.
     for name in [
         "home",
-        "home-gui",
-        "library",
-        "gba-emulator",
+        "creator",
         "elacity-player",
+        "elacity-reader",
+        "file-viewer",
     ] {
         let destination = dir.path().join("capsules").join(name);
+        let source = repo.join("capsules").join(name);
         activate_test_capsule(dir.path(), name);
         std::fs::create_dir_all(&destination).unwrap();
         std::fs::copy(
-            repo.join("capsules").join(name).join("capsule.json"),
+            source.join("capsule.json"),
             destination.join("capsule.json"),
         )
         .unwrap();
-        copy_operator_site(
-            &repo.join("capsules").join(name).join("browser"),
-            &destination.join("browser"),
-        );
+        copy_operator_site(&source.join("browser"), &destination.join("browser"));
         write_test_wasm_entrypoint(dir.path(), name);
     }
     let authority = passkey_authority_with_name(dir.path(), Some("capsule-script-test"));

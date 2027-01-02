@@ -176,6 +176,7 @@ NO_REPEAT = {
         "read as an input of the Browser image; CI does not build that image",
     ("rustup", "scripts/cc2-cross-os-cid-check.sh", 'refuse("no-library"'): "the text of an expected refusal",
     ("curl", "scripts/install.sh", "curl -fsSL"): "the installer prints this command",
+    ("curl", "scripts/install.sh", "--retry-all-errors --version"): "asks curl whether it knows the option; it fetches nothing",
     ("curl", "scripts/install.sh", "curl --proto"):
         "the installer's own calls give the repeat; scripts/install-bootstrap-test.py tests them",
     ("curl", "scripts/publish-release.sh", '"${gateway%/}/release-head.json"'): "a publisher reads what is published now",
@@ -195,7 +196,8 @@ OPENS = {
     "scripts/release-signer.py": "the custodian's tool says that GitHub is unavailable, and is started again by hand",
     "scripts/app-worker-acceptance.py": OWN, "scripts/ci-installed-journeys.py": OWN, "scripts/ci-two-nat-network.py": OWN,
     "scripts/helper-box-acceptance.py": OWN, "scripts/holder-idle-ci.py": OWN, "scripts/installed-engine-box.py": OWN,
-    "scripts/v3-acceptance/app_journey.py": OWN, "scripts/v3-acceptance/v3home.py": OWN,
+    "scripts/v3-acceptance/app_journey.py": OWN, "scripts/v3-acceptance/v3home.py": OWN, "scripts/developer-site/walk.py": OWN,
+    "scripts/v3-acceptance/real_browser.py": OWN + ". Else: one look whether the website of the walk answers; if not, the walk has no result",
 }
 
 
@@ -206,6 +208,8 @@ def unrepeated(name, text, used=None):
         for rule, (pattern, enough) in RULES.items():
             for match in pattern.finditer(line):
                 if rule == "curl" and ON_THIS_MACHINE.search(line):
+                    continue
+                if match.group(0) == "wget " and re.findall(r"\w+://[^/:\"'\s]+", line) == ["http://127.0.0.1"]:
                     continue
                 excuse = next((key for key in NO_REPEAT if key[:2] == (rule, name) and key[2] in line), None)
                 if excuse:
@@ -270,7 +274,9 @@ class DownloadsTest(unittest.TestCase):
                         """get() { curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$1" "$2"; }"""]
         bad["apt"] = ["sudo apt-get update", "apt-get -o Acquire::Retries=2 update", "apt=(sudo apt-get)"]
         bad["npm"] += ["npx playwright@1.60.0 install", "npm ci && python3 -I scripts/repeat-download.py true"]
-        bad["other"] += ["wget https://example.invalid/file"]
+        bad["other"] += ["wget https://example.invalid/file", "wget http://127.0.0.1.example.invalid/file",
+                         "wget http://127.0.0.1:1/a https://example.invalid/file", "pip install http://127.0.0.1:1/a"]
+        self.assertEqual(unrepeated("scripts/new.sh", 'busybox wget -O /dev/null "http://127.0.0.1:$port/health"'), [])
         for rule, line in good.items():
             for text in (line, "run: " + line, line.replace(" ", " \\\n    ", 1)):
                 self.assertEqual(unrepeated("scripts/new.sh", text), [], text)

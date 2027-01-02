@@ -17,10 +17,10 @@ use elastos_identity::{
 };
 use elastos_runtime::auth::{
     ethereum_signed_message_hash, normalize_evm_address, validate_evm_address, AuthChallengeV1,
-    AuthSessionGrantV1, DidRecoveryProofV1, PasskeyWebAuthnBinding, PrincipalRootCryptoProfileV1,
-    PrincipalRootProtectionV1, PrincipalRootProtectorEnvelopeV1, PrincipalRootProtectorKind,
-    PrincipalRootProtectorV1, PrincipalRootRecoveryArchiveV1, PrincipalRootRecoveryStatusV1,
-    ProofBinding, ProofBindingKind, RecoveryKitV1, RuntimeAuditEventV1,
+    AuthSessionGrantV1, DidRecoveryProofV1, PasskeyWebAuthnBinding, PrincipalRootProtectionV1,
+    PrincipalRootProtectorEnvelopeV1, PrincipalRootProtectorKind, PrincipalRootProtectorV1,
+    PrincipalRootRecoveryArchiveV1, PrincipalRootRecoveryStatusV1, ProofBinding, ProofBindingKind,
+    RecoveryKitV1, RuntimeAuditEventV1,
 };
 use elastos_wallet_contract::{
     Erc1271ProofEvidenceV1, ManagedRecoveryKeyEntryV1, ManagedRecoverySetV1, PublicNetwork,
@@ -41,17 +41,17 @@ use super::gateway::{
 use super::recovery_kit_password::{
     full_recovery_bundle_from_password_package, password_protected_full_recovery_bundle,
 };
-use super::recovery_note::{has_later_keys, is_later, KitOfALaterVersion};
+use super::recovery_note::{has_later_keys, is_later_profile, KitOfALaterVersion};
 
-use crate::auth::{reads::PrincipalView, AUTH_SESSION_TTL_SECS};
+use crate::auth::{
+    reads::PrincipalView, setup_lifecycle::make_room_to_sign_in, AUTH_SESSION_TTL_SECS,
+};
 pub(crate) const RECOVERY_KIT_FILE_LIMIT_NOTICE: &str =
-    "Recovery Kit exceeds the available file size limit.";
-const RECOVERY_DESCRIPTOR_SCHEMA: &str = "elastos.principal.root-descriptor/v1";
+    say!("server.recovery_kit_exceeds_the_available_file_size");
 const FULL_RECOVERY_BUNDLE_SCHEMA: &str = "elastos.full-recovery-bundle/v1";
 const FULL_RECOVERY_PEOPLE_IDENTITY_SCHEMA: &str = "elastos.people.recovery-identity/v1";
 const RECOVERY_KIT_SAVED_REQUEST_SCHEMA: &str = "elastos.full-recovery-bundle.saved.request/v1";
-const RECOVERY_KIT_FORGOTTEN: &str =
-    "Home does not know this Recovery Kit file any more. Save the kit again.";
+const RECOVERY_KIT_FORGOTTEN: &str = say!("server.home_does_not_know_this_recovery_kit_file_any");
 /// Kits that wait for a person's word. The oldest goes first.
 const MAX_EXPORTED_KITS: usize = 64;
 const FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA: &str =
@@ -682,7 +682,7 @@ pub async fn full_recovery_bundle_export(
                 .into_response();
         }
     }
-    match full_recovery_bundle_export_inner(&state, &headers, input).await {
+    match full_recovery_bundle_export_inner(&state, &headers, input, KeysFor::Person).await {
         Ok(value) => Json(value).into_response(),
         Err(err) => principal_root_migration_required_response(&err)
             .unwrap_or_else(|| auth_error_response(err)),
@@ -716,14 +716,14 @@ async fn read_recovery_upload<T: FromRequest<()>>(
     {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Recovery Kit request is too large.",
+            say!("server.recovery_kit_request_is_too_large"),
         )
             .into_response());
     }
     let permit = slots.try_acquire().map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Recovery is busy. Try again shortly.",
+            say!("server.recovery_is_busy_try_again_shortly"),
         )
             .into_response()
     })?;
@@ -735,7 +735,7 @@ async fn read_recovery_upload<T: FromRequest<()>>(
     .map_err(|_| {
         (
             StatusCode::REQUEST_TIMEOUT,
-            "Recovery Kit upload timed out.",
+            say!("server.recovery_kit_upload_timed_out"),
         )
             .into_response()
     })?
@@ -784,22 +784,157 @@ pub async fn full_recovery_bundle_import(
     let intent = full_recovery_bundle_import_intent(&body);
     drop(body);
     match full_recovery_bundle_import_inner(&state, &headers, input, &intent).await {
-        Ok(response) => {
-            let home_token = response
-                .get("home_token")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let mut http_response = Json(response).into_response();
-            if let Some(home_token) = home_token {
-                let secure = super::gateway::request_uses_tls(&headers);
-                let answer = http_response.headers_mut();
-                give_home_session_cookies(&state.data_dir, &headers, &home_token, secure, answer);
-            }
-            http_response
-        }
+        Ok(response) => imported_response(&state, &headers, response),
         Err(err) => principal_root_migration_required_response(&err)
             .unwrap_or_else(|| auth_error_response(err)),
     }
+}
+
+/// The answer to an import. This browser goes on as the person who came back.
+pub(in crate::api) fn imported_response(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    response: Value,
+) -> Response {
+    let home_token = response
+        .get("home_token")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut http_response = Json(response).into_response();
+    if let Some(home_token) = home_token {
+        let secure = super::gateway::request_uses_tls(headers);
+        let answer = http_response.headers_mut();
+        give_home_session_cookies(&state.data_dir, headers, &home_token, secure, answer);
+    }
+    http_response
+}
+
+/// The person who asks for a step of a move, signed in with a passkey of theirs.
+#[cfg(unix)]
+pub(in crate::api) fn moving_person(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> anyhow::Result<crate::auth::PrincipalRecord> {
+    let context = require_auth_home_or_system_context(state, headers)?;
+    require_active_passkey_principal_for_context(state, &context)
+}
+
+/// The keys of a person for their new Home: what a Recovery Kit holds, after
+/// the same approval by passkey.
+#[cfg(unix)]
+pub(in crate::api) async fn keys_for_new_home(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    person: &crate::auth::PrincipalRecord,
+    step_up_token: String,
+) -> anyhow::Result<WipingJson> {
+    let request = FullRecoveryBundleExportRequest {
+        schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
+        principal_id: person.principal_id.clone(),
+        localhost_root: person.localhost_root.clone(),
+        label: Some(MOVE_LABEL.to_string()),
+        step_up_token: step_up_token.into(),
+        download_password: None,
+        profile_display_name: None,
+        // A move takes everything along, or it says what is missing.
+        leave_out: Vec::new(),
+        save_to_home: false,
+    };
+    full_recovery_bundle_export_inner(state, headers, request, KeysFor::NewHome)
+        .await
+        .map(WipingJson::from)
+}
+
+/// The label a page puts into the approval of the last step of a move.
+#[cfg(unix)]
+pub(in crate::api) const MOVE_LABEL: &str = "Move to another Home";
+
+/// The keys that came with a move open this account and no other, and the
+/// passkey that asks may take it over. Nothing is written.
+#[cfg(unix)]
+pub(in crate::api) async fn check_moved_keys(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    keys: &[u8],
+    moved: &crate::person_move::Person,
+) -> anyhow::Result<WipingJson> {
+    let here = moving_person(state, headers)?;
+    let bundle = WipingJson::from(serde_json::from_slice::<Value>(keys)?);
+    validate_full_recovery_bundle(&bundle)?;
+    managed_recovery_set_from_full_bundle(&bundle)?;
+    let kit = bundle_kit(&bundle)?;
+    crate::auth::require_person_recovery_kit(&kit)?;
+    crate::auth::verify_recovery_kit_material(&kit)?;
+    anyhow::ensure!(
+        kit.principal_id == moved.id && kit.localhost_root == moved.root,
+        "the keys of the move belong to somebody else"
+    );
+    let known =
+        crate::auth::load_principal_root_protection(&state.data_dir, &moved.id, &moved.root)?;
+    if here.principal_id == moved.id {
+        anyhow::ensure!(
+            known.is_none_or(|known| known.data_key_id == kit.data_key_id),
+            crate::person_move::told(say!("server.this_account_already_has_another_key_here"))
+        );
+        return Ok(bundle);
+    }
+    crate::auth::ensure_recovered_root_reassignable(
+        &state.data_dir,
+        &here.proof_binding_id,
+        &kit.principal_id,
+        &kit.localhost_root,
+        &kit.data_key_id,
+    )?;
+    anyhow::ensure!(
+        !account_left(state, headers, &here, true).await?.strands,
+        crate::person_move::told(SAVE_THIS_KIT_FIRST)
+    );
+    Ok(bundle)
+}
+
+/// Whether the account that is open here now has to be saved before its passkey
+/// opens the one that arrives: nobody could open it again.
+#[cfg(unix)]
+pub(in crate::api) async fn save_before_opening(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    moved: Option<&str>,
+) -> anyhow::Result<bool> {
+    let here = moving_person(state, headers)?;
+    let leaves = moved != Some(here.principal_id.as_str());
+    Ok(account_left(state, headers, &here, leaves).await?.strands)
+}
+
+/// Opens the account that arrived, as a Recovery Kit does. The answer says
+/// whether Wallet and Profile are complete.
+#[cfg(unix)]
+pub(in crate::api) async fn open_moved_account(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    bundle: WipingJson,
+    moved: &crate::person_move::Person,
+) -> anyhow::Result<(Value, bool)> {
+    let here = moving_person(state, headers)?;
+    let request = FullRecoveryBundleImportRequest {
+        schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+        reassign_to_current_principal: here.principal_id != moved.id,
+        require_profile: false,
+        principal_id: here.principal_id,
+        localhost_root: here.localhost_root,
+        bundle: Some(RecoveryField(bundle)),
+        package: None,
+        password: None,
+        did_recovery_proof: None,
+    };
+    // The person approved the move with their passkey just before this.
+    let launch = require_full_recovery_import_launch(state, headers)?;
+    // Whoever comes with a move stays a guest here. The checks of the move stand
+    // for the rule of a Recovery Kit, by which only an admin takes over an account.
+    let answer =
+        full_recovery_bundle_import_approved(state, headers, request, launch, None).await?;
+    let complete = answer["wallet_restore"]["status"] == WALLET_RESTORE_COMPLETE
+        && answer["people_identity_restore"]["status"] != "incomplete";
+    Ok((answer, complete))
 }
 
 fn request_has_json_content_type(headers: &HeaderMap) -> bool {
@@ -947,7 +1082,7 @@ pub async fn passkey_register_begin(
         if !valid_name {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "Choose a public display name",
+                say!("server.choose_a_public_display_name"),
             )
                 .into_response();
         }
@@ -1018,7 +1153,18 @@ pub async fn passkey_authenticate_complete(
 ) -> Response {
     let before = browser_session(&state, &headers);
     match passkey_authenticate_complete_inner(&state, &headers, input, before.as_ref()).await {
-        Ok(response) => passkey_signed_in(&state, &headers, before, response).await,
+        Ok(response) => {
+            #[cfg(unix)]
+            let session = response.session_id.clone();
+            let answer = passkey_signed_in(&state, &headers, before, response).await;
+            // Nobody unlocks a Home that opens by itself. What waited for its
+            // owner goes on when they sign in.
+            #[cfg(unix)]
+            if answer.status().is_success() && crate::HomeKeyVault::is_unlocked(&state.data_dir) {
+                super::gateway::provision_deferred_default_evm_wallet(&state, &session).await;
+            }
+            answer
+        }
         Err(err) => auth_error_response(err),
     }
 }
@@ -1387,7 +1533,7 @@ async fn owner_recovery_complete_inner(
     let local = import_uses_local_archive(input.bundle.as_deref(), input.package.as_deref());
     let data_dir = state.data_dir.clone();
     let read_kit = move || {
-        let (mut bundle, transfer) = full_recovery_bundle_from_parts(
+        let (mut bundle, _, transfer) = full_recovery_bundle_from_parts(
             &data_dir,
             input.bundle,
             input.package,
@@ -1487,7 +1633,11 @@ struct RecoveryProfileRequired(&'static str);
 
 impl std::fmt::Display for RecoveryProfileRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Home recovery requires a Recovery Kit {}.", self.0)
+        write!(
+            f,
+            say!("server.home_recovery_requires_a_recovery_kit_value"),
+            value = self.0
+        )
     }
 }
 
@@ -1501,7 +1651,7 @@ fn preflight_recovery_profile(bundle: &Value, required: bool) -> anyhow::Result<
         );
         return Ok(());
     };
-    if is_later(identity) || is_later(&identity["profile_authority_bundle"]) {
+    if is_later_profile(identity) {
         // Whoever needs no Profile from it has their own on this Home already.
         anyhow::ensure!(!required, KitOfALaterVersion);
         return Ok(());
@@ -1633,20 +1783,52 @@ const SHOWN_PERSON: &str = "x-elastos-home-person";
 fn signs_out_somebody_else(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
     let shown = headers.get(SHOWN_PERSON)?.as_bytes();
     let now = browser_session(state, headers)?;
-    let words = "Somebody else has signed in to Home in another tab. Their Home stays open.";
+    let words = say!("server.somebody_else_has_signed_in_to_home_in");
     (now.principal_id().as_bytes() != shown)
         .then(|| (StatusCode::PRECONDITION_FAILED, words).into_response())
 }
 
-pub async fn sign_out_session(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+/// What Home's page says with a sign-out. A page from before says nothing.
+#[cfg(unix)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SignOutBody {
+    /// The person chose Lock Screen.
+    lock: bool,
+}
+
+/// Home stays open without anybody while it may open by itself, so Lock Screen of
+/// an owner has to lock it by hand. Asked before the sign-in ends.
+fn owner_locks_by_hand(state: &GatewayState, headers: &HeaderMap, body: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        let chose = serde_json::from_slice::<SignOutBody>(body).unwrap_or_default();
+        let dir = &state.data_dir;
+        chose.lock
+            && crate::home_opens_itself::is_on(dir)
+            && super::home_lock_gateway::owner_session(dir, headers, false).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, headers, body);
+        false
+    }
+}
+
+pub async fn sign_out_session(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     if let Some(refusal) = signs_out_somebody_else(&state, &headers) {
         return refusal;
     }
     let secure = super::gateway::request_uses_tls(&headers);
+    let by_hand = owner_locks_by_hand(&state, &headers, &body);
     let mut ended = true;
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((mut response, principal)) => {
-            match after_sign_out(&state, &principal, &response.session_id).await {
+            match after_sign_out(&state, &principal, &response.session_id, by_hand).await {
                 Ok(unfinished) => {
                     response.lock_unfinished = unfinished;
                     Json(response).into_response()
@@ -1667,22 +1849,27 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     http_response
 }
 
-/// Locks Home when no owner remains. The keys are closed when this returns, and
-/// a sentence says when an app or the wallet may still run.
+/// Locks Home when no owner remains, or when one locks it `by_hand`. The keys are
+/// closed when this returns, and a sentence says when an app or the wallet may
+/// still run.
 async fn lock_after_sign_out(
     state: &GatewayState,
     principal: &str,
+    by_hand: bool,
 ) -> anyhow::Result<Option<String>> {
     #[cfg(unix)]
     {
         let registry = state.provider_registry.clone();
         let who = Some(principal.to_owned());
         let unfinished =
-            crate::wallet_key_custody::lock_for_sign_out(&state.data_dir, registry, who).await?;
-        Ok(unfinished.then(|| super::home_lock_gateway::LOCK_GOES_ON.to_owned()))
+            crate::wallet_key_custody::lock_for_sign_out(&state.data_dir, registry, who, by_hand)
+                .await?;
+        let says = || super::home_lock_gateway::unfinished_lock(&state.data_dir);
+        Ok(unfinished.then(says).flatten())
     }
     #[cfg(not(unix))]
     {
+        let _ = by_hand;
         lock_wallet_when_no_owner_remains(state, Some(principal)).await?;
         Ok(None)
     }
@@ -1713,12 +1900,13 @@ async fn after_sign_out(
     state: &GatewayState,
     principal: &str,
     session_id: &str,
+    by_hand: bool,
 ) -> anyhow::Result<Option<String>> {
     #[cfg(unix)]
     super::home_door::retire_ended(&state.data_dir);
     super::gateway::drop_frame_shells_for(principal).await;
     let held = super::gateway::end_holds_of_session(state, principal, session_id).await;
-    let locked = lock_after_sign_out(state, principal).await;
+    let locked = lock_after_sign_out(state, principal, by_hand).await;
     let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;
     locked.and_then(|unfinished| retired.and(held).map(|()| unfinished))
 }
@@ -1823,7 +2011,7 @@ pub(in crate::api) async fn end_browser_session(
         let _ = crate::auth::revoke_session_grant(&auth_data_dir, next, crate::auth::now_ts());
         return Err(error);
     }
-    let ended = after_sign_out(state, before.principal_id(), before.session_id()).await;
+    let ended = after_sign_out(state, before.principal_id(), before.session_id(), false).await;
     if let Err(error) = ended {
         tracing::warn!("a sign-in ended the session before it, and Home did not finish: {error:#}");
     }
@@ -1868,7 +2056,7 @@ fn passkey_added_from(headers: &HeaderMap) -> Option<String> {
     } else if ua.contains("Windows") {
         Some("Windows")
     } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
-        Some("Mac or iPad")
+        Some(say!("server.mac_or_ipad"))
     } else if ua.contains("Linux") {
         Some("Linux")
     } else {
@@ -1895,13 +2083,13 @@ fn passkey_registration_hint(
                 .iter()
                 .any(|value| value == "hybrid")
         {
-            Some("Saved on a phone or tablet")
+            Some(say!("server.saved_on_a_phone_or_tablet"))
         } else if let Some(provider) = response.passkey_provider() {
             Some(provider)
         } else if response.authenticator_attachment.as_deref() == Some("platform") {
-            Some("Device passkey")
+            Some(say!("server.device_passkey"))
         } else if response.authenticator_attachment.as_deref() == Some("cross-platform") {
-            Some("Another device or security key")
+            Some(say!("server.another_device_or_security_key"))
         } else {
             None
         }
@@ -1909,7 +2097,10 @@ fn passkey_registration_hint(
     match (saved, browser) {
         (Some(saved), Some(browser)) => Some(format!("{saved} (added from {browser})")),
         (Some(saved), None) => Some(saved.into()),
-        (None, Some(browser)) => Some(format!("Added from {browser}")),
+        (None, Some(browser)) => Some(format!(
+            say!("server.added_from_browser"),
+            browser = browser
+        )),
         (None, None) => None,
     }
 }
@@ -2470,412 +2661,8 @@ async fn passkey_demote_guest_inner(
     })
 }
 
-async fn recovery_status_inner(
-    state: &GatewayState,
-    headers: &HeaderMap,
-) -> anyhow::Result<PrincipalRootRecoveryStatusV1> {
-    let context = require_auth_home_or_system_context(state, headers)?;
-    principal_root_recovery_status_for_context(state, &context)
-}
-
-pub(in crate::api) fn principal_root_recovery_status_for_context(
-    state: &GatewayState,
-    context: &super::gateway::HomeLaunchTokenContext,
-) -> anyhow::Result<PrincipalRootRecoveryStatusV1> {
-    let principal = require_active_principal_for_context(state, context)?;
-    principal_root_recovery_status_for_verified_principal(
-        &state.data_dir,
-        &principal.principal_id,
-        &principal.localhost_root,
-    )
-}
-
-pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
-    data_dir: &std::path::Path,
-    principal_id: &str,
-    localhost_root: &str,
-) -> anyhow::Result<PrincipalRootRecoveryStatusV1> {
-    let protected_object_inventory =
-        principal_root_protected_object_inventory(data_dir, localhost_root);
-    let inspection = crate::auth::inspect_declarative_principal_root_protection(
-        data_dir,
-        principal_id,
-        localhost_root,
-        &protected_object_inventory,
-    )?;
-    let objects_needing_attention_count = inspection.notices.len();
-    let objects_needing_attention = inspection
-        .notices
-        .iter()
-        .take(MAX_RECOVERY_STATUS_ATTENTION_OBJECTS)
-        .map(
-            |notice| elastos_runtime::auth::PrincipalRootObjectAttentionV1 {
-                path: notice.path.clone(),
-                problem: notice.damage.code().to_string(),
-                action: notice.sentence(),
-            },
-        )
-        .collect::<Vec<_>>();
-    let Some(protection) = inspection.protection else {
-        let mut status = PrincipalRootRecoveryStatusV1::unprotected(
-            principal_id.to_string(),
-            localhost_root.to_string(),
-        );
-        if !inspection.plaintext.is_empty() {
-            status
-                .required_actions
-                .insert(0, "migrate_declared_plaintext_objects".to_string());
-        }
-        if inspection.pending_journal {
-            status
-                .required_actions
-                .insert(0, "finish_interrupted_principal_root_migration".to_string());
-        }
-        status.objects_needing_attention = objects_needing_attention;
-        status.objects_needing_attention_count = objects_needing_attention_count;
-        status.agents_built = crate::agents::build_allows();
-        return Ok(status);
-    };
-    // Header-level only: contents are authenticated when each file is opened.
-    let root_encrypted = inspection.plaintext.is_empty()
-        && inspection.notices.is_empty()
-        && !inspection.pending_journal
-        && inspection.encrypted_object_count == inspection.declared_object_count;
-    let protection_configured = !protection.protectors.is_empty();
-    let recovery_configured = protection
-        .protectors
-        .iter()
-        .any(|protector| protector.verified_at.is_some());
-    let recovery_download_available = recovery_archive_from_protection(&protection).is_some();
-    let mut required_actions = Vec::new();
-    if inspection.pending_journal {
-        required_actions.push("finish_interrupted_principal_root_migration".to_string());
-    }
-    if !inspection.plaintext.is_empty() {
-        required_actions.push("migrate_declared_plaintext_objects".to_string());
-    }
-    if !recovery_configured {
-        required_actions.push("verify_recovery_before_public_guest_hosting".to_string());
-    }
-    // Until an import is finished only its kit has everything, so nothing here
-    // asks for a new one.
-    let note = super::recovery_note::read(data_dir, principal_id);
-    let unfinished = note.unfinished();
-    if unfinished {
-        required_actions.push("finish_recovery_import".to_string());
-    } else if note.lacks_a_part() {
-        required_actions.push("download_complete_recovery_kit".to_string());
-    }
-    // A new Profile would be another person to everybody who knows this one.
-    if note.lost_its_profile()
-        && matches!(
-            crate::collaboration_profile_authority::load_profile_authority(
-                data_dir,
-                principal_id,
-                localhost_root,
-            ),
-            Ok(None)
-        )
-    {
-        required_actions.push("recover_profile_from_kit".to_string());
-    }
-    // A Profile that cannot be read asks for no new Kit: this status is what the
-    // person needs to bring the Profile back.
-    let covered =
-        protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection);
-    if !covered.unwrap_or_else(|error| {
-        tracing::warn!("Recovery status without the Profile: {error:#}");
-        true
-    }) && !unfinished
-    {
-        required_actions.push("download_recovery_kit_with_profile".to_string());
-    }
-    match protection_covers_wallet_keys(data_dir, principal_id, &protection) {
-        Ok(true) => {}
-        Ok(false) if unfinished => {}
-        Ok(false) => {
-            required_actions.push("download_recovery_kit_with_wallet_keys".to_string());
-        }
-        Err(error) => {
-            tracing::warn!("Recovery status without the Wallet keys: {error:#}");
-            required_actions.push("check_wallet_keys".to_string());
-        }
-    }
-    Ok(PrincipalRootRecoveryStatusV1 {
-        schema: elastos_runtime::auth::PRINCIPAL_ROOT_RECOVERY_STATUS_SCHEMA.to_string(),
-        principal_id: principal_id.to_string(),
-        localhost_root: localhost_root.to_string(),
-        root_encrypted,
-        recovery_configured,
-        recovery_download_available,
-        protection_configured,
-        agents_built: crate::agents::build_allows(),
-        required_actions,
-        crypto: protection.crypto,
-        objects_needing_attention,
-        objects_needing_attention_count,
-    })
-}
-
-/// Whether a protector's Recovery Kit covers the root's current Profile. A
-/// root without a Profile has nothing left to cover.
-fn protection_covers_current_profile(
-    data_dir: &std::path::Path,
-    principal_id: &str,
-    localhost_root: &str,
-    protection: &elastos_runtime::auth::PrincipalRootProtectionV1,
-) -> anyhow::Result<bool> {
-    let Some(profile) = crate::collaboration_profile_authority::load_profile_authority(
-        data_dir,
-        principal_id,
-        localhost_root,
-    )?
-    else {
-        return Ok(true);
-    };
-    Ok(protection.protectors.iter().any(|protector| {
-        protector
-            .profile_coverage
-            .as_ref()
-            .is_some_and(|coverage| coverage.profile_did == profile.document().profile_did)
-    }))
-}
-
-/// Whether a protector's Recovery Kit left this Home after every Wallet key in
-/// use was made or imported here, except the keys that came from that kit. A kit
-/// whose export time is not on record, or falls in the same second as a key, does
-/// not count.
-fn protection_covers_wallet_keys(
-    data_dir: &std::path::Path,
-    principal_id: &str,
-    protection: &elastos_runtime::auth::PrincipalRootProtectionV1,
-) -> anyhow::Result<bool> {
-    // Wallet opens only on Unix, so elsewhere it has no keys.
-    #[cfg(not(unix))]
-    let (newest, _) = (None::<u64>, (data_dir, principal_id));
-    #[cfg(unix)]
-    let newest = {
-        let note = super::recovery_note::read(data_dir, principal_id);
-        crate::wallet_key_custody::newest_wallet_key_at(data_dir, principal_id, |account| {
-            note.holds(principal_id, account)
-        })?
-    };
-    Ok(newest.is_none_or(|made_at| {
-        protection.protectors.iter().any(|protector| {
-            protector
-                .profile_coverage
-                .as_ref()
-                .is_some_and(|coverage| coverage.exported_at > made_at)
-        })
-    }))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::api) enum PrincipalRootRecoveryReadiness {
-    Ready,
-    KitOutdated,
-    KitMissing,
-    /// An import has not brought every Wallet account of its kit back yet.
-    Unfinished,
-}
-
-/// The periodic Home stream and the identity summary project Recovery
-/// readiness without a walk. They read the protection record and, once a
-/// kit is verified, the times of the Wallet keys and, if a Profile exists, its
-/// authority file (`profile-authority.json`, a protected object decrypted under
-/// the root key); they open no other protected object. The explicit Recovery status
-/// scans the folders.
-pub(in crate::api) fn principal_root_recovery_readiness_for_verified_principal(
-    data_dir: &std::path::Path,
-    principal_id: &str,
-    localhost_root: &str,
-) -> anyhow::Result<PrincipalRootRecoveryReadiness> {
-    let Some(protection) =
-        crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
-    else {
-        return Ok(PrincipalRootRecoveryReadiness::KitMissing);
-    };
-    let recovery_configured = protection
-        .protectors
-        .iter()
-        .any(|protector| protector.verified_at.is_some());
-    if !recovery_configured {
-        return Ok(PrincipalRootRecoveryReadiness::KitMissing);
-    }
-    let note = super::recovery_note::read(data_dir, principal_id);
-    if note.unfinished() {
-        return Ok(PrincipalRootRecoveryReadiness::Unfinished);
-    }
-    if note.lacks_a_part() {
-        return Ok(PrincipalRootRecoveryReadiness::KitOutdated);
-    }
-    if protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection)?
-        && protection_covers_wallet_keys(data_dir, principal_id, &protection)?
-    {
-        Ok(PrincipalRootRecoveryReadiness::Ready)
-    } else {
-        Ok(PrincipalRootRecoveryReadiness::KitOutdated)
-    }
-}
-
-/// Start and update readiness. Returns the notices for damaged files, which
-/// do not stop Home; callers print them with
-/// [`principal_root_notice_lines`].
-pub fn verify_configured_principal_roots_ready(
-    data_dir: &std::path::Path,
-) -> anyhow::Result<Vec<String>> {
-    if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
-        return Ok(Vec::new());
-    }
-    crate::auth::reads::configured_principal_roots_ready(data_dir, |protections| {
-        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
-    })
-}
-
-/// With the key that is just being opened: see
-/// [`crate::auth::reads::finish_stopped_protection`].
-#[cfg(unix)]
-pub(crate) fn finish_stopped_protection(
-    data_dir: &std::path::Path,
-    go_on: &dyn Fn() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    crate::auth::reads::finish_stopped_protection(data_dir, go_on, |protections| {
-        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
-    })
-}
-
-/// Files that somebody put into a folder of a locked Home: see
-/// [`crate::auth::reads::plain_files_wait_for_unlock`].
-#[cfg(unix)]
-pub(crate) fn plain_files_wait_for_unlock(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    crate::auth::reads::plain_files_wait_for_unlock(data_dir, |protections| {
-        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
-    })
-}
-
-/// The same check before an update, which writes nothing: see
-/// [`crate::auth::reads::configured_principal_roots_allow_update`].
-pub(crate) fn verify_configured_principal_roots_for_update(
-    data_dir: &std::path::Path,
-) -> anyhow::Result<Vec<String>> {
-    if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
-        return Ok(Vec::new());
-    }
-    crate::auth::reads::configured_principal_roots_allow_update(data_dir, |protections| {
-        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
-    })
-}
-
-const MAX_RECOVERY_STATUS_ATTENTION_OBJECTS: usize = 20;
-const MAX_PRINTED_PRINCIPAL_ROOT_NOTICES: usize = 20;
-
-/// At most 20 notices, then one "and N more" line.
-pub fn principal_root_notice_lines(notices: &[String]) -> Vec<String> {
-    let mut lines: Vec<String> = notices
-        .iter()
-        .take(MAX_PRINTED_PRINCIPAL_ROOT_NOTICES)
-        .cloned()
-        .collect();
-    if notices.len() > MAX_PRINTED_PRINCIPAL_ROOT_NOTICES {
-        lines.push(format!(
-            "and {} more",
-            notices.len() - MAX_PRINTED_PRINCIPAL_ROOT_NOTICES
-        ));
-    }
-    lines
-}
-
-/// Caller first proves the exact installed Home generation is ready and holds
-/// the installation writer throughout that proof and cleanup.
-pub(crate) fn finalize_configured_principal_root_migrations_with_writer(
-    data_dir: &std::path::Path,
-    binary: &std::path::Path,
-    writer: &crate::install_transaction::InstallationGuard,
-) -> anyhow::Result<usize> {
-    let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
-    crate::auth::finalize_declared_principal_root_migrations(
-        data_dir,
-        &declarations,
-        binary,
-        writer,
-    )
-}
-
-pub fn migrate_configured_principal_roots_offline(
-    data_dir: &std::path::Path,
-    backup_dir: &std::path::Path,
-) -> anyhow::Result<crate::auth::PrincipalRootUpgradeReceiptV1> {
-    crate::auth::migrate_declared_principal_roots_offline(data_dir, backup_dir, || {
-        configured_principal_root_upgrade_declarations(data_dir)
-    })
-}
-
-/// Before a terminal update or Undo activates anything. It has no passphrase, so
-/// a locked Home must pass Home's own start check, which needs no key then. An
-/// unlocked Home protects its remaining files later, once no other process can
-/// write them.
-#[cfg(unix)]
-pub(crate) fn verify_locked_home_ready(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    if crate::auth::reads::locked_for_an_update(data_dir)? {
-        verify_configured_principal_roots_for_update(data_dir)
-            .map_err(crate::auth::reads::explain_locked_home)?;
-    }
-    Ok(())
-}
-
-/// Before the installer replaces Runtime. It protects older files only after
-/// that, so what would stop it then has to stop it here, while the installed
-/// release still starts.
-#[cfg(unix)]
-pub(crate) fn verify_roots_can_be_protected(data_dir: &std::path::Path) -> anyhow::Result<()> {
-    crate::auth::reads::protection_can_finish(data_dir, |protections| {
-        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
-    })
-}
-
-pub(crate) fn migrate_configured_principal_roots_for_update(
-    data_dir: &std::path::Path,
-    backup_dir: &std::path::Path,
-    activation: &crate::install_transaction::SupportActivation<'_>,
-) -> anyhow::Result<crate::auth::PrincipalRootUpgradeReceiptV1> {
-    crate::auth::migrate_declared_principal_roots_for_update(
-        data_dir,
-        backup_dir,
-        || configured_principal_root_upgrade_declarations(data_dir),
-        activation,
-    )
-}
-
-fn configured_principal_root_upgrade_declarations(
-    data_dir: &std::path::Path,
-) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
-    let protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
-    configured_principal_root_upgrade_declarations_from_view(data_dir, &protections)
-}
-
-fn configured_principal_root_upgrade_declarations_from_view(
-    data_dir: &std::path::Path,
-    protections: &[PrincipalRootProtectionV1],
-) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
-    let mut protections = protections.to_vec();
-    protections.sort_by(|left, right| {
-        (&left.principal_id, &left.localhost_root)
-            .cmp(&(&right.principal_id, &right.localhost_root))
-    });
-    Ok(protections
-        .into_iter()
-        .map(
-            |protection| crate::auth::PrincipalRootUpgradeDeclarationV1 {
-                inventory: principal_root_protected_object_inventory(
-                    data_dir,
-                    &protection.localhost_root,
-                ),
-                principal_id: protection.principal_id,
-                localhost_root: protection.localhost_root,
-            },
-        )
-        .collect())
-}
+mod root_readiness;
+pub use root_readiness::*;
 
 pub(crate) fn principal_root_protected_object_inventory(
     data_dir: &std::path::Path,
@@ -2983,7 +2770,8 @@ pub(in crate::api) fn initialize_local_profile(
                 None,
                 RecoveryKitDelivery::RetainedUnseen,
                 crate::auth::now_ts(),
-            )?;
+            )
+            .inspect_err(|_| activation.did_not_begin(&state.data_dir, principal))?;
         }
         if !activation.plaintext_objects.is_empty() {
             let migrated = crate::auth::migrate_principal_root_plaintext_objects_under_activation(
@@ -3091,10 +2879,9 @@ impl std::fmt::Display for RecoveryKitPreparationRefused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "Home could not prepare your Recovery Kit: {}. After that, select Download Recovery \
-             Kit again{}.",
-            self.notice,
-            match self.approval_used {
+            say!("server.home_could_not_prepare_your_recovery_kit_2"),
+            notice = self.notice,
+            approval_used = match self.approval_used {
                 true => "; you will approve with your passkey again",
                 false => "",
             }
@@ -3125,8 +2912,8 @@ impl std::fmt::Display for RecoveryKitPartsUnread {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "Home cannot read your {} now, so this Recovery Kit would not have them. You can save it without them.",
-            kit_parts_in_words(&self.0)
+            say!("server.home_cannot_read_your_kit_parts_in_words_now"),
+            kit_parts_in_words = kit_parts_in_words(&self.0)
         )
     }
 }
@@ -3234,7 +3021,8 @@ fn full_recovery_bundle_establish_kit(
         input.label.as_deref(),
         RecoveryKitDelivery::RetainedUnseen,
         now,
-    )?;
+    )
+    .inspect_err(|_| protection_activation.did_not_begin(&state.data_dir, principal))?;
     if !protection_activation.plaintext_objects.is_empty() {
         let migrated = crate::auth::migrate_principal_root_plaintext_objects_under_activation(
             &protection_activation.guard,
@@ -3265,12 +3053,12 @@ fn full_recovery_bundle_establish_kit(
     Ok(kit)
 }
 
-const AGENTS_STAY_ON_THIS_HOME: &str = "Agents and their data stay on the Home where you created them; this bundle does not carry them.";
+const AGENTS_STAY_ON_THIS_HOME: &str = say!("server.agents_and_their_data_stay_on_the_home_where");
 
 fn full_recovery_bundle_instructions() -> Vec<&'static str> {
     let mut instructions = vec![
-        "Keep this Recovery Kit private and offline. It restores the included keys and any saved Profile and contacts. Keep copies of your files elsewhere.",
-        "To use it on a Home you cannot sign in to, use the recovery option on Home's sign-in screen. When signed in, choose Import Recovery Kit in System.",
+        say!("server.keep_this_recovery_kit_private_and_offline_it"),
+        say!("server.to_use_it_on_a_home_you_cannot_sign_in_to_use"),
     ];
     if crate::agents::build_allows() {
         instructions.push(AGENTS_STAY_ON_THIS_HOME);
@@ -3278,10 +3066,20 @@ fn full_recovery_bundle_instructions() -> Vec<&'static str> {
     instructions
 }
 
+/// Where the keys in a full recovery bundle go. Only a file in the hands of the
+/// person counts as a saved Recovery Kit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeysFor {
+    Person,
+    #[cfg(unix)]
+    NewHome,
+}
+
 async fn full_recovery_bundle_export_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: FullRecoveryBundleExportRequest,
+    keys_for: KeysFor,
 ) -> anyhow::Result<Value> {
     if input.schema != FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA {
         anyhow::bail!("unsupported full recovery bundle export request schema");
@@ -3336,7 +3134,7 @@ async fn full_recovery_bundle_export_inner(
         .then(|| crate::recovery_kit_transfer::begin_export(&state.data_dir))
         .transpose()
         .map_err(RecoveryKitPreparationRefused::before_approval)?;
-    let now = crate::auth::now_ts();
+    let now = super::recovery_note::now();
     let kit = {
         let _agent_writer = hold_agents_of_a_first_kit(state, &principal)?;
         consume_full_recovery_export_approval(state, &launch, &input)?;
@@ -3355,6 +3153,7 @@ async fn full_recovery_bundle_export_inner(
                 kit,
                 wallet_authority,
                 transfer,
+                keys_for,
             },
         )
         .await
@@ -3371,6 +3170,7 @@ struct ApprovedExport {
     kit: BundleKit,
     wallet_authority: RuntimeWalletAuthority,
     transfer: Option<crate::recovery_kit_transfer::TransferPermit>,
+    keys_for: KeysFor,
 }
 
 async fn full_recovery_bundle_export_approved(
@@ -3385,6 +3185,7 @@ async fn full_recovery_bundle_export_approved(
         kit,
         wallet_authority,
         transfer,
+        keys_for,
     } = approved;
     let file_budget = transfer.as_ref().map_or(
         MAX_RECOVERY_KIT_FILE_BYTES,
@@ -3394,6 +3195,8 @@ async fn full_recovery_bundle_export_approved(
         // A Profile that is there already keeps its name.
         initialize_local_profile(state, principal, context.session_id(), name)?;
     }
+    // Taken before anything is read, so no kit counts as later than what is in it.
+    let order = KIT_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut left_out = Vec::new();
     let wallet_recovery_set = match export_managed_recovery_set(state, &wallet_authority).await {
         Ok(set) => set,
@@ -3404,6 +3207,9 @@ async fn full_recovery_bundle_export_approved(
         }
     };
     let wallet_recovery_key_count = wallet_recovery_set.keys.len();
+    let wallet_accounts = (wallet_recovery_set.keys.iter())
+        .map(|key| key.account_id.clone())
+        .collect();
     let wallet_recovery_keys =
         WipingJson::from(full_bundle_wallet_recovery_keys(wallet_recovery_set)?);
     let creator_recovery_wraps =
@@ -3466,39 +3272,36 @@ async fn full_recovery_bundle_export_approved(
             .into_iter()
             .map(str::to_string)
             .collect::<Vec<_>>();
-        instructions.insert(0, format!(
-            "This Recovery Kit was saved without your {}, because Home could not read them then. Keep every kit you saved before, and save a new one when Home can read them again.",
-            kit_parts_in_words(&left_out)
-        ));
+        instructions.insert(
+            0,
+            format!(
+                say!("server.this_recovery_kit_was_saved_without_your_left"),
+                left_out = kit_parts_in_words(&left_out)
+            ),
+        );
         bundle.insert("instructions", json!(instructions));
     }
-    let value = match input
+    let password = input
         .download_password
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(password) => {
-            // The package carries the compact AES ciphertext and its 16-byte tag
-            // as unpadded base64. Bound that allocation before encryption.
-            let mut budget = RecoveryKitByteBudget(file_budget);
-            serde_json::to_writer(&mut budget, &bundle)
-                .map_err(|err| RecoveryKitPreparationRefused::from_activation_error(err.into()))?;
-            let ciphertext_size = (file_budget - budget.0)
-                .checked_add(16)
-                .and_then(|size| base64::encoded_len(size, false));
-            if ciphertext_size.is_none_or(|size| size > file_budget) {
-                return Err(RecoveryKitPreparationRefused::from_activation_error(
-                    anyhow::anyhow!(RECOVERY_KIT_FILE_LIMIT_NOTICE),
-                ));
-            }
-            let package =
-                WipingJson::from(password_protected_full_recovery_bundle(&bundle, password)?);
-            drop(bundle);
-            package
+        .filter(|value| !value.is_empty());
+    if password.is_some() {
+        // The package carries the compact AES ciphertext and its 16-byte tag
+        // as unpadded base64. Bound that allocation before encryption.
+        let mut budget = RecoveryKitByteBudget(file_budget);
+        serde_json::to_writer(&mut budget, &bundle)
+            .map_err(|err| RecoveryKitPreparationRefused::from_activation_error(err.into()))?;
+        let ciphertext_size = (file_budget - budget.0)
+            .checked_add(16)
+            .and_then(|size| base64::encoded_len(size, false));
+        if ciphertext_size.is_none_or(|size| size > file_budget) {
+            return Err(RecoveryKitPreparationRefused::from_activation_error(
+                anyhow::anyhow!(RECOVERY_KIT_FILE_LIMIT_NOTICE),
+            ));
         }
-        None => bundle,
-    };
+    }
+    let value = crate::auth::hand_over(&state.data_dir, &principal.principal_id, bundle, password)?;
     let (value, event_type, reason) = if let Some(permit) = transfer.as_ref() {
         tokio::task::yield_now().await;
         let receipt = crate::recovery_kit_transfer::save_export(&state.data_dir, &value, permit)
@@ -3514,7 +3317,15 @@ async fn full_recovery_bundle_export_approved(
         (
             value,
             "auth.full_recovery_bundle.exported",
-            "full recovery bundle downloaded after fresh passkey verification",
+            match keys_for {
+                KeysFor::Person => {
+                    "full recovery bundle downloaded after fresh passkey verification"
+                }
+                #[cfg(unix)]
+                KeysFor::NewHome => {
+                    "keys given to the person's new Home after fresh passkey verification"
+                }
+            },
         )
     };
     crate::auth::record_full_recovery_kit_export(
@@ -3534,7 +3345,7 @@ async fn full_recovery_bundle_export_approved(
         input.save_to_home,
     )?;
     // A copy that stays on this Home is no kit in the person's hands.
-    if transfer.is_none() {
+    if transfer.is_none() && keys_for == KeysFor::Person {
         let bundle_id = full_bundle_str(&value, "bundle_id")?.to_string();
         let exported = ExportedKit {
             data_dir: state.data_dir.clone(),
@@ -3544,8 +3355,9 @@ async fn full_recovery_bundle_export_approved(
             // A kit without a part does not become the current one.
             profile_coverage: profile_coverage.filter(|_| left_out.is_empty()),
             left_out,
+            wallet_accounts,
             creator_mint_ids,
-            exported_at: now,
+            order,
             confirmed: false,
         };
         remember_exported_kit(bundle_id, exported);
@@ -3571,11 +3383,32 @@ struct ExportedKit {
     profile_coverage: Option<elastos_runtime::auth::RecoveryProfileCoverageV1>,
     /// Parts that the person agreed to save it without.
     left_out: Vec<&'static str>,
+    /// The Wallet accounts whose keys are in it.
+    wallet_accounts: std::collections::BTreeSet<String>,
     /// The works whose recovery keys are in it.
     creator_mint_ids: Vec<String>,
-    exported_at: u64,
+    /// Its number from [`KIT_ORDER`].
+    order: u64,
     /// The person said that they have it.
     confirmed: bool,
+}
+
+/// Counts the kits as this Home makes them, and the whole ones that it takes back. It
+/// tells which of two is the later one: the clock can be put back between them.
+static KIT_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For each account, by its Home, person and root, the number from [`KIT_ORDER`] that its
+/// last whole import took at its end.
+type LastImports = BTreeMap<(std::path::PathBuf, String, String), u64>;
+
+/// Whoever writes down which kit is the current one holds this from the first look to the
+/// last word: two windows can speak of two kits at once. A kit that Home had begun to make
+/// before the last whole import is an earlier one, also when it was ready only after it.
+pub(in crate::api) fn current_kit_changes() -> std::sync::MutexGuard<'static, LastImports> {
+    static CHANGES: std::sync::Mutex<LastImports> = std::sync::Mutex::new(BTreeMap::new());
+    CHANGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 static EXPORTED_KITS: std::sync::Mutex<BTreeMap<String, ExportedKit>> =
@@ -3586,10 +3419,14 @@ fn remember_exported_kit(bundle_id: String, exported: ExportedKit) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     kits.insert(bundle_id, exported);
+    forget_the_earliest_kits(&mut kits);
+}
+
+fn forget_the_earliest_kits(kits: &mut BTreeMap<String, ExportedKit>) {
     while kits.len() > MAX_EXPORTED_KITS {
         let oldest = kits
             .iter()
-            .min_by_key(|(_, kit)| kit.exported_at)
+            .min_by_key(|(_, kit)| kit.order)
             .map(|(id, _)| id.clone());
         oldest.and_then(|id| kits.remove(&id));
     }
@@ -3620,19 +3457,24 @@ fn recovery_kit_saved_inner(
             && kit.principal_id == principal.principal_id
             && kit.localhost_root == principal.localhost_root
     };
-    let (exported, confirmed_later) = {
+    let imports = current_kit_changes();
+    let (exported, a_later_one_counts) = {
         let kits = EXPORTED_KITS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(exported) = kits.get(&input.bundle_id).filter(own).cloned() else {
             return Ok(false);
         };
-        let later = kits.values().filter(own).any(|kit| {
-            kit.confirmed
-                && kit.data_key_id == exported.data_key_id
-                && kit.exported_at > exported.exported_at
+        let confirmed_later = kits.values().filter(own).any(|kit| {
+            kit.confirmed && kit.data_key_id == exported.data_key_id && kit.order > exported.order
         });
-        (exported, later)
+        let account = (
+            exported.data_dir.clone(),
+            exported.principal_id.clone(),
+            exported.localhost_root.clone(),
+        );
+        let imported_later = (imports.get(&account)).is_some_and(|import| *import > exported.order);
+        (exported, confirmed_later || imported_later)
     };
     let protection = crate::auth::load_principal_root_protection(
         &state.data_dir,
@@ -3646,28 +3488,40 @@ fn recovery_kit_saved_inner(
     let Some(archive) = recovery_archive_from_protection(&protection) else {
         return Ok(false);
     };
-    let kit = BundleKit(crate::auth::recovery_kit_from_archive(
+    let kit = BundleKit(crate::auth::stored_recovery_kit(
         &state.data_dir,
+        &principal.principal_id,
         archive,
     )?);
-    // The word for an earlier file takes nothing away from a later one.
-    let newest = protection
-        .protectors
-        .iter()
-        .filter_map(|protector| protector.profile_coverage.as_ref())
-        .map(|coverage| coverage.exported_at)
-        .max();
-    if confirmed_later || newest.is_some_and(|newest| newest > exported.exported_at) {
+    // The word for an earlier file takes nothing away from a later one. Of the kits from
+    // before the last start none is known here, so their word ended above.
+    if a_later_one_counts {
         return Ok(true);
     }
-    super::recovery_note::kit_saved(&state.data_dir, &principal.principal_id, &exported.left_out)?;
+    // When only one of the two can be written, Home asks once too often: what a kit lacks
+    // is noted first, and what a whole one has comes last.
+    let note = || {
+        super::recovery_note::kit_saved(
+            &state.data_dir,
+            &principal.principal_id,
+            &exported.wallet_accounts,
+            &exported.left_out,
+        )
+    };
+    let whole = exported.left_out.is_empty();
+    if !whole {
+        note()?;
+    }
     crate::auth::mark_recovery_kit_handed_to_person(
         &state.data_dir,
         &kit,
-        exported.profile_coverage,
+        exported.profile_coverage.clone(),
         &exported.creator_mint_ids,
-        crate::auth::now_ts(),
+        super::recovery_note::now(),
     )?;
+    if whole {
+        note()?;
+    }
     let mut kits = EXPORTED_KITS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3725,8 +3579,10 @@ async fn full_recovery_bundle_import_inner(
     let local = import_uses_local_archive(input.bundle.as_deref(), input.package.as_deref());
     let state = state.clone();
     let headers = headers.clone();
-    let job =
-        async move { full_recovery_bundle_import_approved(&state, &headers, input, launch).await };
+    let job = async move {
+        let admin = Some(crate::auth::RuntimePrincipalRole::Admin);
+        full_recovery_bundle_import_approved(&state, &headers, input, launch, admin).await
+    };
     if local {
         run_local_archive_job(job).await
     } else {
@@ -3739,11 +3595,12 @@ async fn full_recovery_bundle_import_approved(
     headers: &HeaderMap,
     input: FullRecoveryBundleImportRequest,
     launch: super::gateway::RequiredHomeLaunchToken,
+    who_takes_over: Option<crate::auth::RuntimePrincipalRole>,
 ) -> anyhow::Result<Value> {
     let context = &launch.context;
     let verified_actor = launch.launch_context.executable_actor.clone();
     let pre_recovery_wallet_authority = runtime_wallet_authority(&state.data_dir, &launch)?;
-    let (mut bundle, transfer) = full_recovery_bundle_from_parts(
+    let (mut bundle, bundle_sha256, transfer) = full_recovery_bundle_from_parts(
         &state.data_dir,
         input.bundle,
         input.package,
@@ -3755,7 +3612,6 @@ async fn full_recovery_bundle_import_approved(
     );
     validate_full_recovery_bundle(&bundle)?;
     // The record of this import names the whole kit, with what stays in it.
-    let bundle_sha256 = full_recovery_bundle_semantic_digest(bundle.value_mut())?;
     let own_home = (!input.require_profile).then_some(state.data_dir.as_path());
     let left_in_kit = super::recovery_note::leave_unknown_in_kit(bundle.value_mut(), own_home);
     if input.require_profile {
@@ -4007,7 +3863,7 @@ async fn full_recovery_bundle_import_approved(
             reassign_to_current_principal: input.reassign_to_current_principal,
         },
         Some(creator_recovery_wraps),
-        Some(crate::auth::RuntimePrincipalRole::Admin),
+        who_takes_over,
     )
     .await;
     // A refusal that changed nothing leaves nothing to finish. A failure after the
@@ -4246,6 +4102,7 @@ fn note_complete_import(
     import: Option<&super::recovery_note::Import>,
 ) {
     let left_out = super::recovery_note::parts_left_out(bundle, [KIT_WALLET_KEYS, KIT_CONTACTS]);
+    let mut imports = current_kit_changes();
     super::recovery_note::wallet_came_back(
         data_dir,
         &kit.principal_id,
@@ -4254,47 +4111,70 @@ fn note_complete_import(
         import,
     );
     let whole = left_out.is_empty();
-    if let Err(error) = record_imported_kit_coverage(data_dir, kit, bundle, people, whole) {
-        tracing::warn!("Home asks for a new Recovery Kit after this import: {error:#}");
+    match record_imported_kit_coverage(data_dir, kit, bundle, people, whole) {
+        Ok(true) if whole => {
+            let account = (
+                data_dir.to_path_buf(),
+                kit.principal_id.clone(),
+                kit.localhost_root.clone(),
+            );
+            let order = KIT_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            imports.insert(account, order);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!("Home asks for a new Recovery Kit after this import: {error:#}");
+        }
     }
 }
 
 /// After a complete import this kit has what this Home has: its Profile, and every
 /// Wallet key. Then Home asks for no new one. A key of this Home that is not in
 /// the kit, or another Profile, leaves the kit out of date. As with a kit that Home
-/// saves, one without a part does not become the current one.
+/// saves, one without a part does not become the current one. `true` when the kit has
+/// all of this, also for a person without a Profile.
 fn record_imported_kit_coverage(
     data_dir: &std::path::Path,
     kit: &RecoveryKitV1,
     bundle: &Value,
     people: &FullRecoveryPeopleIdentityOutcomeV1,
     whole: bool,
-) -> anyhow::Result<()> {
-    let now = crate::auth::now_ts();
+) -> anyhow::Result<bool> {
+    let now = super::recovery_note::now();
     let saved_at = bundle.get("created_at").and_then(Value::as_u64);
     let profile_did = bundle
         .pointer("/people_identity/profile_authority_bundle/signed_profile/payload/profile_did")
         .and_then(Value::as_str);
-    let (Some(saved_at), Some(profile_did)) = (saved_at, profile_did) else {
-        return Ok(());
-    };
+    let key_did = bundle
+        .pointer("/people_identity/profile_authority_bundle/signed_profile/signer_did")
+        .and_then(Value::as_str);
     // Every key that is here now came with this kit, or it is not covered.
     #[cfg(unix)]
     let all_from_the_kit = {
         let note = super::recovery_note::read(data_dir, &kit.principal_id);
-        crate::wallet_key_custody::newest_wallet_key_at(data_dir, &kit.principal_id, |account| {
+        crate::wallet_key_custody::every_wallet_key(data_dir, &kit.principal_id, |account, _| {
             note.holds(&kit.principal_id, account)
         })?
-        .is_none()
     };
     #[cfg(not(unix))]
     let all_from_the_kit = true;
-    if !all_from_the_kit
-        || people.profile_did.as_deref() != Some(profile_did)
-        || saved_at < kit.created_at
-        || kit.created_at > now
-    {
-        return Ok(());
+    if !all_from_the_kit {
+        return Ok(false);
+    }
+    if people.status == "absent" {
+        let profile = crate::collaboration_profile_authority::load_profile_authority(
+            data_dir,
+            &kit.principal_id,
+            &kit.localhost_root,
+        )?;
+        return Ok(profile.is_none());
+    }
+    let (Some(saved_at), Some(profile_did), Some(key_did)) = (saved_at, profile_did, key_did)
+    else {
+        return Ok(false);
+    };
+    if people.profile_did.as_deref() != Some(profile_did) {
+        return Ok(false);
     }
     let mut creator_mint_ids: Vec<String> = bundle["creator_recovery_wraps"]
         .as_array()
@@ -4307,12 +4187,13 @@ fn record_imported_kit_coverage(
         data_dir,
         kit,
         whole.then(|| elastos_runtime::auth::RecoveryProfileCoverageV1 {
-            profile_did: profile_did.to_string(),
+            profile_did: key_did.to_string(),
             exported_at: saved_at.min(now),
         }),
         &creator_mint_ids,
         now,
-    )
+    )?;
+    Ok(true)
 }
 
 // The shared kit format stores its phrase as a String. Keep the phrase
@@ -4359,6 +4240,31 @@ fn bundle_kit(bundle: &Value) -> anyhow::Result<BundleKit> {
     Ok(kit)
 }
 
+/// What the person takes with them, under their password when there is one.
+pub(crate) fn sealed_for_person(
+    record: Value,
+    password: Option<&str>,
+) -> anyhow::Result<WipingJson> {
+    let record = WipingJson::from(record);
+    match password {
+        Some(password) => {
+            password_protected_full_recovery_bundle(&record, password).map(WipingJson::from)
+        }
+        None => Ok(record),
+    }
+}
+
+/// What a person brought back, and the digest of it.
+pub(crate) fn opened_from_person(
+    bundle: Option<&Value>,
+    package: Option<&Value>,
+    password: Option<&str>,
+) -> anyhow::Result<(WipingJson, String)> {
+    let mut bundle = open_full_recovery_bundle(bundle, package, password)?;
+    let sha256 = full_recovery_bundle_semantic_digest(bundle.value_mut())?;
+    Ok((bundle, sha256))
+}
+
 fn import_uses_local_archive(bundle: Option<&Value>, package: Option<&Value>) -> bool {
     bundle
         .or(package)
@@ -4378,7 +4284,7 @@ async fn run_local_archive_job<T: Send + 'static>(
         runtime.block_on(async {
             tokio::select! {
                 biased;
-                _ = disconnected => anyhow::bail!("Recovery Kit request disconnected."),
+                _ = disconnected => anyhow::bail!(say!("server.recovery_kit_request_disconnected")),
                 result = job => result,
             }
         })
@@ -4388,6 +4294,30 @@ async fn run_local_archive_job<T: Send + 'static>(
     result
 }
 
+fn open_full_recovery_bundle(
+    bundle: Option<&Value>,
+    package: Option<&Value>,
+    password: Option<&str>,
+) -> anyhow::Result<WipingJson> {
+    let package = match (bundle, package) {
+        (Some(bundle), None) => return Ok(WipingJson::from(bundle.clone())),
+        (None, Some(package)) => package,
+        _ => anyhow::bail!("import exactly one full recovery bundle or package"),
+    };
+    let password = password
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("full recovery bundle password is required"))?;
+    // A kit from before `whole_letters` was locked with what its keyboard wrote.
+    let open = |form: &str| full_recovery_bundle_from_password_package(package, form);
+    let forms = crate::letter_forms::keyboard_forms(password);
+    forms[1..].iter().fold(open(&forms[0]), |opened, form| {
+        opened.or_else(|refused| open(form).map_err(|_| refused))
+    })
+}
+
+/// The open kit, the digest of the whole of it, and the permit of a kit that
+/// lies on this Home. With a key keeper its secrets stay there.
 // Only call after consuming the import's exact-body approval or checking the
 // operator's active owner-recovery code. Hold the permit until recovery ends.
 fn full_recovery_bundle_from_parts(
@@ -4397,6 +4327,7 @@ fn full_recovery_bundle_from_parts(
     password: Option<&str>,
 ) -> anyhow::Result<(
     WipingJson,
+    String,
     Option<crate::recovery_kit_transfer::TransferPermit>,
 )> {
     let (doc, kind) = match (bundle, package) {
@@ -4415,20 +4346,12 @@ fn full_recovery_bundle_from_parts(
         serde_json::to_writer(RecoveryKitByteBudget(MAX_RECOVERY_KIT_FILE_BYTES), &*doc)?;
         (WipingJson::from(doc.into_value()), None)
     };
-    if kind == "bundle" {
-        return Ok((doc, permit));
-    }
-    let password = password
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("full recovery bundle password is required"))?;
-    // A kit from before `whole_letters` was locked with what its keyboard wrote.
-    let open = |form: &str| full_recovery_bundle_from_password_package(&doc, form);
-    let forms = crate::letter_forms::keyboard_forms(password);
-    let bundle = forms[1..].iter().fold(open(&forms[0]), |opened, form| {
-        opened.or_else(|refused| open(form).map_err(|_| refused))
-    })?;
-    Ok((bundle, permit))
+    let (bundle, package) = match kind {
+        "bundle" => (Some(&*doc), None),
+        _ => (None, Some(&*doc)),
+    };
+    let (bundle, sha256) = crate::auth::take_back(data_dir, bundle, package, password)?;
+    Ok((bundle, sha256, permit))
 }
 
 /// Did this Recovery Kit reach the person, or was it only minted so their
@@ -4458,8 +4381,9 @@ fn recovery_kit_get_or_create_for_principal(
         &principal.localhost_root,
     )? {
         if let Some(archive) = recovery_archive_from_protection(&protection) {
-            let kit = BundleKit(crate::auth::recovery_kit_from_archive(
+            let kit = BundleKit(crate::auth::stored_recovery_kit(
                 &state.data_dir,
+                &principal.principal_id,
                 archive,
             )?);
             crate::auth::verify_recovery_kit_material(&kit)?;
@@ -4471,7 +4395,8 @@ fn recovery_kit_get_or_create_for_principal(
             return Ok(kit);
         }
     }
-    let kit = BundleKit(create_recovery_kit_for_principal(
+    let kit = BundleKit(crate::auth::new_recovery_kit(
+        &state.data_dir,
         &principal.principal_id,
         &principal.localhost_root,
         now,
@@ -4538,6 +4463,25 @@ fn people_identity_for_full_bundle(
         (
             "profile_contact_store_state",
             contacts::export_profile_contact_store_state_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+            ),
+        ),
+        // So does the list of blocked people.
+        (
+            "blocked_people",
+            contacts::export_blocked_people_for_recovery(data_dir, principal_id, localhost_root),
+        ),
+        // Which keys of contacts count, and which renewal key they know of
+        // this person. Neither holds a secret.
+        (
+            "identity_key_store_state",
+            contacts::export_identity_keys_for_recovery(data_dir, principal_id, localhost_root),
+        ),
+        (
+            "identity_renewal_notice",
+            crate::collaboration_profile_authority::export_renewal_key_notice_for_recovery(
                 data_dir,
                 principal_id,
                 localhost_root,
@@ -4723,10 +4667,9 @@ fn full_bundle_people_profile(people_identity: &Value) -> anyhow::Result<&Value>
         .ok_or_else(|| anyhow::anyhow!("People identity missing profile authority bundle"))
 }
 
-const PROFILE_STAYED: &str =
-    "Your Profile on this Home is as new as the one in the Recovery Kit, or newer, so it stayed.";
-const CONTACTS_STAYED: &str = "Your contacts stayed too.";
-const CONTACTS_RESTORED: &str = "Your contacts came from the Recovery Kit.";
+const PROFILE_STAYED: &str = say!("server.your_profile_on_this_home_is_as_new_as_the");
+const CONTACTS_STAYED: &str = say!("server.your_contacts_stayed_too");
+const CONTACTS_RESTORED: &str = say!("server.your_contacts_came_from_the_recovery_kit");
 
 fn restore_people_identity_inner(
     data_dir: &std::path::Path,
@@ -4785,6 +4728,16 @@ fn restore_people_identity_inner(
             localhost_root,
         ),
     );
+    let blocked_kept = contacts_stay(
+        crate::collaboration_contact_store::export_blocked_people_for_recovery(
+            data_dir,
+            principal_id,
+            localhost_root,
+        ),
+    );
+    let blocked = people_identity
+        .get("blocked_people")
+        .filter(|_| !blocked_kept);
     let contacts = people_identity
         .get("contact_store_state")
         .filter(|_| !contacts_kept);
@@ -4793,18 +4746,42 @@ fn restore_people_identity_inner(
         .filter(|_| !profile_contacts_kept);
     let contact_store_restored = contacts.is_some();
     let profile_contacts_restored = profile_contacts.is_some();
+    // Before the contacts, so that no contact is here without the key that
+    // counts. It only adds to what this Home knows.
+    let keys_restored = people_identity
+        .get("identity_key_store_state")
+        .map_or(Ok(()), |keys| {
+            crate::collaboration_contact_store::restore_identity_keys_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+                keys,
+                &profile_did,
+            )
+        });
     // The contacts are written first and the Profile last. While the older
     // revision is here, the next import knows that the contacts beside it are
     // older too, and goes on with an import that stopped.
-    let written = contacts
+    let written = blocked
         .map_or(Ok(()), |state| {
-            crate::collaboration_contact_store::restore_contact_store_state_for_recovery(
+            crate::collaboration_contact_store::restore_blocked_people_for_recovery(
                 data_dir,
                 principal_id,
                 localhost_root,
                 state,
                 &profile_did,
             )
+        })
+        .and_then(|()| {
+            contacts.map_or(Ok(()), |state| {
+                crate::collaboration_contact_store::restore_contact_store_state_for_recovery(
+                    data_dir,
+                    principal_id,
+                    localhost_root,
+                    state,
+                    &profile_did,
+                )
+            })
         })
         .and_then(|()| {
             profile_contacts.map_or(Ok(()), |state| {
@@ -4831,6 +4808,9 @@ fn restore_people_identity_inner(
                 &profile_did,
             )
             .is_ok()
+        }) && blocked.is_none_or(|state| {
+            crate::collaboration_contact_store::recovered_blocked_people_bytes(state, &profile_did)
+                .is_ok()
         })
     };
     let written = match written {
@@ -4846,7 +4826,7 @@ fn restore_people_identity_inner(
         )?;
     // Also when the contacts do not come: Home opens no Profile that does not know
     // this device.
-    let (_, device_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let device_did = elastos_identity::runtime_did(data_dir)?;
     let rebound_device = if profile.authorizes_endpoint(&device_did) {
         false
     } else {
@@ -4866,6 +4846,26 @@ fn restore_people_identity_inner(
         anyhow::bail!("the contacts in this Recovery Kit cannot be used. Your Profile is back");
     }
     written?;
+    keys_restored.map_err(|error| {
+        tracing::warn!("Recovery Kit with unusable keys of contacts: {error:#}");
+        anyhow::anyhow!(
+            "the new keys of contacts in this Recovery Kit cannot be used. Your Profile is back"
+        )
+    })?;
+    if let Some(notice) = people_identity.get("identity_renewal_notice") {
+        crate::collaboration_profile_authority::restore_renewal_key_notice_for_recovery(
+            data_dir,
+            principal_id,
+            localhost_root,
+            notice,
+        )
+        .map_err(|error| {
+            tracing::warn!("Recovery Kit with an unusable renewal key: {error:#}");
+            anyhow::anyhow!(
+                "the renewal key in this Recovery Kit cannot be used. Your Profile is back"
+            )
+        })?;
+    }
     Ok(FullRecoveryPeopleIdentityOutcomeV1 {
         status: "restored",
         profile_did: Some(profile_did),
@@ -5059,6 +5059,7 @@ async fn restore_managed_recovery_set(
     {
         Ok(response) => response,
         Err(err) => {
+            tracing::warn!("Wallet did not take the keys of a Recovery Kit: {err:#}");
             let reason_code = if err.is::<super::gateway::WalletLockedError>() {
                 WALLET_RESTORE_REASON_WALLET_LOCKED
             } else if wallet_adapter_error_is_invalid_response(&err) {
@@ -5149,8 +5150,8 @@ fn people_identity_is_here(
         principal_id,
         localhost_root,
     );
-    let device = elastos_identity::load_or_create_did(data_dir);
-    matches!((profile, device), (Ok(Some(profile)), Ok((_, device))) if profile.authorizes_endpoint(&device))
+    let device = elastos_identity::runtime_did(data_dir);
+    matches!((profile, device), (Ok(Some(profile)), Ok(device)) if profile.authorizes_endpoint(&device))
         && is_here(
             "contact_store_state",
             contacts::export_contact_store_state_for_recovery(
@@ -5162,6 +5163,22 @@ fn people_identity_is_here(
         && is_here(
             "profile_contact_store_state",
             contacts::export_profile_contact_store_state_for_recovery(
+                data_dir,
+                principal_id,
+                localhost_root,
+            ),
+        )
+        && is_here(
+            "blocked_people",
+            contacts::export_blocked_people_for_recovery(data_dir, principal_id, localhost_root),
+        )
+        && is_here(
+            "identity_key_store_state",
+            contacts::export_identity_keys_for_recovery(data_dir, principal_id, localhost_root),
+        )
+        && is_here(
+            "identity_renewal_notice",
+            crate::collaboration_profile_authority::export_renewal_key_notice_for_recovery(
                 data_dir,
                 principal_id,
                 localhost_root,
@@ -5424,7 +5441,8 @@ async fn recovery_kit_import_inner_with_creator_recovery_wraps(
     >,
     required_reassignment_role: Option<crate::auth::RuntimePrincipalRole>,
 ) -> anyhow::Result<RecoveryKitImportResponse> {
-    let kit = BundleKit(input.kit);
+    // With a key keeper the phrase goes there before anything works with the Kit.
+    let kit = BundleKit(crate::auth::take_kit(&state.data_dir, input.kit)?);
     let context = require_auth_home_or_system_context(state, headers)?;
     let principal = require_active_passkey_principal_for_context(state, &context)?;
     if input.reassign_to_current_principal
@@ -5543,7 +5561,7 @@ async fn recovery_kit_import_inner_with_creator_recovery_wraps(
     let candidate_data_key = crate::auth::recovery_kit_data_key(&kit)?;
     let mut protection = protection_from_recovery_kit(
         &kit,
-        Some("Imported Recovery Kit"),
+        Some(say!("server.imported_recovery_kit")),
         RecoveryKitDelivery::HandedToPerson,
         now,
         None,
@@ -5580,22 +5598,11 @@ async fn recovery_kit_import_inner_with_creator_recovery_wraps(
         Vec::new()
     };
     let importer = principal.principal_id.clone();
-    let leaves_unsaved = input.reassign_to_current_principal
-        && kit.principal_id != principal.principal_id
-        && !principal_root_recovery_readiness_for_verified_principal(
-            &state.data_dir,
-            &principal.principal_id,
-            &principal.localhost_root,
-        )
-        .is_ok_and(|kit| kit == PrincipalRootRecoveryReadiness::Ready);
-    let another_passkey_stays = leaves_unsaved
-        && crate::auth::reads::another_passkey(
-            &crate::auth::load_auth_state(&state.data_dir)?,
-            &principal.proof_binding_id,
-        );
-    let strands = leaves_unsaved
-        && !another_passkey_stays
-        && account_in_use(state, headers, &principal).await?;
+    let leaves = input.reassign_to_current_principal && kit.principal_id != principal.principal_id;
+    let AccountLeft {
+        another_passkey_stays,
+        strands,
+    } = account_left(state, headers, &principal, leaves).await?;
     // The person whose sessions a committed change already ended, even when a
     // later step in the closure fails.
     let mut committed: Option<String> = None;
@@ -5849,7 +5856,42 @@ async fn recovery_kit_import_inner_with_creator_recovery_wraps(
     Ok(response)
 }
 
-const SAVE_THIS_KIT_FIRST: &str = "Save this account's Recovery Kit first. Without it you cannot come back to its files and Wallet.";
+/// What becomes of the account that a passkey `leaves` for another one.
+#[derive(Default)]
+struct AccountLeft {
+    another_passkey_stays: bool,
+    /// It holds something, and nobody could open it again.
+    strands: bool,
+}
+
+async fn account_left(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    principal: &crate::auth::PrincipalRecord,
+    leaves: bool,
+) -> anyhow::Result<AccountLeft> {
+    let leaves_unsaved = leaves
+        && !principal_root_recovery_readiness_for_verified_principal(
+            &state.data_dir,
+            &principal.principal_id,
+            &principal.localhost_root,
+        )
+        .is_ok_and(|kit| kit == PrincipalRootRecoveryReadiness::Ready);
+    let another_passkey_stays = leaves_unsaved
+        && crate::auth::reads::another_passkey(
+            &crate::auth::load_auth_state(&state.data_dir)?,
+            &principal.proof_binding_id,
+        );
+    let strands = leaves_unsaved
+        && !another_passkey_stays
+        && account_in_use(state, headers, principal).await?;
+    Ok(AccountLeft {
+        another_passkey_stays,
+        strands,
+    })
+}
+
+const SAVE_THIS_KIT_FIRST: &str = say!("server.save_this_accounts_recovery_kit_first_without");
 
 /// Whether an account holds something: a Profile, files, or addresses of the
 /// built-in Wallet.
@@ -5942,85 +5984,6 @@ fn recovered_principal_record_for_import(
     crate::auth::stored_principal_record(data_dir, principal_id)
 }
 
-fn create_recovery_kit_for_principal(
-    principal_id: &str,
-    localhost_root: &str,
-    created_at: u64,
-) -> anyhow::Result<RecoveryKitV1> {
-    let mut data_key = [0u8; 32];
-    let mut salt = [0u8; 32];
-    let mut wrap_nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut data_key);
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    rand::rngs::OsRng.fill_bytes(&mut wrap_nonce);
-    let recovery_phrase = random_recovery_phrase();
-    let crypto = PrincipalRootCryptoProfileV1 {
-        recovery_kdf: "hkdf-sha256".to_string(),
-        ..PrincipalRootCryptoProfileV1::default()
-    };
-    let wrapping_key = crate::auth::derive_recovery_wrapping_key(
-        &recovery_phrase,
-        &salt,
-        principal_id,
-        localhost_root,
-    )?;
-    let wrapped_data_key =
-        crate::auth::encrypt_aes256_gcm_bytes(&wrapping_key[..], &wrap_nonce, &data_key)?;
-    let data_key_id = crate::auth::principal_data_key_id(&data_key);
-    let descriptor = json!({
-        "schema": RECOVERY_DESCRIPTOR_SCHEMA,
-        "principal_id": principal_id,
-        "localhost_root": localhost_root,
-        "data_key_id": data_key_id,
-        "created_at": created_at,
-    });
-    let mut descriptor_nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut descriptor_nonce);
-    let descriptor_bytes = serde_json::to_vec(&descriptor)?;
-    let descriptor_ciphertext =
-        crate::auth::encrypt_aes256_gcm_bytes(&data_key, &descriptor_nonce, &descriptor_bytes)?;
-    let encrypted_root_descriptor = format!(
-        "aes-256-gcm:v1:{}:{}",
-        crate::auth::b64_url(&descriptor_nonce),
-        descriptor_ciphertext
-    );
-    let kit_id = format!(
-        "kit:{}",
-        hex::encode(
-            &Sha256::digest(
-                format!(
-                    "{principal_id}:{localhost_root}:{created_at}:{}",
-                    crate::auth::b64_url(&salt)
-                )
-                .as_bytes()
-            )[..16]
-        )
-    );
-    let protector_id = format!(
-        "protector:recovery:{}",
-        hex::encode(&Sha256::digest(format!("{kit_id}:{data_key_id}").as_bytes())[..16])
-    );
-    Ok(RecoveryKitV1 {
-        schema: elastos_runtime::auth::RECOVERY_KIT_SCHEMA.to_string(),
-        kit_id,
-        protector_id,
-        principal_id: principal_id.to_string(),
-        localhost_root: localhost_root.to_string(),
-        data_key_id,
-        recovery_phrase,
-        salt: crate::auth::b64_url(&salt),
-        nonce: crate::auth::b64_url(&wrap_nonce),
-        wrapped_data_key,
-        encrypted_root_descriptor,
-        crypto,
-        created_at,
-        instructions: vec![
-            "Keep this Recovery Kit private and offline. It restores access to encrypted files that you kept separately.".to_string(),
-            "To use it on a Home you cannot sign in to, use the recovery option on Home's sign-in screen. When signed in, choose Import Recovery Kit in System.".to_string(),
-        ],
-    })
-}
-
 fn protection_from_recovery_kit(
     kit: &RecoveryKitV1,
     label: Option<&str>,
@@ -6032,7 +5995,7 @@ fn protection_from_recovery_kit(
     let label = label
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("Recovery Kit")
+        .unwrap_or(say!("server.recovery_kit"))
         .to_string();
     Ok(PrincipalRootProtectionV1 {
         schema: elastos_runtime::auth::PRINCIPAL_ROOT_PROTECTION_SCHEMA.to_string(),
@@ -6154,22 +6117,11 @@ pub(crate) fn agent_key_open(
 ) -> Option<bool> {
     let root = crate::auth::principal_stored_localhost_root(Some(data_dir), owner_id).ok()?;
     let owner = crate::auth::load_principal_root_protection(data_dir, owner_id, &root).ok()??;
-    let archive = recovery_archive_from_protection(&owner)?;
-    let kit = crate::auth::recovery_kit_from_archive(data_dir, archive).ok()?;
-    crate::auth::verify_recovery_kit_material(&kit).ok()?;
-    if kit.principal_id != owner.principal_id
-        || kit.localhost_root != owner.localhost_root
-        || kit.data_key_id != owner.data_key_id
-    {
-        return None;
-    }
-    crate::auth::recovery_kit_data_key(&kit).ok()?;
-    let (_, nonce, wrapped) = crate::agents::stored_wrap(data_dir, protection).ok()?;
-    let key = crate::auth::owner_root_wrap_key(data_dir, owner_id, &root, protection).ok()??;
-    let opened = crate::auth::decrypt_aes256_gcm_bytes(key.as_slice(), &nonce, &wrapped).ok();
-    Some(opened.is_some_and(|bytes| {
-        bytes.len() == 32 && crate::auth::principal_data_key_id(&bytes) == protection.data_key_id
-    }))
+    recovery_archive_from_protection(&owner)?;
+    // The owner's own key opens, and it is the one that their record names.
+    crate::auth::principal_root_data_key_from_protection(data_dir, &owner).ok()?;
+    crate::agents::stored_wrap(data_dir, protection).ok()?;
+    Some(crate::auth::open_agent_root_data_key(data_dir, protection).is_ok())
 }
 
 fn recovery_archive_from_protection(
@@ -6180,17 +6132,6 @@ fn recovery_archive_from_protection(
         .iter()
         .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
         .and_then(|protector| protector.archive.as_ref())
-}
-
-fn random_recovery_phrase() -> String {
-    let mut bytes = [0u8; 20];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-        .as_bytes()
-        .chunks(4)
-        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default().to_string())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 fn fail_recovery_kit_request<T>(
@@ -6687,7 +6628,11 @@ pub async fn passkey_authenticate_cancel(
     .await;
     match result {
         Ok(value) => Json(value).into_response(),
-        Err(_) => (StatusCode::FORBIDDEN, "Passkey cancellation refused").into_response(),
+        Err(_) => (
+            StatusCode::FORBIDDEN,
+            say!("server.passkey_cancellation_refused"),
+        )
+            .into_response(),
     }
 }
 
@@ -6723,8 +6668,13 @@ async fn passkey_authenticate_complete_inner(
     let rp = super::handlers::identity::derive_rp(headers)?;
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
-    let outcome =
-        manager.complete_authentication(&input.ceremony_id, &input.response, &rp.id, &rp.origin)?;
+    let outcome = manager.complete_authentication_with(
+        &input.ceremony_id,
+        &input.response,
+        &rp.id,
+        &rp.origin,
+        |passkey| make_room_to_sign_in(&state.data_dir, passkey, &rp.origin),
+    )?;
     let credential = outcome.credential.clone();
     let origin = outcome.origin.clone();
     let user_verified = outcome.user_verified;
@@ -7647,6 +7597,9 @@ fn passkey_response_for_grant(
     state: &GatewayState,
     grant: AuthSessionGrantV1,
 ) -> anyhow::Result<PasskeyVerifyResponse> {
+    // From here on the key store opens Home for this sign-in, until Home locks.
+    #[cfg(unix)]
+    crate::home_key_custody::note_passkey(&state.data_dir, &grant.session_id);
     let principal =
         crate::auth::load_principal_for_proof_binding(&state.data_dir, &grant.proof_binding_id)?;
     // Sign-in lets the owner approve an unlock, which then finishes the setup.
@@ -7745,7 +7698,7 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [("retry-after", "60")],
-            "Passkey sign-in is busy. Try again shortly.",
+            say!("server.passkey_sign_in_is_busy_try_again_shortly"),
         )
             .into_response();
     }
@@ -7782,6 +7735,10 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
         || text.contains("required")
         || text.contains("conflicting")
         || text.contains("principal root unresolved")
+        // Another key than the one that was asked is a no, not a fault of Home.
+        || text.contains("Signature verification failed")
+        // The passkey of an account that ended, or of another Home.
+        || text.contains("Unknown credential")
     {
         StatusCode::FORBIDDEN
     } else {
@@ -7880,6 +7837,7 @@ fn random_hex(bytes_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::make_recovery_kit as create_recovery_kit_for_principal;
     use axum::http::HeaderValue;
     #[cfg(unix)]
     use elastos_protected_content_contracts::{CanonicalContract, CreatorRecoveryWrapV1, Digest32};
@@ -7978,10 +7936,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kit.localhost_root, localhost_root);
-        let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(&kit).unwrap());
+        let data_key = crate::auth::recovery_kit_data_key(&kit).unwrap();
+        let data_key = data_key.here().unwrap();
         let recovery_public_key =
             elastos_protected_content_custody::derive_creator_recovery_public_key(
-                &data_key,
+                data_key,
                 principal_id,
                 localhost_root,
             )
@@ -8133,6 +8092,7 @@ mod tests {
                 leave_out: Vec::new(),
                 save_to_home: false,
             },
+            KeysFor::Person,
         )
         .await
         .unwrap();
@@ -8194,6 +8154,30 @@ mod tests {
         }
     }
 
+    /// Many kits wait for their word. The first one made goes first.
+    #[test]
+    fn home_forgets_the_earliest_of_too_many_kits() {
+        let kit = |order| ExportedKit {
+            data_dir: Default::default(),
+            principal_id: String::new(),
+            localhost_root: String::new(),
+            data_key_id: String::new(),
+            profile_coverage: None,
+            left_out: Vec::new(),
+            wallet_accounts: Default::default(),
+            creator_mint_ids: Vec::new(),
+            order,
+            confirmed: false,
+        };
+        // The names sort the other way round, so only the numbers can tell.
+        let mut kits: BTreeMap<_, _> = (0..=MAX_EXPORTED_KITS as u64)
+            .map(|order| (format!("bundle:{:03}", 999 - order), kit(order)))
+            .collect();
+        forget_the_earliest_kits(&mut kits);
+        assert_eq!(kits.len(), MAX_EXPORTED_KITS);
+        assert!(kits.values().all(|kit| kit.order > 0));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn full_recovery_import_conflict_preserves_authority_and_reexport_round_trips() {
@@ -8245,6 +8229,7 @@ mod tests {
                 leave_out: Vec::new(),
                 save_to_home: false,
             },
+            KeysFor::Person,
         )
         .await
         .unwrap();
@@ -8578,6 +8563,7 @@ mod tests {
                 leave_out: Vec::new(),
                 save_to_home: false,
             },
+            KeysFor::Person,
         )
         .await
         .unwrap();
@@ -9080,7 +9066,7 @@ mod tests {
         let open = |kit: &Value, typed: &str| {
             let kit = Some(RecoveryJson::from(kit.clone()));
             full_recovery_bundle_from_parts(home.path(), None, kit, Some(typed)).map(
-                |(opened, _)| {
+                |(opened, ..)| {
                     assert_eq!(*opened, bundle);
                 },
             )
@@ -11387,12 +11373,12 @@ mod tests {
             );
             prepare_owner_claim(&mut headers, true).unwrap();
             let intent = crate::auth::PasskeyEnrollmentIntent::Create {
-                public_name: "Anders".into(),
+                public_name: "Alice".into(),
             };
             let owner = passkey_register_begin_inner(&state, &headers, true, Some(&intent))
                 .await
                 .unwrap();
-            let expected = format!("Anders · ElastOS Home (localhost:{port})");
+            let expected = format!("Alice · ElastOS Home (localhost:{port})");
             assert_passkey_registration_name(owner.options.as_ref().unwrap(), &expected);
             assert_eq!(
                 owner.options.as_ref().unwrap().public_key.rp.id,
@@ -11410,14 +11396,14 @@ mod tests {
             crate::auth::set_guest_registration_enabled(root.path(), true, crate::auth::now_ts())
                 .unwrap();
             let guest_intent = crate::auth::PasskeyEnrollmentIntent::Create {
-                public_name: "Sasha".into(),
+                public_name: "Robin".into(),
             };
             let guest = passkey_register_begin_inner(&state, &headers, true, Some(&guest_intent))
                 .await
                 .unwrap();
             assert_passkey_registration_name(
                 guest.options.as_ref().unwrap(),
-                &format!("Sasha · ElastOS Home (localhost:{port})"),
+                &format!("Robin · ElastOS Home (localhost:{port})"),
             );
             let recover_intent = crate::auth::PasskeyEnrollmentIntent::Recover {};
             let guest_recovery =
@@ -11436,6 +11422,109 @@ mod tests {
                 &format!("Guest · ElastOS Home (localhost:{port})"),
             );
         }
+    }
+
+    /// A Kit from before an exchange holds the stolen key: it no longer covers
+    /// the Profile, so Home asks for a new one. The new one brings the new key,
+    /// the renewal key and the keys of contacts to another computer, and the old
+    /// one brings nothing back.
+    #[test]
+    fn a_kit_covers_the_key_it_holds_and_an_old_one_brings_no_stolen_key() {
+        use crate::collaboration_profile_authority as authority;
+        const PERSON: &str = "person:local:alice";
+        let computer = || {
+            let dir = local_profile_fixture_root();
+            crate::collaboration_profile_authority::tests::write_test_profile(
+                dir.path(),
+                PERSON,
+                "Alice",
+            );
+            dir
+        };
+        let root = crate::auth::principal_localhost_root(PERSON);
+        let proof =
+            |dir: &std::path::Path| records_for(dir, PERSON).remove(0).proof_binding_id.clone();
+        let home = computer();
+        let home = home.path();
+        let kit = |dir: &std::path::Path| {
+            let (people, read) = people_identity_for_full_bundle(dir, PERSON, &root).unwrap();
+            assert!(read);
+            people.unwrap()
+        };
+        let covered = |kit: &Value| {
+            let mut protection = crate::auth::load_principal_root_protection(home, PERSON, &root)
+                .unwrap()
+                .unwrap();
+            protection.protectors[0].profile_coverage =
+                crate::auth::profile_coverage_from_people_identity(Some(kit), 9).unwrap();
+            protection_covers_current_profile(home, PERSON, &root, &protection).unwrap()
+        };
+        let file = |purpose| {
+            authority::new_renewal_file(home, PERSON, &root, &proof(home), purpose)
+                .unwrap()
+                .to_bytes()
+                .unwrap()
+        };
+        let first = file(authority::RenewalFileFor::NextRenewal);
+        authority::keep_renewal_file(home, PERSON, &root, &proof(home), &first, || Ok(())).unwrap();
+        let old_kit = kit(home);
+        assert!(old_kit.get("identity_renewal_notice").is_some());
+        assert!(covered(&old_kit));
+        preflight_recovery_profile(&json!({ "people_identity": *old_kit }), true).unwrap();
+
+        let next = file(authority::RenewalFileFor::AfterRenewal);
+        let renewed = authority::renew_identity_key(
+            home,
+            PERSON,
+            &root,
+            &proof(home),
+            authority::RenewalFiles {
+                this_time: Some(&first),
+                next_time: &next,
+            },
+            crate::auth::now_ts(),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!covered(&old_kit), "the old Kit has the stolen key");
+        let new_kit = kit(home);
+        assert!(covered(&new_kit));
+        // This version knows the new form. One that knows only the first asks for
+        // an update, as it does for every part of a later version.
+        preflight_recovery_profile(&json!({ "people_identity": *new_kit }), true).unwrap();
+        assert!(super::super::recovery_note::is_later(
+            &new_kit["profile_authority_bundle"]
+        ));
+        for kit in [&old_kit, &new_kit] {
+            let secret = String::from_utf8(next.to_vec()).unwrap();
+            let secret: Value = serde_json::from_str(&secret).unwrap();
+            let text = kit.to_string();
+            assert!(!text.contains(secret["renewal_secret_hex"].as_str().unwrap()));
+        }
+
+        let restore = |dir: &std::path::Path, kit: &Value| {
+            restore_people_identity_inner(dir, kit, PERSON, &root, &proof(dir)).unwrap()
+        };
+        let here = |dir: &std::path::Path| {
+            authority::load_profile_authority(dir, PERSON, &root)
+                .unwrap()
+                .unwrap()
+        };
+        restore(home, &old_kit);
+        assert_eq!(here(home), renewed);
+        let other = computer();
+        let outcome = restore(other.path(), &new_kit);
+        assert_eq!(
+            outcome.profile_did.as_deref(),
+            Some(renewed.document().profile_did.as_str())
+        );
+        assert_eq!(here(other.path()).identity_step(), 1);
+        assert_eq!(
+            here(other.path()).signed_envelope().signer_did(),
+            renewed.signed_envelope().signer_did()
+        );
+        restore(other.path(), &old_kit);
+        assert_eq!(here(other.path()).identity_step(), 1);
     }
 
     #[tokio::test]
@@ -11471,7 +11560,7 @@ mod tests {
             &principal.principal_id,
             &principal.localhost_root,
             &principal.proof_binding_id,
-            "Anders",
+            "Alice",
             None,
             crate::auth::now_ts(),
         )
@@ -11485,7 +11574,7 @@ mod tests {
         .unwrap();
         assert_passkey_registration_name(
             renamed.options.as_ref().unwrap(),
-            "Anders · ElastOS Home (localhost:61180)",
+            "Alice · ElastOS Home (localhost:61180)",
         );
         let path = crate::collaboration_profile_authority::profile_authority_path(
             root.path(),
@@ -11553,7 +11642,7 @@ mod tests {
             assert_eq!(options.public_key.user.id, id);
         }
         let long_origin = format!("https://{}.example:8443", "long".repeat(20));
-        crate::auth::name_passkey_registration(&mut options, "Anders", &long_origin).unwrap();
+        crate::auth::name_passkey_registration(&mut options, "Alice", &long_origin).unwrap();
         assert!(options.public_key.user.name.len() <= 64);
         assert!(options.public_key.user.name.ends_with(".example:8443)"));
         assert!(!options.public_key.user.name.contains("https://"));
@@ -12775,7 +12864,7 @@ mod tests {
         assert_eq!(event.result, "ok");
     }
 
-    /// A5-S3c-0b, N3 (Rong 0825 option a): a kit for a principal stored as an
+    /// A5-S3c-0b, N3: a kit for a principal stored as an
     /// Agent is refused for both root shapes, with no ok import audit and no
     /// principal or session created. Today's refusers: the recovery request
     /// principal binding mismatch (Users root kept) and the `localhost_root`
@@ -14714,6 +14803,65 @@ mod tests {
         crate::HomeKeyVault::lock(dir);
     }
 
+    /// A person whose files have no protection yet signs in to a locked Home, or
+    /// their Recovery Kit cannot be saved. No protection began, so Home does not
+    /// say that it was stopped while it protected files.
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn a_protection_that_did_not_begin_is_not_called_stopped() {
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let _auth = super::super::gateway::set_test_home_launch_auth_data_dir(dir);
+        let state = test_gateway_state(dir);
+        let (credential, grant) = local_profile_owner_grant(dir);
+        let session = grant.session_id.clone();
+        let person =
+            crate::auth::load_principal_for_proof_binding(dir, &grant.proof_binding_id).unwrap();
+        let uri = format!("{}/Documents/a.txt", person.localhost_root);
+        let file = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"the first text").unwrap();
+        let note = crate::auth::auth_state_path(dir)
+            .unwrap()
+            .with_file_name("principal-root-protection-started");
+        let said = || {
+            super::super::home_lock_gateway::home_lock_status(dir)
+                .unwrap()
+                .protection_stopped
+        };
+
+        crate::HomeKeyVault::lock(dir);
+        passkey_response_for_grant(&state, grant).unwrap();
+        assert_eq!(said(), None);
+        assert!(!note.exists());
+
+        // The note of a run that did begin and was stopped is not this one's.
+        std::fs::write(&note, b"of another run").unwrap();
+        passkey_response_for_grant(&state, local_profile_sign_in(dir, &credential)).unwrap();
+        assert!(said().is_some());
+        assert_eq!(std::fs::read(&note).unwrap(), b"of another run");
+        std::fs::remove_file(&note).unwrap();
+
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        crate::auth::inject_recovery_reassignment_test_fault(
+            dir,
+            crate::auth::RecoveryReassignmentTestFault::AuthStateSave,
+        );
+        owner_opened_home(&state, &session).unwrap_err();
+        assert!(!note.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"the first text");
+
+        // The protection is there and its first file is not: that run did begin.
+        fail_next_recovery_kit_created_audit(dir);
+        owner_opened_home(&state, &session).unwrap_err();
+        assert!(note.exists());
+        owner_opened_home(&state, &session).unwrap();
+        assert!(!note.exists());
+        assert_ne!(std::fs::read(&file).unwrap(), b"the first text");
+        crate::HomeKeyVault::lock(dir);
+        assert_eq!(said(), None);
+    }
+
     /// A new Home has no key while its owner's account is made. The owner's
     /// passphrase finishes that account, once, also when Home stopped on the way.
     #[cfg(all(unix, feature = "passphrase-unlock"))]
@@ -15937,7 +16085,7 @@ mod tests {
             axum::http::header::COOKIE,
             format!("{name}={}", grant.home_token).parse().unwrap(),
         );
-        let response = sign_out_session(State(state), headers).await;
+        let response = sign_out_session(State(state), headers, Default::default()).await;
         let cookies: Vec<_> = response
             .headers()
             .get_all(SET_COOKIE)
@@ -16027,6 +16175,19 @@ mod tests {
             HeaderValue::from_str(&approval).unwrap(),
         );
         (headers, json!({"remove_account":true,"account_id":account}))
+    }
+
+    #[test]
+    fn an_answer_by_another_key_is_refused_and_not_called_a_fault() {
+        for no in [
+            "Signature verification failed: ES256 verification failed",
+            "Unknown credential",
+        ] {
+            let refused = auth_error_response(anyhow::anyhow!(no));
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{no}");
+        }
+        let fault = auth_error_response(anyhow::anyhow!("the disk went away"));
+        assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

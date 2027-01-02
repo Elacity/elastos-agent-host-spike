@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { spoken } from "./words.mjs";
 
 class FakeClassList {
   constructor(owner) {
@@ -173,7 +174,7 @@ function publicMetadataEntry(kind, overrides = {}) {
 
 async function runInboxAppUpdateSmoke() {
   const script = extractInboxScript(
-    fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8"),
+    spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8")),
   );
   const cid = "bafy-update-42";
   const approve = "app-update-approve:" + cid;
@@ -197,7 +198,7 @@ async function runInboxAppUpdateSmoke() {
       return jsonResponse({ wallet_session: wallet, notifications: { entries: decided ? [] : [entry] } });
     });
     context.window.location.search += "&presentation=" + presentation;
-    vm.runInNewContext(script, context, { filename: "capsules/inbox/browser/inbox.js" });
+    vm.runInNewContext(script, context, { filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js" });
     await settle();
     const view = nodes.get(presentation === "rail" ? "entry-rows" : "entry-detail");
     const buttons = () => view.querySelectorAll("button");
@@ -286,7 +287,7 @@ async function runInboxAppUpdateSmoke() {
 
 async function runInboxPublicMetadataSmoke() {
   const inboxScript = extractInboxScript(
-    fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8"),
+    spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8")),
   );
   let summary = { notifications: { entries: [] } };
   const actions = [];
@@ -298,7 +299,7 @@ async function runInboxPublicMetadataSmoke() {
     }
     return jsonResponse(summary);
   });
-  vm.runInNewContext(inboxScript, context, { filename: "capsules/inbox/browser/inbox.js" });
+  vm.runInNewContext(inboxScript, context, { filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js" });
   await settle();
 
   const labels = (entry) => {
@@ -385,11 +386,11 @@ function extractInboxScript(html) {
   assert.match(html, /<script src="\.\/inbox\.js(?:\?[^"\s]*)?"><\/script>/, "Inbox script reference not found");
   assert.match(html, /<script src="\.\/yes-no-sheet\.js(?:\?[^"\s]*)?"><\/script>/, "Inbox loads the shared sheet helper");
   return ["yes-no-sheet.js", "inbox.js"]
-    .map((name) => fs.readFileSync(new URL(`../capsules/inbox/browser/${name}`, import.meta.url), "utf8")).join("\n");
+    .map((name) => spoken(fs.readFileSync(new URL(`../scripts/fixtures/former-pages/inbox/browser/${name}`, import.meta.url), "utf8"))).join("\n");
 }
 
 async function runInboxHomeChromeSmoke() {
-  const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
+  const inbox = spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8"));
   const inboxScript = extractInboxScript(inbox);
   const topMessages = [];
   const parentMessages = [];
@@ -496,7 +497,7 @@ async function runInboxHomeChromeSmoke() {
   };
 
   vm.runInNewContext(inboxScript, context, {
-    filename: "capsules/inbox/browser/inbox.js",
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   await settle();
 
@@ -1154,7 +1155,7 @@ async function runInboxHomeChromeSmoke() {
 }
 
 async function runInboxLaunchSelectionSmoke() {
-  const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
+  const inbox = spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8"));
   const inboxScript = extractInboxScript(inbox);
   const nodes = new Map([
     ["locked-shell", new FakeElement("section")],
@@ -1227,7 +1228,7 @@ async function runInboxLaunchSelectionSmoke() {
   };
 
   vm.runInNewContext(inboxScript, context, {
-    filename: "capsules/inbox/browser/inbox.js",
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   await settle();
 
@@ -1240,7 +1241,7 @@ async function runInboxLaunchSelectionSmoke() {
 }
 
 async function runInboxMissingLaunchSelectionSmoke() {
-  const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
+  const inbox = spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8"));
   const inboxScript = extractInboxScript(inbox);
   const nodes = new Map([
     ["locked-shell", new FakeElement("section")],
@@ -1313,7 +1314,7 @@ async function runInboxMissingLaunchSelectionSmoke() {
   };
 
   vm.runInNewContext(inboxScript, context, {
-    filename: "capsules/inbox/browser/inbox.js",
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   await settle();
 
@@ -1332,7 +1333,7 @@ async function runInboxMissingLaunchSelectionSmoke() {
 }
 
 async function runInboxRemovedLaunchSelectionSmoke() {
-  const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
+  const inbox = spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8"));
   const inboxScript = extractInboxScript(inbox);
   const nodes = new Map([
     ["locked-shell", new FakeElement("section")],
@@ -1414,7 +1415,7 @@ async function runInboxRemovedLaunchSelectionSmoke() {
   };
 
   vm.runInNewContext(inboxScript, context, {
-    filename: "capsules/inbox/browser/inbox.js",
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   await settle();
   await nodes.get("refresh").listeners.get("click")[0]();
@@ -1435,7 +1436,7 @@ async function runInboxRemovedLaunchSelectionSmoke() {
 }
 
 async function runInboxRequestedSelectionAppearsLaterSmoke() {
-  const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8");
+  const inbox = spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8"));
   const inboxScript = extractInboxScript(inbox);
   const nodes = new Map([
     ["locked-shell", new FakeElement("section")],
@@ -1516,7 +1517,7 @@ async function runInboxRequestedSelectionAppearsLaterSmoke() {
   };
 
   vm.runInNewContext(inboxScript, context, {
-    filename: "capsules/inbox/browser/inbox.js",
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   await settle();
 
@@ -1634,7 +1635,7 @@ function factPairs(view) {
 
 async function runInboxCustodyRequestSmoke() {
   const inboxScript = extractInboxScript(
-    fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8"),
+    spoken(fs.readFileSync(new URL("../scripts/fixtures/former-pages/inbox/browser/index.html", import.meta.url), "utf8")),
   );
   let summary = { notifications: { entries: [] } };
   const actions = [];
@@ -1646,7 +1647,7 @@ async function runInboxCustodyRequestSmoke() {
     }
     return jsonResponse(summary);
   });
-  vm.runInNewContext(inboxScript, context, { filename: "capsules/inbox/browser/inbox.js" });
+  vm.runInNewContext(inboxScript, context, { filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js" });
   await settle();
 
   // Hostile names and labels are text, everywhere the card appears.
@@ -1682,6 +1683,10 @@ async function runInboxCustodyRequestSmoke() {
     assert(!descendants(view).some((node) => Object.hasOwn(node, "innerHTML") || Object.hasOwn(node, "outerHTML")),
       "the card wrote markup");
   }
+
+  const rail = context.createRailCard(hostile);
+  assert(descendants(rail).some((node) => node.textContent === CUSTODY_DUTIES), "the card at the edge offers Approve and does not say for what");
+  assert.deepEqual(factPairs(rail), factPairs(nodes.get("entry-detail")), "the card at the edge says less than the window");
 
   // Approve needs a well-formed request bound to this action; Decline needs none.
   const labels = (entry) => {
@@ -1755,6 +1760,17 @@ async function runInboxCustodyRequestSmoke() {
   );
   context.renderDetail(taken);
   assert.deepEqual(factPairs(nodes.get("entry-detail")), withoutExpiry);
+  for (const [entry, reason] of [
+    [stopped, "This Home's custody setup did not finish and needs repair. Decline this request."],
+    [taken, "This Home already serves another owner. Decline this request."],
+  ]) {
+    context.renderDetail(entry);
+    for (const view of [context.createRailCard(entry), nodes.get("entry-detail")]) {
+      const texts = descendants(view).map((node) => node.textContent);
+      assert(texts.includes(reason), `${entry.kind} must explain why only Decline is available`);
+      assert(!texts.includes(CUSTODY_DUTIES));
+    }
+  }
   // Bound to its own action: an approve action on this card is not trusted.
   assert.equal(
     context.inboxEntryText({ ...stopped, action_ref: { app: "inbox", action_id: `custody-approve-request:${request.request_id}` } }, "title", "Request"),
@@ -1852,4 +1868,4 @@ await runInboxLaunchSelectionSmoke();
 await runInboxMissingLaunchSelectionSmoke();
 await runInboxRemovedLaunchSelectionSmoke();
 await runInboxRequestedSelectionAppearsLaterSmoke();
-console.log("inbox-product-behavior-smoke: PASS");
+console.log("PASS the former page of Inbox. No release packs it: the tests of the app are in capsules/inbox/sealed.");

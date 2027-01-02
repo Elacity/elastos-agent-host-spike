@@ -238,7 +238,7 @@ fn binary_exits_nonzero_for_each_low_space_fault() {
     // Cargo on Linux hard-links the uplifted debug binary, so that file
     // has two names. Installed admission accepts a binary with one link.
     // This copy is that binary, and it is the process the six faults run.
-    let binary_dir = tempfile::tempdir().unwrap();
+    let binary_dir = elastos_common::ProgramDir::new().unwrap();
     let binary = binary_dir.path().join("elastos");
     fs::copy(&source, &binary).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();

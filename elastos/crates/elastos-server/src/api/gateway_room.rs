@@ -72,7 +72,7 @@ fn direct_message_read_payload(
     serde_json::json!({"conversation_id": conversation_id, "messages": messages})
 }
 
-fn direct_api_error_response(
+pub(super) fn direct_api_error_response(
     error: crate::collaboration_direct_messages::DirectApiError,
 ) -> Response {
     use crate::collaboration_direct_messages::DirectApiError;
@@ -351,15 +351,48 @@ mod direct_retry_wire_tests {
     }
 }
 
-struct DirectAuthorityContext {
-    context: HomeLaunchTokenContext,
-    service: crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
-    authority: super::gateway_home_system::ConfiguredContactAuthority,
-    // Who the launch token acts for: "home" for browser chat windows.
+/// Who Chat runs for: a person of this Home with their session, and the app
+/// that the session names for them.
+#[derive(Clone)]
+pub(super) struct ChatPerson {
+    pub(super) context: HomeLaunchTokenContext,
     authority_app: String,
+    launch_id: String,
+    expires_at: u64,
 }
 
-fn direct_authority(
+impl ChatPerson {
+    fn of(launch: &RequiredHomeLaunchToken) -> Self {
+        Self {
+            context: launch.context.clone(),
+            authority_app: launch.launch_context.authority_actor.clone(),
+            launch_id: launch.launch_id.clone(),
+            expires_at: launch.expires_at,
+        }
+    }
+
+    /// The person for whom Home opened its own Chat app, from Home's record of
+    /// that launch. Their session is the one of Home itself.
+    pub(super) fn who_opened(context: &HomeLaunchTokenContext, session_ends: u64) -> Self {
+        Self {
+            context: context.clone(),
+            authority_app: HOME_CAPSULE_ID.to_string(),
+            launch_id: "home-chat".into(),
+            expires_at: session_ends,
+        }
+    }
+}
+
+pub(super) struct DirectAuthorityContext {
+    pub(super) context: HomeLaunchTokenContext,
+    pub(super) service: crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    pub(super) authority: super::gateway_home_system::ConfiguredContactAuthority,
+    // The authority actor the validated launch token proved against the
+    // session grant — "home" for browser chat windows.
+    pub(super) authority_app: String,
+}
+
+pub(super) fn direct_authority(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> Result<DirectAuthorityContext, crate::collaboration_direct_messages::DirectApiError> {
@@ -367,8 +400,19 @@ fn direct_authority(
     let required =
         require_home_launch_token_binding(&state.data_dir, headers, &[CHAT_ROOM_CAPSULE_ID])
             .map_err(|_| DirectApiError::Authority)?;
-    let authority_app = required.launch_context.authority_actor.clone();
-    let context = required.context;
+    direct_authority_for(state, &ChatPerson::of(&required))
+}
+
+pub(super) fn direct_authority_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+) -> Result<DirectAuthorityContext, crate::collaboration_direct_messages::DirectApiError> {
+    use crate::collaboration_direct_messages::DirectApiError;
+    let ChatPerson {
+        context,
+        authority_app,
+        ..
+    } = person.clone();
     let service = state
         .collaboration_discovery_service
         .clone()
@@ -394,15 +438,38 @@ pub(super) async fn chat_direct_conversations(
     headers: HeaderMap,
     Query(options): Query<ChatDirectConversationReadOptions>,
 ) -> Response {
+    match direct_authority(&state, &headers) {
+        Ok(authority) => direct_conversations(&state, authority, options),
+        Err(error) => direct_api_error_response(error),
+    }
+}
+
+/// The person's conversations with their contacts, for Home's own Chat app.
+#[cfg(unix)]
+pub(super) fn direct_conversations_for(state: &GatewayState, person: &ChatPerson) -> Response {
+    match direct_authority_for(state, person) {
+        Ok(authority) => {
+            let options = ChatDirectConversationReadOptions {
+                community_status: true,
+                last_messages: true,
+            };
+            direct_conversations(state, authority, options)
+        }
+        Err(error) => direct_api_error_response(error),
+    }
+}
+
+fn direct_conversations(
+    state: &GatewayState,
+    authority: DirectAuthorityContext,
+    options: ChatDirectConversationReadOptions,
+) -> Response {
     let DirectAuthorityContext {
         context,
         service,
         authority,
         ..
-    } = match direct_authority(&state, &headers) {
-        Ok(authority) => authority,
-        Err(error) => return direct_api_error_response(error),
-    };
+    } = authority;
     match service
         .direct_message_service()
         .conversation_summaries(authority.store.as_ref())
@@ -416,17 +483,24 @@ pub(super) async fn chat_direct_conversations(
             for conversation in &mut conversations {
                 conversation.unread = unread.contains(&conversation.conversation_id);
             }
-            service.direct_message_service().sort_newest_first(
+            use crate::collaboration_direct_messages::{
+                CollaborationDirectMessageService as Messages, DirectApiError,
+            };
+            let messages = service
+                .direct_message_service()
+                .messages_of_the_list(authority.store.as_ref(), &authority.profile);
+            if let Err(error) = &messages {
+                tracing::warn!("Chat lists its conversations by name only: {error:#}");
+            }
+            Messages::sort_newest_first(
                 &mut conversations,
-                authority.store.as_ref(),
-                &authority.profile,
+                messages.as_deref().unwrap_or_default(),
             );
             if options.last_messages {
-                if let Err(error) = service.direct_message_service().add_last_messages(
-                    authority.store.as_ref(),
-                    &authority.profile,
-                    &mut conversations,
-                ) {
+                let messages = messages.map_err(|_| DirectApiError::Internal);
+                let added =
+                    messages.and_then(|all| Messages::add_last_messages(&mut conversations, all));
+                if let Err(error) = added {
                     return direct_api_error_response(error);
                 }
             }
@@ -453,47 +527,118 @@ pub(super) async fn chat_direct_conversations(
     }
 }
 
+/// What tells one state of a person's stored messages from another: when and
+/// where each of their files was written.
+#[cfg(unix)]
+pub(super) type MessagesOnDisk = Vec<Option<(u64, i64, i64, u64)>>;
+
+#[cfg(unix)]
+pub(super) fn messages_on_disk(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> MessagesOnDisk {
+    use std::os::unix::fs::MetadataExt as _;
+    let stamp = |object: &&str| {
+        let uri = format!("{}/{object}", context.root().localhost_root());
+        let path = elastos_common::localhost::rooted_localhost_fs_path(data_dir, &uri)?;
+        let file = std::fs::symlink_metadata(path).ok()?;
+        Some((file.ino(), file.mtime(), file.mtime_nsec(), file.len()))
+    };
+    let objects = crate::collaboration_direct_messages::STORED_OBJECTS;
+    objects.iter().map(stamp).collect()
+}
+
+/// The newest message of each conversation that this person may read.
+#[cfg(unix)]
+pub(super) fn newest_messages_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+) -> Option<
+    Vec<(
+        String,
+        crate::collaboration_direct_messages::DirectLastMessage,
+    )>,
+> {
+    let DirectAuthorityContext {
+        service, authority, ..
+    } = direct_authority_for(state, person).ok()?;
+    let (messages, store) = (service.direct_message_service(), authority.store.as_ref());
+    let mut conversations = messages.conversation_summaries(store).ok()?;
+    let listed = messages.messages_of_the_list(store, &authority.profile);
+    use crate::collaboration_direct_messages::CollaborationDirectMessageService as Messages;
+    let read = listed.and_then(|all| Ok(Messages::add_last_messages(&mut conversations, all)?));
+    if let Err(error) = read {
+        tracing::warn!("Chat lists its conversations without their newest lines: {error:#}");
+        return None;
+    }
+    let newest = conversations.into_iter();
+    let newest = newest.filter_map(|row| Some((row.conversation_id, row.last?)));
+    Some(newest.collect())
+}
+
 pub(super) async fn chat_direct_conversation_messages(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Path(conversation_id): Path<String>,
     Query(options): Query<ChatDirectMessageReadOptions>,
 ) -> Response {
+    let details = direct_delivery_details(&headers);
+    match direct_authority(&state, &headers) {
+        Ok(authority) => direct_messages(&state, authority, &conversation_id, options, details)
+            .await
+            .map(Json)
+            .into_response(),
+        Err(error) => direct_api_error_response(error),
+    }
+}
+
+async fn direct_messages(
+    state: &GatewayState,
+    authority: DirectAuthorityContext,
+    conversation_id: &str,
+    options: ChatDirectMessageReadOptions,
+    delivery_details: bool,
+) -> Result<serde_json::Value, Response> {
     let DirectAuthorityContext {
         context,
         service,
         authority,
         ..
-    } = match direct_authority(&state, &headers) {
-        Ok(authority) => authority,
-        Err(error) => return direct_api_error_response(error),
+    } = authority;
+    let notice = if options.mark_read.unwrap_or(true) && state.keeps_reads(&context) {
+        crate::notifications::direct_message_notice(
+            &state.data_dir,
+            authority.store.local_profile_did(),
+            conversation_id,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
     };
-    match service.direct_message_service().newest_message_summaries(
-        authority.store.as_ref(),
-        &authority.profile,
-        &conversation_id,
-        options.count,
-        now_ts(),
-    ) {
+    // It reads and checks the whole store, off the threads that answer others.
+    let read = {
+        let (messages, store) = (service.direct_message_service(), authority.store.clone());
+        let (profile, conversation) = (authority.profile.clone(), conversation_id.to_owned());
+        let count = options.count;
+        move || messages.newest_message_summaries(&store, &profile, &conversation, count, now_ts())
+    };
+    let read = tokio::task::spawn_blocking(read).await.unwrap_or(Err(
+        crate::collaboration_direct_messages::DirectApiError::Internal,
+    ));
+    match read {
         Ok(messages) => {
-            // Reading the conversation is what resolves its message
-            // notification; the next incoming message resurfaces it.
-            if options.mark_read.unwrap_or(true) && state.keeps_reads(&context) {
-                let _ = crate::notifications::mark_acted_for_action(
-                    &state.data_dir,
-                    Some(authority.store.local_profile_did()),
-                    &crate::notifications::direct_message_notification_action_id(&conversation_id),
-                );
+            if let Some(notice) = notice {
+                let _ = notice.resolve(&state.data_dir);
             }
-            Json(direct_message_read_payload(
+            Ok(direct_message_read_payload(
                 messages,
-                &conversation_id,
+                conversation_id,
                 options.retry_details,
-                direct_delivery_details(&headers),
+                delivery_details,
             ))
-            .into_response()
         }
-        Err(error) => direct_api_error_response(error),
+        Err(error) => Err(direct_api_error_response(error)),
     }
 }
 
@@ -502,23 +647,50 @@ pub(super) async fn chat_direct_message_send(
     headers: HeaderMap,
     request: Result<Json<ChatDirectMessageSendRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let authority = match direct_authority(&state, &headers) {
+        Ok(authority) => authority,
+        Err(error) => return direct_api_error_response(error),
+    };
+    match request {
+        Ok(Json(request)) => direct_send(authority, request).await,
+        Err(_) => direct_api_error_response(
+            crate::collaboration_direct_messages::DirectApiError::InvalidRequest,
+        ),
+    }
+}
+
+/// Sends one message, or tries one that is on its way again, for Home's own
+/// Chat app.
+pub(super) async fn direct_send_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+    conversation_id: &str,
+    text: &str,
+    request_id: &str,
+    retry_existing: bool,
+) -> Response {
+    let request = ChatDirectMessageSendRequest {
+        request_id: request_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        text: text.to_string(),
+        retry_existing,
+    };
+    match direct_authority_for(state, person) {
+        Ok(authority) => direct_send(authority, request).await,
+        Err(error) => direct_api_error_response(error),
+    }
+}
+
+async fn direct_send(
+    authority: DirectAuthorityContext,
+    request: ChatDirectMessageSendRequest,
+) -> Response {
     let DirectAuthorityContext {
         context,
         service,
         authority,
         authority_app,
-    } = match direct_authority(&state, &headers) {
-        Ok(authority) => authority,
-        Err(error) => return direct_api_error_response(error),
-    };
-    let Json(request) = match request {
-        Ok(request) => request,
-        Err(_) => {
-            return direct_api_error_response(
-                crate::collaboration_direct_messages::DirectApiError::InvalidRequest,
-            )
-        }
-    };
+    } = authority;
     let now = now_ts();
     match service
         .direct_message_service()
@@ -581,29 +753,29 @@ pub(super) struct ChatRoomAttachLibraryBody {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatRoomAccessPolicyBody {
-    allow_guest_invites: bool,
-    allow_member_invites: bool,
-    allow_members_to_host_guests: bool,
+    pub(super) allow_guest_invites: bool,
+    pub(super) allow_member_invites: bool,
+    pub(super) allow_members_to_host_guests: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatRoomMemberInviteBody {
-    contact_id: String,
+    pub(super) contact_id: String,
     #[serde(default)]
-    role: Option<crate::room_service::RoomRole>,
+    pub(super) role: Option<crate::room_service::RoomRole>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatRoomMemberRemoveBody {
-    member_profile_did: String,
+    pub(super) member_profile_did: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatRoomInviteRevokeBody {
-    invite_id: String,
+    pub(super) invite_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -646,10 +818,11 @@ where
     serde_json::from_value(body).map_err(|err| (StatusCode::UNPROCESSABLE_ENTITY, err.to_string()))
 }
 
-pub(super) async fn room_service_summary(State(state): State<GatewayState>) -> Response {
+async fn room_service_summary(state: GatewayState, context: HomeLaunchTokenContext) -> Response {
     let data_dir = state.data_dir.clone();
     let summary_result =
-        tokio::task::spawn_blocking(move || load_room_summary_with_identity(&data_dir)).await;
+        tokio::task::spawn_blocking(move || load_room_summary_with_identity(&data_dir, &context))
+            .await;
     match summary_result {
         Ok(Ok(mut summary)) => {
             summary.transport = room_transport_view(&state);
@@ -682,13 +855,22 @@ pub(super) async fn chat_room_summary(
                     .into_response();
             }
         };
+    chat_summary_for(state, context).await
+}
+
+pub(super) async fn chat_summary_for(
+    state: GatewayState,
+    context: HomeLaunchTokenContext,
+) -> Response {
     if state.collaboration_chat_product_port.is_none() {
         if ensure_admin_context(&state.data_dir, &context).is_ok() {
-            return room_service_summary(State(state)).await;
+            return room_service_summary(state, context).await;
         }
         let data_dir = state.data_dir.clone();
-        let summary_result =
-            tokio::task::spawn_blocking(move || load_room_summary_with_identity(&data_dir)).await;
+        let summary_result = tokio::task::spawn_blocking(move || {
+            load_room_summary_with_identity(&data_dir, &context)
+        })
+        .await;
         return match summary_result {
             Ok(Ok(mut summary)) => {
                 summary.transport = room_transport_view(&state);
@@ -705,7 +887,7 @@ pub(super) async fn chat_room_summary(
         "pending_count": 0,
         "active_session_count": 0,
         "browser_access_allowed": false,
-        "browser_access_block_reason": "Configured collaboration Chat is available only through its signed Home projection.",
+        "browser_access_block_reason": say!("server.configured_collaboration_chat_is_available"),
         "transport": room_transport_view(&state),
     }))
     .into_response()
@@ -869,693 +1051,9 @@ async fn managed_runtime_carrier_bootstrap_from_coords(
     .flatten()
 }
 
-pub(super) async fn chat_room_session_start(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-) -> Response {
-    let launch = match gateway_home_token::require_home_launch_grant(
-        &state.data_dir,
-        &headers,
-        CHAT_ROOM_CAPSULE_ID,
-    ) {
-        Ok(context) => context,
-        Err(err) => return room_service_error_response(err),
-    };
-    let context = launch.context.clone();
-    // Chat asks once, on Community open; a refusal or an open card is kept.
-    use gateway_collaboration_presence::{community_presence_state, request_community_presence};
-    let _ = request_community_presence(&state, &context, false).await;
-    let community_presence = community_presence_state(&state, &context);
-    let secure = request_uses_tls(&headers);
-    let data_dir = state.data_dir.clone();
-    let transport = room_transport_view(&state);
-    let port = state.collaboration_chat_product_port.clone();
-    let discovery_service = state.collaboration_discovery_service.clone();
-    let presence_snapshot = match state.collaboration_presence_product_port.as_ref() {
-        Some(port) => port.authorized_snapshot(now_ts()).await.ok(),
-        None => None,
-    };
-    match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let output = if port.is_some() {
-            start_configured_chat_room_session(&data_dir, &launch)?
-        } else {
-            start_chat_room_session(&data_dir, &launch)?
-        };
-        let configured = port.is_some();
-        let mut poll = match port {
-            Some(port) => port.conversation_poll(&data_dir, &output.token, 0)?,
-            None => crate::room_service::room_poll(&data_dir, &output.token, 0)?,
-        };
-        let mut cards = None;
-        // The configured shared room refreshes only already-verified signed
-        // Profile names here. The plain room keeps its server-stamped
-        // home-session and guest names.
-        if configured {
-            let authority = gateway_home_system::load_configured_contact_authority_for_context(
-                &data_dir,
-                &context,
-                discovery_service.as_ref(),
-            )?;
-            let read_snapshot = match authority.as_ref() {
-                Some(authority) => Some(authority.store.read_only_snapshot()?),
-                None => None,
-            };
-            let contact_snapshot = match read_snapshot.as_ref() {
-                Some(snapshot) => Some(snapshot.snapshot()?),
-                None => None,
-            };
-            let summary = crate::room_service::load_summary(&data_dir).ok();
-            let local_identity = room_local_profile_identity(&data_dir, &context);
-            let names = room_profile_attribution_names_from_snapshot(
-                authority.as_ref(),
-                contact_snapshot.as_ref(),
-                summary.as_ref(),
-                local_identity
-                    .as_ref()
-                    .map(|(did, name)| (did.as_str(), name.as_str())),
-            );
-            apply_profile_attribution_to_room_poll(&mut poll, &names);
-            cards = Some(participant_card_directory(
-                read_snapshot.as_ref(),
-                presence_snapshot.as_ref(),
-                local_identity.as_ref().map(|(did, _)| did.as_str()),
-            )?);
-        }
-        poll.transport = transport;
-        Ok((output, poll, cards))
-    })
-    .await
-    {
-        Ok(Ok((output, poll, cards))) => {
-            let mut poll = GatewayRoomPollView::from(poll);
-            if let Some(cards) = cards.as_ref() {
-                poll.apply_participant_cards(cards);
-            }
-            poll.community_presence = community_presence;
-            let mut response = Json(ChatRoomSessionStartResponse {
-                status: "connected".to_string(),
-                display_name: output.display_name,
-                expires_at: output.expires_at,
-                poll,
-            })
-            .into_response();
-            match set_room_session_cookie_header(&output.token, output.max_age_secs, secure) {
-                Ok(cookie) => {
-                    response.headers_mut().append(SET_COOKIE, cookie);
-                    response
-                }
-                Err(err) => room_service_error_response(err),
-            }
-        }
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_request_approve(
-    State(state): State<GatewayState>,
-    Path(request_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let launch =
-        match require_home_launch_token_binding(&state.data_dir, &headers, &[CHAT_ROOM_CAPSULE_ID])
-        {
-            Ok(launch) => launch,
-            Err(err) => return room_service_error_response(err),
-        };
-    if let Err(err) = ensure_admin_context(&state.data_dir, &launch.context) {
-        return room_service_error_response(err);
-    }
-    if let Err(err) = crate::api::auth_gateway::wallet_action_approval(
-        &state,
-        &launch,
-        headers
-            .get("x-elastos-step-up-token")
-            .and_then(|v| v.to_str().ok()),
-        "inbox.approve",
-        &serde_json::json!({"action_id":format!("room-approve-request:{request_id}")}),
-    ) {
-        return room_service_error_response(err);
-    }
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        ensure_admin_context(&data_dir, &launch.context)?;
-        let outcome = crate::room_service::approve_request(&data_dir, &request_id)?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(outcome)
-    })
-    .await
-    {
-        Ok(Ok(Some(output))) => Json(output).into_response(),
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "web guest request not found").into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_request_deny(
-    State(state): State<GatewayState>,
-    Path(request_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        ensure_admin_context(&data_dir, &context)?;
-        let outcome =
-            crate::room_service::deny_request(&data_dir, &request_id, "Denied from Chat.")?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(outcome)
-    })
-    .await
-    {
-        Ok(Ok(Some(output))) => Json(output).into_response(),
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "web guest request not found").into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_guest_kick(
-    State(state): State<GatewayState>,
-    Path(session_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        ensure_admin_context(&data_dir, &context)?;
-        let outcome = crate::room_service::revoke_guest_session_by_id(&data_dir, &session_id)?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(outcome)
-    })
-    .await
-    {
-        Ok(Ok(Some(output))) => Json(ChatRoomGuestKickResponse {
-            status: "kicked".to_string(),
-            display_name: output.display_name,
-            device_label: output.device_label,
-        })
-        .into_response(),
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "guest session not found").into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_access_policy_update(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let body = match decode_guarded_room_body::<ChatRoomAccessPolicyBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let profile = match trusted_chat_room_profile_authority(&state.data_dir, &context) {
-        Ok(profile) => profile,
-        Err(err) => return room_service_error_response(err),
-    };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
-        let output = crate::room_service::update_room_access_policy(
-            &data_dir,
-            crate::room_service::RoomAccessPolicyUpdateInput {
-                actor_did,
-                allow_guest_invites: body.allow_guest_invites,
-                allow_member_invites: body.allow_member_invites,
-                allow_members_to_host_guests: body.allow_members_to_host_guests,
-            },
-        )?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(output)
-    })
-    .await
-    {
-        Ok(Ok(output)) => Json(output).into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_member_invite(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let body = match decode_guarded_room_body::<ChatRoomMemberInviteBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let profile = match trusted_chat_room_profile_authority(&state.data_dir, &context) {
-        Ok(profile) => profile,
-        Err(err) => return room_service_error_response(err),
-    };
-    let Some(discovery_service) = state.collaboration_discovery_service.as_ref() else {
-        return room_service_error_response(anyhow::anyhow!(
-            "configured collaboration service is unavailable"
-        ));
-    };
-    let authority = match super::gateway_home_system::load_configured_contact_authority_for_context(
-        &state.data_dir,
-        &context,
-        Some(discovery_service),
-    ) {
-        Ok(Some(authority)) => authority,
-        Ok(None) => {
-            return room_service_error_response(anyhow::anyhow!(
-                "accepted Profile contact is unavailable"
-            ))
-        }
-        Err(err) => return room_service_error_response(err),
-    };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        let _ = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
-        let snapshot = authority.store.snapshot()?;
-        let invited_profile_did = snapshot
-            .contacts()
-            .iter()
-            .find(|contact| {
-                super::gateway_home_runtime::home_people_contact_id(contact.remote_profile_did())
-                    == body.contact_id
-            })
-            .map(|contact| contact.remote_profile_did().to_string())
-            .ok_or_else(|| anyhow::anyhow!("accepted contact is unavailable"))?;
-        let output = crate::room_service::invite_room_member(
-            &data_dir,
-            crate::room_service::RoomInviteInput {
-                invited_profile_did,
-                role: body.role.unwrap_or(crate::room_service::RoomRole::Member),
-            },
-            &profile,
-        )?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(output)
-    })
-    .await
-    {
-        Ok(Ok(output)) => Json(output).into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_member_remove(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let body = match decode_guarded_room_body::<ChatRoomMemberRemoveBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let profile = match trusted_chat_room_profile_authority(&state.data_dir, &context) {
-        Ok(profile) => profile,
-        Err(err) => return room_service_error_response(err),
-    };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
-        let output = crate::room_service::remove_room_member(
-            &data_dir,
-            crate::room_service::RoomMemberRemoveInput {
-                actor_did,
-                member_did: body.member_profile_did,
-            },
-        )?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(output)
-    })
-    .await
-    {
-        Ok(Ok(Some(output))) => Json(output).into_response(),
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "room member not found").into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_invite_revoke(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let body = match decode_guarded_room_body::<ChatRoomInviteRevokeBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let profile = match trusted_chat_room_profile_authority(&state.data_dir, &context) {
-        Ok(profile) => profile,
-        Err(err) => return room_service_error_response(err),
-    };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        let actor_did = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
-        let output =
-            crate::room_service::revoke_room_invite(&data_dir, &actor_did, &body.invite_id)?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(output)
-    })
-    .await
-    {
-        Ok(Ok(Some(output))) => Json(output).into_response(),
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "room invite not found").into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_join_invite_create(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let _body = match decode_guarded_room_body::<ChatRoomJoinInviteCreateBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let context =
-        match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID) {
-            Ok(context) => context,
-            Err(err) => return room_service_error_response(err),
-        };
-    let profile = match trusted_chat_room_profile_authority(&state.data_dir, &context) {
-        Ok(profile) => profile,
-        Err(err) => return room_service_error_response(err),
-    };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        let _ = ensure_local_room_owner_or_actor(&data_dir, &context, &profile)?;
-        crate::room_service::export_room_join_invite(
-            &data_dir,
-            crate::room_service::RoomJoinInviteInput {
-                inviter_profile: profile.signed_envelope().clone(),
-            },
-        )
-    })
-    .await
-    {
-        Ok(Ok(output)) => Json(output).into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_join_invite_claim(
-    State(state): State<GatewayState>,
-    Json(_body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    (
-        StatusCode::CONFLICT,
-        "Room join claims are unavailable through this legacy transport path.",
-    )
-        .into_response()
-}
-
-pub(super) async fn chat_room_join_invite_acceptance(
-    State(state): State<GatewayState>,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let body = match decode_guarded_room_body::<ChatRoomJoinInviteAcceptanceBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let data_dir = state.data_dir.clone();
-    match tokio::task::spawn_blocking(move || {
-        let bytes = serde_json::to_vec(&body.acceptance)?;
-        let member = crate::room_service::import_room_acceptance_envelope(&data_dir, &bytes)?;
-        let summary = crate::room_service::load_summary(&data_dir).unwrap_or_default();
-        let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
-        Ok::<_, anyhow::Error>(member)
-    })
-    .await
-    {
-        Ok(Ok(member)) => Json(member).into_response(),
-        Ok(Err(err)) => room_service_error_response(err),
-        Err(err) => room_service_join_error_response(err),
-    }
-}
-
-pub(super) async fn chat_room_join_invite_join(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if state.collaboration_chat_product_port.is_some() {
-        return configured_legacy_room_control_unsupported_response();
-    }
-    let _body = match decode_guarded_room_body::<ChatRoomJoinInviteJoinBody>(body) {
-        Ok(body) => body,
-        Err((status, message)) => return (status, message).into_response(),
-    };
-    let _ = match require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID)
-    {
-        Ok(context) => context,
-        Err(err) => return room_service_error_response(err),
-    };
-    (
-        StatusCode::CONFLICT,
-        "Room join claims are unavailable through this legacy transport path.",
-    )
-        .into_response()
-}
-
-fn load_room_summary_with_identity(
-    data_dir: &std::path::Path,
-) -> anyhow::Result<crate::room_service::RoomSummary> {
-    let identity = room_service_runtime_identity_profile(data_dir);
-    let mut summary = crate::room_service::load_summary(data_dir)?;
-    if let Ok(hosted) = crate::browser_app_hosts::load_browser_app_hosted_endpoint(
-        data_dir,
-        crate::room_service::room_slug(),
-    ) {
-        summary.canonical_hosted_guest_url = hosted.canonical_url;
-        summary.ephemeral_hosted_guest_url = hosted.ephemeral_url;
-    }
-    let access = crate::room_service::local_runtime_access(data_dir, identity.did.as_deref())?;
-    apply_room_access(&mut summary, access);
-    Ok(summary)
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GatewayIdentityProfile {
-    pub did: Option<String>,
-}
-
-pub(crate) fn room_service_runtime_identity_profile(
-    data_dir: &std::path::Path,
-) -> GatewayIdentityProfile {
-    let did = load_existing_gateway_runtime_did(data_dir);
-    GatewayIdentityProfile { did }
-}
-
-struct ChatRoomSessionGrant {
-    token: String,
-    display_name: String,
-    expires_at: u64,
-    max_age_secs: u64,
-}
-
-fn start_chat_room_session(
-    data_dir: &std::path::Path,
-    launch: &RequiredHomeLaunchToken,
-) -> anyhow::Result<ChatRoomSessionGrant> {
-    let context = &launch.context;
-    let (did, handle) = trusted_local_chat_room_principal(data_dir, context)?;
-    let session = crate::room_service::start_local_principal_runtime_session(
-        data_dir,
-        &did,
-        context.principal_id(),
-        &handle,
-        "ElastOS shell",
-        &room_session_authorization(launch),
-    )?;
-    Ok(chat_room_session_grant(session))
-}
-
-fn start_configured_chat_room_session(
-    data_dir: &std::path::Path,
-    launch: &RequiredHomeLaunchToken,
-) -> anyhow::Result<ChatRoomSessionGrant> {
-    let context = &launch.context;
-    let (did, handle) = trusted_configured_chat_profile(data_dir, context)?;
-    let session = crate::room_service::start_configured_collaboration_principal_session(
-        data_dir,
-        &did,
-        context.principal_id(),
-        &handle,
-        "ElastOS shell",
-        &room_session_authorization(launch),
-    )?;
-    Ok(chat_room_session_grant(session))
-}
-
-fn room_session_authorization(
-    launch: &RequiredHomeLaunchToken,
-) -> crate::room_service::RoomSessionAuthorization {
-    crate::room_service::RoomSessionAuthorization {
-        principal_id: launch.context.principal_id().to_string(),
-        session_id: launch.context.session_id().to_string(),
-        proof_binding_id: launch.context.proof_binding_id().map(str::to_string),
-        grant_id: launch.context.grant_id().to_string(),
-        authority_actor: launch.launch_context.authority_actor.clone(),
-        expires_at: launch.expires_at,
-    }
-}
-
-fn trusted_local_chat_room_principal(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
-) -> anyhow::Result<(String, String)> {
-    let profile = trusted_chat_room_profile_authority(data_dir, context)?;
-    Ok((
-        profile.document().profile_did.clone(),
-        profile.document().display_name.clone(),
-    ))
-}
-
-fn trusted_configured_chat_profile(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
-) -> anyhow::Result<(String, String)> {
-    let profile = trusted_chat_room_profile_authority(data_dir, context)?;
-    Ok((
-        profile.document().profile_did.clone(),
-        profile.document().display_name.clone(),
-    ))
-}
-
-pub(super) fn trusted_chat_room_profile_authority(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
-) -> anyhow::Result<crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument> {
-    let localhost_root = context.root().localhost_root();
-    crate::collaboration_profile_authority::load_profile_authority(
-        data_dir,
-        context.principal_id(),
-        localhost_root,
-    )?
-    .ok_or_else(|| anyhow::anyhow!("signed Profile is unavailable"))
-}
-
-fn chat_room_session_grant(
-    session: crate::room_service::LocalRuntimeSessionOutput,
-) -> ChatRoomSessionGrant {
-    ChatRoomSessionGrant {
-        max_age_secs: session.expires_at.saturating_sub(now_ts()),
-        token: session.token,
-        display_name: session.display_name,
-        expires_at: session.expires_at,
-    }
-}
-
-/// The first Admin who acts on a room without an owner becomes its owner.
-pub(super) fn ensure_local_room_owner_or_actor(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
-    profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
-) -> anyhow::Result<String> {
-    let did = profile.document().profile_did.clone();
-    let control = crate::room_service::load_room_control(data_dir)?;
-    if control.owner_did.is_none() {
-        ensure_admin_context(data_dir, context)?;
-        let _ = crate::room_service::seed_room_owner(
-            data_dir,
-            profile,
-            crate::room_service::RoomOwnerSeedInput {
-                title: "Chat".to_string(),
-            },
-        )?;
-    }
-    Ok(did)
-}
-
-fn attach_runtime_token_blocking(
-    client: &reqwest::blocking::Client,
-    coords: &GatewayRuntimeCoords,
-    scope: &str,
-) -> Option<String> {
-    let body: serde_json::Value = client
-        .post(format!("{}/api/auth/attach", coords.api_url))
-        .json(&serde_json::json!({
-            "secret": coords.attach_secret,
-            "scope": scope,
-        }))
-        .send()
-        .ok()?
-        .json()
-        .ok()?;
-    serde_json::from_value::<GatewayAttachResponse>(body)
-        .ok()
-        .map(|resp| resp.token)
-}
+#[path = "gateway_room/owner_answers.rs"]
+mod owner_answers;
+pub(crate) use owner_answers::*;
 
 fn private_carrier_request_blocking(
     client: &reqwest::blocking::Client,
@@ -1584,7 +1082,7 @@ fn private_carrier_request_blocking(
     Ok(body)
 }
 
-fn room_transport_view(state: &GatewayState) -> crate::room_service::RoomTransportView {
+pub(super) fn room_transport_view(state: &GatewayState) -> crate::room_service::RoomTransportView {
     state
         .collaboration_chat_product_port
         .as_ref()
@@ -1594,7 +1092,7 @@ fn room_transport_view(state: &GatewayState) -> crate::room_service::RoomTranspo
             available: false,
             community_joined: None,
             community_state: Some("isolated".to_string()),
-            status: Some("This Home has no chats with other people.".to_string()),
+            status: Some(say!("server.this_home_has_no_chats_with_other_people").to_string()),
             history: None,
         })
 }
@@ -1714,22 +1212,20 @@ pub(super) fn participant_card_directory(
         }
     }
     if let Some(store) = read_snapshot {
-        let snapshot = store.snapshot()?;
-        drop_removed_presence(&mut directory.present, snapshot.removed());
+        drop_removed_presence(&mut directory.present, &store.never_online()?);
         directory.relationships = gateway_home_system::contact_relationships(store, now);
     }
     Ok(directory)
 }
 
-/// A removed contact's later presence does not put them back in the
-/// Community participant list. A new contact request is a separate ask.
+/// The later presence of a removed contact, or of somebody who is blocked, does
+/// not put them back in the Community participant list. A new contact request is
+/// a separate ask.
 fn drop_removed_presence(
     present: &mut std::collections::HashMap<String, PresentMember>,
-    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+    unseen: &std::collections::BTreeSet<String>,
 ) {
-    for contact in removed {
-        present.remove(contact.remote_profile_did());
-    }
+    present.retain(|profile_did, _| !unseen.contains(profile_did));
 }
 
 /// The signed Profile display names this Home holds for Community members,
@@ -1776,7 +1272,7 @@ pub(super) async fn community_member_names(
 /// card directory lists: verified posters in this Community and members
 /// whose Home announced presence. Any other reference resolves to nothing,
 /// so Chat acts only on people it shows.
-async fn resolve_participant_ref(
+pub(super) async fn resolve_participant_ref(
     state: &GatewayState,
     participant_ref: &str,
 ) -> anyhow::Result<Option<String>> {
@@ -1786,12 +1282,13 @@ async fn resolve_participant_ref(
         .find(|member_did| home_people_contact_id(member_did) == participant_ref))
 }
 
-const PARTICIPANT_NOT_LISTED: &str = "This person is no longer listed in Community.";
+pub(super) const PARTICIPANT_NOT_LISTED: &str =
+    say!("server.this_person_is_no_longer_listed_in_community");
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChatRoomContactRequestBody {
-    participant_ref: String,
+    pub(super) participant_ref: String,
 }
 
 /// Sends a contact request to a Community participant chosen on their
@@ -1811,10 +1308,18 @@ pub(super) async fn chat_room_contact_request(
             Ok(context) => context,
             Err(err) => return room_service_error_response(err),
         };
+    chat_contact_request_for(&state, context, &body.participant_ref).await
+}
+
+pub(super) async fn chat_contact_request_for(
+    state: &GatewayState,
+    context: HomeLaunchTokenContext,
+    participant_ref: &str,
+) -> Response {
     let Some(service) = state.collaboration_discovery_service.clone() else {
         return (
             StatusCode::CONFLICT,
-            "Contacts are unavailable on this Home.",
+            say!("server.contacts_are_unavailable_on_this_home"),
         )
             .into_response();
     };
@@ -1827,7 +1332,7 @@ pub(super) async fn chat_room_contact_request(
         Ok(None) => {
             return (
                 StatusCode::CONFLICT,
-                "Create your Profile before adding contacts.",
+                say!("server.create_your_profile_before_adding_contacts"),
             )
                 .into_response()
         }
@@ -1843,13 +1348,13 @@ pub(super) async fn chat_room_contact_request(
             crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
         ));
     }
-    let community_names = match community_member_names(&state, now).await {
+    let community_names = match community_member_names(state, now).await {
         Ok(names) => names,
         Err(err) => return room_service_error_response(err),
     };
     let Some(member_did) = community_names
         .keys()
-        .find(|member_did| home_people_contact_id(member_did) == body.participant_ref)
+        .find(|member_did| home_people_contact_id(member_did) == participant_ref)
         .cloned()
     else {
         return (StatusCode::CONFLICT, PARTICIPANT_NOT_LISTED).into_response();
@@ -1868,11 +1373,9 @@ pub(super) async fn chat_room_contact_request(
         .visible_people()
         .iter()
         .find(|person| person.profile_did() == member_did);
-    if listed.is_some() {
-        service
-            .check_profile_relay_support(authority.store.as_ref(), &authority.profile, now)
-            .await;
-    }
+    service
+        .check_profile_relay_support(authority.store.as_ref(), &authority.profile, now)
+        .await;
     if let (true, Some(person), true) = (
         addable,
         listed,
@@ -1887,44 +1390,23 @@ pub(super) async fn chat_room_contact_request(
             )
             .await
         {
-            Ok(()) => gateway_home_system::contact_request_answer(
+            Ok(()) => contact_request_answer(
                 &crate::collaboration_discovery_runtime::ProfileContactRequestOutcome::Requested,
                 Some(person.display_name()),
             ),
             Err(err) => room_service_error_response(err),
         };
     }
-    gateway_home_system::send_profile_contact_request_response(
+    send_checked_contact_request(
         &service,
-        &state,
+        state,
         &community_names,
         &context,
         &authority,
-        &member_did,
+        (&member_did, None),
+        now,
     )
     .await
-}
-
-/// `POST /api/apps/chat-room/contacts/profile-id {participant_ref}` →
-/// `{profile_id}`: the DID of a person Chat lists, released only when
-/// someone asks to copy it from that person's card.
-pub(super) async fn chat_room_contact_profile_id(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    Json(body): Json<ChatRoomContactRequestBody>,
-) -> Response {
-    if let Err(err) =
-        require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID)
-    {
-        return room_service_error_response(err);
-    }
-    match resolve_participant_ref(&state, &body.participant_ref).await {
-        Ok(Some(profile_id)) => {
-            Json(serde_json::json!({ "profile_id": profile_id })).into_response()
-        }
-        Ok(None) => (StatusCode::CONFLICT, PARTICIPANT_NOT_LISTED).into_response(),
-        Err(err) => room_service_error_response(err),
-    }
 }
 
 /// Binds configured shared-room attribution to signed Profile identity.
@@ -1993,7 +1475,7 @@ fn validate_room_send_request_id(request_id: &str) -> anyhow::Result<()> {
 fn configured_attachment_unsupported_response() -> Response {
     (
         StatusCode::CONFLICT,
-        "Attachments are not supported in configured collaboration Chat.",
+        say!("server.attachments_are_not_supported_in_configured"),
     )
         .into_response()
 }
@@ -2001,9 +1483,72 @@ fn configured_attachment_unsupported_response() -> Response {
 pub(super) fn configured_legacy_room_control_unsupported_response() -> Response {
     (
         StatusCode::CONFLICT,
-        "Legacy room controls are unavailable in configured collaboration Chat.",
+        say!("server.legacy_room_controls_are_unavailable_in"),
     )
         .into_response()
+}
+
+fn leave_configured_chat(
+    data_dir: &std::path::Path,
+    person: &ChatPerson,
+) -> anyhow::Result<Option<crate::room_service::LocalRuntimeSessionOutput>> {
+    let (did, _) = trusted_configured_chat_profile(data_dir, &person.context)?;
+    crate::room_service::leave_configured_collaboration_principal_session(
+        data_dir,
+        &did,
+        person.context.principal_id(),
+        &room_session_authorization(person),
+    )
+}
+
+/// Whether people without a Home may ask to join the room with its link. Only
+/// an admin of this Home opens or closes that door.
+pub(super) async fn chat_web_door_for(
+    state: &GatewayState,
+    context: HomeLaunchTokenContext,
+    open: bool,
+) -> Response {
+    if state.collaboration_chat_product_port.is_some() {
+        return configured_legacy_room_control_unsupported_response();
+    }
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        ensure_admin_context(&data_dir, &context)?;
+        // Guests come to a person, as those with an invitation do.
+        let opener = open.then(|| {
+            let profile = trusted_chat_room_profile_authority(&data_dir, &context)?;
+            ensure_local_room_owner_or_actor(&data_dir, &context, &profile)
+        });
+        let opener = opener.transpose()?;
+        let opener = opener.as_deref().map(|host| (host, context.principal_id()));
+        let refused = crate::room_service::set_web_door(&data_dir, opener)?;
+        // Inbox asks only about those who still wait. The door is set whether
+        // or not that can be written now.
+        if let Ok(summary) = crate::room_service::load_summary(&data_dir) {
+            let _ = crate::notifications::sync_room_notifications(&data_dir, &summary);
+        }
+        Ok(refused)
+    })
+    .await
+    {
+        Ok(Ok(None)) => Json(serde_json::json!({ "open": open })).into_response(),
+        Ok(Ok(Some(why))) => (StatusCode::CONFLICT, why).into_response(),
+        Ok(Err(err)) => room_service_error_response(err),
+        Err(err) => room_service_join_error_response(err),
+    }
+}
+
+/// Home's own Chat app ended for this person.
+#[cfg(unix)]
+pub(super) fn chat_leave_for(state: &GatewayState, person: &ChatPerson) -> anyhow::Result<()> {
+    if state.collaboration_chat_product_port.is_some() {
+        return leave_configured_chat(&state.data_dir, person).map(|_| ());
+    }
+    crate::room_service::close_local_principal_runtime_session(
+        &state.data_dir,
+        person.context.principal_id(),
+        &room_session_authorization(person),
+    )
 }
 
 pub(super) async fn room_service_session_leave(
@@ -2021,22 +1566,9 @@ pub(super) async fn room_service_session_leave(
             Ok(context) => context,
             Err(err) => return room_service_error_response(err),
         };
-        let context = launch.context.clone();
-        let authorization = room_session_authorization(&launch);
-        let (did, _) = match trusted_configured_chat_profile(&data_dir, &context) {
-            Ok(principal) => principal,
-            Err(err) => return room_service_error_response(err),
-        };
-        let principal_id = context.principal_id().to_string();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::room_service::leave_configured_collaboration_principal_session(
-                &data_dir,
-                &did,
-                &principal_id,
-                &authorization,
-            )
-        })
-        .await;
+        let person = ChatPerson::of(&launch);
+        let result =
+            tokio::task::spawn_blocking(move || leave_configured_chat(&data_dir, &person)).await;
         return match result {
             Ok(Ok(_)) => {
                 let mut response =
@@ -2063,23 +1595,29 @@ pub(super) async fn room_service_session_leave(
         Ok(token) => token,
         Err(err) => return room_service_error_response(err),
     };
-    match tokio::task::spawn_blocking(move || crate::room_service::leave_session(&data_dir, &token))
+    let clear_guest = guest_cookie_header(&headers, &token, 0, secure);
+    match tokio::task::spawn_blocking(move || crate::room_service::close_session(&data_dir, &token))
         .await
     {
-        Ok(Ok(object)) => {
-            let mut response = Json(object).into_response();
+        Ok(Ok(left)) => {
+            let guest = left.is_some().then_some(clear_guest);
+            let mut response = match left {
+                Some(object) => Json(object).into_response(),
+                None => Json(serde_json::json!({"status": "disconnected"})).into_response(),
+            };
             let clear_room_cookie = match clear_room_session_cookie_header(secure) {
                 Ok(value) => value,
                 Err(err) => return room_service_error_response(err),
             };
-            let clear_browser_cookie = match clear_browser_session_cookie_header(secure) {
-                Ok(value) => value,
-                Err(err) => return room_service_error_response(err),
-            };
             response.headers_mut().append(SET_COOKIE, clear_room_cookie);
-            response
-                .headers_mut()
-                .append(SET_COOKIE, clear_browser_cookie);
+            // Only the cookie of this very guest. This answer can come late, when the
+            // browser has let somebody else in already.
+            if let Some(cookie) = guest {
+                match cookie {
+                    Ok(value) => response.headers_mut().append(SET_COOKIE, value),
+                    Err(err) => return room_service_error_response(err),
+                };
+            }
             response
         }
         Ok(Err(err)) => room_service_error_response(err),
@@ -2093,16 +1631,8 @@ pub(super) async fn room_service_poll(
     Json(body): Json<RoomPollBody>,
 ) -> Response {
     let data_dir = state.data_dir.clone();
-    let transport = room_transport_view(&state);
-    let port = state.collaboration_chat_product_port.clone();
-    let discovery_service = state.collaboration_discovery_service.clone();
-    let presence_snapshot = match state.collaboration_presence_product_port.as_ref() {
-        Some(port) => port.authorized_snapshot(now_ts()).await.ok(),
-        None => None,
-    };
-    let mut launch_context = None;
-    let mut reader_profile = None;
-    let token = match port.as_ref() {
+    let mut reader = None;
+    let token = match state.collaboration_chat_product_port.as_ref() {
         Some(_) => {
             let launch = match gateway_home_token::require_home_launch_grant(
                 &data_dir,
@@ -2113,19 +1643,18 @@ pub(super) async fn room_service_poll(
                 Err(err) => return room_service_error_response(err),
             };
             let context = launch.context.clone();
-            launch_context = Some(context.clone());
             let profile = match trusted_chat_room_profile_authority(&data_dir, &context) {
                 Ok(profile) => profile,
                 Err(err) => return room_service_error_response(err),
             };
             let did = profile.document().profile_did.clone();
-            reader_profile = Some(profile);
+            reader = Some((context.clone(), profile));
             let session =
                 match crate::room_service::resolve_configured_collaboration_principal_session(
                     &data_dir,
                     &did,
                     context.principal_id(),
-                    &room_session_authorization(&launch),
+                    &room_session_authorization(&ChatPerson::of(&launch)),
                 ) {
                     Ok(session) => session,
                     Err(err) => return room_service_error_response(err),
@@ -2145,22 +1674,77 @@ pub(super) async fn room_service_poll(
             Err(err) => return room_service_error_response(err),
         },
     };
+    let guest = reader.is_none().then(|| token.clone());
+    let mut response = room_poll(&state, reader, token, body.since, body.mark_read).await;
+    if let Some(token) = guest {
+        crate::api::browser_sessions::name_guest_session(&mut response, &token);
+        if body.since == 0 {
+            for cookie in clear_ended_guests(&state.data_dir, &headers).await {
+                response.headers_mut().append(SET_COOKIE, cookie);
+            }
+        }
+    }
+    response
+}
+
+/// The shared conversation, for Home's own Chat app.
+#[cfg(unix)]
+pub(super) async fn room_poll_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+    mark_read: bool,
+) -> Response {
+    let token = match room_token_for(state, person) {
+        Ok(token) => token,
+        Err(err) => return room_service_error_response(err),
+    };
+    let reader = match state.collaboration_chat_product_port.as_ref() {
+        Some(_) => match trusted_chat_room_profile_authority(&state.data_dir, &person.context) {
+            Ok(profile) => Some((person.context.clone(), profile)),
+            Err(err) => return room_service_error_response(err),
+        },
+        None => None,
+    };
+    room_poll(state, reader, token, 0, mark_read).await
+}
+
+/// `reader` is the person with their signed Profile. The room of this Home
+/// alone has none.
+async fn room_poll(
+    state: &GatewayState,
+    reader: Option<(
+        HomeLaunchTokenContext,
+        crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
+    )>,
+    token: String,
+    since: u64,
+    mark_read: bool,
+) -> Response {
+    let data_dir = state.data_dir.clone();
+    let transport = room_transport_view(state);
+    let port = state.collaboration_chat_product_port.clone();
+    let discovery_service = state.collaboration_discovery_service.clone();
+    let presence_snapshot = match state.collaboration_presence_product_port.as_ref() {
+        Some(port) => port.authorized_snapshot(now_ts()).await.ok(),
+        None => None,
+    };
+    let (launch_context, reader_profile) = reader.unzip();
     let community_presence = launch_context.as_ref().and_then(|context| {
-        gateway_collaboration_presence::community_presence_state(&state, context)
+        gateway_collaboration_presence::community_presence_state(state, context)
     });
     match tokio::task::spawn_blocking(move || {
         let mut poll = match port {
             Some(port) => port.conversation_poll_with_read_intent(
                 &data_dir,
                 &token,
-                body.since,
+                since,
                 reader_profile
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Chat reader Profile is unavailable"))?,
-                body.mark_read,
+                mark_read,
                 now_ts(),
             )?,
-            None => crate::room_service::room_poll(&data_dir, &token, body.since)?,
+            None => crate::room_service::room_poll(&data_dir, &token, since)?,
         };
         let mut cards = None;
         // The configured shared room refreshes only already-verified signed
@@ -2229,6 +1813,48 @@ pub(super) async fn room_service_poll(
     }
 }
 
+/// Everything that the shared conversation holds for this person now, as a poll
+/// gives it. `None` while Chat has not opened it yet. Nothing is marked as read.
+pub(super) fn shared_texts(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    launch: &RequiredHomeLaunchToken,
+) -> Option<Vec<crate::room_service::ConversationObjectView>> {
+    let data_dir = &state.data_dir;
+    let poll = || -> anyhow::Result<_> {
+        let Some(port) = state.collaboration_chat_product_port.as_ref() else {
+            let token = chat_room_access_token_from_headers(data_dir, headers)?;
+            return crate::room_service::room_poll(data_dir, &token, 0);
+        };
+        let profile = trusted_chat_room_profile_authority(data_dir, &launch.context)?;
+        let session = crate::room_service::resolve_configured_collaboration_principal_session(
+            data_dir,
+            &profile.document().profile_did,
+            launch.context.principal_id(),
+            &room_session_authorization(&ChatPerson::of(launch)),
+        )?;
+        port.conversation_poll(data_dir, &session.token, 0)
+    };
+    poll().ok().map(|poll| poll.objects)
+}
+
+/// The same for the person who opened Home's own Chat app.
+#[cfg(unix)]
+pub(super) fn shared_texts_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+) -> Option<Vec<crate::room_service::ConversationObjectView>> {
+    let data_dir = &state.data_dir;
+    let poll = || -> anyhow::Result<_> {
+        let token = room_token_for(state, person)?;
+        match state.collaboration_chat_product_port.as_ref() {
+            Some(port) => port.conversation_poll(data_dir, &token, 0),
+            None => crate::room_service::room_poll(data_dir, &token, 0),
+        }
+    };
+    poll().ok().map(|poll| poll.objects)
+}
+
 fn chat_send_now(data_dir: &std::path::Path) -> u64 {
     #[cfg(test)]
     if let Some(frozen) = crate::api::gateway::gateway_tests::seams::chat_send_clock(data_dir) {
@@ -2248,8 +1874,7 @@ pub(super) async fn room_service_objects_send(
         return room_service_error_response(err);
     }
     let data_dir = state.data_dir.clone();
-    let port = state.collaboration_chat_product_port.clone();
-    let launch = match port.as_ref() {
+    let launch = match state.collaboration_chat_product_port.as_ref() {
         Some(_) => {
             match gateway_home_token::require_home_launch_grant(
                 &data_dir,
@@ -2262,7 +1887,93 @@ pub(super) async fn room_service_objects_send(
         }
         None => None,
     };
-    let context = launch.as_ref().map(|launch| launch.context.clone());
+    let sender = match launch.as_ref() {
+        Some(launch) => RoomSender::Person(Box::new(ChatPerson::of(launch))),
+        None => match chat_room_access_token_from_headers(&data_dir, &headers) {
+            Ok(token) => RoomSender::Session {
+                who: token.clone(),
+                token,
+            },
+            Err(err) => return room_service_error_response(err),
+        },
+    };
+    room_send(&state, sender, body).await
+}
+
+/// A message to the shared conversation, for Home's own Chat app.
+#[cfg(unix)]
+pub(super) async fn room_send_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+    text: &str,
+    request_id: &str,
+) -> Response {
+    if let Err(err) = validate_room_send_request_id(request_id) {
+        return room_service_error_response(err);
+    }
+    let body = RoomSendBody {
+        request_id: request_id.to_string(),
+        body: text.to_string(),
+    };
+    if state.collaboration_chat_product_port.is_some() {
+        return room_send(state, RoomSender::Person(Box::new(person.clone())), body).await;
+    }
+    match room_token_for(state, person) {
+        Ok(token) => {
+            let who = person.context.principal_id().to_string();
+            room_send(state, RoomSender::Session { token, who }, body).await
+        }
+        Err(err) => room_service_error_response(err),
+    }
+}
+
+enum RoomSender {
+    /// To Community, signed with their Profile.
+    Person(Box<ChatPerson>),
+    /// To the room of this Home alone, as whoever has this session. A person of
+    /// this Home gets a new one now and then, and stays the same sender.
+    Session { token: String, who: String },
+}
+
+/// Keep the last 512 answers in memory as before. The room itself also
+/// recognizes each request for as long as it keeps the message.
+fn append_once(
+    data_dir: &std::path::Path,
+    (token, who): (&str, &str),
+    body: &RoomSendBody,
+    append: impl FnOnce(&str) -> anyhow::Result<crate::room_service::ConversationObjectView>,
+) -> anyhow::Result<crate::room_service::ConversationObjectView> {
+    use crate::room_service::ConversationObjectView;
+    const MOST: usize = 512;
+    type Taken = std::collections::VecDeque<(String, String, ConversationObjectView)>;
+    static TAKEN: std::sync::Mutex<Taken> = std::sync::Mutex::new(Taken::new());
+    let name = format!("{} {who} {}", data_dir.display(), body.request_id);
+    // Held while it is stored: the second of two at once finds the first.
+    let mut taken = TAKEN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, text, object)) = taken.iter().find(|(known, ..)| *known == name) {
+        anyhow::ensure!(
+            *text == body.body,
+            "this request_id was used for another message"
+        );
+        // Whoever was removed since then hears no more of the room.
+        crate::room_service::room_poll(data_dir, token, object.seq)?;
+        return Ok(object.clone());
+    }
+    let object = append(&body.body)?;
+    if taken.len() >= MOST {
+        taken.pop_front();
+    }
+    taken.push_back((name, body.body.clone(), object.clone()));
+    Ok(object)
+}
+
+async fn room_send(state: &GatewayState, sender: RoomSender, body: RoomSendBody) -> Response {
+    let data_dir = state.data_dir.clone();
+    let port = state.collaboration_chat_product_port.clone();
+    let context = match &sender {
+        RoomSender::Person(person) => Some(person.context.clone()),
+        RoomSender::Session { .. } => None,
+    };
     let profile = match context.as_ref() {
         Some(context) => {
             match gateway_home_system::load_profile_authority_for_context(&data_dir, context) {
@@ -2277,15 +1988,14 @@ pub(super) async fn room_service_objects_send(
         }
         None => None,
     };
-    let token = match launch.as_ref() {
-        Some(launch) => match start_configured_chat_room_session(&data_dir, launch) {
-            Ok(session) => session.token,
-            Err(err) => return room_service_error_response(err),
-        },
-        None => match chat_room_access_token_from_headers(&data_dir, &headers) {
-            Ok(token) => token,
-            Err(err) => return room_service_error_response(err),
-        },
+    let (token, sender) = match sender {
+        RoomSender::Person(person) => {
+            match start_configured_chat_room_session(&data_dir, &person) {
+                Ok(session) => (session.token, String::new()),
+                Err(err) => return room_service_error_response(err),
+            }
+        }
+        RoomSender::Session { token, who } => (token, who),
     };
     let now = chat_send_now(&data_dir);
     match tokio::task::spawn_blocking(move || match (port, context, profile) {
@@ -2299,7 +2009,9 @@ pub(super) async fn room_service_objects_send(
             let prepared = port.prepare_message(operation, &body.body, &profile, now)?;
             port.project_prepared_message(&data_dir, &prepared, Some(&token))
         }
-        (None, None, None) => crate::room_service::append_object(&data_dir, &token, &body.body),
+        (None, None, None) => append_once(&data_dir, (&token, &sender), &body, |text| {
+            crate::room_service::append_requested(&data_dir, &token, text, &body.request_id)
+        }),
         _ => anyhow::bail!("Chat collaboration authority is inconsistent"),
     })
     .await
@@ -2406,7 +2118,7 @@ mod community_file_post_tests {
         ))
         .unwrap();
         for (bytes, size) in cases {
-            let (body, name) = super::community_file_post("notes.txt", bytes, cid);
+            let (body, name) = super::file_post("notes.txt", bytes, cid);
             assert_eq!(body, format!("notes.txt · {size} · elastos://{cid}"));
             assert_eq!(name, "notes.txt");
         }
@@ -2415,18 +2127,18 @@ mod community_file_post_tests {
     #[test]
     fn a_file_post_is_one_exact_line_within_the_body_limit() {
         let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-        let (body, name) = super::community_file_post("a\nb\tc.txt", 30, cid);
+        let (body, name) = super::file_post("a\nb\tc.txt", 30, cid);
         assert_eq!(body, format!("a b c.txt · 30 B · elastos://{cid}"));
         assert_eq!(name, "a b c.txt");
         let long = "x".repeat(2_100);
-        let (body, name) = super::community_file_post(&long, 3_565_158, cid);
+        let (body, name) = super::file_post(&long, 3_565_158, cid);
         assert_eq!(
             body.chars().count(),
             crate::room_service::MAX_OBJECT_BODY_LEN
         );
         assert!(name.ends_with('…'));
         assert!(body.ends_with(&format!(" · 3.6 MB · elastos://{cid}")));
-        let (body, _) = super::community_file_post(&"y".repeat(300), 1024, cid);
+        let (body, _) = super::file_post(&"y".repeat(300), 1024, cid);
         assert_eq!(
             body,
             format!("{} · 1.0 KB · elastos://{cid}", "y".repeat(300))
@@ -2434,9 +2146,10 @@ mod community_file_post_tests {
     }
 }
 
-/// The Community post for one attached file: `<name> · <size> · elastos://<cid>`,
-/// one line, within the Chat body limit (the name gives way).
-fn community_file_post(name: &str, size_bytes: u64, cid: &str) -> (String, String) {
+/// The message for one file, in Community and to one person:
+/// `<name> · <size> · elastos://<cid>`, one line, within the Chat body limit
+/// (the name gives way).
+pub(super) fn file_post(name: &str, size_bytes: u64, cid: &str) -> (String, String) {
     let name: String = name
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -2489,7 +2202,10 @@ pub(super) async fn chat_room_attach_library(
         return attach_library_response(
             StatusCode::CONFLICT,
             None,
-            attach_library_error_body("unsupported", "Files can be posted only in Community."),
+            attach_library_error_body(
+                "unsupported",
+                say!("server.files_can_be_posted_only_in_community"),
+            ),
         );
     };
     let launch = match gateway_home_token::require_home_launch_grant(
@@ -2500,7 +2216,56 @@ pub(super) async fn chat_room_attach_library(
         Ok(context) => context,
         Err(err) => return attach_library_chat_error(err),
     };
-    let context = launch.context.clone();
+    attach_library(&state, &ChatPerson::of(&launch), body, port, registry).await
+}
+
+/// Posts one of the person's own Library files to Community, for Home's own
+/// Chat app.
+#[cfg(unix)]
+pub(super) async fn attach_library_for(
+    state: &GatewayState,
+    person: &ChatPerson,
+    uri: &str,
+    if_revision: Option<String>,
+    request_id: &str,
+) -> Response {
+    if let Err(err) = validate_room_send_request_id(request_id) {
+        return attach_library_response(
+            StatusCode::BAD_REQUEST,
+            None,
+            attach_library_error_body("invalid_request", &err.to_string()),
+        );
+    }
+    let (Some(port), Some(registry)) = (
+        state.collaboration_chat_product_port.clone(),
+        state.provider_registry.clone(),
+    ) else {
+        return attach_library_response(
+            StatusCode::CONFLICT,
+            None,
+            attach_library_error_body(
+                "unsupported",
+                say!("server.files_can_be_posted_only_in_community"),
+            ),
+        );
+    };
+    let body = ChatRoomAttachLibraryBody {
+        uri: uri.to_string(),
+        if_revision,
+        request_id: request_id.to_string(),
+    };
+    attach_library(state, person, body, port, registry).await
+}
+
+async fn attach_library(
+    state: &GatewayState,
+    person: &ChatPerson,
+    body: ChatRoomAttachLibraryBody,
+    port: crate::collaboration_product::CollaborationChatProductPort,
+    registry: Arc<elastos_runtime::provider::ProviderRegistry>,
+) -> Response {
+    let data_dir = state.data_dir.clone();
+    let context = person.context.clone();
     let profile = match gateway_home_system::load_profile_authority_for_context(&data_dir, &context)
     {
         Ok(Some(profile)) => profile,
@@ -2509,7 +2274,7 @@ pub(super) async fn chat_room_attach_library(
         }
         Err(err) => return attach_library_chat_error(err),
     };
-    let token = match start_configured_chat_room_session(&data_dir, &launch) {
+    let token = match start_configured_chat_room_session(&data_dir, person) {
         Ok(session) => session.token,
         Err(err) => return attach_library_chat_error(err),
     };
@@ -2548,8 +2313,7 @@ pub(super) async fn chat_room_attach_library(
         }
         Err(err) => return attach_library_publish_error(err),
     };
-    let (post, name) =
-        community_file_post(&publication.name, publication.size_bytes, &publication.cid);
+    let (post, name) = file_post(&publication.name, publication.size_bytes, &publication.cid);
     let size_bytes = publication.size_bytes;
     let principal_id = context.principal_id().to_string();
     let now = chat_send_now(&data_dir);
@@ -2583,7 +2347,7 @@ pub(super) async fn chat_room_attach_library(
     let (status, retry_after, _) = room_service_error_parts(&failure);
     let mut body = attach_library_error_body(
         "post_failed",
-        "Your file is published, but the post did not go through. Try again.",
+        say!("server.your_file_is_published_but_the_post_did_not"),
     );
     body["data"] = serde_json::json!({
         "publication": publication.data,
@@ -2669,11 +2433,12 @@ pub(super) async fn room_service_attachment_get(
                 HeaderValue::from_str(&attachment.mime_type)
                     .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
             );
-            let disposition = if attachment.is_image || attachment.is_audio || attachment.is_video {
-                "inline"
-            } else {
-                "attachment"
-            };
+            // A drawing can hold programs, so it is a file to save and never a
+            // page of this Home. The policy below holds for all of them.
+            let plain_media = attachment.is_audio
+                || attachment.is_video
+                || attachment.is_image && !attachment.mime_type.starts_with("image/svg");
+            let disposition = if plain_media { "inline" } else { "attachment" };
             let content_disposition = format!(
                 "{}; filename=\"{}\"",
                 disposition,
@@ -2685,6 +2450,14 @@ pub(super) async fn room_service_attachment_get(
                     .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
             );
             headers.insert("cache-control", HeaderValue::from_static("no-store"));
+            headers.insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                "content-security-policy",
+                HeaderValue::from_static("sandbox; default-src 'none'; media-src 'self'"),
+            );
             (StatusCode::OK, headers, bytes).into_response()
         }
         Ok(Err(err)) => room_service_error_response(err),
@@ -2710,6 +2483,57 @@ pub(crate) fn set_room_session_cookie_header(
         value.push_str("; Secure");
     }
     HeaderValue::from_str(&value).map_err(|err| anyhow::anyhow!("invalid Set-Cookie header: {err}"))
+}
+
+/// How the cookies of this Home's guests begin. A browser gives them to each Home on
+/// the same computer, whatever its port.
+fn guest_cookies(headers: &HeaderMap) -> anyhow::Result<String> {
+    let home = gateway_home_token::home_session_cookie_name(headers)?;
+    Ok(format!(
+        "{BROWSER_SESSION_COOKIE}-{}-",
+        &home[home.len() - 16..]
+    ))
+}
+
+/// The cookie of this one guest, for the room alone. None at all when it has no time left.
+pub(crate) fn guest_cookie_header(
+    headers: &HeaderMap,
+    token: &str,
+    max_age_secs: u64,
+    secure: bool,
+) -> anyhow::Result<HeaderValue> {
+    let begins = guest_cookies(headers)?;
+    let session = crate::room_service::session_public_id(token);
+    let token = if max_age_secs == 0 { "" } else { token };
+    let mut value = format!(
+        "{begins}{session}={token}; Max-Age={max_age_secs}; Path=/api/apps/chat-room; HttpOnly; SameSite=Lax"
+    );
+    if secure {
+        value.push_str("; Secure");
+    }
+    HeaderValue::from_str(&value).map_err(|err| anyhow::anyhow!("invalid Set-Cookie header: {err}"))
+}
+
+/// Takes away the cookies of guests whose session is over. When nobody can say which
+/// those are, all stay.
+async fn clear_ended_guests(data_dir: &std::path::Path, headers: &HeaderMap) -> Vec<HeaderValue> {
+    let Ok(begins) = guest_cookies(headers) else {
+        return Vec::new();
+    };
+    let tokens = cookies(headers).filter(|(name, _)| name.starts_with(&begins));
+    let tokens: Vec<_> = tokens.map(|(_, token)| token.to_string()).collect();
+    let data_dir = data_dir.to_path_buf();
+    let ended = tokio::task::spawn_blocking(move || {
+        crate::room_service::ended_sessions(&data_dir, tokens).unwrap_or_default()
+    });
+    let secure = request_uses_tls(headers);
+    let clear = |token: &String| guest_cookie_header(headers, token, 0, secure).ok();
+    ended
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(clear)
+        .collect()
 }
 
 pub(crate) fn set_browser_session_cookie_header(
@@ -2742,7 +2566,21 @@ pub(crate) fn clear_browser_session_cookie_header(secure: bool) -> anyhow::Resul
     HeaderValue::from_str(&value).map_err(|err| anyhow::anyhow!("invalid Set-Cookie header: {err}"))
 }
 
-fn room_session_token_from_headers(headers: &HeaderMap) -> anyhow::Result<String> {
+/// The session of a call. One of a guest's page is for the guest that the page names, or
+/// for nobody, whoever else is signed in or let in from this browser. A page that is
+/// opened anew names nobody yet: it is the guest who was let in last.
+pub(super) fn room_session_token_from_headers(headers: &HeaderMap) -> anyhow::Result<String> {
+    if let Some(named) = headers.get(crate::api::browser_sessions::GUEST_SESSION) {
+        let named = named.to_str().unwrap_or_default();
+        let own = format!("{}{named}", guest_cookies(headers)?);
+        return [own.as_str(), BROWSER_SESSION_COOKIE]
+            .iter()
+            .filter_map(|name| cookie_value_from_headers(headers, name))
+            .find(|token| {
+                named.is_empty() || crate::room_service::session_public_id(token) == named
+            })
+            .ok_or_else(|| anyhow::anyhow!("invalid or expired session"));
+    }
     if let Ok(token) = bearer_token_from_headers(headers) {
         return Ok(token);
     }
@@ -2775,26 +2613,23 @@ fn chat_room_access_token_from_headers(
     if headers.contains_key("x-elastos-home-token") {
         let launch =
             gateway_home_token::require_home_launch_grant(data_dir, headers, CHAT_ROOM_CAPSULE_ID)?;
-        return Ok(start_chat_room_session(data_dir, &launch)?.token);
+        return Ok(start_chat_room_session(data_dir, &ChatPerson::of(&launch))?.token);
     }
     room_session_token_from_headers(headers)
 }
 
+/// A connection may bring its cookies in several headers.
+fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    let all = headers.get_all(COOKIE).iter();
+    all.filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| (name.trim(), value.trim()))
+}
+
 pub(crate) fn cookie_value_from_headers(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookie_header| {
-            cookie_header.split(';').map(str::trim).find_map(|entry| {
-                let (key, value) = entry.split_once('=')?;
-                if key.trim() == name {
-                    Some(value.trim().to_string())
-                } else {
-                    None
-                }
-            })
-        })
-        .filter(|value| !value.is_empty())
+    let value = cookies(headers).find(|(key, _)| *key == name)?.1;
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn bearer_token_from_headers(headers: &HeaderMap) -> anyhow::Result<String> {
@@ -2846,7 +2681,9 @@ fn room_service_error_parts(err: &anyhow::Error) -> (StatusCode, Option<u64>, St
             | ProfileContactRequestRefusal::OwnDeviceId
             | ProfileContactRequestRefusal::OtherHomeDeviceId => StatusCode::BAD_REQUEST,
             ProfileContactRequestRefusal::TooManyWaiting
+            | ProfileContactRequestRefusal::Blocked
             | ProfileContactRequestRefusal::CommunityLeft
+            | ProfileContactRequestRefusal::ClockWentBack
             | ProfileContactRequestRefusal::Undeliverable => StatusCode::CONFLICT,
         };
         return (status, None, refusal.to_string());
@@ -2980,15 +2817,7 @@ mod removed_presence_name_tests {
                 last_seen_at: 11,
             },
         );
-        drop_removed_presence(
-            &mut present,
-            &[
-                crate::collaboration_contact_store::CollaborationRemovedContact::for_test(
-                    "did:key:zbob",
-                    "Bob",
-                ),
-            ],
-        );
+        drop_removed_presence(&mut present, &["did:key:zbob".to_string()].into());
         assert!(!present.contains_key("did:key:zbob"));
         assert_eq!(present["did:key:zalice"].display_name, "Alice");
         assert_eq!(present["did:key:zalice"].last_seen_at, 11);

@@ -311,6 +311,32 @@ impl IdentityFiles {
     }
 }
 
+/// `device.key` with the checks of [`IdentityFiles::read`] and without its lock.
+#[cfg(unix)]
+pub(super) fn read_device_key_without_lock(
+    data_dir: &Path,
+) -> anyhow::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    let root = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(data_dir)?;
+    validate_data_root(&root.metadata()?)?;
+    let directory = open_at(&root, c"identity", libc::O_RDONLY | libc::O_DIRECTORY)?;
+    validate_owner(&directory.metadata()?)?;
+    let file = match open_at(&directory, c"device.key", libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    validate_file(&file)?;
+    if file.metadata()?.mode() & 0o077 != 0 {
+        anyhow::bail!("identity device.key must be owner-only");
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    file.take(33).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveFault {

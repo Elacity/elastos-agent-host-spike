@@ -59,7 +59,7 @@ impl elastos_runtime::provider::Provider for CommunityStatusProvider {
             Self::Active(port) => port.community_status(),
             Self::WaitingForGrant => serde_json::json!({
                 "state":"waiting_for_grant", "connected":false,
-                "detail":"This Home needs permission from the Community network to join.",
+                "detail":say!("server.this_home_needs_permission_from_the_community"),
                 "next_retry_seconds":null,
             }),
         })
@@ -383,6 +383,38 @@ impl CollaborationChatProductPort {
         Ok(messages)
     }
 
+    /// The retained posts for another Home. A Home of an earlier version cannot
+    /// read a post signed after an exchange of an identity key, and would refuse
+    /// all the others with it; so these posts reach others only live.
+    pub(crate) fn history_for_others(&self, now: u64) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut messages = Vec::new();
+        for bytes in self.retained_history(now)? {
+            let handoff = self.history_handoff(&bytes, now)?;
+            if handoff.sender_profile.identity_step() == 0 {
+                messages.push(bytes);
+            }
+        }
+        Ok(messages)
+    }
+
+    /// The posts of a batch from another Home whose keys count here. Whoever
+    /// stole a key that was exchanged since could date a post back.
+    pub(crate) fn history_with_known_keys(
+        &self,
+        data_dir: &Path,
+        messages: Vec<Vec<u8>>,
+        now: u64,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut known = Vec::new();
+        for bytes in messages {
+            let handoff = self.history_handoff(&bytes, now)?;
+            if crate::known_identity_keys::admit(data_dir, &handoff.sender_profile)? {
+                known.push(bytes);
+            }
+        }
+        Ok(known)
+    }
+
     /// Verify the entire bounded batch before any product write. Projection and
     /// retention both use the original message hash, so interrupted/repeated
     /// catch-up resumes through the existing idempotent room projection.
@@ -484,7 +516,7 @@ impl CollaborationChatProductPort {
             status.detail = if available {
                 ""
             } else {
-                "Earlier Community posts cannot be loaded right now."
+                say!("server.earlier_community_posts_cannot_be_loaded")
             }
             .to_string();
         }
@@ -1328,7 +1360,7 @@ mod tests {
         assert_eq!(waiting["state"], "waiting_for_grant");
         assert_eq!(
             waiting["detail"],
-            "This Home needs permission from the Community network to join."
+            "This Home needs permission from the Community to join."
         );
         assert_eq!(waiting["connected"], false);
         assert!(waiting["next_retry_seconds"].is_null());

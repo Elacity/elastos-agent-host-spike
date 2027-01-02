@@ -38,7 +38,9 @@ class FixtureGitEnvTest(unittest.TestCase):
         (home / "xdg" / "git" / "config").write_text("[user]\n\temail = leaked-xdg@example.invalid\n")
         with mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home / "xdg")}):
             seen = self.git("config", "--list", "--show-origin")
-        self.assertEqual(seen.stdout, "", "the caller's git config reached the fixture")
+        # Only what stops git from cleaning up behind a test's back.
+        own = "command line:\tgc.auto=0\ncommand line:\tmaintenance.auto=false\n"
+        self.assertEqual(seen.stdout, own, "the caller's git config reached the fixture")
 
     def test_only_the_named_git_variables_remain(self):
         leaked = {"GIT_DIR": "/elsewhere/.git", "GIT_WORK_TREE": "/elsewhere", "GIT_INDEX_FILE": "/elsewhere/index",
@@ -47,7 +49,9 @@ class FixtureGitEnvTest(unittest.TestCase):
         with mock.patch.dict(os.environ, leaked):
             env = fixture_git.fixture_git_env(self.root, {"GIT_AUTHOR_NAME": "fixture"})
         self.assertEqual({key: value for key, value in env.items() if key.startswith("GIT_")}, {
-            "GIT_AUTHOR_NAME": "fixture", "GIT_CEILING_DIRECTORIES": str(self.scratch), "GIT_CONFIG_NOSYSTEM": "1"})
+            "GIT_AUTHOR_NAME": "fixture", "GIT_CEILING_DIRECTORIES": str(self.scratch), "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
+            "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"})
         self.assertEqual(env["HOME"], str(self.root))
         with self.assertRaisesRegex(ValueError, "GIT_DIR"):
             fixture_git.fixture_git_env(self.root, {"GIT_DIR": "/elsewhere/.git"})

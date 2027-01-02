@@ -1,0 +1,8 @@
+{
+  "asks": [
+    {
+      "resource": "localhost://people/self/identity",
+      "actions": ["read"]
+    }
+  ]
+}

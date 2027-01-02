@@ -22,8 +22,9 @@ use crate::sources::{
     default_data_dir, default_install_path, load_trusted_sources, normalize_gateways, TrustedSource,
 };
 
-#[cfg(unix)]
-const INSTALLED_BINARY_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Each probe starts a fresh file, even when another copy of its bytes ran before.
+pub(crate) const INSTALLED_BINARY_VERSION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
 #[cfg(test)]
 const TEST_INSTALLED_BINARY_VERSION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
@@ -86,7 +87,7 @@ pub async fn discover_carrier_release_head(
         .release_head()
         .await
         .context(UpdateSourceUnavailable)?
-        .ok_or_else(|| anyhow::anyhow!("Trusted source returned no release head"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.trusted_source_returned_no_release_head")))?;
     resolve_discovered_head(&announcement, source, |cid| async move {
         match cid {
             Some(cid) => client
@@ -126,7 +127,7 @@ where
         Ok(Err(error)) if !error.is::<UpdateSourceUnavailable>() => return Err(error),
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
     }
-    println!("  No answer yet. Trying again...");
+    tell!("cli.no_answer_yet_trying_again");
     attempt().await
 }
 
@@ -145,7 +146,7 @@ where
             Some(serde_json::Value::String(value)) => {
                 Ok((!value.is_empty()).then_some(value.as_str()))
             }
-            Some(_) => anyhow::bail!("Invalid release announcement {name}"),
+            Some(_) => anyhow::bail!(say!("cli.invalid_release_announcement_name"), name = name),
         }
     };
     let head_cid = field("head_cid")?;
@@ -162,22 +163,22 @@ where
     let publisher = source
         .publisher_dids
         .first()
-        .ok_or_else(|| anyhow::anyhow!("Trusted source has no publisher key"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.trusted_source_has_no_publisher_key")))?;
     let head = verify_release_envelope(&bytes, "elastos.release.head.v1", publisher)
         .map_err(new_publisher_key_hint)?;
     anyhow::ensure!(
         head["payload"]["schema"] == "elastos.release.head/v1",
-        "Unsupported release head schema"
+        say!("cli.unsupported_release_head_schema")
     );
     verify_source_channel(source, head["payload"]["channel"].as_str().unwrap_or(""))?;
     let signed_release = head["payload"]["latest_release_cid"]
         .as_str()
         .filter(|cid| !cid.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Release head has no latest_release_cid"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.release_head_has_no_latest_release_cid")))?;
     if let Some(release) = release_cid {
         anyhow::ensure!(
             release == signed_release,
-            "Release announcement differs from signed head"
+            say!("cli.release_announcement_differs_from_signed_head")
         );
     }
     let head_cid = match head_cid {
@@ -196,7 +197,7 @@ pub struct InvalidInstalledVersion;
 
 impl std::fmt::Display for InvalidInstalledVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Installed release version is invalid. Run `elastos update --force` locally to install a verified signed release and repair it.")
+        f.write_str(say!("cli.installed_release_version_is_invalid_run"))
     }
 }
 impl std::error::Error for InvalidInstalledVersion {}
@@ -213,8 +214,13 @@ pub fn installed_release_version(installed: &str) -> anyhow::Result<Option<semve
 /// An empty installed version is the legacy first-install state. Every
 /// nonempty version must have exact SemVer syntax before it is compared.
 pub fn compare_release_versions(installed: &str, offered: &str) -> anyhow::Result<Ordering> {
-    let offered = semver::Version::parse(offered)
-        .map_err(|err| anyhow::anyhow!("Invalid signed release version '{offered}': {err}"))?;
+    let offered = semver::Version::parse(offered).map_err(|err| {
+        anyhow::anyhow!(
+            say!("cli.invalid_signed_release_version_offered_err"),
+            offered = offered,
+            err = err
+        )
+    })?;
     let Some(installed) = installed_release_version(installed)? else {
         return Ok(Ordering::Greater);
     };
@@ -231,8 +237,10 @@ pub fn verify_source_channel(source: &TrustedSource, signed_channel: &str) -> an
     };
     anyhow::ensure!(
         subscribed == signed_channel || (subscribed == "canary" && signed_channel == "stable"),
-        "Signed release channel '{signed_channel}' differs from trusted source '{name}' subscription '{subscribed}'. To follow '{signed_channel}' releases on this Home, run: elastos source switch-channel --name {quoted_name} {quoted_channel}, then try again.",
+        say!("cli.signed_release_channel_signed_channel_differs_2"),
+        signed_channel = signed_channel,
         name = source.name,
+        subscribed = subscribed,
         quoted_name = crate::install_transaction::shell_quote(&source.name),
         quoted_channel = crate::install_transaction::shell_quote(signed_channel)
     );
@@ -368,77 +376,13 @@ pub fn changed_capsule_names(
     Ok(changed)
 }
 
-pub fn evict_changed_capsule_cache(data_dir: &std::path::Path, changed_capsules: &[String]) -> u32 {
-    if changed_capsules.is_empty() {
-        return 0;
-    }
-
-    let capsules_dir = data_dir.join("capsules");
-    let mut cleared = 0u32;
-    for name in changed_capsules {
-        let capsule_dir = capsules_dir.join(name);
-        if capsule_dir.is_dir() && std::fs::remove_dir_all(&capsule_dir).is_ok() {
-            cleared += 1;
-        }
-    }
-    cleared
-}
-
-/// How the name of the copy starts with which an update tries the new program.
+mod candidate;
+pub(crate) use candidate::VersionCheckTimeout;
 #[cfg(unix)]
-pub(crate) const CANDIDATE_CHECK: &str = ".elastos.candidate-check-";
-
-/// The owned probe lives beside the installed binary and closes before migration.
+use candidate::{came_to_an_end, DoesNotRunHere};
 #[cfg(unix)]
-async fn verify_candidate_before_migration(
-    transaction: &InstallTransaction,
-    bytes: &[u8],
-    version: &str,
-) -> anyhow::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    let parent = transaction
-        .binary_path()
-        .parent()
-        .context("installed Runtime parent missing")?;
-    crate::install_transaction::require_controller_update_space(
-        parent,
-        bytes.len() as u64 + 64 * 1024,
-    )?;
-    let mut probe = tempfile::Builder::new()
-        .prefix(CANDIDATE_CHECK)
-        .tempfile_in(parent)?;
-    probe
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    probe.write_all(bytes)?;
-    probe.as_file().sync_all()?;
-    // Linux requires the writer descriptor to close before executing these bytes.
-    let path = probe.into_temp_path();
-    verify_installed_binary_version(
-        &path,
-        &format!(
-            "sha256:{}",
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
-        ),
-        version,
-        installed_binary_version_timeout(),
-    )
-    .await
-}
-
-#[cfg(windows)]
-async fn verify_candidate_before_migration(
-    _transaction: &InstallTransaction,
-    _bytes: &[u8],
-    _version: &str,
-) -> anyhow::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "update candidate executable custody is unsupported on Windows",
-    )
-    .into())
-}
+pub(crate) use candidate::{is_tried_now, CANDIDATE_CHECK};
+use candidate::{update_program_starts, verify_candidate_before_migration};
 
 #[cfg(unix)]
 async fn verify_installed_binary_version(
@@ -456,13 +400,10 @@ async fn verify_installed_binary_version(
     // A candidate answers one question with no Home folder and no connection.
     let plan = elastos_runtime::provider::FencePlan::helper(None, Default::default())
         .map_err(anyhow::Error::msg)?;
-    // A candidate this computer cannot load has no box either.
-    let confined = prepared.confined_command(plan).map_err(|error| {
-        anyhow::anyhow!(
-            "failed to run installed binary {}: {error:#}",
-            bin_path.display()
-        )
-    })?;
+    // Without a box the program was not tried, so this says nothing about it.
+    let confined = prepared.confined_command(plan);
+    let confined = confined
+        .with_context(|| format!("failed to run installed binary {}", bin_path.display()))?;
     let mut command = tokio::process::Command::from(confined);
     command
         .arg("--version")
@@ -471,15 +412,30 @@ async fn verify_installed_binary_version(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command.as_std_mut().process_group(0);
+    #[cfg(test)]
+    if candidate::TEST_START.try_with(|_| ()).is_ok() {
+        command.stdin(std::process::Stdio::piped());
+    }
     let mut child = crate::install_transaction::retry_text_file_busy_async(|| command.spawn())
         .await
         .map_err(|error| {
-            anyhow::anyhow!(
+            // The file is there and held, so what is missing is what loads it.
+            let not_loaded = error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ENOEXEC);
+            let told = anyhow::anyhow!(
                 "failed to run installed binary {}: {error}",
                 bin_path.display()
-            )
+            );
+            match not_loaded {
+                true => DoesNotRunHere(told).into(),
+                false => told,
+            }
         })?;
     let pid = child.id().expect("spawned version probe has a PID");
+    #[cfg(test)]
+    if let Some(input) = child.stdin.take() {
+        candidate::TEST_START.with(|tx| tx.take().unwrap().send((pid, input)).unwrap());
+    }
     let mut stdout = child.stdout.take().unwrap().take(4097);
     let mut stderr = child.stderr.take().unwrap().take(4097);
     let mut out = Vec::new();
@@ -506,16 +462,18 @@ async fn verify_installed_binary_version(
             let _ = child.kill().await;
             let _ = child.wait().await;
             match failure {
-                Err(_) => anyhow::bail!(
-                    "installed binary version check timed out after {} seconds",
-                    timeout.as_secs()
-                ),
+                Err(_) => return Err(VersionCheckTimeout(timeout).into()),
                 Ok(Err(error)) => return Err(error.into()),
                 _ => unreachable!(),
             }
         }
     };
+    anyhow::ensure!(
+        came_to_an_end(status),
+        "installed binary version check was ended from outside"
+    );
     verify_installed_binary_version_output(bin_path, expected_version, status.success(), &out, &err)
+        .map_err(|error| DoesNotRunHere(error).into())
 }
 
 #[cfg(windows)]
@@ -544,9 +502,9 @@ fn verify_installed_binary_version_output(
 
     if !success {
         anyhow::bail!(
-            "Installed binary version check failed at {}\n  Output: {}",
-            bin_path.display(),
-            if combined.is_empty() {
+            say!("cli.installed_binary_version_check_failed_at_bin"),
+            bin_path = bin_path.display(),
+            combined = if combined.is_empty() {
                 "<no output>"
             } else {
                 &combined
@@ -556,10 +514,10 @@ fn verify_installed_binary_version_output(
 
     if stdout.trim() != format!("elastos {expected_version}") || !stderr.is_empty() {
         anyhow::bail!(
-            "Installed binary version mismatch at {}\n  Expected: {}\n  Got:      {}",
-            bin_path.display(),
-            expected_version,
-            if combined.is_empty() {
+            say!("cli.installed_binary_version_mismatch_at_bin_path"),
+            bin_path = bin_path.display(),
+            expected_version = expected_version,
+            combined = if combined.is_empty() {
                 "<no output>"
             } else {
                 &combined
@@ -609,7 +567,10 @@ pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
 /// A new publisher key is trusted only through an explicit install.sh run.
 fn new_publisher_key_hint(error: anyhow::Error) -> anyhow::Error {
     if error.to_string().starts_with("Signer key mismatch") {
-        anyhow::anyhow!("{error}\n  This release is signed by a new publisher key. Run the publisher's install.sh to trust it; this installation was not changed.")
+        anyhow::anyhow!(
+            say!("cli.error_this_release_is_signed_by_a_new"),
+            error = error
+        )
     } else {
         error
     }
@@ -650,7 +611,7 @@ pub fn install_release(
     if transaction.restart_record_if_any()?.is_some()
         || crate::update_controller::has_queued_update(transaction.data_dir())?
     {
-        anyhow::bail!("A Home update is still in progress. Open Home to let it finish, then run the installer again; this installation was not changed.");
+        anyhow::bail!(say!("cli.a_home_update_is_still_in_progress_open_home"));
     }
     if InstallTransaction::has_pending_recovery(transaction.binary_path()) {
         // Restore an interrupted install or update before this release is admitted.
@@ -669,17 +630,17 @@ pub fn install_release(
         anyhow::ensure!(
             compare_release_versions(&current.installed_version, &source.installed_version)?
                 != Ordering::Less,
-            "Release {} is older than the installed release {}; this installation was not changed.",
-            source.installed_version,
-            current.installed_version
+            say!("cli.release_installed_version_is_older_than_the"),
+            installed_version = source.installed_version,
+            installed_version_2 = current.installed_version
         );
         verify_installer_channel(&current, &source.channel)?;
     } else {
         // Without a release record an existing Runtime could be newer than this one.
         anyhow::ensure!(
             std::fs::symlink_metadata(transaction.binary_path()).is_err(),
-            "{} is installed, but this Home's release record (sources.json) is missing or unreadable, so the installer cannot tell whether this release is older. Move that Runtime aside, then run the installer again; this installation was not changed.",
-            binary.display()
+            say!("cli.binary_is_installed_but_this_homes_release"),
+            binary = binary.display()
         );
     }
     #[cfg(unix)]
@@ -731,9 +692,9 @@ fn ensure_recorded_install_path(
     ) {
         anyhow::ensure!(
             parent.join(name) == requested || owned_by_another_account(&parent),
-            "This Home's Runtime is installed at {}. Run the installer with --install-dir {}; this installation was not changed.",
-            installed.display(),
-            parent.display()
+            say!("cli.this_homes_runtime_is_installed_at_installed"),
+            installed = installed.display(),
+            parent = parent.display()
         );
     }
     Ok(())
@@ -961,20 +922,29 @@ pub(crate) fn installer_required<T>(
     result: anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let command = install_command(source)
-        .map(|command| format!("Run this once: {command}{}", source.install_place()))
-        .unwrap_or_else(|| "Run the publisher's install command (install.sh) once.".into());
+        .map(|command| {
+            format!(
+                say!("cli.run_this_once_command"),
+                command = format!("{command}{}", source.install_place())
+            )
+        })
+        .unwrap_or_else(|| say!("cli.run_the_publishers_install_command_install_sh").into());
     installer_marked(result.map_err(|error| {
         error.context(format!(
-            "ElastOS {version} needs the install command once; this Home cannot apply it itself. Your current version is unchanged. {command}"
+            say!("cli.elastos_version_needs_the_install_command"),
+            version = version,
+            command = command
         ))
     }))
 }
 
-pub(crate) const DOWNLOAD_MESSAGE: &str =
-    "Downloading the update. Home restarts when the update is ready.";
+pub(crate) const DOWNLOAD_MESSAGE: &str = say!("cli.downloading_the_update_home_restarts_when_the");
 
 pub(crate) trait RestartOwner: Send {
     fn progress(&self, phase: &str, message: &str) -> anyhow::Result<()>;
+    fn checking_version(&self) -> anyhow::Result<()> {
+        self.progress("verifying", say!("cli.version_check_in_progress"))
+    }
     /// The signed payload count and its fixed total, when known.
     fn download_plan(&self, completed: u64, total: Option<u64>) -> anyhow::Result<()>;
 
@@ -1080,30 +1050,36 @@ async fn run_update_with_restart(
         recover_pending_installation(data_dir)?;
     }
     let sources = load_trusted_sources(data_dir)?;
-    let source = sources.default_source().cloned().ok_or_else(|| {
-        anyhow::anyhow!("No trusted source configured. Run `elastos source add ...` first.")
+    let source = sources
+        .default_source()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.no_trusted_source_configured_run_elastos")))?;
+    let primary_publisher = source.publisher_dids.first().cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            say!("cli.trusted_source_name_has_no_publisher_did"),
+            name = source.name
+        )
     })?;
-    let primary_publisher =
-        source.publisher_dids.first().cloned().ok_or_else(|| {
-            anyhow::anyhow!("Trusted source '{}' has no publisher key", source.name)
-        })?;
 
     let current_version = source.installed_version.clone();
     if !repair_invalid_version {
         installed_release_version(&current_version)?;
     }
 
-    println!("ElastOS Update v{}", version);
+    tell!("cli.elastos_update_v_version", version = version);
     let installed_display = if current_version.is_empty() {
         "unknown"
     } else {
         &current_version
     };
-    println!("  Installed release: {}", installed_display);
+    tell!(
+        "cli.installed_release_installed_display",
+        installed_display = installed_display
+    );
     if !current_version.is_empty() && current_version != version {
-        println!(
-            "  Running binary:    {} (differs from installed release)",
-            version
+        tell!(
+            "cli.running_binary_version_differs_from_installed",
+            version = version
         );
     }
     println!();
@@ -1112,24 +1088,21 @@ async fn run_update_with_restart(
     let mut resolved_head_cid: Option<String> = None;
     let mut discovered_head_bytes: Option<Vec<u8>> = None;
     let discovery_method = if let Some(ref cid) = head_cid_override {
-        if force {
-            println!("  Rollback to HEAD CID: {}", cid);
-        } else {
-            println!("  Using provided HEAD CID: {}", cid);
-        }
         resolved_head_cid = Some(cid.clone());
         if force {
+            tell!("cli.rollback_to_head_cid_cid", cid = cid);
             "rollback (--rollback-to)"
         } else {
+            tell!("cli.using_provided_head_cid_cid", cid = cid);
             "manual (--head-cid)"
         }
     } else {
         // Discover the signed head over Carrier.
         let mut resolved: Option<&str> = None;
         if let Some(p2p_fn) = try_p2p_fn {
-            println!("  Checking for updates...");
+            tell!("cli.checking_for_updates");
             if !source.connect_ticket.is_empty() {
-                println!("  Bootstrap: direct publisher ticket configured");
+                tell!("cli.bootstrap_direct_publisher_ticket_configured");
             }
             resolved = match tokio::time::timeout(
                 DISCOVERY_DEADLINE,
@@ -1149,9 +1122,7 @@ async fn run_update_with_restart(
 
         // Covers both an unreachable source and one that did not answer in time.
         resolved.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Could not discover updates: the release source did not answer. Check that this computer is online (ElastOS needs outgoing UDP to port 4433), then try again."
-            )
+            anyhow::anyhow!(say!("cli.could_not_discover_updates_the_release_source"))
         })?
     };
 
@@ -1161,10 +1132,10 @@ async fn run_update_with_restart(
     } else {
         let head_cid = resolved_head_cid
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("No release head CID resolved"))?;
-        println!(
-            "  Fetching release head: {}...",
-            &head_cid[..12.min(head_cid.len())]
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.no_release_head_cid_resolved")))?;
+        tell!(
+            "cli.fetching_release_head_head_cid",
+            head_cid = &head_cid[..12.min(head_cid.len())]
         );
         fetch_fn(head_cid).await?
     };
@@ -1251,7 +1222,10 @@ fn home_stopped_line(bin_path: &Path) -> String {
     } else {
         binary
     };
-    format!("Home is stopped. Start it with: {binary} home --browser")
+    format!(
+        say!("cli.home_is_stopped_start_it_with_binary_home"),
+        binary = binary
+    )
 }
 
 /// The CLI update and Home's System update join the release-pinned network.
@@ -1274,6 +1248,11 @@ fn join_release_network(
     )?;
     tracing::debug!(?outcome, "release collaboration network applied");
     Ok(outcome)
+}
+
+/// The stored head CID after discovery. None clears the old one.
+fn stored_head_cid(resolved_head_cid: Option<&str>) -> String {
+    resolved_head_cid.map(str::to_string).unwrap_or_default()
 }
 
 /// Execute upgrade from a verified release head.
@@ -1328,15 +1307,17 @@ async fn fetch_verified_update_binary(
     release_platform: &str,
     restart_owner: Option<&mut dyn RestartOwner>,
 ) -> anyhow::Result<Vec<u8>> {
-    let binary_cid = binary_info["cid"].as_str().context("Binary CID missing")?;
+    let binary_cid = binary_info["cid"]
+        .as_str()
+        .context(say!("cli.binary_cid_missing"))?;
     let binary_sha256 = binary_info["sha256"]
         .as_str()
-        .context("Binary SHA-256 missing")?;
+        .context(say!("cli.binary_sha_256_missing"))?;
     let binary_size = binary_info["size"].as_u64();
-    println!(
-        "  Downloading ElastOS for {}{}…",
-        release_platform,
-        binary_size
+    tell!(
+        "cli.downloading_elastos_for_release_platform",
+        release_platform = release_platform,
+        format_bytes = binary_size
             .map(|n| format!(" ({})", format_bytes(n as usize)))
             .unwrap_or_default()
     );
@@ -1345,12 +1326,12 @@ async fn fetch_verified_update_binary(
     }
     let binary_data = fetch_fn(binary_cid.to_string()).await?;
     if let Some(owner) = restart_owner.as_ref() {
-        owner.progress(
-            "verifying",
-            "Checking the update. Home restarts when the update is ready.",
-        )?;
+        owner.checking_version()?;
     }
-    println!("  Downloaded {}.", format_bytes(binary_data.len()));
+    tell!(
+        "cli.downloaded_binary_data",
+        binary_data = format_bytes(binary_data.len())
+    );
 
     // Verify SHA-256
     {
@@ -1359,13 +1340,13 @@ async fn fetch_verified_update_binary(
         let actual = hex::encode(hash);
         if actual != binary_sha256 {
             return mismatched(Err(anyhow::anyhow!(
-                "Binary SHA-256 mismatch!\n  Expected: {}\n  Got:      {}",
-                binary_sha256,
-                actual
+                say!("cli.binary_sha_256_mismatch_expected_binary"),
+                binary_sha256 = binary_sha256,
+                actual = actual
             )));
         }
     }
-    println!("  Binary verified (SHA-256 ✓)");
+    tell!("cli.binary_verified_sha_256");
 
     mismatched(crate::installed_release::admit_descriptor(
         binary_info,
@@ -1373,6 +1354,18 @@ async fn fetch_verified_update_binary(
         binary_data.len() as u64,
     ))?;
     Ok(binary_data)
+}
+
+/// The signed bytes one update downloads, when the release states them all.
+fn download_total(
+    program: &serde_json::Value,
+    components: Option<u64>,
+    support: Option<u64>,
+) -> Option<u64> {
+    program["size"]
+        .as_u64()?
+        .checked_add(components?)?
+        .checked_add(support?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1399,13 +1392,13 @@ async fn run_upgrade_with_restart(
 ) -> anyhow::Result<()> {
     // Admit the exact signed publication before check-only/version success or artifacts.
     if release_cid.is_empty() {
-        return refused(Err(anyhow::anyhow!(
-            "Release head has no latest_release_cid"
-        )));
+        return refused(Err(anyhow::anyhow!(say!(
+            "cli.release_head_has_no_latest_release_cid"
+        ))));
     }
-    println!(
-        "  Fetching release: {}...",
-        &release_cid[..12.min(release_cid.len())]
+    tell!(
+        "cli.fetching_release_release_cid",
+        release_cid = &release_cid[..12.min(release_cid.len())]
     );
     let release_bytes = fetch_fn(release_cid.to_string()).await?;
     mismatched(verify_release_metadata_cid(release_cid, &release_bytes))?;
@@ -1424,18 +1417,19 @@ async fn run_upgrade_with_restart(
         source,
         head["payload"]["channel"].as_str().unwrap_or(""),
     ))?;
-    println!("  Release signer: {}", signer_did);
+    tell!("cli.release_signer_signer_did", signer_did = signer_did);
 
     // 5. Compare versions
     println!();
-    println!("  Latest available:  {}", version);
-    println!(
-        "  Installed release: {}",
-        if current_version.is_empty() {
-            "unknown"
-        } else {
-            current_version
-        }
+    tell!("cli.latest_available_version", version = version);
+    let shown = if current_version.is_empty() {
+        told!("cli.unknown")
+    } else {
+        current_version
+    };
+    tell!(
+        "cli.installed_release_current_version",
+        current_version = shown
     );
 
     let repair_version =
@@ -1453,7 +1447,7 @@ async fn run_upgrade_with_restart(
         let installed_head: serde_json::Value = serde_json::from_slice(&installed.head)?;
         installed_head["payload"]["version"]
             .as_str()
-            .context("Installed signed version missing")?
+            .context(say!("cli.installed_signed_version_missing"))?
             .to_owned()
     } else {
         current_version.to_owned()
@@ -1461,7 +1455,9 @@ async fn run_upgrade_with_restart(
     let version_order = compare_release_versions(&installed_version, version)?;
     if version_order == Ordering::Less && !force {
         return refused(Err(anyhow::anyhow!(
-            "Signed release {version} is older than installed release {installed_version}; use an explicit rollback command if intended"
+            say!("cli.signed_release_version_is_older_than"),
+            version = version,
+            installed_version = installed_version
         )));
     }
     // Refuse before check-only success or any artifact download. Keep the
@@ -1496,13 +1492,16 @@ async fn run_upgrade_with_restart(
             #[cfg(not(unix))]
             let protected = false;
             let reason = if protected {
-                "That version cannot open keys protected by a Home passphrase, so your private files and wallet would not open."
+                say!("cli.that_version_cannot_open_keys_protected_by_a")
             } else {
-                "That version has no signed app records, so Home cannot check its apps."
+                say!("cli.that_version_has_no_signed_app_records_so")
             };
             anyhow::bail!(
-                "This Home cannot go back from {installed_version} to {version} with Undo. {reason} Nothing was changed. ({})",
-                crate::capsule_record::UpdateRequired
+                say!("cli.this_home_cannot_go_back_from_installed"),
+                installed_version = installed_version,
+                version = version,
+                reason = reason,
+                updaterequired = crate::capsule_record::UpdateRequired
             );
         }
         records
@@ -1512,7 +1511,7 @@ async fn run_upgrade_with_restart(
             on_heap(|| repair_current_release(data_dir, source, fetch_fn, carrier_context)).await?;
         }
         println!();
-        println!("  Installed release is up to date.");
+        tell!("cli.installed_release_is_up_to_date");
         return Ok(());
     }
 
@@ -1520,117 +1519,156 @@ async fn run_upgrade_with_restart(
     let is_rollback = force && version_order != Ordering::Greater;
     println!();
     if is_rollback {
-        println!("  Rollback plan:");
+        tell!("cli.rollback_plan");
     } else {
-        println!("  Update plan:");
+        tell!("cli.update_plan");
     }
     println!(
         "    {} → {}{}",
-        if current_version.is_empty() {
-            "unknown"
-        } else {
-            current_version
-        },
+        shown,
         version,
-        if is_rollback { " (rollback)" } else { "" }
+        if is_rollback {
+            told!("cli.rollback")
+        } else {
+            ""
+        }
     );
-    println!("    Source:     {}", source.name);
-    println!(
-        "    Channel:   {}",
-        if source.channel.is_empty() {
-            "stable"
+    tell!("cli.source_name_2", name = source.name);
+    tell!(
+        "cli.channel_channel_9",
+        channel = if source.channel.is_empty() {
+            told!("cli.stable")
         } else {
             &source.channel
         }
     );
-    println!("    Discovery: {}", discovery_method);
+    tell!(
+        "cli.discovery_discovery_method",
+        discovery_method = discovery_method
+    );
     if let Some(cid) = resolved_head_cid {
-        println!("    Head:      {}...", &cid[..12.min(cid.len())]);
+        tell!("cli.head_cid", cid = &cid[..12.min(cid.len())]);
     }
-    println!(
-        "    Release:   {}...",
-        &release_cid[..12.min(release_cid.len())]
+    tell!(
+        "cli.release_release_cid_2",
+        release_cid = &release_cid[..12.min(release_cid.len())]
     );
     if let Some(cid) = release_object_cid {
-        println!("    Release object: {}...", &cid[..12.min(cid.len())]);
+        tell!("cli.release_object_cid_2", cid = &cid[..12.min(cid.len())]);
     }
 
     if check_only {
         println!();
-        println!("  Run `elastos update` to install.");
+        let selection = match resolved_head_cid {
+            Some(cid) if explicit_rollback => {
+                format!(" --rollback-to {}", cid::Cid::try_from(cid)?)
+            }
+            _ => String::new(),
+        };
+        tell!("cli.run_elastos_update_to_install", selection = selection);
         return Ok(());
     }
 
     // Confirmation prompt (unless --yes or piped stdin)
     if !auto_confirm && std::io::stdin().is_terminal() {
-        eprint!("\n  Proceed? [y/N] ");
+        eprint!("{}", said!("cli.proceed_y_n"));
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("  Update cancelled.");
+            tell!("cli.update_cancelled");
             return Ok(());
         }
     }
 
     println!();
-    println!("  Installing {} → {}...", current_version, version);
+    tell!(
+        "cli.installing_current_version_version",
+        current_version = current_version,
+        version = version
+    );
 
     // 8. Download binary for current platform
     let release_platform = detect_release_platform();
     let component_platform = crate::setup::detect_platform();
-    let binary_info = &release["payload"]["platforms"][release_platform]["binary"];
-    binary_info["cid"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("No binary CID for platform {}", release_platform))?;
-    binary_info["sha256"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("No binary SHA-256 for platform {}", release_platform))?;
-    let binary_size = binary_info["size"].as_u64();
+    let platform = &release["payload"]["platforms"][release_platform];
+    for program in crate::release_program::descriptors(platform) {
+        program["cid"].as_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                say!("cli.no_binary_cid_for_platform_release_platform"),
+                release_platform = release_platform
+            )
+        })?;
+        program["sha256"].as_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                say!("cli.no_binary_sha_256_for_platform_release"),
+                release_platform = release_platform
+            )
+        })?;
+    }
+    let installed_program = if source.install_path.is_empty() {
+        default_install_path()
+    } else {
+        PathBuf::from(&source.install_path)
+    };
+    // The program an update installs is the kind that is installed now.
+    let mut program = crate::release_program::for_update(platform, &installed_program);
 
     // Terminal verifies the Runtime before fetching component metadata.
     let terminal_binary = if restart_owner.is_none() {
-        Some(fetch_verified_update_binary(fetch_fn, binary_info, release_platform, None).await?)
+        let bytes = fetch_verified_update_binary(fetch_fn, program, release_platform, None).await?;
+        if update_program_starts(platform, program, &installed_program, &bytes, version).await? {
+            Some(bytes)
+        } else {
+            program = &platform["binary"];
+            Some(fetch_verified_update_binary(fetch_fn, program, release_platform, None).await?)
+        }
     } else {
         None
     };
 
     // 9. Download components.json
-    let comp_info = &release["payload"]["platforms"][release_platform]["components"];
-    let comp_cid = comp_info["cid"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("No components CID for platform {}", release_platform))?;
+    let comp_info = &platform["components"];
+    let comp_cid = comp_info["cid"].as_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            say!("cli.no_components_cid_for_platform_release"),
+            release_platform = release_platform
+        )
+    })?;
     let comp_sha256 = comp_info["sha256"].as_str().ok_or_else(|| {
-        anyhow::anyhow!("No components SHA-256 for platform {}", release_platform)
+        anyhow::anyhow!(
+            say!("cli.no_components_sha_256_for_platform_release"),
+            release_platform = release_platform
+        )
     })?;
     let comp_size = comp_info["size"].as_u64();
 
-    println!(
-        "  {} the update file list{}…",
-        if restart_owner.is_some() {
+    tell!(
+        "cli.restart_owner_the_update_file_list_format",
+        restart_owner = if restart_owner.is_some() {
             "Reading"
         } else {
             "Downloading"
         },
-        comp_size
+        format_bytes = comp_size
             .map(|n| format!(" ({})", format_bytes(n as usize)))
             .unwrap_or_default()
     );
     if let Some(owner) = restart_owner.as_ref() {
         owner.progress(
             "downloading",
-            "Checking the update. Home restarts when the update is ready.",
+            say!("cli.checking_the_update_home_restarts_when_the"),
         )?;
     }
     let comp_data = fetch_fn(comp_cid.to_string()).await?;
     if let Some(owner) = restart_owner.as_ref() {
         owner.progress(
             "verifying",
-            "Checking the update. Home restarts when the update is ready.",
+            say!("cli.checking_the_update_home_restarts_when_the"),
         )?;
     }
-    println!(
-        "  Downloaded components.json: {}",
-        format_bytes(comp_data.len())
+    tell!(
+        "cli.downloaded_components_json_comp_data",
+        comp_data = format_bytes(comp_data.len())
     );
 
     {
@@ -1639,13 +1677,13 @@ async fn run_upgrade_with_restart(
         let actual = hex::encode(hash);
         if actual != comp_sha256 {
             return mismatched(Err(anyhow::anyhow!(
-                "Components SHA-256 mismatch!\n  Expected: {}\n  Got:      {}",
-                comp_sha256,
-                actual
+                say!("cli.components_sha_256_mismatch_expected_comp"),
+                comp_sha256 = comp_sha256,
+                actual = actual
             )));
         }
     }
-    println!("  Components verified (SHA-256 ✓)");
+    tell!("cli.components_verified_sha_256");
     mismatched(crate::installed_release::admit_descriptor(
         comp_info,
         comp_sha256,
@@ -1655,7 +1693,7 @@ async fn run_upgrade_with_restart(
     let value: serde_json::Value = refused((|| {
         anyhow::ensure!(
             comp_data.len() <= 4 * 1024 * 1024,
-            "Installed components exceed their byte bound"
+            say!("cli.installed_components_exceed_their_byte_bound")
         );
         Ok(serde_json::from_slice(&comp_data)?)
     })())?;
@@ -1722,7 +1760,7 @@ async fn run_upgrade_with_restart(
     }
 
     let mut next_admission = Some(next_admission);
-    let (support_plan, download_total) = if let Some(owner) = restart_owner.as_ref() {
+    let (support_plan, support_size) = if let Some(owner) = restart_owner.as_ref() {
         let bin_path = if source.install_path.is_empty() {
             default_install_path()
         } else {
@@ -1739,9 +1777,9 @@ async fn run_upgrade_with_restart(
         )?;
         let records = crate::capsule_record::UpdateRecords::new(
             &previous.release,
-            next_admission.take().context(
-                "Home could not prepare the update. Update verification details are missing.",
-            )?,
+            next_admission
+                .take()
+                .context(say!("cli.home_could_not_prepare_the_update_update"))?,
             &source.publisher_dids,
         );
         let old_components = std::fs::read(data_dir.join("components.json"))?;
@@ -1752,14 +1790,12 @@ async fn run_upgrade_with_restart(
             &component_platform,
             &records,
         )?;
-        let total = binary_size
-            .zip(comp_size)
-            .zip(plan.download_size())
-            .and_then(|((binary, components), support)| {
-                binary.checked_add(components)?.checked_add(support)
-            });
-        owner.download_plan(comp_data.len() as u64, total)?;
-        (Some((old_components, records, plan)), total)
+        let support_size = plan.download_size();
+        owner.download_plan(
+            comp_data.len() as u64,
+            download_total(program, comp_size, support_size),
+        )?;
+        (Some((old_components, records, plan)), support_size)
     } else {
         (None, None)
     };
@@ -1767,15 +1803,36 @@ async fn run_upgrade_with_restart(
     let binary_data = match terminal_binary {
         Some(binary) => binary,
         None => {
-            fetch_verified_update_binary(
+            let bytes = fetch_verified_update_binary(
                 fetch_fn,
-                binary_info,
+                program,
                 release_platform,
                 restart_owner
                     .as_mut()
                     .map(|owner| &mut **owner as &mut dyn RestartOwner),
             )
-            .await?
+            .await?;
+            if update_program_starts(platform, program, &installed_program, &bytes, version).await?
+            {
+                bytes
+            } else {
+                program = &platform["binary"];
+                if let Some(owner) = restart_owner.as_ref() {
+                    owner.download_plan(
+                        comp_data.len() as u64,
+                        download_total(program, comp_size, support_size),
+                    )?;
+                }
+                fetch_verified_update_binary(
+                    fetch_fn,
+                    program,
+                    release_platform,
+                    restart_owner
+                        .as_mut()
+                        .map(|owner| &mut **owner as &mut dyn RestartOwner),
+                )
+                .await?
+            }
         }
     };
 
@@ -1784,7 +1841,7 @@ async fn run_upgrade_with_restart(
     if let Some(owner) = restart_owner.as_ref() {
         owner.progress(
             "verifying",
-            "Checking the update. Home restarts when the update is ready.",
+            say!("cli.checking_the_update_home_restarts_when_the"),
         )?;
     }
 
@@ -1797,7 +1854,7 @@ async fn run_upgrade_with_restart(
         None
     };
     if release_network.is_some() {
-        println!("  Community verified (pinned CID ✓)");
+        tell!("cli.community_verified_pinned_cid");
     }
 
     if apply_mode == ApplyMode::Normal {
@@ -1811,7 +1868,7 @@ async fn run_upgrade_with_restart(
         transaction.recover()?;
         anyhow::ensure!(
             transaction.uses_consumed_layout(),
-            "Legacy recovery finished. Run the update again before preparing its new release."
+            say!("cli.legacy_recovery_finished_run_the_update_again")
         );
         // Before the repair, which already replaces files of the installed release.
         #[cfg(unix)]
@@ -1839,9 +1896,9 @@ async fn run_upgrade_with_restart(
         let old_components = std::fs::read(data_dir.join("components.json"))?;
         let records = crate::capsule_record::UpdateRecords::new(
             &previous.release,
-            next_admission.take().context(
-                "Home could not prepare the update. Update verification details are missing.",
-            )?,
+            next_admission
+                .take()
+                .context(say!("cli.home_could_not_prepare_the_update_update"))?,
             &source.publisher_dids,
         );
         let mut changed = changed_capsule_names(Some(&old_components), &comp_data)?;
@@ -1871,17 +1928,13 @@ async fn run_upgrade_with_restart(
             stored_source.gateways = normalize_gateways(&source.gateways);
             stored_source.installed_version = version.to_string();
             stored_source.install_path = bin_path.display().to_string();
-            stored_source.head_cid = resolved_head_cid
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| stored_source.head_cid.clone());
+            stored_source.head_cid = stored_head_cid(resolved_head_cid);
         } else {
             let mut updated_source = source.clone();
             updated_source.gateways = normalize_gateways(&source.gateways);
             updated_source.installed_version = version.to_string();
             updated_source.install_path = bin_path.display().to_string();
-            updated_source.head_cid = resolved_head_cid
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| updated_source.head_cid.clone());
+            updated_source.head_cid = stored_head_cid(resolved_head_cid);
             sources.upsert_source(updated_source);
         }
         let source_bytes = serde_json::to_vec_pretty(&sources)?;
@@ -1912,11 +1965,14 @@ async fn run_upgrade_with_restart(
         }
         drop(stage);
         let activation = transaction.activate_artifacts_for_support()?;
-        println!("  Installed binary: {}", bin_path.display());
-        println!("  Installed binary verified (version ✓)");
-        println!(
-            "  Installed components: {}",
-            data_dir.join("components.json").display()
+        tell!(
+            "cli.installed_binary_bin_path",
+            bin_path = bin_path.display()
+        );
+        tell!("cli.installed_binary_verified_version");
+        tell!(
+            "cli.installed_components_data_dir",
+            data_dir = data_dir.join("components.json").display()
         );
         let support_result: anyhow::Result<()> = async {
             // The replaced binary makes an existing host exit through its installed
@@ -1934,9 +1990,10 @@ async fn run_upgrade_with_restart(
                     &principal_root_backup,
                     &activation,
                 )?;
-            println!(
-                "  Principal-root readiness: {} ({} object(s))",
-                principal_root_receipt.status, principal_root_receipt.object_count
+            tell!(
+                "cli.principal_root_readiness_status_object_count",
+                status = principal_root_receipt.status,
+                object_count = principal_root_receipt.object_count
             );
 
             // 13. Join or advance the release-pinned Community network last, so
@@ -1959,21 +2016,29 @@ async fn run_upgrade_with_restart(
         }
         transaction.commit_checked(|| Ok(()))?;
         if changed.is_empty() {
-            println!("  Capsule cache unchanged");
+            tell!("cli.capsule_cache_unchanged");
         }
         let (kept, gone): (Vec<_>, _) = changed.into_iter().partition(|n| cache.join(n).is_dir());
         for (action, names) in [("Updated", kept), ("Removed", gone)] {
             let count = names.len();
             if count > 0 {
-                println!("  {action} {count} cached capsule(s): {}", names.join(", "));
+                tell!(
+                    "cli.action_count_cached_capsule_s_names",
+                    action = action,
+                    count = count,
+                    names = names.join(", ")
+                );
             }
         }
 
         println!();
-        println!("  ElastOS {} installed successfully!", version);
+        tell!(
+            "cli.elastos_version_installed_successfully",
+            version = version
+        );
         // A terminal update replaces the binary under any running host, which
         // then exits; nothing restarts Home from here.
-        println!("  {}", home_stopped_line(&bin_path));
+        println!("  {}", crate::words::again(home_stopped_line(&bin_path)));
         println!();
 
         return Ok(());
@@ -2002,7 +2067,7 @@ async fn run_upgrade_with_restart(
     transaction.recover()?;
     anyhow::ensure!(
         transaction.uses_consumed_layout(),
-        "Legacy recovery finished. Run the update again before preparing its new release."
+        say!("cli.legacy_recovery_finished_run_the_update_again")
     );
     // Before the repair, which already replaces files of the installed release.
     let notices = crate::api::auth_gateway::verify_configured_principal_roots_for_update(
@@ -2034,11 +2099,11 @@ async fn run_upgrade_with_restart(
     let staged_support = if let Some(owner) = restart_owner.as_mut() {
         owner.download_plan(
             (comp_data.len() as u64).saturating_add(binary_data.len() as u64),
-            download_total,
+            download_total(program, comp_size, support_size),
         )?;
         owner.progress("downloading", DOWNLOAD_MESSAGE)?;
-        let (planned_components, records, support_plan) = support_plan
-            .context("Home could not prepare the update because its download plan is missing.")?;
+        let (planned_components, records, support_plan) =
+            support_plan.context(say!("cli.home_could_not_prepare_the_update_because_its"))?;
         // The plan was read before the installation writer lock, and repair has
         // run since. Stage it only if the support it read is still what is installed.
         let current_plan = crate::setup::plan_update_support_stage(
@@ -2050,7 +2115,7 @@ async fn run_upgrade_with_restart(
         )?;
         anyhow::ensure!(
             planned_components == old_components && current_plan.same_work(&support_plan),
-            "Home's installed support changed while the update was being prepared. Run the update again."
+            say!("cli.homes_installed_support_changed_while_the")
         );
         Some((
             on_heap(|| {
@@ -2098,19 +2163,17 @@ async fn run_upgrade_with_restart(
     let bin_path = transaction.binary_path();
 
     let mut sources = load_trusted_sources(data_dir)?;
-    let installed_source = sources.source_named(Some(&source.name)).ok_or_else(|| {
-        anyhow::anyhow!("update source changed while preparing the release; retry")
-    })?;
+    let installed_source = sources
+        .source_named(Some(&source.name))
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.update_source_changed_while_preparing_the")))?;
     if serde_json::to_value(installed_source)? != serde_json::to_value(source)? {
-        anyhow::bail!("update source changed while preparing the release; retry");
+        anyhow::bail!(say!("cli.update_source_changed_while_preparing_the"));
     }
     let stored_source = sources.source_named_mut(Some(&source.name)).unwrap();
     stored_source.gateways = normalize_gateways(&source.gateways);
     stored_source.installed_version = version.to_string();
     stored_source.install_path = bin_path.display().to_string();
-    if let Some(head_cid) = resolved_head_cid {
-        stored_source.head_cid = head_cid.to_string();
-    }
+    stored_source.head_cid = stored_head_cid(resolved_head_cid);
     let source_bytes = serde_json::to_vec_pretty(&sources)?;
     let files = [
         (ReleaseFile::RuntimeBinary, binary_data.as_slice()),
@@ -2120,6 +2183,9 @@ async fn run_upgrade_with_restart(
         (ReleaseFile::ReleaseManifest, release_bytes.as_slice()),
     ];
     transaction.preflight_prepare(&files, &previous.head, &previous.release)?;
+    if let Some(owner) = restart_owner.as_ref() {
+        owner.checking_version()?;
+    }
     on_heap(|| verify_candidate_before_migration(&transaction, &binary_data, version)).await?;
     crate::installed_release::load_or_migrate_for_update(
         data_dir,
@@ -2163,9 +2229,10 @@ async fn run_upgrade_with_restart(
     // All downloads, executable checks and rollback preparation finish while the
     // current Home owns its host lock. The offline fence starts at activation.
     if let Some(owner) = restart_owner.as_mut() {
-        if let Err(error) =
-            owner.progress("restarting", "Installing the update and restarting Home.")
-        {
+        if let Err(error) = owner.progress(
+            "restarting",
+            say!("cli.installing_the_update_and_restarting_home"),
+        ) {
             transaction.abort_pre_activation_restart()?;
             return Err(error);
         }
@@ -2218,7 +2285,7 @@ async fn run_upgrade_with_restart(
             owner
                 .stop()
                 .await
-                .context("candidate cleanup failed; retain rollback")?;
+                .context(say!("cli.candidate_cleanup_failed_retain_rollback"))?;
             let offline = transaction.recovery_lock()?;
             transaction.withdraw_ready()?;
             transaction.auto_rollback_failed_generation()?;
@@ -2230,14 +2297,15 @@ async fn run_upgrade_with_restart(
                 owner
                     .stop()
                     .await
-                    .context("previous Home cleanup failed; retain recovery journal")?;
+                    .context(say!("cli.previous_home_cleanup_failed_retain_recovery"))?;
                 transaction.withdraw_ready()?;
                 // No later owner can prove a claim without a process receipt gone.
                 if transaction.restart_record()?.phase == RestartPhase::PreviousStartClaimed {
                     retire_stopped_previous_start(&transaction)?;
                 }
-                return Err(previous_error
-                    .context("previous Home did not become ready; retain recovery journal"));
+                return Err(
+                    previous_error.context(say!("cli.previous_home_did_not_become_ready_retain"))
+                );
             }
             transaction.finish_restart()?;
             return Err(
@@ -2250,9 +2318,9 @@ async fn run_upgrade_with_restart(
     activation?;
 
     println!();
-    println!(
-        "  Runtime {} files are installed. Start Home to check the update.",
-        version
+    tell!(
+        "cli.runtime_version_files_are_installed_start",
+        version = version
     );
     println!();
 
@@ -2315,7 +2383,7 @@ pub(crate) fn verify_restart_support(transaction: &InstallTransaction) -> anyhow
         &transaction.excluded_paths(),
     )? != record.plan.support_sha256
     {
-        anyhow::bail!("Installed support changed; retain recovery journal for repair.");
+        anyhow::bail!(say!("cli.installed_support_changed_retain_recovery"));
     }
     Ok(())
 }
@@ -2354,7 +2422,7 @@ pub(crate) fn finish_ready_restart(
                 && recorded.generation == started.generation
                 && recorded.pid == started.pid
                 && recorded.process_start == started.process_start,
-            "The record of the ready Home differs from the Home that was started."
+            say!("cli.the_record_of_the_ready_home_differs_from_the")
         );
         Ok(())
     };
@@ -2371,7 +2439,10 @@ pub(crate) fn finish_ready_restart(
     if decided.is_err() {
         // The caller tries again once the Home is stopped.
         if let Err(error) = transaction.withdraw_ready() {
-            eprintln!("Home could not correct its update record: {error:#}");
+            tell_error!(
+                "cli.home_could_not_correct_its_update_record",
+                error = format_args!("{:#}", error)
+            );
         }
     }
     decided
@@ -2404,180 +2475,12 @@ async fn wait_for_runtime_host_release(data_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Frozen support proves byte preservation across this update window. Signed archive
-/// qualification and complete installed acceptance remain with the release owner.
-pub(crate) fn frozen_support_snapshot(
-    data_dir: &Path,
-    old: &[u8],
-    new: &[u8],
-    platform: &str,
-    excluded: &std::collections::BTreeSet<PathBuf>,
-) -> anyhow::Result<String> {
-    let old_value: serde_json::Value = serde_json::from_slice(old)?;
-    let new_value: serde_json::Value = serde_json::from_slice(new)?;
-    if old_value["schema"] != "elastos.components/v1"
-        || new_value["schema"] != "elastos.components/v1"
-    {
-        anyhow::bail!("unsupported components schema for offline update");
-    }
-    for field in [
-        "external",
-        "capsules",
-        "profiles",
-        "model_catalog",
-        "collaboration_network",
-    ] {
-        if old_value.get(field) != new_value.get(field) {
-            anyhow::bail!(
-                "support change in {field} requires complete staging by the release owner"
-            );
-        }
-    }
-    support_snapshot(data_dir, old, new, platform, excluded)
-}
-
-fn support_snapshot(
-    data_dir: &Path,
-    old: &[u8],
-    new: &[u8],
-    platform: &str,
-    excluded: &std::collections::BTreeSet<PathBuf>,
-) -> anyhow::Result<String> {
-    support_paths_snapshot(data_dir, &support_paths(old, new, platform)?, excluded)
-}
-
-fn support_paths(
-    old: &[u8],
-    new: &[u8],
-    platform: &str,
-) -> anyhow::Result<std::collections::BTreeSet<PathBuf>> {
-    let manifest: crate::setup::ComponentsManifest = serde_json::from_slice(new)?;
-    let old_manifest: crate::setup::ComponentsManifest = serde_json::from_slice(old)?;
-    let mut paths = std::collections::BTreeSet::from([
-        PathBuf::from("bin"),
-        PathBuf::from("capsules"),
-        PathBuf::from("libexec"),
-        PathBuf::from("tools"),
-        PathBuf::from("model-catalog.json"),
-    ]);
-    for (name, component) in manifest.external.iter().chain(old_manifest.external.iter()) {
-        if crate::setup::excluded_from_update(name) {
-            continue;
-        }
-        let info = crate::setup::resolve_platform_info(component, platform);
-        if let Some(path) = crate::setup::resolve_install_path(component, info) {
-            paths.insert(PathBuf::from(path));
-        }
-    }
-    Ok(paths)
-}
-
-pub(crate) fn support_paths_snapshot(
-    data_dir: &Path,
-    paths: &std::collections::BTreeSet<PathBuf>,
-    excluded: &std::collections::BTreeSet<PathBuf>,
-) -> anyhow::Result<String> {
-    use sha2::Digest;
-    let mut digest = sha2::Sha256::new();
-    for relative in paths {
-        if relative.as_os_str().is_empty()
-            || relative
-                .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)))
-        {
-            anyhow::bail!("unsafe frozen support path");
-        }
-        // Directory ancestors stay within the owned data root; bundle symlinks are
-        // fingerprinted as links, rather than followed into operator data.
-        let mut parent = data_dir.to_path_buf();
-        for part in relative.parent().unwrap().components() {
-            parent.push(part);
-            if let Ok(metadata) = std::fs::symlink_metadata(&parent) {
-                if !metadata.is_dir() {
-                    anyhow::bail!("frozen support parent is unsafe");
-                }
-            }
-        }
-        fingerprint_support_tree(&data_dir.join(relative), excluded, &mut digest)?;
-    }
-    Ok(hex::encode(digest.finalize()))
-}
-
-#[cfg(unix)]
-fn fingerprint_support_tree(
-    path: &Path,
-    excluded: &std::collections::BTreeSet<PathBuf>,
-    digest: &mut sha2::Sha256,
-) -> anyhow::Result<()> {
-    use sha2::Digest;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    if excluded.iter().any(|excluded| path.starts_with(excluded)) {
-        return Ok(());
-    }
-    let path_bytes = path.as_os_str().as_encoded_bytes();
-    digest.update((path_bytes.len() as u64).to_le_bytes());
-    digest.update(path_bytes);
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            digest.update([0]);
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    digest.update(metadata.mode().to_le_bytes());
-    if metadata.is_dir() {
-        digest.update([1]);
-        let mut children = std::fs::read_dir(path)?
-            .map(|item| item.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()?;
-        children.retain(|child| !excluded.contains(child));
-        children.sort();
-        digest.update((children.len() as u64).to_le_bytes());
-        for child in children {
-            fingerprint_support_tree(&child, excluded, digest)?;
-        }
-    } else if metadata.file_type().is_symlink() {
-        digest.update([2]);
-        let target = std::fs::read_link(path)?;
-        let bytes = target.as_os_str().as_encoded_bytes();
-        digest.update((bytes.len() as u64).to_le_bytes());
-        digest.update(bytes);
-    } else if metadata.is_file() {
-        digest.update([3]);
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let before = file.metadata()?;
-        if before.dev() != metadata.dev() || before.ino() != metadata.ino() {
-            anyhow::bail!("frozen support changed while opening");
-        }
-        let content_hash = crate::running_executable::sha256_of_all(&mut file)?;
-        digest.update(before.len().to_le_bytes());
-        digest.update(hex::decode(content_hash)?);
-        let after = file.metadata()?;
-        if before.len() != after.len() || before.modified()? != after.modified()? {
-            anyhow::bail!("frozen support changed while reading");
-        }
-    } else {
-        anyhow::bail!("frozen support has unsupported file type");
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn fingerprint_support_tree(
-    _path: &Path,
-    _excluded: &std::collections::BTreeSet<PathBuf>,
-    _digest: &mut sha2::Sha256,
-) -> anyhow::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "update support tree no-follow fingerprint is unsupported on Windows",
-    )
-    .into())
-}
+#[path = "update/support_snapshot.rs"]
+mod support_tree;
+#[cfg(all(test, unix))]
+use support_tree::fingerprint_support_tree;
+pub(crate) use support_tree::{frozen_support_snapshot, support_paths_snapshot};
+use support_tree::{support_paths, support_snapshot};
 
 fn optional_release_object_cid(head: &serde_json::Value) -> anyhow::Result<Option<&str>> {
     let Some(cid) = head["payload"]["release_object_cid"].as_str() else {
@@ -2588,9 +2491,9 @@ fn optional_release_object_cid(head: &serde_json::Value) -> anyhow::Result<Optio
     }
     cid::Cid::try_from(cid).map_err(|err| {
         anyhow::anyhow!(
-            "Release head has invalid release_object_cid {}: {}",
-            cid,
-            err
+            say!("cli.release_head_has_invalid_release_object_cid"),
+            cid = cid,
+            err = err
         )
     })?;
     Ok(Some(cid))
@@ -3255,6 +3158,113 @@ pub(crate) mod tests {
                 err.to_string(),
                 "Signed envelope signature verification failed"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_without_a_head_cid_clears_the_stored_one() {
+        use sha2::Digest;
+
+        let empty =
+            br#"{"schema":"elastos.components/v1","external":{},"profiles":{},"capsules":{}}"#;
+        let executable = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n";
+        for frozen in [false, true] {
+            let (_fixture, data, binary, mut source) = default_apply_fixture(empty);
+            let installed_head = std::fs::read(installation_release_head_path(&data)).unwrap();
+            source.head_cid = raw_cid(&installed_head);
+            let mut sources = load_trusted_sources(&data).unwrap();
+            sources.upsert_source(source.clone());
+            save_trusted_sources(&data, &sources).unwrap();
+
+            let binary_cid = raw_cid(executable);
+            let components_cid = raw_cid(empty);
+            let release = binding_envelope(
+                crate::capsule_record::with_record_fields(
+                    serde_json::json!({
+                        "schema": "elastos.release/v1", "version": "0.7.1", "channel": "stable",
+                        "platforms": {(detect_release_platform()): {
+                            "binary": {
+                                "cid": binary_cid,
+                                "sha256": hex::encode(sha2::Sha256::digest(executable)),
+                                "size": executable.len()
+                            },
+                            "components": {
+                                "cid": components_cid,
+                                "sha256": hex::encode(sha2::Sha256::digest(empty)),
+                                "size": empty.len()
+                            }
+                        }}
+                    }),
+                    crate::capsule_record::records_matching_components(
+                        empty,
+                        &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                    ),
+                ),
+                "elastos.release.v1",
+            );
+            let release_cid = raw_cid(&release);
+            let mut head = binding_head(&release);
+            head["version"] = serde_json::json!("0.7.1");
+            let head_bytes = binding_envelope(head, "elastos.release.head.v1");
+            let announcement =
+                serde_json::json!({"head_cid": release_cid, "release_cid": release_cid});
+            let discovered = resolve_discovered_head(&announcement, &source, |_| {
+                std::future::ready(Ok(head_bytes.clone()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(discovered.head_cid, None);
+            let discovery: TryP2pFn =
+                Box::new(move |_, _| Box::pin(std::future::ready(Ok(Some(discovered.clone())))));
+            let artifacts = std::collections::HashMap::from([
+                (raw_cid(&head_bytes), head_bytes),
+                (release_cid, release),
+                (binary_cid, executable.to_vec()),
+                (components_cid, empty.to_vec()),
+            ]);
+            let fetch: FetchFn = Box::new(move |cid| {
+                let bytes = artifacts
+                    .get(&cid)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("source unavailable for {cid}"));
+                Box::pin(async move { bytes })
+            });
+            if frozen {
+                run_frozen_update_for_data_dir(
+                    &data,
+                    &fetch,
+                    Some(&discovery),
+                    false,
+                    None,
+                    "0.7.0",
+                    true,
+                    false,
+                )
+                .await
+                .unwrap();
+            } else {
+                run_update_for_data_dir(
+                    &data,
+                    &fetch,
+                    Some(&discovery),
+                    false,
+                    None,
+                    "0.7.0",
+                    true,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            let stored = load_trusted_sources(&data).unwrap();
+            assert_eq!(
+                stored.source_named(Some("fixture")).unwrap().head_cid,
+                "",
+                "filename discovery that returns no head CID clears the stored one"
+            );
+            admit_installed(&data, &binary);
         }
     }
 
@@ -4261,9 +4271,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A release list whose capsule key is not one plain path part is refused
-    /// by name when it is parsed, so the update's cache eviction never joins
-    /// it under capsules/: the folder outside and the cached capsules stay.
+    /// Both the change report and the staging plan refuse the name before
+    /// any cached capsule or folder outside the cache changes.
     #[test]
     fn a_capsule_key_that_is_not_one_path_part_is_never_evicted() {
         let temp = tempfile::tempdir().unwrap();
@@ -4274,7 +4283,7 @@ pub(crate) mod tests {
         }
         let release = |capsules: serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
-                "external": {}, "profiles": {}, "capsules": capsules
+                "schema": "elastos.components/v1", "external": {}, "profiles": {}, "capsules": capsules
             }))
             .unwrap()
         };
@@ -4282,20 +4291,26 @@ pub(crate) mod tests {
         let old = release(serde_json::json!({"kept": entry}));
         for key in ["../../x", "a/b"] {
             let new = release(serde_json::json!({"kept": entry, key: entry}));
-            // As the update does: a refused list evicts nothing.
-            let changed = changed_capsule_names(Some(&old), &new).unwrap_or_default();
-            evict_changed_capsule_cache(&data, &changed);
+            let reason = format!("release name {key:?} is refused");
+            let error = changed_capsule_names(Some(&old), &new).unwrap_err();
+            assert!(error.to_string().contains(&reason), "{error:#}");
+            #[cfg(unix)]
+            {
+                let refused = crate::setup::plan_update_support_stage(
+                    &data,
+                    &old,
+                    &new,
+                    &crate::setup::detect_platform(),
+                    &crate::capsule_record::UpdateRecords::default(),
+                )
+                .err()
+                .unwrap();
+                assert!(refused.to_string().contains(&reason), "{refused:#}");
+            }
             for folder in ["x", "data/capsules/a/b", "data/capsules/kept"] {
                 let file = temp.path().join(folder).join("file");
                 assert_eq!(std::fs::read_to_string(file).ok().as_deref(), Some(folder));
             }
-            let error = changed_capsule_names(Some(&old), &new).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("release name {key:?} is refused")),
-                "{error:#}"
-            );
         }
     }
 
@@ -4452,21 +4467,46 @@ pub(crate) mod tests {
         source: &TrustedSource,
         components: &[u8],
     ) {
+        let platform = signed_platform(&std::fs::read(binary).unwrap(), None, components);
+        publish_installed_platform(data, source, components, platform);
+    }
+
+    /// A platform's signed descriptors; `glibc` is the second Linux program.
+    #[cfg(unix)]
+    fn signed_platform(
+        binary: &[u8],
+        glibc: Option<&[u8]>,
+        components: &[u8],
+    ) -> serde_json::Value {
         use sha2::Digest;
-        use std::os::unix::fs::PermissionsExt;
-        let binary_bytes = std::fs::read(binary).unwrap();
         let descriptor = |bytes: &[u8]| {
             serde_json::json!({
                 "cid":raw_cid(bytes), "sha256":hex::encode(sha2::Sha256::digest(bytes)), "size":bytes.len()
             })
         };
+        let mut platform = serde_json::json!({
+            "binary":descriptor(binary), "components":descriptor(components)
+        });
+        if let Some(glibc) = glibc {
+            platform["glibc"] =
+                serde_json::json!({"min_version": "2.35", "binary": descriptor(glibc)});
+        }
+        platform
+    }
+
+    #[cfg(unix)]
+    fn publish_installed_platform(
+        data: &Path,
+        source: &TrustedSource,
+        components: &[u8],
+        platform: serde_json::Value,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
         let release = binding_envelope(
             crate::capsule_record::with_record_fields(
                 serde_json::json!({
                     "schema":"elastos.release/v1", "version":source.installed_version, "channel":source.channel,
-                    "platforms":{(detect_release_platform()):{
-                        "binary":descriptor(&binary_bytes), "components":descriptor(components)
-                    }}
+                    "platforms":{(detect_release_platform()):platform}
                 }),
                 crate::capsule_record::records_matching_components(
                     components,
@@ -5741,6 +5781,65 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rollback_preview_keeps_the_selected_head() {
+        const PREVIEW: &str = "ELASTOS_TEST_ROLLBACK_PREVIEW";
+        let (_fixture, data, binary, _) = home_with_program(false);
+        let older = program_saying("0.6.9", "selected");
+        let mut source = TwoPrograms::new("0.6.9", &older, None);
+        let newer = TwoPrograms::new("0.7.1", &program_saying("0.7.1", "latest"), None);
+        source.files.extend(newer.files);
+        let (discover, attempts) = scripted_discovery(move |_| {
+            Some(Ok(Some(DiscoveredHead {
+                head_cid: Some(newer.head_cid.clone()),
+                bytes: newer.head.clone(),
+            })))
+        });
+        let check = std::env::var_os(PREVIEW).is_some();
+        let selected = if check {
+            source.head_cid.clone()
+        } else {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update::tests::rollback_preview_keeps_the_selected_head",
+                    "--nocapture",
+                ])
+                .env(PREVIEW, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let command = text
+                .split('`')
+                .find(|s| s.starts_with("elastos update"))
+                .unwrap();
+            let head = command
+                .strip_prefix("elastos update --rollback-to ")
+                .unwrap();
+            assert_eq!(head, source.head_cid);
+            head.to_owned()
+        };
+        run_update_for_data_dir(
+            &data,
+            &source.fetch(),
+            Some(&discover),
+            check,
+            Some(selected),
+            "0.7.0",
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        if !check {
+            assert_eq!(std::fs::read(binary).unwrap(), older);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn explicit_rollback_installs_older_signed_release() {
         let components =
             br#"{"schema":"elastos.components/v1","external":{},"profiles":{},"capsules":{}}"#;
@@ -5766,6 +5865,434 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    const NO_COMPONENTS: &[u8] =
+        br#"{"schema":"elastos.components/v1","external":{},"profiles":{},"capsules":{}}"#;
+
+    /// A Home of 0.7.0 that runs the static program or the one for the
+    /// system's C library. Its release has both.
+    #[cfg(unix)]
+    fn home_with_program(glibc: bool) -> (tempfile::TempDir, PathBuf, PathBuf, TrustedSource) {
+        let (fixture, data, binary, source) = default_apply_fixture(NO_COMPONENTS);
+        let own = std::fs::read(&binary).unwrap();
+        let system = crate::release_program::tests::dynamic_program(&["libc.so.6"]);
+        if glibc {
+            std::fs::write(&binary, &system).unwrap();
+        }
+        let platform = signed_platform(&own, Some(&system), NO_COMPONENTS);
+        publish_installed_platform(&data, &source, NO_COMPONENTS, platform);
+        admit_installed(&data, &binary);
+        (fixture, data, binary, source)
+    }
+
+    #[cfg(unix)]
+    struct TwoPrograms {
+        head_cid: String,
+        release_cid: String,
+        head: Vec<u8>,
+        files: std::collections::HashMap<String, Vec<u8>>,
+        fetched: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(unix)]
+    impl TwoPrograms {
+        fn new(version: &str, binary: &[u8], glibc: Option<&[u8]>) -> Self {
+            let release = binding_envelope(
+                serde_json::json!({
+                    "schema":"elastos.release/v1", "version":version, "channel":"stable",
+                    "platforms":{(detect_release_platform()):
+                        signed_platform(binary, glibc, NO_COMPONENTS)}
+                }),
+                "elastos.release.v1",
+            );
+            let mut head = binding_head(&release);
+            head["version"] = serde_json::json!(version);
+            let head = binding_envelope(head, "elastos.release.head.v1");
+            let mut files = std::collections::HashMap::new();
+            for bytes in [&head[..], &release, binary, NO_COMPONENTS]
+                .into_iter()
+                .chain(glibc)
+            {
+                files.insert(raw_cid(bytes), bytes.to_vec());
+            }
+            Self {
+                head_cid: raw_cid(&head),
+                release_cid: raw_cid(&release),
+                head,
+                files,
+                fetched: Default::default(),
+            }
+        }
+
+        fn fetch(&self) -> FetchFn {
+            let (files, fetched) = (self.files.clone(), self.fetched.clone());
+            Box::new(move |cid| {
+                fetched.lock().unwrap().push(cid.clone());
+                let bytes = files
+                    .get(&cid)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("source unavailable for {cid}"));
+                Box::pin(async move { bytes })
+            })
+        }
+
+        /// Which of the two programs an update asked for, in order.
+        fn programs(&self, binary: &[u8], glibc: &[u8]) -> Vec<&'static str> {
+            let (binary, glibc) = (raw_cid(binary), raw_cid(glibc));
+            let fetched = self.fetched.lock().unwrap();
+            let name = |cid: &String| match cid {
+                cid if *cid == binary => Some("static"),
+                cid if *cid == glibc => Some("glibc"),
+                _ => None,
+            };
+            fetched.iter().filter_map(name).collect()
+        }
+    }
+
+    #[cfg(unix)]
+    fn program_saying(version: &str, mark: &str) -> Vec<u8> {
+        format!("#!/bin/sh\n# {mark}\nprintf 'elastos {version}\\n'\n").into_bytes()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_and_undo_keep_the_kind_of_program_and_fall_back_to_the_static_one() {
+        const TOO_OLD: &[u8] =
+            b"#!/bin/sh\necho 'libc.so.6: version `GLIBC_2.35 not found' >&2\nexit 1\n";
+        for (case, runs_glibc, version, glibc, asked, kept) in [
+            (
+                "the other program is never taken unasked",
+                false,
+                "0.7.1",
+                "good",
+                &["static"][..],
+                "static",
+            ),
+            (
+                "the installed kind stays",
+                true,
+                "0.7.1",
+                "good",
+                &["glibc"],
+                "glibc",
+            ),
+            (
+                "this computer is too old for it",
+                true,
+                "0.7.1",
+                "too old",
+                &["glibc", "static"],
+                "static",
+            ),
+            (
+                "it is not the version it should be",
+                true,
+                "0.7.1",
+                "other version",
+                &["glibc", "static"],
+                "static",
+            ),
+            (
+                "the release has only the static one",
+                true,
+                "0.7.1",
+                "none",
+                &["static"],
+                "static",
+            ),
+            (
+                "undo to a release with both",
+                true,
+                "0.6.9",
+                "good",
+                &["glibc"],
+                "glibc",
+            ),
+            (
+                "undo to a release from before",
+                true,
+                "0.6.9",
+                "none",
+                &["static"],
+                "static",
+            ),
+        ] {
+            for mode in [ApplyMode::Normal, ApplyMode::FrozenOffline] {
+                let (_fixture, data, binary, _source) = home_with_program(runs_glibc);
+                let own = program_saying(version, "static");
+                let system = match glibc {
+                    "too old" => TOO_OLD.to_vec(),
+                    "other version" => program_saying("0.5.0", "glibc"),
+                    _ => program_saying(version, "glibc"),
+                };
+                let release =
+                    TwoPrograms::new(version, &own, (glibc != "none").then_some(&system[..]));
+                run_update_for_data_dir_with_mode(
+                    &data,
+                    &release.fetch(),
+                    None,
+                    false,
+                    Some(release.head_cid.clone()),
+                    "0.7.0",
+                    true,
+                    version == "0.6.9",
+                    false,
+                    crate::setup::FirstPartyCarrierContext::Setup,
+                    mode,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert_eq!(release.programs(&own, &system), asked, "{case}");
+                let expected = if kept == "glibc" { system } else { own };
+                assert_eq!(std::fs::read(&binary).unwrap(), expected, "{case}");
+                admit_installed(&data, &binary);
+                assert!(!InstallTransaction::has_pending_recovery(&binary), "{case}");
+            }
+        }
+    }
+
+    /// The program for this system's C library gives no answer in time, or gets no
+    /// box to answer in. That says nothing about it, so the Home does not change to
+    /// the other kind for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_that_cannot_try_the_program_keeps_the_kind_that_is_installed() {
+        no_try_changes_nothing("#!/bin/sh\nsleep 30\n", "timed out").await;
+        no_try_changes_nothing("#!/no-box/sh\n", "confinement cannot be applied").await;
+    }
+
+    #[cfg(unix)]
+    async fn no_try_changes_nothing(program: &str, why: &str) {
+        let (_fixture, data, binary, _source) = home_with_program(true);
+        let before = std::fs::read(&binary).unwrap();
+        let own = program_saying("0.7.1", "static");
+        let system = format!("{program}printf 'elastos 0.7.1\\n'\n").into_bytes();
+        let release = TwoPrograms::new("0.7.1", &own, Some(&system));
+        let fetch = release.fetch();
+        let update = run_update_for_data_dir_with_mode(
+            &data,
+            &fetch,
+            None,
+            false,
+            Some(release.head_cid.clone()),
+            "0.7.0",
+            true,
+            false,
+            false,
+            crate::setup::FirstPartyCarrierContext::Setup,
+            ApplyMode::Normal,
+        );
+        let soon = std::time::Duration::from_secs(1);
+        let update = TEST_INSTALLED_BINARY_VERSION_TIMEOUT_OVERRIDE.scope(soon, update);
+        let error = format!("{:#}", update.await.unwrap_err());
+        assert!(error.contains(why), "{error}");
+        assert!(error.contains("Nothing was changed"), "{error}");
+        assert_eq!(release.programs(&own, &system), ["glibc"]);
+        assert_eq!(std::fs::read(&binary).unwrap(), before);
+        admit_installed(&data, &binary);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_second_program_is_refused_and_not_replaced_by_the_other() {
+        let (_fixture, data, binary, _source) = home_with_program(true);
+        let before = std::fs::read(&binary).unwrap();
+        let own = program_saying("0.7.1", "static");
+        let system = program_saying("0.7.1", "glibc");
+        let mut release = TwoPrograms::new("0.7.1", &own, Some(&system));
+        release
+            .files
+            .insert(raw_cid(&system), program_saying("0.7.1", "changed"));
+        let error = run_update_for_data_dir_with_mode(
+            &data,
+            &release.fetch(),
+            None,
+            false,
+            Some(release.head_cid.clone()),
+            "0.7.0",
+            true,
+            false,
+            false,
+            crate::setup::FirstPartyCarrierContext::Setup,
+            ApplyMode::Normal,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Binary SHA-256 mismatch"),
+            "{error:#}"
+        );
+        assert_eq!(release.programs(&own, &system), ["glibc"]);
+        assert_eq!(std::fs::read(&binary).unwrap(), before);
+        admit_installed(&data, &binary);
+    }
+
+    #[derive(Default)]
+    struct SystemProgress {
+        plans: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
+        status: std::sync::Mutex<(String, String)>,
+    }
+
+    impl RestartOwner for &SystemProgress {
+        fn started_home_runs(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn progress(&self, phase: &str, message: &str) -> anyhow::Result<()> {
+            *self.status.lock().unwrap() = (phase.to_owned(), message.to_owned());
+            Ok(())
+        }
+        fn download_plan(&self, completed: u64, total: Option<u64>) -> anyhow::Result<()> {
+            self.plans.lock().unwrap().push((completed, total));
+            Ok(())
+        }
+        fn plan(&self, _: String, _: &str, _: &str) -> anyhow::Result<RestartPlan> {
+            anyhow::bail!("prepared")
+        }
+        fn start<'a>(
+            &'a mut self,
+            _: &'a InstallTransaction,
+            _: RestartRecord,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            panic!("nothing starts before its plan")
+        }
+        fn stop<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            panic!("Home keeps running before its plan")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_reports_verifying_before_migration() {
+        waiting_for_version(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_reports_verifying_and_preserves_the_glibc_timeout() {
+        waiting_for_version(true).await;
+    }
+
+    async fn waiting_for_version(glibc: bool) {
+        let (_fixture, data, binary, _) = home_with_program(glibc);
+        let before = std::fs::read(&binary).unwrap();
+        let own = b"#!/bin/sh\nread -r start\n";
+        let system = b"#!/bin/sh\n# glibc\nread -r start\n";
+        let release = TwoPrograms::new("0.7.1", own, Some(system));
+        let fetch = release.fetch();
+        let progress = SystemProgress::default();
+        let mut owner = &progress;
+        let update = run_restarting_update(&data, &fetch, release.head_cid.clone(), &mut owner);
+        let update = TEST_INSTALLED_BINARY_VERSION_TIMEOUT_OVERRIDE
+            .scope(INSTALLED_BINARY_VERSION_TIMEOUT, update);
+        // The glibc probe runs after download. The static probe waits until preflight.
+        let (tx, started) = tokio::sync::oneshot::channel();
+        let update = candidate::TEST_START.scope(Some(tx).into(), update);
+        tokio::pin!(update);
+        let (_, input) = tokio::select! {
+            result = &mut update => panic!("update ended before probe: {result:?}"),
+            ready = started => ready.unwrap(),
+        };
+        let (phase, message) = progress.status.lock().unwrap().clone();
+        tokio::time::advance(INSTALLED_BINARY_VERSION_TIMEOUT).await;
+        let error = update.await.unwrap_err();
+        drop(input);
+        assert_eq!(phase, "verifying");
+        assert_eq!(message, say!("cli.version_check_in_progress"));
+        assert!(error.is::<VersionCheckTimeout>(), "{error:#}");
+        assert_eq!(error.to_string(), say!("cli.version_check_timed_out"));
+        assert_eq!(
+            release.programs(own, system),
+            [if glibc { "glibc" } else { "static" }]
+        );
+        assert_eq!(std::fs::read(&binary).unwrap(), before);
+        assert!(!InstallTransaction::has_pending_recovery(&binary));
+    }
+
+    /// An update from System states the bytes it will load, also when it has
+    /// to load the second of two programs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_from_system_counts_the_program_it_loads() {
+        let own = program_saying("0.7.1", "static");
+        let good = program_saying("0.7.1", "glibc");
+        let old = b"#!/bin/sh\nexit 1\n".to_vec();
+        for (system, asked) in [(good, &["glibc"][..]), (old, &["glibc", "static"])] {
+            let (_fixture, data, binary, source) = home_with_program(true);
+            let before = std::fs::read(&binary).unwrap();
+            let release = TwoPrograms::new("0.7.1", &own, Some(&system));
+            let progress = SystemProgress::default();
+            let mut owner = &progress;
+            let error = run_upgrade_with_restart(
+                &release.fetch(),
+                &serde_json::from_slice(&release.head).unwrap(),
+                &release.head,
+                None,
+                "0.7.1",
+                &release.release_cid,
+                None,
+                "0.7.0",
+                &source,
+                &data,
+                false,
+                true,
+                false,
+                false,
+                false,
+                "fixture",
+                crate::setup::FirstPartyCarrierContext::Setup,
+                ApplyMode::FrozenOffline,
+                Some(&mut owner),
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("prepared"), "{error:#}");
+            assert_eq!(release.programs(&own, &system), asked);
+            let list = NO_COMPONENTS.len() as u64;
+            let mut expected = vec![(list, Some(list + system.len() as u64))];
+            if asked.len() == 2 {
+                expected.push((list, Some(list + own.len() as u64)));
+            }
+            let (_, total) = expected[expected.len() - 1];
+            expected.push((total.unwrap(), total));
+            assert_eq!(*progress.plans.lock().unwrap(), expected);
+            assert_eq!(std::fs::read(&binary).unwrap(), before);
+            admit_installed(&data, &binary);
+        }
+    }
+
+    /// The installer hands over either program of the release it verified.
+    #[cfg(unix)]
+    #[test]
+    fn the_installer_changes_the_program_of_the_same_release_and_back() {
+        let (fixture, data, binary, _source) = home_with_program(false);
+        let own = std::fs::read(&binary).unwrap();
+        let system = crate::release_program::tests::dynamic_program(&["libc.so.6"]);
+        let copy = |from: PathBuf, name: &str| {
+            let to = fixture.path().join(name);
+            std::fs::copy(from, &to).unwrap();
+            to
+        };
+        let sources = copy(data.join("sources.json"), "sources.json");
+        let head = copy(installation_release_head_path(&data), "head.json");
+        let release = copy(installation_release_manifest_path(&data), "release.json");
+        let candidate = fixture.path().join("candidate");
+        let binary = binary.canonicalize().unwrap();
+        let mut config = load_trusted_sources(&data).unwrap();
+        config.sources[0].install_path = binary.display().to_string();
+        std::fs::write(&sources, serde_json::to_vec(&config).unwrap()).unwrap();
+        for bytes in [&system, &own, &system] {
+            std::fs::write(&candidate, bytes).unwrap();
+            for check in [true, false] {
+                let files = [&candidate, &sources, &head, &release].map(PathBuf::as_path);
+                install_release(&data, &binary, files, check).unwrap();
+            }
+            assert_eq!(std::fs::read(&binary).unwrap(), **bytes);
+            admit_installed(&data, &binary);
+        }
+        std::fs::write(&candidate, b"another program").unwrap();
+        let files = [&candidate, &sources, &head, &release].map(PathBuf::as_path);
+        install_release(&data, &binary, files, false).unwrap_err();
+        assert_eq!(std::fs::read(&binary).unwrap(), system);
     }
 
     #[cfg(unix)]
@@ -7414,7 +7941,10 @@ pub(crate) mod tests {
     async fn installed_binary_version_check_times_out_with_injected_short_limit() {
         use std::os::unix::fs::PermissionsExt;
 
-        assert_eq!(INSTALLED_BINARY_VERSION_TIMEOUT.as_secs(), 5);
+        assert_eq!(
+            INSTALLED_BINARY_VERSION_TIMEOUT,
+            std::time::Duration::from_secs(60)
+        );
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("slow-version");
         std::fs::write(&bin, b"#!/bin/sh\nsleep 60\n").unwrap();
@@ -7594,6 +8124,14 @@ pub(crate) mod tests {
             (fixture, data, binary)
         }
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        pub(crate) fn install_only() -> (tempfile::TempDir, PathBuf) {
+            let (fixture, data, binary) = empty();
+            let release = candidate(fixture.path(), &binary, "3.0.0", 7);
+            install(&data, &binary, &release).unwrap();
+            (fixture, data)
+        }
+
         /// The installer puts 3.0.0 on this Home, and Home updates itself to 3.0.1.
         #[cfg(all(unix, feature = "product-bundle"))]
         pub(crate) async fn installs_3_0_0_and_updates_to_3_0_1(data: &Path) {
@@ -7617,6 +8155,87 @@ pub(crate) mod tests {
             .await
             .unwrap();
             assert_eq!(std::fs::read(&binary).unwrap(), next);
+        }
+
+        /// This Home has `version` with `apps`. Then it updates to 3.0.0, which
+        /// brings only those of them that this product still has.
+        #[cfg(all(
+            feature = "passphrase-unlock",
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
+        pub(crate) async fn updates_from_an_earlier_release(
+            data: &Path,
+            version: &str,
+            apps: &[&str],
+        ) {
+            use crate::setup::release_closure_tests::transport::FILES;
+            let (fixture, _, binary) = empty();
+            let first = candidate(fixture.path(), &binary, "0.7.0", 7);
+            install(data, &binary, &first).unwrap();
+            let sources = load_trusted_sources(data).unwrap();
+            let source = sources.default_source().unwrap();
+            std::fs::write(data.join("components.json"), EMPTY_COMPONENTS).unwrap();
+            publish_installed_fixture(data, &binary, source, EMPTY_COMPONENTS);
+
+            let archives: Vec<_> = apps
+                .iter()
+                .map(|app| {
+                    (
+                        *app,
+                        update_capsule_archive(app, b"app", serde_json::json!([])),
+                    )
+                })
+                .collect();
+            let components = |kept: &dyn Fn(&str) -> bool| {
+                let kept: Vec<_> = archives.iter().filter(|(app, _)| kept(app)).collect();
+                let names: Vec<_> = kept.iter().map(|(app, _)| *app).collect();
+                let external: serde_json::Map<_, _> = kept
+                    .iter()
+                    .map(|(app, bytes)| (app.to_string(), update_capsule_component(app, bytes)))
+                    .collect();
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"home": {"components": names}}, "external": external
+                }))
+                .unwrap()
+            };
+            let apply = async |version: &str, components: &[u8]| {
+                let exe = runtime(version);
+                let run = apply_signed_fixture_with_version(
+                    data,
+                    &exe,
+                    components,
+                    ApplyMode::Normal,
+                    version,
+                    false,
+                    false,
+                );
+                let served = archives
+                    .iter()
+                    .map(|(_, bytes)| (raw_cid(bytes), bytes.clone()))
+                    .collect();
+                FILES.scope(served, run).await.unwrap();
+                assert_eq!(std::fs::read(&binary).unwrap(), exe);
+            };
+
+            apply(version, &components(&|_| true)).await;
+            for app in apps {
+                assert!(
+                    data.join("capsules").join(app).is_dir(),
+                    "{version} has {app}"
+                );
+            }
+            let product: serde_json::Value =
+                serde_json::from_str(include_str!("../../../../components.json")).unwrap();
+            let next = components(&|app| product["external"].get(app).is_some());
+            apply("3.0.0", &next).await;
         }
 
         /// Every file's mode and bytes; unchanged means identical.

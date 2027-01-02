@@ -59,6 +59,8 @@ class RuleTest(unittest.TestCase):
             "examples/docs-viewer/model/src/lib.rs",
             "examples/capsule-kit/v1-host-test/src/lib.rs",
             "scripts/build-component-capsule.sh",
+            "scripts/app-size.py",
+            "elastos/perf-budgets.json",
             "elastos/wit/elastos-bus-v1.wit",
             "elastos/wit/other.wit",
             "elastos/tools/componentize/src/main.rs",

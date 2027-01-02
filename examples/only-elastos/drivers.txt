@@ -1,0 +1,36 @@
+# The drivers that the first program loads before it looks for the disk. A driver that is part of the kernel, or that a
+# kernel does not have, is left out by the builder. Each driver here is code with all rights: keep the list short.
+
+# a virtual machine: its screen, disk, cable, random numbers, and the line to the computer that it runs on
+virtio_pci
+virtio_console
+virtio_blk
+virtio_net
+virtio_rng
+vmw_vsock_virtio_transport
+
+# the system, and people's files with the sum that they are checked with
+squashfs
+crc32c_generic
+ext4
+
+# the start part of the disk, and the form of most USB sticks
+vfat
+nls_cp437
+nls_ascii
+nls_iso8859_1
+
+# disks
+nvme
+ahci
+sd_mod
+xhci_pci
+usb_storage
+uas
+exfat
+
+# cables
+e1000e
+igb
+igc
+r8169

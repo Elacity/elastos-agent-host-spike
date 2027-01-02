@@ -494,6 +494,7 @@ fn live_vm_control_service_identity(
     let control_socket_path = adapter
         .supervisor
         .as_ref()
+        .inspect(|supervisor| replace_ended_control_service(supervisor))
         .and_then(|supervisor| supervisor.control_socket_path.as_deref())
         .ok_or_else(|| "selected Browser control service is unavailable".to_string())?;
     let status = supervisor_control_json_bounded(
@@ -915,12 +916,7 @@ impl BrowserEngineAdapter {
             let Some(supervisor) = adapter.supervisor.as_ref() else {
                 continue;
             };
-            if supervisor
-                .env
-                .get("ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE")
-                .map(String::as_str)
-                != Some("1")
-            {
+            if !prewarms_control_service(supervisor) {
                 continue;
             }
             match run_supervisor_prewarm(supervisor) {
@@ -1018,6 +1014,7 @@ impl BrowserEngineAdapter {
         let readiness = adapter
             .supervisor
             .as_ref()
+            .inspect(|supervisor| replace_ended_control_service(supervisor))
             .and_then(|supervisor| supervisor.control_socket_path.as_deref())
             .map(|socket| {
                 supervisor_control_json_bounded(
@@ -1620,7 +1617,7 @@ impl BrowserEngineAdapter {
         if let Err(err) = validate_stream_session(context.stream_session) {
             return Response::error("invalid_stream_session", err);
         }
-        if let Err(err) = validate_browser_profile(&context.profile) {
+        if let Err(err) = validate_browser_profile(&context.profile, transport.as_ref()) {
             return Response::error("invalid_profile", err);
         }
         if let Some(viewport) = context.viewport {
@@ -1941,6 +1938,9 @@ impl BrowserEngineAdapter {
             return Response::error("page_not_found", "browser page not found");
         }
         if session.isolated_session {
+            let adapter = self.select_adapter(Some(&session.adapter_id));
+            let supervisor = adapter.and_then(|adapter| adapter.supervisor);
+            supervisor.iter().for_each(replace_ended_control_service);
             let shutdown_socket_path = session
                 .shutdown_socket_path
                 .clone()
@@ -2355,13 +2355,7 @@ impl BrowserEngineAdapter {
             .shutdown_socket_path
             .as_deref()
             .unwrap_or(&session.socket_path);
-        let Ok(status) = supervisor_control_json(status_socket_path, "GET", "/status", None) else {
-            return true;
-        };
-        if let Some(page_ids) = status.get("page_ids").and_then(|value| value.as_array()) {
-            return !page_ids.iter().any(|value| value.as_str() == Some(page_id));
-        }
-        status.get("active_pages").and_then(|value| value.as_u64()) == Some(0)
+        control_service_lost_page(status_socket_path, page_id)
     }
 
     fn supported_display_modes(&self) -> Vec<&'static str> {

@@ -1,0 +1,149 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "chat-room",
+  "version": "0.3.0",
+  "description": "Send messages and files, and join conversations",
+  "author": "elastos",
+  "role": "app",
+  "window_policy": "hybrid",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "entrypoint": "chat-room.component.wasm",
+  "icon": "icons",
+  "asks": [
+    { "resource": "localhost://chat/app/*", "actions": ["read", "write"] },
+    { "resource": "localhost://Users/self/*", "actions": ["read"] }
+  ],
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "interfaces": [
+    {
+      "id": "elastos.chat.room",
+      "version": "0.5.0",
+      "description": "Chat room projection over Runtime room facts and typed room intents",
+      "methods": [
+        {
+          "id": "room.view",
+          "description": "Read conversation summaries. Viewing a chat can mark messages as read and tell others you are present. This is free. It deletes nothing.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://chat/room",
+          "operation": "view",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "open": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "looks": {"type": "boolean"},
+                    "opened": {"type": "boolean"}
+                  },
+                  "required": ["id", "looks"],
+                  "additionalProperties": false
+                },
+                "maxItems": 8
+              },
+              "seen": {"type": ["string", "null"]},
+              "find": {"type": "string"}
+            },
+            "required": ["open"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "seen": {"type": "string"},
+              "chats": {
+                "type": "object",
+                "properties": {
+                  "total": {"type": "integer"},
+                  "in_block": {"type": "integer"},
+                  "blocks": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["total", "in_block", "blocks"]
+              },
+              "people": {
+                "type": "object",
+                "properties": {
+                  "total": {"type": "integer"},
+                  "in_block": {"type": "integer"},
+                  "blocks": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["total", "in_block", "blocks"]
+              },
+              "messages": {"type": "object"},
+              "open": {"type": "object"},
+              "community": {"type": "boolean"},
+              "unread": {"type": ["integer", "null"]},
+              "state": {"type": "string"},
+              "detail": {"type": ["string", "null"]},
+              "find": {"type": "string"},
+              "gone": {"type": "array", "items": {"type": "string"}},
+              "unreadable": {"type": "array", "items": {"type": "string"}}
+            },
+            "description": "An unchanged view returns only seen. Each list gives a total, block size and block marks.",
+            "required": ["seen"]
+          }
+        },
+        {
+          "id": "message.send",
+          "description": "Send a message to the room or a contact. Success clears the matching draft. This is free.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://chat/message",
+          "operation": "send",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "conversation": {"type": "string"},
+              "text": {
+                "type": "string",
+                "description": "Supply words or at least one file.",
+                "examples": ["Hello"]
+              },
+              "request": {
+                "type": "string",
+                "description": "Message request identifier. Reuse it for a retry."
+              },
+              "again": {"type": "boolean"},
+              "answers": {"type": ["string", "null"]},
+              "files": {"type": "array", "items": {"type": "string"}}
+            },
+            "description": "Replies and file references are for contact chats.",
+            "required": ["conversation", "text", "request"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "state": {"type": "string", "enum": ["sent", "pending", "delivered"]},
+              "at": {"type": "integer", "minimum": 0}
+            },
+            "required": ["state", "at"]
+          }
+        },
+        {
+          "id": "guest.approve",
+          "description": "Approve a guest access request through Runtime room policy",
+          "risk": "privileged",
+          "approval": "user",
+          "audit": "full",
+          "resource": "localhost://chat/guest",
+          "operation": "approve"
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 128,
+    "gpu": false
+  }
+}

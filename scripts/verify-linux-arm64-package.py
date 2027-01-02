@@ -14,12 +14,13 @@ MAX_PACKAGE_BYTES = 1024**3
 MAX_EXECUTABLES = 128
 
 
-def glibc_requirements(blob):
+def glibc_requirements(blob, expected_machine=183):
     if len(blob) < 64 or blob[:7] != b"\x7fELF\x02\x01\x01":
         raise ValueError("expected a little-endian ELF64 executable")
     kind, machine = struct.unpack_from("<HH", blob, 16)
-    if kind not in (2, 3) or machine != 183:
-        raise ValueError("expected an AArch64 executable")
+    if kind not in (2, 3) or machine != expected_machine:
+        name = {183: "AArch64", 62: "x86-64"}[expected_machine]
+        raise ValueError(f"expected an {name} executable")
     offset = struct.unpack_from("<Q", blob, 40)[0]
     size, count = struct.unpack_from("<HH", blob, 58)
     if size != 64 or not count or offset + size * count > len(blob):
@@ -71,7 +72,7 @@ def glibc_requirements(blob):
             raise ValueError(f"unsupported libc requirement: {value}") from None
         if version > GLIBC_MAX:
             raise ValueError(f"requires {value}; target supports GLIBC_2.35")
-    return sorted(requirements)
+    return sorted(requirements, key=lambda value: [int(part) for part in value.removeprefix("GLIBC_").split(".")])
 
 
 def verify_package(path):

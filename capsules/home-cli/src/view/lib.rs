@@ -21,7 +21,7 @@ const SHOW: &str = "show";
 const MORE_APPS: &str = "apps.more";
 // Home's page knows these names (docs/HOME_SHELL_HOST_CONTRACT.md).
 const OPEN: &str = "home.open.";
-const DESKTOP: &str = "home.view.home-gui";
+const DESKTOP: &str = "home.view.home-desk";
 const SIGN_OUT: &str = "home.sign-out";
 
 /// A screen has eight controls: the field, the choice and six more.
@@ -106,13 +106,27 @@ impl Terminal {
             ("", _) => return,
             ("open", "") => Page::Apps,
             ("open", app) => return self.ask_to_open(app),
-            ("home" | "status" | "whoami", "") => Page::Home,
-            ("apps" | "ls" | "app", "") => Page::Apps,
-            ("inbox" | "news" | "requests", "") => Page::Inbox,
-            ("people" | "contacts", "") if self.offers_people() => Page::People,
-            ("system" | "settings", "") => Page::System,
+            // Home tells the news by itself, so to refresh is to look again.
+            ("home" | "status" | "summary" | "whoami" | "refresh" | "r", "") => Page::Home,
+            ("apps" | "ls" | "app" | "targets", "") => Page::Apps,
+            ("inbox" | "news" | "requests" | "approvals" | "approval" | "approve", "") => {
+                Page::Inbox
+            }
+            ("people" | "contacts" | "contact" | "discovery", "") if self.offers_people() => {
+                Page::People
+            }
+            ("system" | "settings" | "sys", "") => Page::System,
+            ("wallets", "") => return self.ask_to_open("wallet"),
+            ("exits" | "exit-nodes" | "invoke" | "call" | "debug" | "dev", _) => {
+                self.go(Page::Help);
+                self.notice = "This one is in the terminal window of your computer. \
+                               Type elastos home there."
+                    .into();
+                return;
+            }
             ("help" | "?", "") => Page::Help,
-            ("desktop" | "exit" | "quit" | "q", "") => {
+            ("desktop" | "exit" | "close" | "quit" | "q" | "/q" | "/quit", "")
+            | ("system", "shell home-desk" | "shell home-gui") => {
                 self.go(Page::System);
                 self.notice = "Press Desktop, and Home changes the view.".into();
                 return;
@@ -344,7 +358,29 @@ impl App for Terminal {
     }
 }
 
-export_app!(Terminal, "../../elastos/wit-bus-v2");
+export_app!(Terminal, "wit/core-0.1", "wit/ui-0.2", "wit/modules-0.1");
+
+#[test]
+fn desktop_commands_offer_the_same_desktop_button() {
+    let mut terminal = Terminal {
+        home: Some(Home {
+            version: "test".into(),
+            person: "Ada".into(),
+            unread: 0,
+            apps: vec![],
+            news: vec![],
+            people: vec![],
+        }),
+        ..Terminal::default()
+    };
+    let desktop = Block::Button(Control::new("home.view.home-desk", "Desktop"));
+    for command in ["desktop", "system shell home-gui", "system shell home-desk"] {
+        terminal.command(command);
+        assert!(terminal.page == Page::System, "{command}");
+        assert_eq!(terminal.notice, "Press Desktop, and Home changes the view.");
+        assert!(terminal.screen().unwrap().blocks().contains(&desktop));
+    }
+}
 
 #[cfg(test)]
 mod tests;

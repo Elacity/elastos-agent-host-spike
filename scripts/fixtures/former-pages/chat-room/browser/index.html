@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title data-say="chat-room.chat">Chat</title>
+  <script type="module" src="./words.js"></script>
+  <script src="./elastos-theme.js"></script>
+  <script defer src="./elastos-keyboard.js"></script>
+  <link rel="stylesheet" href="./elastos-ui.css" />
+  <link rel="stylesheet" href="./style.css?v=chat-room-20261224u" />
+  <link rel="stylesheet" href="./friend-chat.css?v=chat-room-20261225a" />
+</head>
+<body data-room-session-active="false">
+  <script src="./chat-access.js"></script>
+  <div id="participant-scrim" class="participant-scrim" hidden></div>
+  <div id="chat-card" class="chat-shell chat-room-shell">
+    <aside class="chat-sidebar" aria-label="Conversations" data-say-aria-label="chat-room.conversations">
+      <div class="conversation-list-head">
+        <h2 data-say="chat-room.chats">Chats</h2>
+        <button id="chat-find-open" type="button" class="secondary chat-find-open" aria-label="Search your chats" title="Search your chats" aria-expanded="false" aria-controls="chat-find" hidden data-say-aria-label="chat-room.search_your_chats" data-say-title="chat-room.search_your_chats">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.2" /><path d="m15.4 15.4 4.6 4.6" /></svg>
+        </button>
+        <button id="chat-invite" type="button" class="secondary chat-invite" aria-label="Invite someone" title="Invite someone" data-say-aria-label="chat-room.invite_someone" data-say-title="chat-room.invite_someone">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+      </div>
+      <nav id="conversation-selector" class="conversation-selector" aria-label="Conversations" hidden data-say-aria-label="chat-room.conversations"></nav>
+      <details class="chat-keeps">
+        <summary data-say="chat-room.how_long_messages_stay">How long messages stay</summary>
+        <p class="detail direct-keeps" data-say="chat-room.your_home_keeps_up_to_4_096_direct_messages_2">Your Home keeps up to 4,096 direct messages (24 MB) for you. When that is full, the oldest in long conversations go first. Chat shows the newest 200 of a conversation, and earlier ones when you ask.</p>
+      </details>
+    </aside>
+
+    <section id="chat-start" class="chat-start" aria-labelledby="chat-start-title" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12Z" /></svg>
+      <h2 id="chat-start-title" data-say="chat-room.your_chats_will_be_here">Your chats will be here</h2>
+      <p data-say="chat-room.invite_someone_and_write_to_each_other">Invite someone, and write to each other.</p>
+      <button id="chat-start-invite" type="button" class="secondary" data-say="chat-room.invite_someone">Invite someone</button>
+    </section>
+
+    <main class="chat-thread">
+      <header class="conversation-head">
+        <button id="conversation-back" type="button" class="secondary conversation-back" aria-label="Back to Chats" data-say-aria-label="chat-room.back_to_chats">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 5l-7 7 7 7" />
+          </svg>
+        </button>
+        <div class="active-conversation">
+          <span id="conversation-avatar" class="conversation-avatar" aria-hidden="true"></span>
+          <div class="active-conversation-copy">
+            <h2 id="conversation-title" data-say="chat-room.chat">Chat</h2>
+            <p id="conversation-detail" data-say="chat-room.opening">Opening</p>
+          </div>
+        </div>
+        <button id="friend-search-toggle" type="button" class="composer-icon friend-head-button" aria-label="Search in this chat" title="Search in this chat" aria-expanded="false" aria-controls="friend-search" data-say-aria-label="chat-room.search_in_this_chat" data-say-title="chat-room.search_in_this_chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.2-4.2" /></svg>
+        </button>
+        <button id="friend-quiet-toggle" type="button" class="composer-icon friend-head-button" aria-label="Quiet hours" title="Quiet hours" aria-haspopup="dialog" data-say-aria-label="chat-room.quiet_hours" data-say-title="chat-room.quiet_hours">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 14.5a8 8 0 0 1-10-10 8 8 0 1 0 10 10Z" /></svg>
+        </button>
+        <button id="participant-toggle" type="button" class="secondary participant-toggle" aria-expanded="false" data-say="chat-room.people">People</button>
+      </header>
+      <section id="chat-find" class="chat-find" role="search" aria-label="Search your chats" hidden data-say-aria-label="chat-room.search_your_chats">
+        <div class="chat-find-bar">
+          <input id="chat-find-input" type="search" autocomplete="off" spellcheck="false" maxlength="256" placeholder="Search your chats" aria-label="Search your chats" aria-controls="chat-find-results" data-say-placeholder="chat-room.search_your_chats" data-say-aria-label="chat-room.search_your_chats" />
+          <button id="chat-find-close" type="button" class="secondary" data-say="chat-room.close">Close</button>
+        </div>
+        <p id="chat-find-note" class="detail chat-find-note" role="status" hidden></p>
+        <ol id="chat-find-results" class="chat-find-results" aria-label="Messages found" data-say-aria-label="chat-room.messages_found"></ol>
+      </section>
+      <section class="conversation-surface">
+        <section id="browser-access-stage" class="browser-access-stage">
+          <div id="browser-access-status-row" class="status-row browser-access-status" hidden>
+            <span id="status-badge" class="badge"></span>
+            <span id="status-detail" class="detail"></span>
+          </div>
+          <div class="browser-access-copy">
+            <h2 data-say="chat-room.open_chat_from_home">Open Chat from Home</h2>
+            <p class="copy" data-say="chat-room.sign_in_to_home_then_open_chat">Sign in to Home, then open Chat.</p>
+          </div>
+          <a id="chat-open-home" href="/home/" target="_self" data-say="chat-room.open_home">Open Home</a>
+        </section>
+        <p id="community-status" class="detail" role="status" hidden data-say="chat-room.community_unreachable">Community unreachable</p>
+        <p id="error-text" class="error" role="alert" hidden></p>
+        <button id="reconnect-button" type="button" class="secondary reconnect" hidden data-say="chat-room.reconnect">Reconnect</button>
+        <p id="community-presence-hidden" class="community-presence-hidden" title="Change it in System → Security, under Community" hidden data-say-title="chat-room.change_it_in_system_security_under_community">
+          <span class="detail" data-say="chat-room.nobody_sees_that_you_are_here">Nobody sees that you are here.</span>
+          <button id="community-presence-request" type="button" class="secondary community-presence-request" hidden data-say="chat-room.join">Join</button>
+        </p>
+        <form id="friend-search" class="friend-search" role="search" hidden>
+          <input id="friend-search-field" type="search" autocomplete="off" maxlength="100" />
+          <p id="friend-search-count" role="status"></p>
+          <ol id="friend-search-list"></ol>
+        </form>
+        <ol id="message-list" class="messages"></ol>
+        <p id="newest-message" class="newest-message" role="status"></p>
+        <section id="library-post" class="library-post" role="region" aria-labelledby="library-post-title" aria-live="polite" hidden>
+          <h2 id="library-post-title"></h2>
+          <div id="library-post-lines"></div>
+          <div class="library-post-actions">
+            <button id="library-post-cancel" type="button" class="secondary" hidden data-say="chat-room.cancel">Cancel</button>
+            <button id="library-post-confirm" type="button" hidden data-say="chat-room.post">Post</button>
+            <button id="library-post-retry" type="button" hidden data-say="chat-room.retry_post">Retry post</button>
+            <button id="library-post-open-library" type="button" class="secondary" hidden data-say="chat-room.open_in_library">Open in Library</button>
+            <button id="library-post-close" type="button" class="secondary" hidden data-say="chat-room.close">Close</button>
+          </div>
+        </section>
+        <p id="friend-note" class="friend-note" role="status" hidden></p>
+        <div id="friend-tray" class="friend-tray" hidden></div>
+        <p class="detail community-public" data-say="chat-room.everybody_in_community_can_read_this_it">Everybody in Community can read this. It cannot be taken back.</p>
+        <form id="composer-form" class="composer">
+          <button id="friend-attach" type="button" class="composer-icon friend-attach" aria-label="Add a photo or a file" title="Add a photo or a file" aria-haspopup="menu" aria-expanded="false" data-say-aria-label="chat-room.add_a_photo_or_a_file" data-say-title="chat-room.add_a_photo_or_a_file">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+          <input id="friend-files" type="file" multiple hidden />
+          <button id="attach-button" type="button" class="composer-icon" aria-label="Attach" title="Attach" hidden disabled data-say-aria-label="chat-room.attach" data-say-title="chat-room.attach">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+          <div class="composer-field">
+            <button id="emoji-toggle" type="button" class="composer-icon composer-emoji-toggle" aria-label="Emoji" aria-expanded="false" aria-controls="emoji-popover" title="Emoji" data-say-aria-label="chat-room.emoji" data-say-title="chat-room.emoji">
+              <span aria-hidden="true">😊</span>
+            </button>
+            <textarea id="message-input" dir="auto" rows="1" maxlength="2000" autocomplete="off" placeholder="Say something" disabled data-say-placeholder="chat-room.say_something"></textarea>
+            <div id="emoji-popover" class="emoji-popover" hidden role="dialog" aria-label="Quick emoji" data-say-aria-label="chat-room.quick_emoji">
+              <button id="emoji-wave" type="button" class="emoji-chip" aria-label="Wave" disabled data-say-aria-label="chat-room.wave">👋</button>
+              <button id="emoji-thumbsup" type="button" class="emoji-chip" aria-label="Thumbs up" disabled data-say-aria-label="chat-room.thumbs_up">👍</button>
+              <button id="emoji-heart" type="button" class="emoji-chip" aria-label="Heart" disabled data-say-aria-label="chat-room.heart">❤️</button>
+              <button id="emoji-joy" type="button" class="emoji-chip" aria-label="Joy" disabled data-say-aria-label="chat-room.joy">😂</button>
+              <button id="emoji-fire" type="button" class="emoji-chip" aria-label="Fire" disabled data-say-aria-label="chat-room.fire">🔥</button>
+              <button id="emoji-party" type="button" class="emoji-chip" aria-label="Party" disabled data-say-aria-label="chat-room.party">🎉</button>
+              <button id="emoji-clap" type="button" class="emoji-chip" aria-label="Clap" disabled data-say-aria-label="chat-room.clap">👏</button>
+              <button id="emoji-eyes" type="button" class="emoji-chip" aria-label="Eyes" disabled data-say-aria-label="chat-room.eyes">👀</button>
+              <button id="emoji-pray" type="button" class="emoji-chip" aria-label="Thanks" disabled data-say-aria-label="chat-room.thanks">🙏</button>
+              <button id="emoji-sad" type="button" class="emoji-chip" aria-label="Sad" disabled data-say-aria-label="chat-room.sad">😢</button>
+              <button id="emoji-think" type="button" class="emoji-chip" aria-label="Thinking" disabled data-say-aria-label="chat-room.thinking">🤔</button>
+              <button id="emoji-elephant" type="button" class="emoji-chip" aria-label="Elephant" disabled data-say-aria-label="chat-room.elephant">🐘</button>
+            </div>
+          </div>
+          <button id="send-button" type="submit" class="composer-send" disabled data-say="chat-room.send">Send</button>
+        </form>
+      </section>
+    </main>
+
+    <aside id="presence-card" class="chat-people presence-card" aria-label="Conversation details" data-say-aria-label="chat-room.conversation_details">
+      <div class="roster-head">
+        <h3 id="participant-count" class="roster-title" data-say="chat-room.opening_conversation">Opening conversation</h3>
+        <div class="roster-actions">
+          <button id="room-access-toggle" type="button" class="secondary room-access-toggle" aria-label="Access settings" title="Access settings" hidden data-say-aria-label="chat-room.access_settings_2" data-say-title="chat-room.access_settings_2">⚙</button>
+          <button id="participant-close" type="button" class="secondary roster-close" hidden data-say="chat-room.close">Close</button>
+        </div>
+      </div>
+      <ol id="participant-list" class="participants"></ol>
+      <section id="participant-card" class="participant-card" role="dialog" aria-labelledby="participant-card-name" hidden>
+        <button id="participant-card-close" type="button" class="participant-card-close" aria-label="Close" data-say-aria-label="chat-room.close">×</button>
+        <div id="participant-card-avatar" class="participant-avatar participant-card-avatar" aria-hidden="true"></div>
+        <h3 id="participant-card-name" class="participant-card-name"></h3>
+        <p id="participant-card-state" class="participant-card-state" role="status"></p>
+        <button id="participant-card-action" type="button" class="participant-card-action" hidden></button>
+        <button id="participant-card-copy" type="button" class="participant-card-action" hidden data-say="chat-room.copy_id">Copy ID</button>
+      </section>
+      <section id="browser-access-section" class="browser-access" hidden>
+        <div class="browser-access-head">
+          <h3 id="browser-access-count" class="browser-access-title" data-say="chat-room.join_requests_0">Join Requests · 0</h3>
+        </div>
+        <ol id="browser-access-list" class="browser-access-list"></ol>
+      </section>
+      <section id="room-access-section" class="room-access" hidden>
+        <div class="room-access-head">
+          <h3 class="room-access-title" data-say="chat-room.access">Access</h3>
+        </div>
+        <div id="room-policy-list" class="room-policy-list"></div>
+        <section class="join-link-card" hidden>
+          <div class="join-link-copy">
+            <h4 data-say="chat-room.invite_another_person">Invite another person</h4>
+            <p data-say="chat-room.create_a_short_lived_link_that_lets_another">Create a short-lived link that lets another ElastOS profile join this conversation.</p>
+          </div>
+          <button id="conversation-invite-create" type="button" data-say="chat-room.create_join_link">Create join link</button>
+          <div id="conversation-invite-output-row" class="join-link-output" hidden>
+            <input id="conversation-invite-output" type="text" readonly aria-label="Conversation join link" data-say-aria-label="chat-room.conversation_join_link" />
+            <button id="conversation-invite-copy" type="button" class="secondary" data-say="chat-room.copy">Copy</button>
+          </div>
+        </section>
+        <ol id="node-list" class="node-list"></ol>
+      </section>
+    </aside>
+  </div>
+  <div id="friend-menu" class="friend-menu" role="menu" hidden></div>
+  <dialog id="friend-dialog" class="friend-dialog"></dialog>
+  <dialog id="friend-viewer" class="friend-viewer"></dialog>
+  <script defer src="./chat-emoji.js"></script>
+  <script defer src="./chat-chrome.js"></script>
+  <script defer src="./chat-view.js"></script>
+  <script type="module" src="./chat-room.js"></script>
+  <script type="module" src="./friend-chat.js?v=chat-room-20261225a"></script>
+  <script type="module" src="./chat-find.js"></script>
+</body>
+</html>

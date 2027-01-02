@@ -3,8 +3,7 @@
 # Three independent processes of the Task 5/5b `elastos-custody-host` image,
 # each one an isolated `elastos run custody-provider --with ipfs-provider
 # --with chain-provider --carrier-addr 0.0.0.0:4433` instance (storage role), simulating three real custody shard-holders reachable only over
-# Carrier (never Local) -- per the topology ruling in
-# .superpowers/memory/elacity-2298-topology-requirement.md.
+# Carrier (never Local).
 #
 # The three services are byte-identical apart from the two labels that
 # protected_content_config.rs's require_distinct() checks must see distinct

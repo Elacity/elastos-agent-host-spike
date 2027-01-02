@@ -3,6 +3,13 @@
 
 use serde::Deserialize;
 
+/// A text of somebody's own choosing, between two marks. Home says the sentences
+/// of this app in the person's language, leaves what is marked as it is, and
+/// takes the marks away.
+pub fn theirs(text: &str) -> String {
+    format!("\u{2068}{text}\u{2069}")
+}
+
 /// One answer of Home: what was asked for, or why not, in words for a person.
 #[derive(Deserialize)]
 pub struct Answer<T> {
@@ -21,6 +28,8 @@ pub struct Done {
     pub message: String,
     /// Of an ID: a request to this person may go out.
     pub new: bool,
+    /// Of a number: Home's name for the person behind it.
+    pub person: String,
 }
 
 /// The whole picture, or only `seen` when Home waited and nothing changed.
@@ -34,11 +43,18 @@ pub struct Summary {
     pub profile: Option<Profile>,
     /// The person's own public ID, or empty before they have a Profile.
     pub id: String,
+    /// The owner turned Elastos Numbers on, so a number is a way to add somebody.
+    pub numbers: bool,
+    /// The person's own number, or empty.
+    pub number: String,
+    /// Home does not know now whether they have one.
+    pub number_unknown: bool,
     /// Contact requests that wait for an answer in Inbox.
     pub requests: usize,
     /// Community shows this person to everybody there.
     pub in_community: bool,
     pub contacts: Contacts,
+    pub blocked: Blocked,
     pub public: Public,
 }
 
@@ -64,10 +80,19 @@ pub struct Contacts {
     pub rows: Vec<Contact>,
 }
 
+/// How many people are blocked, and whether `contacts` holds them this time.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Blocked {
+    pub all: usize,
+    pub shown: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Contact {
     pub id: String,
+    pub public_id: String,
     pub name: String,
     pub relationship: String,
     pub reachable: Option<bool>,
@@ -96,6 +121,13 @@ pub struct Visible {
     pub status: String,
 }
 
+impl Summary {
+    /// What Home was asked for: a part of a name, and whether among the blocked.
+    pub fn asked(&self) -> (String, bool) {
+        (self.find.clone(), self.blocked.shown)
+    }
+}
+
 impl Contact {
     /// One short status. A request that cannot be delivered says so. Only a
     /// sign of life of a connected contact says something: without one they may
@@ -105,17 +137,19 @@ impl Contact {
     pub fn status(&self) -> String {
         match self.relationship.as_str() {
             "connected" => match self.reachable {
-                Some(true) => "Online now".into(),
+                Some(true) => say!("people.online_now").into(),
                 Some(false) | None => String::new(),
             },
-            "requested" if self.undelivered => "Not delivered".into(),
-            "requested" => "Request sent".into(),
-            "conversation" => "In conversation".into(),
-            "declined" => "Declined".into(),
-            "removed" => "Removed".into(),
-            "removed_you" => "No longer connected".into(),
-            "" => "Unknown state".into(),
-            other => format!("Unknown state ({other})"),
+            "requested" if self.undelivered => say!("people.not_delivered").into(),
+            "requested" => say!("people.request_sent").into(),
+            "on_hold" => say!("people.new_key_confirm_it").into(),
+            "conversation" => say!("people.in_conversation").into(),
+            "declined" => say!("people.declined").into(),
+            "removed" => say!("people.removed").into(),
+            "removed_you" => say!("people.no_longer_connected").into(),
+            "blocked" => say!("people.blocked").into(),
+            "" => say!("people.unknown_state").into(),
+            other => format!(say!("people.unknown_state_other"), other = other),
         }
     }
 
@@ -124,7 +158,7 @@ impl Contact {
     pub fn title(&self) -> String {
         match self.name.trim() {
             "" => self.status(),
-            name => name.into(),
+            name => theirs(name),
         }
     }
 }
@@ -136,9 +170,9 @@ impl Visible {
 
     pub fn relationship(&self) -> &'static str {
         match self.status.as_str() {
-            "contact" => "Contact",
-            "requested" => "Request sent",
-            "pending" => "Wants to add you",
+            "contact" => say!("people.contact"),
+            "requested" => say!("people.request_sent"),
+            "pending" => say!("people.wants_to_add_you"),
             _ => "",
         }
     }

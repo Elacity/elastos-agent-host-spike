@@ -1,0 +1,26 @@
+/* Your app. main draws the screen, shows it, and waits for what the person
+ * does. lib/elastos-c/include/elastos.h says what an app can draw and ask. */
+#include <elastos.h>
+#include <string.h>
+
+int main(void)
+{
+    static char note[1001];
+    unsigned presses = 0;
+    elastos_event event;
+
+    for (;;) {
+        ui_heading(1, "Starter");
+        ui_textf("Presses: %u. Note: %s", presses, note);
+        ui_button("increment", "Add one");
+        ui_text_field("note", "Write a note");
+        elastos_show();
+
+        if (!elastos_next(&event))
+            return 0; /* the person closed the app */
+        if (elastos_is(&event, ELASTOS_PRESSED, "increment"))
+            presses++;
+        if (elastos_is(&event, ELASTOS_TEXT, "note"))
+            strncpy(note, event.text, sizeof note - 1);
+    }
+}

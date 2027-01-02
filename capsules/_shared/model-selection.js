@@ -1,15 +1,16 @@
 // Selection is user intent. Current Runtime catalog/offer reads supply readiness.
+import "./words.js";
 export const validModelCid = value => typeof value === "string" && /^bafybei[a-z2-7]{51}[aeimquy4]$/.test(value);
 const text = (value, max = 256) => typeof value === "string" && value.length > 0 && value.length <= max && value.trim() === value;
 
 export function catalogModels(catalog) {
   if (catalog?.schema !== "elastos.capsules.catalog/v1" || !Array.isArray(catalog.capsules) || catalog.capsules.length > 1024 ||
-      !["verified", "unavailable", "unconfigured"].includes(catalog.model_catalog_state)) throw new Error("Model catalog unavailable");
+      !["verified", "unavailable", "unconfigured"].includes(catalog.model_catalog_state)) throw new Error(say.english("shared.model_catalog_unavailable"));
   const rows = catalog.capsules.filter(row => row?.source === "signed-model-catalog");
-  if (rows.length > 8) throw new Error("Model catalog unavailable");
+  if (rows.length > 8) throw new Error(say.english("shared.model_catalog_unavailable"));
   const seen = new Set();
   for (const row of rows) {
-    if (typeof row.cid !== "string" || seen.has(row.cid)) throw new Error("Model catalog unavailable");
+    if (typeof row.cid !== "string" || seen.has(row.cid)) throw new Error(say.english("shared.model_catalog_unavailable"));
     seen.add(row.cid);
   }
   if (catalog.model_catalog_state !== "verified") return [];
@@ -18,7 +19,7 @@ export function catalogModels(catalog) {
     if (row.role !== "content" || row.installed !== false || row.launchable !== false || !validModelCid(row.cid) ||
         !text(row.title) || row.signature_state !== "catalog-signature-verified" || !facts ||
         typeof facts.admitted !== "boolean" || typeof facts.dispatch_ready !== "boolean" ||
-        (facts.dispatch_ready ? !facts.admitted || !text(facts.offer_id) : facts.offer_id !== null)) throw new Error("Model catalog unavailable");
+        (facts.dispatch_ready ? !facts.admitted || !text(facts.offer_id) : facts.offer_id !== null)) throw new Error(say.english("shared.model_catalog_unavailable"));
     return { cid: row.cid, title: row.title, offerId: facts.offer_id, ready: facts.dispatch_ready,
       activating: Boolean(facts.admitted && !facts.dispatch_ready && facts.preparation?.activation_pending &&
         !facts.preparation.cancel_requested && !facts.preparation.failure_class && !facts.dispatch_unavailable_reason),

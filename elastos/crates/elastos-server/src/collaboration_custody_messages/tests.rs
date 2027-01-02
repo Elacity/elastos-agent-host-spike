@@ -65,6 +65,7 @@ impl RecordingHandler {
     }
 }
 
+#[async_trait::async_trait]
 impl CustodyMessageHandler for RecordingHandler {
     fn on_offer_query(
         &self,
@@ -73,7 +74,7 @@ impl CustodyMessageHandler for RecordingHandler {
         self.record(inbound).map(|()| sample_offer())
     }
 
-    fn on_request(
+    async fn on_request(
         &self,
         inbound: &CustodyInbound<'_>,
         _request: &CustodyNodeRequestPayload,
@@ -350,19 +351,20 @@ async fn only_an_accepted_contact_from_its_profile_endpoint_reaches_the_handler(
     let temp = tempfile::tempdir().unwrap();
     let fx = custody_pair(temp.path(), true).await;
     let now = crate::auth::now_ts();
-    let deliver = |message: &[u8], source: &str| {
+    let deliver = async |message: &[u8], source: &str| {
         fx.node
             .receive(CustodyProviderOp::Deliver, message, source, now)
+            .await
     };
 
     // The control: the contact, from its Profile endpoint.
     let first = fx.request(1, now, now + 3_600);
-    let Ok(CustodyReply::Receipt(receipt)) = deliver(&first, &fx.owner_did) else {
+    let Ok(CustodyReply::Receipt(receipt)) = deliver(&first, &fx.owner_did).await else {
         panic!("the contact's request is accepted");
     };
     // An idempotent replay returns the stored receipt.
     assert_eq!(
-        deliver(&first, &fx.owner_did),
+        deliver(&first, &fx.owner_did).await,
         Ok(CustodyReply::Receipt(receipt))
     );
     assert_eq!(fx.node_handler.calls().len(), 1);
@@ -371,7 +373,7 @@ async fn only_an_accepted_contact_from_its_profile_endpoint_reaches_the_handler(
     let second = fx.request(2, now, now + 3_600);
     let elsewhere = encode_signing_key_did(&generate_keypair().0);
     assert_eq!(
-        deliver(&second, &elsewhere),
+        deliver(&second, &elsewhere).await,
         Err(CustodyRefusal::NOT_CONTACT)
     );
 
@@ -379,7 +381,7 @@ async fn only_an_accepted_contact_from_its_profile_endpoint_reaches_the_handler(
     let network = fx.pair.service_b.network_profile();
     let (stranger, stranger_did) = stranger_message(&network, &fx.node_profile_did, now);
     assert_eq!(
-        deliver(&stranger, &stranger_did),
+        deliver(&stranger, &stranger_did).await,
         Err(CustodyRefusal::NOT_CONTACT)
     );
 
@@ -403,19 +405,20 @@ async fn only_an_accepted_contact_from_its_profile_endpoint_reaches_the_handler(
     )
     .unwrap();
     assert_eq!(
-        deliver(&misaddressed, &fx.owner_did),
+        deliver(&misaddressed, &fx.owner_did).await,
         Err(CustodyRefusal::NOT_CONTACT)
     );
 
     // Each op carries only its own message types.
     let query = fx.query(now);
     assert_eq!(
-        deliver(&query, &fx.owner_did),
+        deliver(&query, &fx.owner_did).await,
         Err(CustodyRefusal::INVALID_REQUEST)
     );
     assert_eq!(
         fx.node
-            .receive(CustodyProviderOp::Query, &second, &fx.owner_did, now),
+            .receive(CustodyProviderOp::Query, &second, &fx.owner_did, now)
+            .await,
         Err(CustodyRefusal::INVALID_REQUEST)
     );
 
@@ -427,7 +430,7 @@ async fn only_an_accepted_contact_from_its_profile_endpoint_reaches_the_handler(
     )
     .unwrap();
     assert_eq!(
-        deliver(&second, &fx.owner_did),
+        deliver(&second, &fx.owner_did).await,
         Err(CustodyRefusal::UNAVAILABLE)
     );
 
@@ -449,7 +452,8 @@ async fn a_sender_without_the_custody_scope_needs_an_update() {
     let request = fx.request(1, now, now + 3_600);
     assert_eq!(
         fx.node
-            .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now),
+            .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now)
+            .await,
         Err(CustodyRefusal::NEEDS_UPDATE)
     );
     assert_eq!(
@@ -483,12 +487,14 @@ async fn the_handler_answers_or_refuses_and_a_refusal_is_not_remembered() {
     fx.node.set_handler(Arc::new(NotOfferingCustodyHandler));
     assert_eq!(
         fx.node
-            .receive(CustodyProviderOp::Query, &query, &fx.owner_did, now),
+            .receive(CustodyProviderOp::Query, &query, &fx.owner_did, now)
+            .await,
         Err(CustodyRefusal::NOT_OFFERING)
     );
     assert_eq!(
         fx.node
-            .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now),
+            .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now)
+            .await,
         Err(CustodyRefusal::REFUSED)
     );
 
@@ -498,6 +504,7 @@ async fn the_handler_answers_or_refuses_and_a_refusal_is_not_remembered() {
     assert_eq!(
         fx.node
             .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now)
+            .await
             .unwrap_err()
             .code(),
         "not_admin"
@@ -505,12 +512,14 @@ async fn the_handler_answers_or_refuses_and_a_refusal_is_not_remembered() {
     fx.node_handler.refuse_with(None);
     assert!(matches!(
         fx.node
-            .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now),
+            .receive(CustodyProviderOp::Deliver, &request, &fx.owner_did, now)
+            .await,
         Ok(CustodyReply::Receipt(_))
     ));
-    let Ok(CustodyReply::Offer(offer)) =
-        fx.node
-            .receive(CustodyProviderOp::Query, &query, &fx.owner_did, now)
+    let Ok(CustodyReply::Offer(offer)) = fx
+        .node
+        .receive(CustodyProviderOp::Query, &query, &fx.owner_did, now)
+        .await
     else {
         panic!("the node answers with a signed offer");
     };

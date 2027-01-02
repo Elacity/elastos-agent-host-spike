@@ -1,3 +1,4 @@
+import "./words.js";
 export const DEFAULT_URL = "https://ela.city/";
 
 export function normalizeUrl(value, defaultUrl = DEFAULT_URL) {
@@ -16,7 +17,7 @@ export function normalizeUrl(value, defaultUrl = DEFAULT_URL) {
     : `https://${candidate}`;
   const parsed = new URL(withScheme);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Only http and https addresses can be opened.");
+    throw new Error(say.english("browser.only_http_and_https_addresses_can_be_opened"));
   }
   return parsed.toString();
 }
@@ -112,7 +113,7 @@ export function requireBrowserViewer(displayMode, host = globalThis) {
   if (displayMode === "webrtc_remote_display" && capabilities.eligible) {
     return capabilities;
   }
-  const error = new Error("Browser viewer is incompatible with the requested display.");
+  const error = new Error(say.english("browser.browser_viewer_is_incompatible_with_the"));
   error.status = 400;
   error.payload = {
     code: displayMode === "webrtc_remote_display"
@@ -154,7 +155,7 @@ export function createRuntimeApi({ launchToken }) {
       });
       text = await response.text();
     } catch (cause) {
-      const error = new Error("Browser connection interrupted.", { cause });
+      const error = new Error(say.english("browser.browser_connection_interrupted"), { cause });
       // Received HTTP failures retain their authority/policy meaning even if
       // the connection drops before their response body is complete.
       if (response && !response.ok) error.status = response.status;
@@ -173,7 +174,7 @@ export function createRuntimeApi({ launchToken }) {
       const message =
         typeof payload === "string"
           ? payload
-          : payload?.error || payload?.message || `request failed: ${response.status}`;
+          : payload?.error || payload?.message || say("browser.request_failed_status", { status: response.status });
       const error = new Error(message);
       error.status = response.status;
       error.payload = payload;

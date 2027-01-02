@@ -1,0 +1,21 @@
+[package]
+name = "elastos-home-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "For connection modules: checks the signed release and the fresh word of the Home that loads them"
+
+[dependencies]
+bs58 = "0.5"
+ed25519-dalek = "3.0.0"
+getrandom = "0.2"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[[example]]
+name = "knows_its_home"
+path = "../../../examples/connection-module/knows_its_home.rs"
+crate-type = ["cdylib"]

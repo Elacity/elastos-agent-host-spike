@@ -14,6 +14,8 @@ import fcntl
 import getpass
 import hashlib
 import http.server
+import io
+import itertools
 import json
 import importlib.util
 import math
@@ -28,12 +30,13 @@ import signal
 import ssl
 import subprocess
 import tempfile
+import shutil
 import sys
 import threading
 import time
 import unittest
 from unittest import mock
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 
 
 timeout_spec = importlib.util.spec_from_file_location(
@@ -45,6 +48,8 @@ timeout_spec.loader.exec_module(timeouts)
 
 HANG_GUARD_SECONDS = 120
 
+# Uninstall clears the cache that this names, and each test brings a HOME of its own.
+os.environ.pop("XDG_CACHE_HOME", None)
 INSTALLER = Path(__file__).with_name("install.sh")
 SANDBOX_BASE = Path(__file__).resolve().parent.parent / "target/installer-sandboxes"
 SOURCE = INSTALLER.read_text()
@@ -59,6 +64,22 @@ PERMISSION_SOURCE = SOURCE.split("<<'PY_INSTALL_PERMISSIONS'\n", 1)[1].split("\n
 PERMISSIONS = {"__name__": "installer_test"}
 exec(compile(PERMISSION_SOURCE, str(INSTALLER) + ":permissions", "exec"), PERMISSIONS)
 UNINSTALL_SOURCE = SOURCE.split("<<'PY_UNINSTALL'\n", 1)[1].split("\nPY_UNINSTALL", 1)[0]
+UNINSTALL = {"__name__": "installer_test"}
+exec(compile(UNINSTALL_SOURCE, str(INSTALLER) + ":uninstall", "exec"), UNINSTALL)
+# What an interrupted installation leaves, and an update that restarts Home.
+def cut_records(data):
+    digest = "0f" * 32
+    files = [{"id": name, "original_sha256": digest, "original_mode": 0o755, "staged_sha256": digest, "staged_mode": 0o600}
+             for name in ("runtime_binary", "sources", "release_head", "release_manifest", "components")]
+    fields = {"transaction_id": "a" * 32, "data_dir": os.path.realpath(data), "binary_basename": "elastos",
+              "phase": "prepared"}
+    plan = {"request_id": "b" * 32, "controller_sha256": digest, "launch_plan_sha256": digest, "support_sha256": digest,
+            "previous_version": "2.0.1", "candidate_version": "2.0.2", "previous_binary_sha256": digest}
+    restart = {"plan": plan, "phase": "candidate_pending", "generation": "", "pid": None, "process_start": None}
+    return (json.dumps({"schema": "elastos.install-transaction/v3", **fields, "entries": files[:4]}),
+            json.dumps({"schema": "elastos.install-transaction/v4", "restart": restart, **fields, "entries": files}))
+
+
 # Published maintainer constant, checked by test_pinned_publisher_did_conversion.
 PUBLISHER_DID = "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe"
 
@@ -162,15 +183,22 @@ def pinned_components(catalog=CATALOG):
     return json.dumps(manifest, sort_keys=True).encode() + b"\n"
 
 
-def installable_fixture(runtime=RUNTIME_STUB, components=COMPONENTS, version="0.7.1", release_extra=None):
-    """Deterministic signed head/release advertising the fixture Runtime stub and manifest."""
+def installable_fixture(runtime=RUNTIME_STUB, components=COMPONENTS, version="0.7.1", release_extra=None,
+                        glibc=None):
+    """Deterministic signed head/release advertising the fixture Runtime stub and manifest.
+
+    ``glibc`` is the second program of a Linux platform, for the system's C library."""
+    platform = {
+        "binary": {"cid": "binary-a", "sha256": hashlib.sha256(runtime).hexdigest(), "size": len(runtime)},
+        "components": {"cid": "components-a", "sha256": hashlib.sha256(components).hexdigest(),
+                       "size": len(components)}}
+    if glibc is not None:
+        platform["glibc"] = {"min_version": "2.35", "binary": {
+            "cid": "glibc-a", "sha256": hashlib.sha256(glibc).hexdigest(), "size": len(glibc)}}
     release_payload = {
         "schema": "elastos.release/v1", "version": version, "channel": "stable",
         "released_at": 1, "prev_release_cid": None,
-        "platforms": {"x86_64-linux": {
-            "binary": {"cid": "binary-a", "sha256": hashlib.sha256(runtime).hexdigest(), "size": len(runtime)},
-            "components": {"cid": "components-a", "sha256": hashlib.sha256(components).hexdigest(),
-                           "size": len(components)}}},
+        "platforms": {"x86_64-linux": platform},
         **(release_extra or {})}
     signed_release = sign_envelope(release_payload, "elastos.release.v1")
     release = encode_envelope(signed_release)
@@ -646,7 +674,14 @@ class InstallerSandbox:
         (mocks / "uname").write_text('#!/bin/sh\ncase "$1" in -s) echo "$MOCK_SYSTEM";; -m) echo "$MOCK_MACHINE";; -r) echo "${MOCK_LINUX-6.8.0-45-generic}";; esac\n')
         # Fixture URLs are https://test.invalid, so every request must carry the
         # HTTPS-only flags; a responses/<name>.redirect file names a redirect target.
+        # responses/old-curl makes it a curl from before 7.71, which refuses an option it does not know.
         (mocks / "curl").write_text('''#!/bin/sh
+case " $* " in *" --retry-all-errors "*)
+    if [ -f "$FIXTURES/responses/old-curl" ]; then
+        echo "curl: option --retry-all-errors: is unknown" >&2; exit 2
+    fi;;
+esac
+[ "$*" != "--retry-all-errors --version" ] || { echo "curl 8"; exit 0; }
 destination="" flags=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -661,6 +696,7 @@ printf '%s\\n' "$url" >> "$FIXTURES/requests"
 case "$url" in
   */release-head.json) response=release-head.json;;
   */release.json) response=release.json;;
+  */artifacts/elastos-*-glibc) response=glibc;;
   */artifacts/elastos-*) response=binary;;
   *) echo unexpected-request-blocked >&2; exit 93;;
 esac
@@ -670,6 +706,8 @@ esac
 [ -f "$FIXTURES/responses/$response" ] || { echo artifact-request-blocked >&2; exit 93; }
 if [ -n "$destination" ]; then cp "$FIXTURES/responses/$response" "$destination"; else cat "$FIXTURES/responses/$response"; fi
 ''')
+        # A system without glibc has no such answer; responses/getconf names the one it gives.
+        (mocks / "getconf").write_text('#!/bin/sh\n[ "$*" = GNU_LIBC_VERSION ] && cat "$FIXTURES/responses/getconf" 2>/dev/null\n')
         for path in mocks.iterdir():
             path.chmod(0o755)
 
@@ -1062,6 +1100,13 @@ class PermissionRepairTests(unittest.TestCase):
         for path in private:
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual((path.stat().st_dev, path.stat().st_ino, path.read_bytes()), before[path])
+
+    def test_legacy_capsules_directory_is_ready_for_release_lists(self):
+        capsules = self.data / "capsules"
+        capsules.mkdir()
+        capsules.chmod(0o775)
+        self.repair()
+        self.assertEqual(capsules.stat().st_mode & 0o777, 0o755)
 
     def test_component_binaries_and_update_journal_keep_bytes_and_identity(self):
         directory = self.data / "bin"
@@ -1494,7 +1539,7 @@ class InstallationTests(unittest.TestCase):
             (sandbox.data / "bin").mkdir(exist_ok=True)
             links = []
             for name, rel in (
-                ("crosvm", "libexec/browser/crosvm/0.1.0-2ac141082d17.elastos.2/linux-arm64/bin/crosvm"),
+                ("crosvm", "libexec/browser/crosvm/0.1.0-2ac141082d17.elastos.3/linux-arm64/bin/crosvm"),
                 ("llama-server", "libexec/llama.cpp/b10516/darwin-arm64/llama-server"),
                 ("vmlinux", "browser-vm/image-set/vmlinux"),
                 ("initrd", "browser-vm/image-set/initrd"),
@@ -2197,6 +2242,107 @@ echo /Library/Developer/CommandLineTools
         self.assertEqual(changed_paths(before, sandbox.home_state()) - {".profile"}, {".local/bin/elastos"})
         self.assertEqual(list((sandbox.root / "tmp").iterdir()), [])
 
+    # The second Linux program: the same stand-in with other bytes.
+    GLIBC_STUB = RUNTIME_STUB + b"# for the system's C library\n"
+    GLIBC_REQUEST = "https://test.invalid/artifacts/elastos-x86_64-linux-glibc"
+    EVERYWHERE = "It cannot load connection modules."
+
+    def install_program(self, answer, *options, glibc=GLIBC_STUB, served=None, system="Linux"):
+        did, head, release = installable_fixture(glibc=glibc)
+        with InstallerSandbox(head, release, did, system=system) as sandbox:
+            sandbox.respond("binary", RUNTIME_STUB)
+            if glibc is not None:
+                sandbox.respond("glibc", glibc if served is None else served)
+            if answer is not None:
+                sandbox.respond("getconf", answer.encode() + b"\n")
+            result, requests = sandbox.run("--install-only", *options)
+            installed = sandbox.binary.read_bytes() if sandbox.binary.exists() else None
+            self.assertEqual(list((sandbox.root / "tmp").iterdir()), [])
+            self.assertEqual(list(sandbox.binary.parent.glob(".elastos.install.*")), [])
+            return result, requests[2:], installed
+
+    def test_a_new_enough_linux_gets_the_program_that_can_load_modules(self):
+        for answer in ("glibc 2.35", "glibc 2.39", "glibc 2.100", "glibc 3.0", "glibc 2.40.9000"):
+            with self.subTest(answer=answer):
+                result, programs, installed = self.install_program(answer)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(programs, [self.GLIBC_REQUEST])
+                self.assertEqual(installed, self.GLIBC_STUB)
+                self.assertNotIn(self.EVERYWHERE, result.stdout)
+
+    def test_every_other_linux_gets_the_static_program_and_is_told(self):
+        for answer in (None, "", "glibc 2.34", "glibc 2.9", "glibc 1.99", "musl 1.2.5", "glibc", "glibc 2",
+                       "2.39", "glibc 2.39 or later", "undefined"):
+            with self.subTest(answer=answer):
+                result, programs, installed = self.install_program(answer)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(programs, self.REQUESTS[2:])
+                self.assertEqual(installed, RUNTIME_STUB)
+                self.assertIn(self.EVERYWHERE, result.stdout)
+
+    def test_a_system_with_an_older_curl_gets_its_program_too(self):
+        did, head, release = installable_fixture()
+        for old in (False, True):
+            with self.subTest(old=old), InstallerSandbox(head, release, did) as sandbox:
+                sandbox.respond("binary", RUNTIME_STUB)
+                if old:
+                    sandbox.respond("old-curl", b"")
+                result, requests = sandbox.run("--install-only")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(requests, self.REQUESTS)
+                self.assertNotIn("is unknown", result.stdout + result.stderr)
+
+    def test_a_person_can_choose_the_static_program(self):
+        result, programs, installed = self.install_program("glibc 2.39", "--static")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((programs, installed), (self.REQUESTS[2:], RUNTIME_STUB))
+        self.assertNotIn(self.EVERYWHERE, result.stdout)
+
+    def test_a_release_with_one_program_installs_as_before(self):
+        result, programs, installed = self.install_program("glibc 2.39", glibc=None)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((programs, installed), (self.REQUESTS[2:], RUNTIME_STUB))
+        self.assertNotIn(self.EVERYWHERE, result.stdout)
+
+    def test_a_second_program_that_does_not_start_gives_way_to_the_static_one(self):
+        for name, stub in (
+                ("too old", b"#!/bin/sh\necho 'version GLIBC_2.35 not found' >&2\nexit 1\n"),
+                ("no loader", b"#!/nonexistent/ld-linux\n"),
+                ("another version", self.GLIBC_STUB.replace(b"elastos 0.7.1", b"elastos 0.7.0")),
+                ("complains", self.GLIBC_STUB.replace(b"--version) ", b"--version) echo loose >&2; "))):
+            with self.subTest(case=name):
+                result, programs, installed = self.install_program("glibc 2.39", glibc=stub)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(programs, [self.GLIBC_REQUEST, *self.REQUESTS[2:]])
+                self.assertEqual(installed, RUNTIME_STUB)
+                self.assertIn("does not start on this system", result.stdout + result.stderr)
+
+    def test_a_second_program_that_was_stopped_from_outside_changes_no_kind(self):
+        for name in ("HUP", "INT", "KILL", "TERM"):
+            with self.subTest(signal=name):
+                stopped = b"#!/bin/sh\nkill -%s $$\nsleep 5\n" % name.encode()
+                result, programs, installed = self.install_program("glibc 2.39", glibc=stopped)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("the current installation was preserved", result.stderr)
+                self.assertEqual((programs, installed), ([self.GLIBC_REQUEST], None))
+
+    def test_a_changed_second_program_stops_the_installation(self):
+        result, programs, installed = self.install_program("glibc 2.39", served=self.GLIBC_STUB + b"#")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertEqual((programs, installed), ([self.GLIBC_REQUEST], None))
+
+    def test_the_installer_changes_the_program_and_changes_it_back(self):
+        did, head, release = installable_fixture(glibc=self.GLIBC_STUB)
+        with InstallerSandbox(head, release, did) as sandbox:
+            sandbox.respond("binary", RUNTIME_STUB)
+            sandbox.respond("glibc", self.GLIBC_STUB)
+            sandbox.respond("getconf", b"glibc 2.39\n")
+            for options, expected in (((), self.GLIBC_STUB), (("--static",), RUNTIME_STUB), ((), self.GLIBC_STUB)):
+                result, _ = sandbox.run("--install-only", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(sandbox.binary.read_bytes(), expected)
+
     def test_staged_executable_accepts_exact_signed_version(self):
         for version in ["0.7.1", "0.7.10", "0.7.1-rc.1", "0.7.1+build.1", "0.7.1-rc.1+build.1"]:
             binary = RUNTIME_STUB.replace(b"elastos 0.7.1", ("elastos " + version).encode())
@@ -2493,9 +2639,16 @@ class UninstallTests(unittest.TestCase):
             self.installed(sandbox)
             kept = {"xdg-data/elastos/" + name: data for name, data in self.DATA.items()}
             calls = sandbox.runtime_calls()
+            # The icon keeps its own folder beside Home's data, and is only named here.
+            icon = "xdg-data/elastos-home-icon/home.log"
+            (sandbox.home / icon).parent.mkdir()
+            (sandbox.home / icon).write_bytes(b"icon")
             result, requests = sandbox.run("--uninstall")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((requests, sandbox.runtime_calls()), ([], calls))
+            self.assertIn("The icon ElastOS Home is still here and starts nothing now", result.stdout)
+            self.assertEqual((sandbox.home / icon).read_bytes(), b"icon")
+            shutil.rmtree((sandbox.home / icon).parent)
             self.assertIn("Stopping this installation's verified Runtime processes", result.stdout)
             self.assertNotIn("Recovery Kit", result.stdout + result.stderr)
             # Future writers use the same lock inode. The user data stays byte-identical.
@@ -2503,6 +2656,9 @@ class UninstallTests(unittest.TestCase):
             lock_name = str(lock.relative_to(sandbox.home))
             lock_inode = lock.stat().st_ino
             self.assertEqual(self.files(sandbox), {**kept, lock_name: b""})
+            stays = "The empty file ~/.local/bin/.elastos.install.lock stays"
+            self.assertIn(stays, result.stdout)
+            self.assertIn("Kept your data and the apps you installed in", result.stdout)
 
             sandbox.respond("binary", RUNTIME_STUB)
             result, _ = sandbox.run("--install-only")
@@ -2511,18 +2667,135 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual({key: data for key, data in self.files(sandbox).items()
                               if key.startswith("xdg-data/")}, kept)
 
+            # The owner let this Home open by itself. A kept Home keeps both halves.
+            half = sandbox.data.with_name("elastos-opens-by-itself") / "key"
+            half.parent.mkdir()
+            half.write_bytes(b"k" * 32)
             result, requests = sandbox.run("--uninstall", "--remove-data")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(half.parent.exists(), "no half of a key outlives the data")
             self.assertEqual(requests, [])
             self.assertIn("A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one", result.stdout + result.stderr)
             self.assertIn("It does not contain your files, nor the publisher key if you publish apps.", result.stdout + result.stderr)
             # Uninstall never edits the profile; it names the install's PATH line to delete.
             line = b'export PATH="$HOME/.local/bin:$PATH" # Added by the ElastOS installer\n'
             self.assertEqual(self.files(sandbox), {".profile": line, lock_name: b""})
+            self.assertIn(stays, result.stdout)
             self.assertEqual(lock.stat().st_ino, lock_inode)
             self.assertIn("To finish, delete this line from ~/.profile", result.stdout)
             self.assertFalse(sandbox.data.exists())
             self.assertFalse(sandbox.binary.exists())
+
+    def test_the_cache_goes_with_home_and_a_folder_with_personal_files_stays(self):
+        did, head, release = installable_fixture()
+        for system, shared, cache in (("Linux", None, "home/.cache/elastos"), ("Linux", "own cache", "own cache/elastos"),
+                                      ("Linux", "", "home/.cache/elastos"), ("Darwin", "own cache", "home/Library/Caches/elastos")):
+            for options in ((), ("--remove-data",)):
+                with self.subTest(system=system, shared=shared, options=options), \
+                        InstallerSandbox(head, release, did, system) as sandbox:
+                    if system == "Darwin":
+                        sandbox.data = sandbox.home / "Library/Application Support/elastos"
+                    self.installed(sandbox)
+                    for name in (cache, "home/.cache/another-app", "own cache/another-app"):
+                        (sandbox.root / name / "part").mkdir(parents=True)
+                    env = () if shared is None else ("XDG_CACHE_HOME=" + (shared and str(sandbox.root / shared)),)
+                    result, _ = sandbox.run("--uninstall", *options, env=env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertNotIn("cache", result.stdout + result.stderr)
+                    self.assertFalse((sandbox.root / cache).exists() or sandbox.binary.exists())
+                    self.assertTrue(all((sandbox.root / name / "another-app/part").is_dir() for name in ("home/.cache", "own cache")))
+                    self.assertEqual(sandbox.data.exists(), not options)
+        # As in keep_protects_overlapping_data_and_cache_folders of the icon.
+        for case in ("data", "alias", "above", "home", "inside", "link", "closed"):
+            with self.subTest(case=case), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                away = sandbox.home / "away"
+                (away / "part").mkdir(parents=True)
+                alias = sandbox.home / "alias"
+                alias.symlink_to(sandbox.data.parent if case == "alias" else away)
+                cache = {"data": sandbox.data, "alias": alias / "elastos", "above": sandbox.data.parent, "home": sandbox.home,
+                         "inside": sandbox.data / "Users/alice", "link": alias, "closed": away}[case]
+                if case == "closed":
+                    away.chmod(0o500)
+                said = io.StringIO()
+                stopped = subprocess.CompletedProcess([], 0)
+                try:
+                    with mock.patch.object(subprocess, "run", return_value=stopped), redirect_stderr(said):
+                        UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False, cache)
+                finally:
+                    away.chmod(0o700)
+                self.assertFalse(sandbox.binary.exists() or (sandbox.data / "bin").exists())
+                self.assertEqual({name: (sandbox.data / name).read_bytes() for name in self.DATA}, self.DATA)
+                self.assertTrue((away / "part").is_dir())
+                self.assertEqual(alias.is_symlink(), case != "link")
+                self.assertEqual(f"The cache at {away} did not go completely" in said.getvalue(), case == "closed")
+
+    def test_remove_data_leaves_what_home_did_not_put_beside_the_data(self):
+        did, head, release = installable_fixture()
+        for kind, gone in (("link", False), ("file", False), ("link", True), ("file", True)):
+            with self.subTest(kind, gone=gone), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                if gone:
+                    shutil.rmtree(sandbox.data)
+                    sandbox.binary.unlink()
+                beside = sandbox.data.with_name("elastos-opens-by-itself")
+                own = beside
+                if kind == "link":
+                    (sandbox.home / "own").mkdir()
+                    own = sandbox.home / "own" / "key"
+                    beside.symlink_to(own.parent)
+                own.write_bytes(b"not of Home")
+                result, _ = sandbox.run("--uninstall", "--remove-data")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(sandbox.data.exists())
+                self.assertEqual(own.read_bytes(), b"not of Home")
+                self.assertEqual(f"{beside} is a link" in result.stderr, kind == "link")
+
+    def test_remove_data_takes_the_key_beside_a_folder_that_is_gone_already(self):
+        did, head, release = installable_fixture()
+        # An earlier uninstall can have taken the program too.
+        for program, options in [(True, []), (True, ["--remove-data"]), (False, []), (False, ["--remove-data"])]:
+            with self.subTest(program=program, options=options), \
+                    InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                shutil.rmtree(sandbox.data)
+                if not program:
+                    sandbox.binary.unlink()
+                key = sandbox.data.with_name("elastos-opens-by-itself") / "key"
+                key.parent.mkdir()
+                key.write_bytes(b"k" * 32)
+                result, _ = sandbox.run("--uninstall", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(sandbox.binary.exists())
+                self.assertEqual(key.parent.exists(), not options)
+
+    def test_remove_data_lets_the_program_empty_the_key_store_first(self):
+        did, head, release = installable_fixture()
+        slot = "ElastOS/System/Auth/home-key-store.enc"
+        note = "can still have an entry called ElastOS Home key"
+        # The program sees its file while it can still read what to forget.
+        stub = ('#!/bin/sh\n[ "$*" = "security forget-key-store" ] || exec /bin/bash "$0.before" "$@"\n'
+                'test -f "$XDG_DATA_HOME/elastos/' + slot + '" && echo "$ELASTOS_DATA_DIR" >> "$ELASTOS_TEST_CALLS.store"\nexit %d\n')
+        for has_slot, options, status, asked, noted in [
+                (True, ("--remove-data",), 0, True, False), (True, ("--remove-data",), 1, True, True),
+                (True, (), 0, False, False), (False, ("--remove-data",), 0, False, False)]:
+            with self.subTest(slot=has_slot, options=options, status=status), \
+                    InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                sandbox.binary.with_name("elastos.before").write_bytes(sandbox.binary.read_bytes())
+                sandbox.binary.write_text(stub % status)
+                sandbox.binary.chmod(0o755)
+                if has_slot:
+                    (sandbox.data / slot).parent.mkdir(parents=True, exist_ok=True)
+                    (sandbox.data / slot).write_text("{}")
+                # The shell can name another Home, whose key has to stay.
+                result, _ = sandbox.run("--uninstall", *options, env=("ELASTOS_DATA_DIR=/other/Home",))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                store = Path(str(sandbox.calls) + ".store")
+                self.assertEqual(store.read_text() if store.exists() else "", f"{sandbox.data}\n" * asked)
+                self.assertEqual(note in result.stdout + result.stderr, noted)
+                self.assertEqual(sandbox.data.exists(), not options)
+                self.assertFalse(sandbox.binary.exists())
 
     def test_custom_binary_directory_in_release_tree_keeps_the_writer_inode(self):
         did, head, release = installable_fixture()
@@ -2538,6 +2811,8 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(lock.stat().st_ino, identity)
             self.assertEqual([p for p in sandbox.data.rglob("*") if p.is_file()], [lock])
+            self.assertRegex(result.stdout, "Deleted the installation data in .*, except one empty file")
+            self.assertRegex(result.stdout, "The empty file .*/bin/custom/.elastos.install.lock stays")
 
     def test_uninstall_claims_the_writer_when_only_data_remains(self):
         did, head, release = installable_fixture()
@@ -2557,12 +2832,52 @@ class UninstallTests(unittest.TestCase):
             with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
                 self.installed(sandbox)
                 engine = sandbox.data / "libexec/llama.cpp/b1"
+                # A removal that was cut off leaves the engine under another name.
+                cut_off = sandbox.data / "libexec/.elastos.removing.llama.cpp/b1"
+                shutil.copytree(engine, cut_off)
+                for folder in (engine, cut_off):
+                    (folder / "llama-server").chmod(0o500)
+                    folder.chmod(0o500)
+                try:
+                    result, _ = sandbox.run("--uninstall", *options)
+                finally:
+                    for folder in (engine, cut_off):
+                        if folder.exists():
+                            folder.chmod(0o700)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(engine.exists() or cut_off.exists())
+                self.assertEqual((sandbox.data / "identity/device.key").exists(), not options)
+
+    def test_remove_data_opens_every_sealed_folder_and_no_target_of_a_link(self):
+        did, head, release = installable_fixture()
+        for options in [[], ["--remove-data"]]:
+            with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                # A setup that could not finish leaves its folder with the sealed engine.
+                failed = sandbox.data / ".tmpAb12Cd"
+                engine = failed / "llama.cpp/b1"
+                engine.mkdir(parents=True)
+                (engine / "llama-server").write_bytes(b"engine")
                 (engine / "llama-server").chmod(0o500)
                 engine.chmod(0o500)
-                result, _ = sandbox.run("--uninstall", *options)
+                closed, sealed = sandbox.home / "closed", sandbox.home / "sealed"
+                for own, mode in ((closed, 0), (sealed, 0o500)):
+                    own.mkdir()
+                    (own / "keep").write_bytes(b"mine")
+                    own.chmod(mode)
+                    (sandbox.data / "Users/alice" / own.name).symlink_to(own)
+                try:
+                    result, _ = sandbox.run("--uninstall", *options)
+                    self.assertEqual([own.stat().st_mode & 0o777 for own in (closed, sealed)], [0, 0o500])
+                finally:
+                    for folder in (closed, sealed, engine):
+                        if folder.exists():
+                            folder.chmod(0o700)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertFalse(engine.exists())
-                self.assertEqual((sandbox.data / "identity/device.key").exists(), not options)
+                self.assertEqual([(own / "keep").read_bytes() for own in (closed, sealed)], [b"mine"] * 2)
+                self.assertFalse(sandbox.binary.exists())
+                self.assertEqual(failed.exists(), not options)
+                self.assertEqual(sandbox.data.exists(), not options)
 
     def test_remove_data_needs_uninstall_and_a_busy_or_interrupted_writer_removes_nothing(self):
         did, head, release = installable_fixture()
@@ -2577,7 +2892,9 @@ class UninstallTests(unittest.TestCase):
                 self.assertIn("an install or update is running", result.stderr)
                 self.assertEqual(sandbox.home_state(), before)
             journal = sandbox.binary.parent / ".elastos.update-journal.json"
-            journal.write_text("{}")
+            cut_off, cut_restart = cut_records(sandbox.data)
+            journal.write_text(cut_off)
+            journal.chmod(0o600)
             before = sandbox.home_state()
             for options, reason in [(["--uninstall", "--remove-data"], "run install.sh again to restore it"),
                                     (["--remove-data"], "works only with --uninstall")]:
@@ -2586,6 +2903,742 @@ class UninstallTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(reason, result.stderr)
                     self.assertEqual((requests, sandbox.home_state()), ([], before))
+            # A queued or active request can precede the first journal entry.
+            controller = sandbox.data / "update-controller"
+            controller.mkdir(exist_ok=True)
+            for state, request in [(cut_restart, None), (cut_off, "request.json"),
+                                   (cut_off, "active-request.json"), (None, "request.json"),
+                                   (None, "active-request.json")]:
+                with self.subTest(state=state, request=request):
+                    if state is None:
+                        journal.unlink(missing_ok=True)
+                    else:
+                        journal.write_text(state)
+                        journal.chmod(0o600)
+                    if request:
+                        (controller / request).write_text('{"id": "abc"}')
+                        (controller / request).chmod(0o600)
+                    before = sandbox.home_state()
+                    result, requests = sandbox.run("--uninstall")
+                    self.assertNotEqual(result.returncode, 0)
+                    # Home knows whether it can finish it, or who has to help.
+                    self.assertIn("A Home update is already in progress.", result.stderr)
+                    self.assertIn("elastos home --browser and do what it says", result.stderr)
+                    self.assertEqual("Move that item" in result.stderr, state is None)
+                    if state is None:
+                        self.assertIn(str(controller / request), result.stderr)
+                    self.assertNotIn("run install.sh again", result.stderr)
+                    self.assertNotIn("Stopping", result.stdout)
+                    self.assertEqual((requests, sandbox.home_state()), ([], before))
+                    if request:
+                        (controller / request).unlink()
+
+    def owner_action(self, sandbox, queued):
+        path = sandbox.data / "update-controller/owner-action.json"
+        request = dict(id="approved", source_name="fixture", channel="stable", publisher_did=FIXTURE_DID,
+                       current_version="1", new_version="2", head_cid="head", release_cid="release")
+        path.write_text(json.dumps(dict(schema="elastos.home-update-owner/v1", effect_id="fixture",
+                                        request_sha256="a" * 64, request=request, queued=queued)))
+        path.chmod(0o600)
+        return path
+
+    def test_both_removers_name_the_same_retry_in_each_language(self):
+        for language, retry in (("en", "then try to remove Home again."),
+                                ("de", "versuche dann erneut, Home zu entfernen.")):
+            words = json.loads((INSTALLER.parent.parent / "words" / language / "cli.json").read_text())
+            for key in ("cli.update_approval_busy", "cli.update_keep_aside"):
+                with self.subTest(language=language, key=key):
+                    self.assertTrue(words[key].endswith(retry), words[key])
+                    if language == "en":
+                        self.assertEqual(UNINSTALL["UNINSTALL_WORDS"][key], words[key])
+
+    def test_unpublished_approval_stops_removal_until_the_owner_sets_it_aside(self):
+        did, head, release = installable_fixture()
+        for options in ((), ("--remove-data",)):
+            with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                approval = self.owner_action(sandbox, False)
+                original = approval.read_bytes()
+                (sandbox.binary.parent / ".elastos.install.lock").touch(mode=0o600)
+                (approval.parent / "owner-action.lock").touch(mode=0o600)
+                before = sandbox.home_state()
+                result, requests = sandbox.run("--uninstall", *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("You approved a Home update.", result.stderr)
+                self.assertIn("Home has not yet confirmed that it sent the request.", result.stderr)
+                self.assertIn("To remove Home now", result.stderr)
+                self.assertIn(str(approval), result.stderr)
+                self.assertIn("Move that item to a new empty folder", result.stderr)
+                self.assertIn("Keep it there, then try to remove Home again.", result.stderr)
+                self.assertNotIn("home --browser", result.stderr)
+                self.assertNotIn("Stopping", result.stdout)
+                self.assertEqual((requests, sandbox.home_state()), ([], before))
+                saved = sandbox.home / "saved" / approval.name
+                saved.parent.mkdir()
+                approval.rename(saved)
+                result, _ = sandbox.run("--uninstall", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(saved.read_bytes(), original)
+                self.assertFalse(sandbox.binary.exists())
+                self.assertEqual(sandbox.data.exists(), not options)
+
+    def test_a_missing_program_does_not_leave_a_waiting_update_without_a_next_step(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            sandbox.binary.unlink()
+            path = sandbox.data / "update-controller/active-request.json"
+            # Advice must name the active request even beside an old partial write.
+            cut = path.with_name("request.json")
+            cut.write_bytes(b"{")
+            cut.chmod(0o600)
+            path.write_bytes(b'{"id":"waiting"}')
+            path.chmod(0o600)
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError), \
+                    self.assertRaisesRegex(OSError, "If Home cannot open.*active-request.json.*Move that item"):
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, True)
+            self.assertEqual(path.read_bytes(), b'{"id":"waiting"}')
+            journal = sandbox.binary.parent / ".elastos.update-journal.json"
+            journal.write_bytes(b"{}")
+            journal.chmod(0o600)
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError), \
+                    self.assertRaisesRegex(OSError, "program is missing.*Keep all update files for repair") as error:
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, True)
+            self.assertNotIn("Move that item", str(error.exception))
+            self.assertEqual(path.read_bytes(), b'{"id":"waiting"}')
+            self.assertEqual(journal.read_bytes(), b"{}")
+            journal.rename(sandbox.home / "saved-journal")
+            saved = sandbox.home / "saved"
+            path.rename(saved)
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, True)
+            self.assertEqual(saved.read_bytes(), b'{"id":"waiting"}')
+            self.assertFalse(sandbox.data.exists())
+
+    def test_published_approval_alone_allows_removal(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            self.owner_action(sandbox, True)
+            result, _ = sandbox.run("--uninstall")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(sandbox.binary.exists())
+            self.assertEqual((sandbox.data / "Users/alice/notes.txt").read_bytes(), b"user data\n")
+
+    def test_an_update_that_is_over_holds_no_removal_when_home_never_recorded_that_it_was_sent(self):
+        did, head, release = installable_fixture()
+        good = {"id": None, "phase": "ready", "current_version": "1"}
+        for status, over in [({**good, "current_version": "2"}, True), ({**good, "id": "approved", "phase": "failed"}, True),
+                             (good, False), ({**good, "id": "another"}, False), ({"id": "approved"}, False), ([], False), (None, False)]:
+            with self.subTest(status=status), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                approval = self.owner_action(sandbox, False)
+                path = approval.with_name("status.json")
+                path.write_text("{" if status is None else json.dumps(status))
+                path.chmod(0o600)
+                result, _ = sandbox.run("--uninstall")
+                self.assertEqual(result.returncode == 0, over, result.stdout + result.stderr)
+                self.assertEqual("You approved a Home update." in result.stderr, not over)
+                self.assertEqual(sandbox.binary.exists(), not over)
+
+    def test_the_installed_version_tells_of_a_stopped_home_that_its_update_is_over(self):
+        did, head, release = installable_fixture()
+        for version, over in (("2", True), ("1", False), ("", False), (2, False)):
+            with self.subTest(version=version), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                approval = self.owner_action(sandbox, False)
+                (sandbox.data / "sources.json").write_text(json.dumps(
+                    {"default_source": "default", "sources": [{"name": "default", "installed_version": version}]}))
+                self.assertFalse(approval.with_name("status.json").exists())
+                result, _ = sandbox.run("--uninstall")
+                self.assertEqual(result.returncode == 0, over, result.stdout + result.stderr)
+                self.assertEqual("You approved a Home update." in result.stderr, not over)
+                self.assertEqual(sandbox.binary.exists(), not over)
+
+    def test_an_update_that_was_over_before_home_stopped_holds_no_removal_after_it(self):
+        did, head, release = installable_fixture()
+        for locked in (True, False):
+            for replaced in (False, True):
+                with self.subTest(locked=locked, replaced=replaced), InstallerSandbox(head, release, did) as sandbox:
+                    self.installed(sandbox)
+                    approval = self.owner_action(sandbox, False)
+                    if locked:
+                        approval.with_name("owner-action.lock").touch(mode=0o600)
+                    status = approval.with_name("status.json")
+                    status.write_text(json.dumps({"id": "approved", "phase": "failed", "current_version": "1"}))
+                    status.chmod(0o600)
+
+                    def stopping(command, **kwargs):
+                        # The updater takes its status along when Home ends in order.
+                        status.unlink()
+                        if replaced:
+                            approval.write_bytes(approval.read_bytes().replace(b"approved", b"another"))
+                        return subprocess.CompletedProcess(command, 0)
+
+                    with mock.patch.object(subprocess, "run", side_effect=stopping) as stop, \
+                            (self.assertRaisesRegex(OSError, "You approved a Home update") if replaced else nullcontext()):
+                        UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+                    stop.assert_called_once()
+                    self.assertEqual(sandbox.binary.exists(), replaced)
+                    self.assertEqual((sandbox.data / "Users/alice/notes.txt").read_bytes(), b"user data\n")
+
+    def test_an_unreadable_approval_is_kept_with_a_way_to_remove_home(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            path = self.owner_action(sandbox, False)
+            receipt = path.read_bytes()
+            oversized = receipt.replace(b"false", b"true").ljust(256 * 1024 + 1)
+            for body in (receipt[:-1], receipt.replace(b"false", b'false, "queued": true'),
+                         receipt.replace(b"false", b'"false"'), oversized, b"[]", b"[" * 100_000,
+                         receipt.replace(b"owner/v1", b"owner/v9").replace(b"false", b"true")):
+                with self.subTest(size=len(body)):
+                    path.write_bytes(body)
+                    result, _ = sandbox.run("--uninstall", "--remove-data")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("Stopping", result.stdout)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn("Keep it there, then try to remove Home again.", result.stderr)
+                    self.assertEqual(path.read_bytes(), body)
+                    self.assertTrue(sandbox.binary.exists())
+
+    def test_owner_action_lock_excludes_approval_during_stop_and_late_approval_is_kept(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            lock = sandbox.data / "update-controller/owner-action.lock"
+            lock.touch(mode=0o600)
+            args = sandbox.home, sandbox.binary.parent, sandbox.data, True
+            with lock.open("r+") as held, mock.patch.object(subprocess, "run", side_effect=AssertionError) as stop:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(OSError, "Home is saving.*Wait a moment, then try to remove Home again"):
+                    UNINSTALL["uninstall"](*args)
+                stop.assert_not_called()
+
+            def stopping(command, **kwargs):
+                with lock.open("r+") as other, self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.owner_action(sandbox, False)
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.object(subprocess, "run", side_effect=stopping) as stop:
+                with self.assertRaisesRegex(OSError, "You approved a Home update"):
+                    UNINSTALL["uninstall"](*args)
+                stop.assert_called_once()
+            self.assertTrue((lock.parent / "owner-action.json").is_file())
+            self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+            self.assertEqual((sandbox.data / "Users/alice/notes.txt").read_bytes(), b"user data\n")
+
+    def test_data_that_comes_while_the_lock_is_taken_is_kept_apart_from_an_approval_too(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            lock = sandbox.data / "update-controller/owner-action.lock"
+            lock.touch(mode=0o600)
+            away = sandbox.data.with_name("away")
+            sandbox.data.rename(away)
+            take = fcntl.flock
+
+            def comes(descriptor, how):
+                if away.exists():
+                    away.rename(sandbox.data)
+                return take(descriptor, how)
+
+            def stopping(command, **kwargs):
+                with lock.open("r+") as other, self.assertRaises(BlockingIOError):
+                    take(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return subprocess.CompletedProcess(command, 1)
+
+            with mock.patch.object(fcntl, "flock", side_effect=comes), \
+                    mock.patch.object(subprocess, "run", side_effect=stopping) as stop, \
+                    mock.patch.dict(os.environ, HOW_TO_STOP_HOME="Stop it"), \
+                    self.assertRaisesRegex(OSError, "Home still runs"):
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+            stop.assert_called_once()
+            self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+
+    def test_a_home_without_a_lock_file_gets_it_after_the_stop_and_keeps_a_late_approval(self):
+        did, head, release = installable_fixture()
+        for late in (False, True):
+            with self.subTest(late=late), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                lock = sandbox.data / "update-controller/owner-action.lock"
+                lock.unlink(missing_ok=True)
+
+                def stopping(command, **kwargs):
+                    self.assertFalse(lock.exists())
+                    if late:
+                        self.owner_action(sandbox, False)
+                    return subprocess.CompletedProcess(command, 0)
+
+                def removing(data_dir, everything):
+                    with lock.open("r+") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    raise OSError("the lock is held")
+
+                with mock.patch.object(subprocess, "run", side_effect=stopping) as stop, \
+                        mock.patch.dict(UNINSTALL, prepare_engine_removal=removing), \
+                        self.assertRaisesRegex(OSError, "You approved a Home update" if late else "the lock is held"):
+                    UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, True)
+                stop.assert_called_once()
+                self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+                if late:
+                    self.assertFalse(lock.exists())
+                    self.assertFalse(json.loads((lock.parent / "owner-action.json").read_bytes())["queued"])
+
+    def test_stop_without_a_controller_leaves_none_on_success_or_late_journal(self):
+        did, head, release = installable_fixture()
+        for late in (False, True):
+            with self.subTest(late=late), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                controller = sandbox.data / "update-controller"
+                shutil.rmtree(controller)
+                journal = sandbox.binary.parent / ".elastos.update-journal.json"
+
+                def stop(command, **kwargs):
+                    self.assertFalse(controller.exists())
+                    if late:
+                        journal.write_text(cut_records(sandbox.data)[0])
+                        journal.chmod(0o600)
+                    return subprocess.CompletedProcess(command, 0)
+
+                with mock.patch.object(subprocess, "run", side_effect=stop), \
+                        (self.assertRaisesRegex(OSError, "interrupted") if late else nullcontext()):
+                    UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+                self.assertFalse(controller.exists())
+                self.assertEqual(sandbox.binary.exists(), late)
+                self.assertEqual(journal.exists(), late)
+                self.assertEqual((sandbox.data / "Users/alice/notes.txt").read_bytes(), b"user data\n")
+
+    def test_a_file_in_place_of_the_controller_can_be_kept_and_removal_retried(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            folder = sandbox.data / "update-controller"
+            shutil.rmtree(folder)
+            folder.write_bytes(b"someone else's file")
+            args = sandbox.home, sandbox.binary.parent, sandbox.data, False
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError), \
+                    self.assertRaisesRegex(OSError, "update-controller[.] Close Home.*Move that item"):
+                UNINSTALL["uninstall"](*args)
+            saved = sandbox.home / "saved"
+            folder.rename(saved)
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                UNINSTALL["uninstall"](*args)
+            self.assertFalse(sandbox.binary.exists())
+            self.assertEqual(saved.read_bytes(), b"someone else's file")
+
+    def test_an_owner_lock_replaced_during_stop_is_not_ours(self):
+        did, head, release = installable_fixture()
+        for replace in (False, True):
+            with self.subTest(replace=replace), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                lock = sandbox.data / "update-controller/owner-action.lock"
+                lock.touch(mode=0o600)
+
+                def stop(command, **kwargs):
+                    lock.rename(sandbox.home / "first")
+                    if replace:
+                        lock.touch(mode=0o600)
+                    return subprocess.CompletedProcess(command, 0)
+
+                with mock.patch.object(subprocess, "run", side_effect=stop) as stopped, \
+                        self.assertRaisesRegex(OSError, "Home is saving"):
+                    UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, True)
+                stopped.assert_called_once()
+                self.assertEqual(lock.exists(), replace)
+                self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+                self.assertEqual((sandbox.data / "Users/alice/notes.txt").read_bytes(), b"user data\n")
+
+    def test_the_data_folder_can_arrive_or_leave_during_stop(self):
+        did, head, release = installable_fixture()
+        for arrives in (False, True):
+            with self.subTest(arrives=arrives), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                away = sandbox.home / "away"
+                if arrives:
+                    sandbox.data.rename(away)
+
+                def stop(command, **kwargs):
+                    if arrives:
+                        away.rename(sandbox.data)
+                    else:
+                        sandbox.data.rename(away)
+                    return subprocess.CompletedProcess(command, 0)
+
+                with mock.patch.object(subprocess, "run", side_effect=stop) as stopped:
+                    UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+                stopped.assert_called_once()
+                self.assertFalse(sandbox.binary.exists())
+                self.assertEqual(sandbox.data.exists(), arrives)
+                folder = sandbox.data if arrives else away
+                self.assertEqual((folder / "bin").exists(), not arrives)
+                self.assertEqual((folder / "Users/alice/notes.txt").read_bytes(), b"user data\n")
+
+    def test_a_link_added_during_the_update_check_refuses_before_stop(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            tools = sandbox.data / "tools"
+            saved = sandbox.home / "saved"
+            check = UNINSTALL["check_approval"]
+
+            def link(*args):
+                check(*args)
+                tools.rename(saved)
+                tools.symlink_to(saved)
+
+            with mock.patch.dict(UNINSTALL, check_approval=link), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError) as stop, \
+                    self.assertRaisesRegex(OSError, "tools is a link"):
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+            stop.assert_not_called()
+            self.assertEqual((saved / "media-tools/ffmpeg").read_bytes(), b"tool\n")
+            self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+
+    def test_approval_at_the_first_owner_lock_still_holds_removal(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            take = UNINSTALL["lock_owner_action"]
+
+            def approving(controller):
+                self.owner_action(sandbox, False)
+                return take(controller)
+
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch.dict(UNINSTALL, lock_owner_action=approving), \
+                    self.assertRaisesRegex(OSError, "You approved a Home update"):
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, True)
+            self.assertTrue(sandbox.binary.exists())
+            self.assertTrue((sandbox.data / "update-controller/owner-action.json").exists())
+
+    def test_a_full_disk_costs_the_room_that_home_kept_for_it_and_home_goes(self):
+        did, head, release = installable_fixture()
+        for left, stays in (("0", False), ("8191", False), ("8192", True), ("-", True), ("", True)):
+            with self.subTest(left=left), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                reserve = sandbox.data / "ElastOS/System/full-disk-reserve"
+                reserve.write_bytes(b"room")
+                space = sandbox.root / "mocks/df"
+                space.write_text("#!/bin/sh\necho Filesystem 1024-blocks Used Available Capacity Mounted\n"
+                                 f"echo //nas/My disk 60000 used {left} 100% /\n")
+                space.chmod(0o755)
+                result, _ = sandbox.run("--uninstall")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(sandbox.binary.exists())
+                self.assertEqual(reserve.exists(), stays)
+
+    def test_a_linked_folder_keeps_what_lies_behind_it_on_a_full_disk(self):
+        with tempfile.TemporaryDirectory(prefix="installer-reserve-") as directory:
+            data, away = Path(directory, "elastos"), Path(directory, "away")
+            (away / "System").mkdir(parents=True)
+            data.mkdir()
+            (data / "ElastOS").symlink_to(away)
+            (away / "System/full-disk-reserve").write_bytes(b"mine")
+            result = shell('df() { printf "Head\\n/dev/disk 9 9 0 100%% /\\n"; }\ngive_up_disk_reserve "$1"\n', data)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((away / "System/full-disk-reserve").read_bytes(), b"mine")
+
+    def test_a_disk_without_room_for_the_lock_is_named_as_that(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            stopped = subprocess.CompletedProcess([], 0)
+            full = OSError(errno.ENOSPC, "No space left on device")
+            real = os.open
+
+            def opening(path, *args, **kwargs):
+                if path == "owner-action.lock":
+                    raise full
+                return real(path, *args, **kwargs)
+
+            with mock.patch.object(subprocess, "run", return_value=stopped), \
+                    mock.patch.object(os, "open", side_effect=opening), \
+                    self.assertRaises(OSError) as refused:
+                UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+            told = UNINSTALL["reason"](refused.exception)
+            self.assertTrue(told.startswith("the disk is full."), told)
+            self.assertNotIn("Move that item", told)
+            self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+
+    def test_old_journal_permissions_give_a_repair_command_without_changing_the_install(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            (sandbox.binary.parent / ".elastos.install.lock").touch(mode=0o600)
+            journal = sandbox.binary.parent / ".elastos.update-journal.json"
+            journal.write_text("{}")
+            for mode in (0o400, 0o644, 0o660):
+                with self.subTest(mode=oct(mode)):
+                    journal.chmod(mode)
+                    before = sandbox.home_state()
+                    result, requests = sandbox.run("--uninstall", "--remove-data")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Set the journal permissions to 600", result.stderr)
+                    self.assertIn("run install.sh again to restore it", result.stderr)
+                    self.assertNotIn("Move that item", result.stderr)
+                    self.assertNotIn("Stopping", result.stdout)
+                    self.assertEqual((requests, sandbox.home_state()), ([], before))
+
+    def test_a_cut_update_request_of_an_older_home_does_not_hold_the_uninstall(self):
+        # A power cut left a part of it. That Home does not start, so only the person can go on.
+        did, head, release = installable_fixture()
+        for cut in (b"", bytes(64), b'{"id": "abc', b'{"id": "\xe2'):
+            with self.subTest(cut=cut), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                request = sandbox.data / "update-controller/request.json"
+                request.parent.mkdir(exist_ok=True)
+                request.write_bytes(cut)
+                request.chmod(0o600)
+                result, _ = sandbox.run("--uninstall")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(sandbox.binary.exists())
+                self.assertTrue((sandbox.data / "identity/device.key").exists())
+
+    def test_a_foreign_file_is_not_a_cut_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            path = data / "update-controller/request.json"
+            path.parent.mkdir()
+            for body in (b"personal notes", b'"my notes', b"[1,", b"{\xff notes}"):
+                with self.subTest(body=body):
+                    path.write_bytes(body)
+                    path.chmod(0o600)
+                    with self.assertRaisesRegex(OSError, "request.json.*Move that item"):
+                        UNINSTALL["home_update_waits"](data / "journal", data)
+                    self.assertEqual(path.read_bytes(), body)
+            for cut in (b"", bytes(64), b'{"id":"abc', b'{"id":"\xe2'):
+                path.write_bytes(cut)
+                self.assertFalse(UNINSTALL["home_update_waits"](data / "journal", data))
+
+    def test_a_request_that_nobody_can_read_holds_the_uninstall_and_never_hangs_it(self):
+        def pipe(path):
+            os.mkfifo(path, 0o600)
+
+        def linked(path):
+            (path.parent / "elsewhere").write_text("cut")
+            path.symlink_to("elsewhere")
+
+        def of_everybody(path):
+            path.write_text("cut")
+            path.chmod(0o644)
+
+        def twice(path):
+            path.write_text("cut")
+            path.chmod(0o600)
+            os.link(path, path.parent / "second")
+
+        def large(path):
+            path.write_bytes(bytes(256 * 1024 + 1))
+            path.chmod(0o600)
+
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            controller = sandbox.data / "update-controller"
+            for made in (Path.mkdir, pipe, linked, of_everybody, twice, large):
+                with self.subTest(made=made.__name__):
+                    shutil.rmtree(controller, ignore_errors=True)
+                    controller.mkdir()
+                    made(controller / "request.json")
+                    result, _ = sandbox.run("--uninstall")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Home cannot read the whole update request at", result.stderr)
+                    self.assertIn(str(controller / "request.json"), result.stderr)
+                    self.assertIn("Move that item to a new empty folder", result.stderr)
+                    self.assertIn("Keep it there, then try to remove Home again.", result.stderr)
+                    self.assertNotIn("A Home update is already in progress.", result.stderr)
+                    self.assertNotIn("Stopping", result.stdout)
+                    self.assertTrue(sandbox.binary.exists())
+
+    def test_uninstall_distinguishes_bad_requests_and_journals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            controller = root / "update-controller"
+            controller.mkdir()
+            journal = root / ".elastos.update-journal.json"
+            queued, active = controller / "request.json", controller / "active-request.json"
+            waits = UNINSTALL["home_update_waits"]
+            for body in ("{}", "[]", '{"id": 1}'):
+                with self.subTest(body=body):
+                    queued.write_text(body)
+                    queued.chmod(0o600)
+                    with self.assertRaisesRegex(OSError, "update request .*Move that item"):
+                        waits(journal, root)
+            queued.write_text('{"id":')
+            active.write_text('{"id":')
+            active.chmod(0o600)
+            with self.assertRaisesRegex(OSError, "active-request.json.*Move that item"):
+                waits(journal, root)
+            journal.write_text("{}")
+            journal.chmod(0o600)
+            with self.assertRaisesRegex(OSError, "Keep the request and the update journal together"):
+                waits(journal, root)
+            active.unlink()
+            self.assertRaisesRegex(OSError, "Keep all update files", waits, journal, root)
+            # No start and no installer goes on from a record that Home cannot read.
+            cut_off, cut_restart = cut_records(root)
+            restart = cut_restart.split(",", 1)[1]
+            for body in ("{", "[]", cut_off + " " * (64 * 1024), "{" + restart, cut_off[:-1] + "," + restart,
+                         cut_off.replace("transaction/v3", "transaction/v5"), cut_restart.replace("transaction/v4", "transaction/v5"),
+                         cut_off.replace("transaction/v3", "transaction/v4"), '{"schema": ["elastos.install-transaction/v3"]}'):
+                with self.subTest(size=len(body)), self.assertRaisesRegex(OSError, "Keep all update files"):
+                    journal.write_text(body)
+                    waits(journal, root)
+            # Nor from one that lacks a part which the Runtime needs.
+            for whole in (cut_off, cut_restart):
+                for name in ("transaction_id", "data_dir", "binary_basename", "phase", "entries"):
+                    record = json.loads(whole)
+                    del record[name]
+                    with self.subTest(missing=name), self.assertRaisesRegex(OSError, "Keep all update files"):
+                        journal.write_text(json.dumps(record))
+                        waits(journal, root)
+                # Nor from one with a value that Home does not take: no name, another Home's, a word that no
+                # version writes, or not the files of a release.
+                files = json.loads(whole)["entries"]
+                for name, value in (("transaction_id", "a"), ("transaction_id", "g" * 32), ("data_dir", "/data"),
+                                    ("data_dir", str(controller.resolve())), ("binary_basename", "other"),
+                                    ("phase", "done"), ("entries", None), ("entries", []), ("entries", [{"id": 1}]),
+                                    ("entries", files + files[:1])):
+                    with self.subTest(name=name, value=value), self.assertRaisesRegex(OSError, "Keep all update files"):
+                        journal.write_text(json.dumps({**json.loads(whole), name: value}))
+                        waits(journal, root)
+                # Nor from one with a hash or permissions of a file that no version writes.
+                for name, value in (("staged_sha256", "0f"), ("staged_sha256", None), ("staged_mode", 0o777), ("staged_mode", "0f"),
+                                    ("staged_mode", True), ("original_sha256", "0f"), ("original_sha256", None),
+                                    ("original_mode", 0o777), ("original_mode", None)):
+                    record = json.loads(whole)
+                    record["entries"][1][name] = value
+                    with self.subTest(name=name, value=value), self.assertRaisesRegex(OSError, "Keep all update files"):
+                        journal.write_text(json.dumps(record))
+                        waits(journal, root)
+            # An update that restarts Home brings five files, each with one from before, and its plan says which.
+            def changed(change):
+                record = json.loads(cut_restart)
+                change(record)
+                return json.dumps(record)
+            before = {"original_sha256": None, "original_mode": None}
+            for body in (changed(lambda record: record["entries"].pop()),
+                         changed(lambda record: record["entries"][1].update(before)),
+                         *(changed(lambda record: record["restart"].update({name: "claimed"})) for name in ("plan", "phase")),
+                         *(changed(lambda record: record["restart"]["plan"].update({name: "claimed"}))
+                           for name in ("request_id", "controller_sha256", "launch_plan_sha256", "support_sha256",
+                                        "previous_binary_sha256"))):
+                with self.subTest(body=body), self.assertRaisesRegex(OSError, "Keep all update files"):
+                    journal.write_text(body)
+                    waits(journal, root)
+            update = json.loads(cut_off)
+            update["entries"].append(json.loads(cut_restart)["entries"][4])
+            update["entries"][1].update(before)
+            for body, waiting in ((cut_off, None), (cut_off.replace("transaction/v3", "transaction/v1"), None), (json.dumps(update), None),
+                                  (cut_restart, journal), (cut_restart.replace("transaction/v4", "transaction/v2"), journal)):
+                with self.subTest(body=body):
+                    journal.write_text(body)
+                    self.assertEqual(waits(journal, root), waiting)
+            # The data folder is gone: its own record is still for the installer, that of another folder is not.
+            real, linked = root / "real", root / "linked"
+            (real / "share/gone").mkdir(parents=True)
+            linked.symlink_to(real)
+            own, beside = (cut_records(real / name)[0] for name in ("share/gone", "share/other"))
+            # The folder around it can be gone as well. Last, a link that leads nowhere: no installer can go on there.
+            for removed, finishes in ((None, True), ("share/gone", True), ("share", True), ("", False)):
+                if removed is not None:
+                    (real / removed).rmdir()
+                for body, finishes in ((own, finishes), (cut_off, False), (beside, False)):
+                    with self.subTest(removed=removed, finishes=finishes):
+                        journal.write_text(body)
+                        if finishes:
+                            self.assertIsNone(waits(journal, linked / "share/gone"))
+                        else:
+                            with self.assertRaisesRegex(OSError, "Keep all update files"):
+                                waits(journal, linked / "share/gone")
+                        self.assertEqual(journal.read_text(), body)
+            journal.unlink()
+            journal.mkdir()
+            with self.assertRaisesRegex(OSError, "update journal .*Move that item"):
+                waits(journal, root)
+
+    def test_uninstall_requires_a_complete_stable_read_before_ignoring_a_cut_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            queued = root / "update-controller/request.json"
+            queued.parent.mkdir()
+            queued.write_bytes(b'{"id":"abc"}')
+            queued.chmod(0o600)
+            waits = UNINSTALL["home_update_waits"]
+            journal = root / "journal"
+            read = os.read
+            with mock.patch.object(os, "read", lambda fd, size: read(fd, min(size, 2))):
+                self.assertTrue(waits(journal, root))
+            initial = queued.stat()
+            cut = b'{"id":'
+            shorter = mock.Mock(st_size=len(cut), st_mtime_ns=initial.st_mtime_ns)
+            with mock.patch.object(os, "read", side_effect=[cut, b""]), \
+                    mock.patch.object(os, "fstat", side_effect=[initial, shorter]):
+                with self.assertRaisesRegex(OSError, "update request .*Move that item"):
+                    waits(journal, root)
+            queued.write_bytes(cut)
+            self.assertFalse(waits(journal, root))
+            initial = queued.stat()
+            with mock.patch.object(os, "geteuid", return_value=initial.st_uid + 1):
+                with self.assertRaisesRegex(OSError, "update request .*Move that item"):
+                    waits(journal, root)
+            for change in ("st_size", "st_mtime_ns"):
+                with self.subTest(change=change):
+                    changed = mock.Mock(st_size=initial.st_size, st_mtime_ns=initial.st_mtime_ns)
+                    setattr(changed, change, getattr(initial, change) + 1)
+                    with mock.patch.object(os, "fstat", side_effect=[initial, changed]):
+                        with self.assertRaisesRegex(OSError, "update request .*Move that item"):
+                            waits(journal, root)
+
+    def test_uninstall_rechecks_updates_after_stopping_runtime(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            queued = sandbox.data / "update-controller/request.json"
+
+            def stop(command, **kwargs):
+                self.assertIn("uninstall-stop", command)
+                queued.write_text('{"id":"late"}')
+                queued.chmod(0o600)
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.object(subprocess, "run", side_effect=stop) as stopped:
+                with self.assertRaisesRegex(OSError, "A Home update is already in progress"):
+                    UNINSTALL["uninstall"](sandbox.home, sandbox.binary.parent, sandbox.data, False)
+            stopped.assert_called_once()
+            self.assertEqual(queued.read_text(), '{"id":"late"}')
+            self.assertFalse((queued.parent / "owner-action.lock").exists())
+            self.assertEqual(sandbox.binary.read_bytes(), RUNTIME_STUB)
+            self.assertEqual((sandbox.data / "components.json").read_bytes(), self.RELEASE["components.json"])
+
+    def test_an_update_that_begins_between_two_looks_holds_the_uninstall(self):
+        # The controller takes a queued request by renaming it, and has no journal yet.
+        for before in (True, False):
+            with self.subTest(before=before), tempfile.TemporaryDirectory() as folder:
+                controller = Path(folder) / "update-controller"
+                controller.mkdir()
+                queued, active = controller / "request.json", controller / "active-request.json"
+                queued.write_text('{"id": "abc"}')
+                queued.chmod(0o600)
+
+                def meanwhile(seen):
+                    def do(path, *rest):
+                        ours = Path(path) in (queued, active) and queued.exists()
+                        if ours and before:
+                            queued.rename(active)
+                        try:
+                            return seen(path, *rest)
+                        finally:
+                            if ours and not before:
+                                queued.rename(active)
+                    return do
+
+                with mock.patch.object(os, "open", meanwhile(os.open)), mock.patch.object(os, "lstat", meanwhile(os.lstat)):
+                    waits = UNINSTALL["home_update_waits"](Path(folder) / "journal", Path(folder))
+                self.assertTrue(waits)
+                self.assertFalse(queued.exists())
 
     def test_linked_data_root_or_release_entry_refuses_before_stopping_anything(self):
         did, head, release = installable_fixture()
@@ -2836,22 +3889,28 @@ class NativeProcessTests(unittest.TestCase):
         self.home = self.root / "home"
         self.binary = self.home / ".local/bin/elastos"
         self.binary.parent.mkdir(parents=True)
-        # A private link to native cat blocks opening a FIFO named 'serve'.
+        # A private link to native cat reads a FIFO named 'serve' (see stand_in).
         # Keep the system-signed binary intact on macOS, and exercise real
         # command/UID/start checks without starting Runtime.
         self.binary.symlink_to(self.native_program("cat"))
-        os.mkfifo(self.root / "serve", 0o600)
-        self.child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL)
         self.extra_children = []
         self.fixture_descendants = []
-        time.sleep(0.1)
+        self.child, self.holds = self.stand_in(self.root)
         self.assertIsNone(self.child.poll(), "Native FIFO fixture must remain alive before cleanup")
         self.data = self.home / ("Library/Application Support/elastos" if platform.system() == "Darwin" else "xdg-data/elastos")
         self.data.mkdir(parents=True)
         self.coords = self.data / "runtime-coords.json"
         self.write_coords(self.coords, self.child.pid)
+
+    def stand_in(self, folder=None, **options):
+        """A process with the command of a running Home, and what holds it: this test keeps the FIFO open and never fills it.
+        Each has a FIFO of its own, because macOS wakes only one of two readers when the last writer is gone."""
+        folder = folder or Path(tempfile.mkdtemp(dir=self.root))
+        if not (folder / "serve").exists():
+            os.mkfifo(folder / "serve", 0o600)
+        child = subprocess.Popen([str(self.binary), "serve"], cwd=folder, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        return child, self.wait_until_cat_reads(folder / "serve")
 
     def native_program(self, name):
         # The installer also knows a Runtime by the file that its link leads to. All runs of this test on one
@@ -2891,12 +3950,14 @@ class NativeProcessTests(unittest.TestCase):
 
     def wait_until_cat_reads(self, fifo):
         """A shell tells the number of its child as soon as it has forked. The child still has the shell's
-        command then. It is cat, with the command that it keeps, once it has opened its FIFO to read."""
+        command then. It is cat, with the command that it keeps, once it has opened its FIFO to read. It ends
+        when nobody holds the FIFO open to write, so also when somebody kills this test."""
         deadline = time.monotonic() + timeouts.scaled_timeout(HANG_GUARD_SECONDS)
         while True:
             try:
-                self.addCleanup(os.close, os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
-                return
+                held = open(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0)
+                self.addCleanup(held.close)
+                return held
             except OSError as error:
                 self.assertEqual(error.errno, errno.ENXIO)
                 self.assertLess(time.monotonic(), deadline, "the descendant did not open its FIFO")
@@ -2926,6 +3987,11 @@ class NativeProcessTests(unittest.TestCase):
         self.fixture_descendants.append((pid, snapshot))
         self.write_coords(self.coords, self.child.pid)
         return pid, snapshot
+
+    def test_the_stand_in_ends_with_its_test(self):
+        """Somebody who kills this test, also by force, closes what it held, and no "elastos serve" stays behind."""
+        self.holds.close()
+        self.assertEqual(timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS), 0)
 
     def test_real_process_liveness_and_same_hash_quiescence_before_install(self):
         snapshot = PROCESSES["process_snapshot"](self.child.pid)
@@ -3012,7 +4078,7 @@ class NativeProcessTests(unittest.TestCase):
         (self.root / "serve").unlink()
         (self.root / "serve").write_text(
             'trap \'sleep 3; : > closed; exit 0\' TERM\n'
-            'echo ready\nwhile :; do sleep 0.1; done\n')
+            'echo ready\nwhile kill -0 "$PPID"; do sleep 0.1; done\n')  # it ends with this test
         self.child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, text=True)
@@ -3041,7 +4107,8 @@ class NativeProcessTests(unittest.TestCase):
             self.assertNotIn("Stopping", result.stdout)
             self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
         journal = self.binary.parent / ".elastos.update-journal.json"
-        journal.write_text("{}")
+        journal.write_text(cut_records(self.data)[0])
+        journal.chmod(0o600)
         before = PROCESSES["process_snapshot"](self.child.pid)
         result = self.uninstall("false")
         self.assertNotEqual(result.returncode, 0)
@@ -3090,6 +4157,7 @@ class NativeProcessTests(unittest.TestCase):
         self.assertFalse(self.coords.exists())
         self.assertFalse(self.binary.is_symlink())
         self.assertFalse((self.data / "components.json").exists())
+        self.assertFalse((self.data / "update-controller").exists())
         self.assertEqual((self.data / "identity/device.key").read_bytes(), b"device identity\n")
 
     def test_uninstall_with_a_foreign_record_stops_and_removes_nothing(self):
@@ -3133,12 +4201,55 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
         self.assertEqual(self.coords.read_bytes(), original)
         self.assertTrue(self.home.is_dir())
 
+    def test_a_helper_that_outlives_home_is_not_called_a_running_home(self):
+        # Home has ended by then: nobody finds a window to press Ctrl+C in.
+        start = SOURCE.index('info "Stopping verified Runtime processes')
+        block = SOURCE[start:SOURCE.index('# One journaled transaction', start)]
+        ways = {
+            "its existing files were preserved": lambda: shell(
+                'HOME="$1"\nDATA_DIR="$2"\nINSTALL_DIR="$3"\n' + block, self.home, self.data, self.binary.parent),
+            "nothing was removed": lambda: self.uninstall("true"),
+        }
+        for kept, run in ways.items():
+            with self.subTest(kept=kept):
+                descendant, snapshot = self.start_descendant_fixture(stops_child=False)
+                result = run()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Home has ended, but one of its helpers may still be closing. "
+                              "Wait a minute, then run this again.", result.stderr)
+                self.assertIn(kept, result.stderr)
+                self.assertNotIn("Home still runs", result.stderr)
+                self.assertNotIn("Ctrl+C", result.stderr)
+                timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS)
+                self.assertEqual(PROCESSES["process_snapshot"](descendant), snapshot)
+                self.assertTrue(self.coords.exists())
+                self.assertTrue(self.binary.exists())
+
     def test_changed_descendant_identity_preserves_state(self):
         snapshot = PROCESSES["process_snapshot"](self.child.pid)
         with self.assertRaisesRegex(ValueError, "child identity changed"):
             PROCESSES["wait_for_descendants"]({self.child.pid: ("changed start", snapshot[1])})
         self.assertIsNone(self.child.poll())
         self.assertTrue(self.coords.exists())
+
+    def test_a_program_that_is_ending_is_still_the_same_one(self):
+        # What a Mac shows between the exit of a program and its end.
+        home = ("its start", str(self.binary) + " serve")
+        ways = {
+            "Home": lambda: PROCESSES["stop_owned_process"](4242, home, str(self.binary)),
+            "a helper": lambda: PROCESSES["wait_for_descendants"]({4242: home}),
+        }
+        for (who, stop), shown in itertools.product(ways.items(), ("(elastos)", "<exiting>")):
+            with self.subTest(who=who, shown=shown), mock.patch.object(os, "kill"):
+                looks = iter([home, ("its start", shown), ("its start", shown), None])
+                with mock.patch.dict(PROCESSES, process_snapshot=lambda pid: next(looks)):
+                    stop()
+                self.assertEqual(list(looks), [])
+                # Another one that ends under the same number is not taken for it.
+                looks = iter([home, ("another start", shown)])
+                with mock.patch.dict(PROCESSES, process_snapshot=lambda pid: next(looks)), \
+                        self.assertRaisesRegex(ValueError, "identity changed"):
+                    stop()
 
     def test_a_clock_put_right_changes_no_identity(self):
         # A Mac keeps the start as it was written down; there ps says one time only.
@@ -3216,12 +4327,13 @@ HOME_DIR="$2" DATA_DIR="$3" RUN_BIN="$4"
             self.assertIn("Another program now has the number of the Home that ran here. "
                           "Restart the computer, then run this again.", result.stderr)
             self.assertIn(kept, result.stderr)
-            self.assertNotIn("Close this installation's Runtime", result.stderr)
+            self.assertNotIn("Home still runs", result.stderr)
         self.assertIsNone(self.child.poll())
         self.assertTrue(self.coords.exists())
-        # Every other reason still asks to close the Runtime.
+        # Every other reason still asks to close Home.
         other = shell('die_runtime_not_stopped 1 "nothing was removed"')
-        self.assertIn("Close this installation's Runtime and retry; nothing was removed", other.stderr)
+        self.assertIn("Home still runs. Press Ctrl+C in the terminal window where you started it, or restart this computer. "
+                      "Then run this command again; nothing was removed", other.stderr)
 
     def test_cleanup_accepts_german_and_spanish_ps_dates(self):
         mocks = self.root / "mocks"
@@ -3241,8 +4353,7 @@ sys.exit(result.returncode)
         ps.chmod(0o755)
         for language in ("German", "Spanish"):
             if self.child.poll() is not None:
-                self.child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
-                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.child, _ = self.stand_in()
                 self.write_coords(self.coords, self.child.pid)
             with self.subTest(language=language), mock.patch.dict(os.environ, {
                 "PATH": str(mocks) + os.pathsep + os.environ["PATH"], "FAKE_PS_LANGUAGE": language,
@@ -3277,10 +4388,7 @@ sys.exit(result.returncode)
             self.assertIsNotNone(PROCESSES["process_snapshot"](self.child.pid, recorded_at=999999.9))
 
     def test_owned_process_escalation_finishes_cleanup(self):
-        child = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL,
-                                 preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+        child, _ = self.stand_in(preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
         self.extra_children.append(child)
         snapshot = PROCESSES["process_snapshot"](child.pid)
         real_kill = os.kill
@@ -3334,9 +4442,7 @@ sys.exit(result.returncode)
         timeouts.wait_subprocess(self.child, timeout=HANG_GUARD_SECONDS)
 
     def test_branch_override_cleanup_preserves_other_home_process(self):
-        other = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+        other, _ = self.stand_in()
         self.extra_children.append(other)
         result = shell('''
 source "$1/scripts/lib/runtime-cleanup.sh"
@@ -3348,9 +4454,7 @@ cleanup_elastos_runtime_home "$2/override-home" "$3" "$4"
         self.assertFalse(self.coords.exists())
 
     def test_same_binary_other_data_root_aborts_before_any_signal(self):
-        other = subprocess.Popen([str(self.binary), "serve"], cwd=self.root,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+        other, _ = self.stand_in()
         self.extra_children.append(other)
         other_data = self.root / "another data root"
         other_data.mkdir()

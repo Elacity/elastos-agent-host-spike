@@ -14,6 +14,57 @@ case "${1:-}" in
     documents|home|home-repeat|model-repair|two-home-messages) touch "$EVIDENCE/.started" ;;
 esac
 
+# Check the original installation before a fixture copies it or writes new checksums.
+if [[ "${1:-}" == app-worker || "${1:-}" == documents ]]; then
+    python3 -I - "$DATA" "$1" <<'PY'
+import json, os, sys
+from pathlib import Path
+from runpy import run_path
+
+data = Path(sys.argv[1])
+receipt = json.loads((data / "receipts/source-home-installation.json").read_text())
+source = run_path("scripts/install-source-home-runtime.py")["source_identity"](Path.cwd())
+if not source["clean"] or source != receipt["source"]:
+    raise SystemExit("the current source differs from the installation receipt")
+digest = run_path("scripts/ci-installed-journeys.py")["digest"]
+
+def verify(path, checksum):
+    if "sha256:" + digest(path) != checksum:
+        raise SystemExit(f"{path.name} differs from the source installation")
+
+verify(data / "components.json", receipt["components_sha256"])
+manifest = json.loads((data / "components.json").read_text())
+runtime = receipt["runtime"]
+if runtime["parity"] is not True or runtime["built_sha256"] != runtime["installed_sha256"]:
+    raise SystemExit("the installed runtime differs from the build")
+verify(data / "bin/elastos", runtime["installed_sha256"])
+worker = "elastos-component-worker"
+
+def checksum(name):
+    return manifest["external"][name]["platforms"][receipt["platform"]]["checksum"]
+
+verify(data / "bin" / worker, checksum(worker))
+if sys.argv[2] == "documents":
+    verify(data / "capsules/documents/documents.component.wasm", manifest["capsules"]["documents"]["entrypoint_sha256"])
+    helpers = set(run_path("scripts/helper-box-acceptance.py")["REQUIRED"]) | {"localhost-provider"}
+    # Include optional helpers with direct binary checksums. The fixture supplies its own Kubo.
+    for name, component in manifest["external"].items():
+        info = component.get("platforms", {}).get(receipt["platform"], {})
+        if name in (worker, "kubo") or info.get("extract_path"):
+            continue
+        if info.get("install_path") == f"bin/{name}" and (data / "bin" / name).is_file():
+            helpers.add(name)
+    for name in sorted(helpers):
+        verify(data / "bin" / name, checksum(name))
+else:
+    for name in ("localhost-provider", "did-provider"):
+        verify(data / "bin" / name, checksum(name))
+    built = Path(os.environ.get("CARGO_TARGET_DIR", "elastos/target")) / "release"
+    verify(built / "elastos", runtime["built_sha256"])
+    verify(built / worker, checksum(worker))
+PY
+fi
+
 case "${1:-}" in
     prepare)
         case "$(uname -s)-$(uname -m)" in

@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use super::super::*;
 pub(super) use super::store_validation::*;
 use super::{
-    no_other_wallet_sent_it, site_payment_id, RuntimeTransactionRequest,
+    reconcile::site_payment_in_any_window, site_payment_id, RuntimeTransactionRequest,
     BROWSER_TRANSACTION_SOURCE, NATIVE_TRANSACTION_SOURCE, TRANSACTION_EFFECT_CANNOT_LAND,
 };
 
@@ -27,8 +27,8 @@ pub(super) const TRANSACTION_EFFECT_STORE_RELATIVE_PATH: &str =
     ".AppData/ElastOS/Runtime/transaction-effects-v2.json";
 pub(super) const LEGACY_TRANSACTION_EFFECT_STORE_RELATIVE_PATH: &str =
     ".AppData/ElastOS/Runtime/transaction-effects.json";
-/// Payments that left the list although another wallet may have sent them, a
-/// site's by the window and what it asked for and any other by its id. Nothing
+/// Payments that left the list although another wallet may have sent them: a
+/// site's by what it asked for, with and without its window, others by id. Nothing
 /// leaves this file. It is a file of its own because an earlier Home, which the
 /// owner can go back to, refuses a list with a field it does not know.
 pub(super) const MAYBE_SENT_RELATIVE_PATH: &str =
@@ -344,13 +344,14 @@ impl RuntimeTransactionEffectStore {
                     .min_by_key(|(_, effect)| effect.updated_at)
                     .map(|(index, _)| index)
             };
-            let Some(index) = oldest(&|effect| effect.ended_unsent(now, held))
+            let ended = |effect: &RuntimeTransactionEffect| {
+                effect.ended_unsent(now, held) && !effect.signed_unnoted(held)
+            };
+            let Some(index) = oldest(&ended)
                 .or_else(|| oldest(&|effect| effect.finished()))
                 .or_else(|| oldest(&|effect| effect.is_reclaimable()))
             else {
-                anyhow::bail!(
-                    "Too many payments are unfinished. Answer the waiting requests in Wallet, or try again in ten minutes."
-                );
+                anyhow::bail!(say!("server.too_many_payments_are_unfinished_answer_the"));
             };
             let gone = self.effects.remove(index);
             self.note_gone(gone, now, sent)?;
@@ -374,7 +375,8 @@ impl RuntimeTransactionEffectStore {
             sent.push(gone.request_sha256);
         } else if !gone.ended_unsent(now, None) && !gone.stale_nonce_retired {
             let noted = site_payment_id(&gone.authority, &gone.request_sha256)?;
-            self.maybe_sent.insert(noted);
+            let anywhere = site_payment_in_any_window(&gone.request_sha256);
+            self.maybe_sent.extend([noted, anywhere]);
         }
         Ok(())
     }
@@ -409,7 +411,10 @@ impl RuntimeTransactionEffectStore {
         };
         Err((
             StatusCode::TOO_MANY_REQUESTS,
-            format!("This {asker} asked for too many payments. Try again in ten minutes."),
+            format!(
+                say!("server.this_asker_asked_for_too_many_payments_try"),
+                asker = asker
+            ),
         ))
     }
 
@@ -501,21 +506,50 @@ impl RuntimeTransactionEffect {
         self.sent() || (self.stale_nonce_retired && self.asked_by_site_or_send())
     }
 
+    /// Home noted the signature of this payment and stopped before it noted that it
+    /// begins to send. That note is on the disk before anything goes out.
+    fn signed_and_not_begun(&self) -> bool {
+        self.state == TransactionEffectState::Signed && self.receipt.is_none()
+    }
+
     /// A site or Send attempt that nobody can answer any more and that Home
     /// did not send. A signature that a site never came back for stays in
-    /// Wallet's own record. A request that another wallet may have sent stays
-    /// as long as Wallet holds it. Wallet takes no answer to one that has left
-    /// its history, so that one goes too, and Home notes that it may be sent.
+    /// Wallet's own record. One of Send that Home noted as signed stays here until
+    /// Activity's look has told Wallet that it was not sent. A request that another
+    /// wallet may have sent stays as long as Wallet holds it. Wallet takes no answer
+    /// to one that has left its history, so that one goes too, and Home notes that
+    /// it may be sent.
     pub(super) fn ended_unsent(&self, now: u64, held: Option<&[Value]>) -> bool {
         let id = self.approval_request_id.as_str();
-        self.produced_nothing()
+        let left_by_site = self.source == BROWSER_TRANSACTION_SOURCE && self.signed_and_not_begun();
+        (self.produced_nothing() || left_by_site)
             && self.answer_ended(now)
             && self.asked_by_site_or_send()
             && (held.is_some_and(|held| held.iter().all(|record| record["request_id"] != id))
-                || self
-                    .approval_snapshot
-                    .as_ref()
-                    .is_none_or(no_other_wallet_sent_it))
+                || !self.copy_may_be_sent())
+    }
+
+    /// A payment of Send that Home did not begin to send. Wallet's record says
+    /// whether it was signed. Send signs and sends in one go, and a site's payment
+    /// that is signed waits for its page, so that is none of these.
+    pub(super) fn may_be_left_signed(&self) -> bool {
+        self.source == NATIVE_TRANSACTION_SOURCE
+            && self.authority.actor == WALLET_CAPSULE_ID
+            && (self.produced_nothing() || self.signed_and_not_begun())
+    }
+
+    /// Whether Wallet may have signed this payment of Send without a note of Home.
+    /// `held` is Wallet's own list, once Home has it. Such a payment stays here until
+    /// Activity's look has told Wallet that it was not sent, as one with the note does.
+    fn signed_unnoted(&self, held: Option<&[Value]>) -> bool {
+        let id = self.approval_request_id.as_str();
+        let rejected = |shown: &Value| shown["status"] == "rejected";
+        self.may_be_left_signed()
+            && !self.approval_snapshot.as_ref().is_some_and(rejected)
+            && held.is_none_or(|held| {
+                let mut records = held.iter();
+                records.any(|one| one["request_id"] == id && one["status"] == "completed")
+            })
     }
 
     /// Home signed this payment and began to send it, and the chain has not
@@ -702,16 +736,20 @@ impl RuntimeTransactionEffect {
             .flatten()
     }
 
-    pub(super) fn allows_external_fee_recovery(&self) -> bool {
-        self.externally_completed()
-            && matches!(
-                self.protected_content_operation(),
-                Some(
-                    "protected_content_creator_mint"
-                        | "protected_content_purchase_approval"
-                        | "protected_content_purchase_buy"
-                )
+    /// Home's own purchase, its allowance, or a publication.
+    pub(super) fn pays_for_protected_content(&self) -> bool {
+        matches!(
+            self.protected_content_operation(),
+            Some(
+                "protected_content_creator_mint"
+                    | "protected_content_purchase_approval"
+                    | "protected_content_purchase_buy"
             )
+        )
+    }
+
+    pub(super) fn allows_external_fee_recovery(&self) -> bool {
+        self.externally_completed() && self.pays_for_protected_content()
     }
 
     pub(super) fn replacement_transaction_hash(&self) -> Option<&str> {
@@ -1144,7 +1182,8 @@ pub(super) fn read_runtime_record(
 
 /// Joins the list of this version with the one that an earlier version wrote,
 /// also when that version ran again since. When both together are too many, the
-/// oldest finished ones go, first those that only the earlier list has.
+/// oldest finished ones go, first those that only the earlier list has, and last
+/// those that Wallet may have signed.
 pub(super) fn merge_transaction_effect_stores(
     principal_id: &str,
     v2: RuntimeTransactionEffectStore,
@@ -1190,7 +1229,12 @@ pub(super) fn merge_transaction_effect_stores(
         let ends = |effect: &RuntimeTransactionEffect| {
             effect.is_reclaimable() || effect.ended_unsent(now, None)
         };
-        let Some(index) = oldest(&|effect| ends(effect) && !ours.contains(&effect.effect_id))
+        // Nobody asks Wallet here, so what it may have signed goes last.
+        let known = |effect: &RuntimeTransactionEffect| {
+            ends(effect) && (effect.is_reclaimable() || !effect.signed_unnoted(None))
+        };
+        let Some(index) = oldest(&|effect| known(effect) && !ours.contains(&effect.effect_id))
+            .or_else(|| oldest(&known))
             .or_else(|| oldest(&ends))
         else {
             anyhow::bail!("transaction effect store exceeds its bounded capacity");
@@ -1331,6 +1375,42 @@ pub(super) fn refuse_maybe_sent(
         return Err((StatusCode::CONFLICT, refusal.to_string()));
     }
     Ok(())
+}
+
+/// The payments of sites that were sent and then left the list, as one of the
+/// two files has them, each by the hash of what the site asked for.
+pub(super) fn sent_site_payments(
+    state: &GatewayState,
+    principal_id: &str,
+    file: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let bytes = read_runtime_record(state, principal_id, file)?;
+    bytes.map_or(Ok(Vec::new()), |bytes| {
+        serde_json::from_slice(&bytes)
+            .map_err(anyhow::Error::from)
+            .map_err(transaction_effect_read_error)
+    })
+}
+
+/// Called before the list without these payments is saved, so each one is
+/// always in the list or in a file. While the first file cannot be read, no
+/// site gets a new request, and other payments go on. While neither can be
+/// read, these payments stay in the list.
+pub(super) fn remember_sent_site_payments(
+    state: &GatewayState,
+    principal_id: &str,
+    sent: Vec<String>,
+) -> Result<(), (StatusCode, String)> {
+    if sent.is_empty() {
+        return Ok(());
+    }
+    let [first, second] = SENT_SITE_PAYMENTS_RELATIVE_PATHS;
+    let read = |file| sent_site_payments(state, principal_id, file).map(|all| (file, all));
+    let (file, mut all) = read(first).or_else(|_| read(second))?;
+    all.retain(|one| !sent.contains(one));
+    all.extend(sent);
+    let bytes = serde_json::to_vec(&all).map_err(|err| internal_error(err.into()))?;
+    write_runtime_record(state, principal_id, file, &bytes)
 }
 
 /// Payments that may have been sent are noted before the list is saved without

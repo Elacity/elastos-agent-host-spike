@@ -1,0 +1,85 @@
+{"start": {"person": "person:shelf", "app": "postcard", "session": "session:shelf", "device": "device:shelf"}}
+"screen"
+{"event": "opened"}
+{"event": {"text-submitted": ["to", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"]}}
+"screen"
+{"event": {"text-submitted": ["write", "Not yet"]}}
+"call"
+{"answer": {"refused": {"why": "denied", "text": "the person said no"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Greetings from 2026."]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"sent": {"message_id": "card-1"}}}
+"screen"
+{"event": {"pressed": "look"}}
+"call"
+{"answer": {"granted": {"id": "right:next", "person_did": null}}}
+"call"
+{"answer": {"inbox": {"number": 1, "event": {"delivered": "card-1"}}}}
+"screen"
+{"event": {"pressed": "look"}}
+"call"
+{"answer": {"granted": {"id": "right:next", "person_did": null}}}
+"call"
+{"answer": {"inbox": {"number": 2, "event": {"read": "card-1"}}}}
+"screen"
+{"event": {"pressed": "look"}}
+"call"
+{"answer": {"granted": {"id": "right:next", "person_did": null}}}
+"call"
+{"answer": {"inbox": {"number": 3, "event": {"received": {"message_id": "card-2", "from": "did:key:z6MkfriendOfTheShelf", "body": "It still arrives.", "attachments": ["localhost://Users/self/Documents/stamp.png"]}}}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "unreachable", "text": "for this story"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "busy", "text": "for this story"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "rejected", "text": "for this story"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "no-capability", "text": "for this story"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "offline", "text": "for this story"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "timeout", "text": "for this story"}}}
+"screen"
+{"event": {"text-submitted": ["write", "Again"]}}
+"call"
+{"answer": {"granted": {"id": "right:send", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "payload-too-large", "text": "for this story"}}}
+"screen"
+{"event": {"pressed": "look"}}
+"call"
+{"answer": {"granted": {"id": "right:next", "person_did": null}}}
+"call"
+{"answer": {"not-sent": {"why": "timeout", "text": "nothing came"}}}
+"screen"
+{"event": {"pressed": "look"}}
+"call"
+{"answer": {"refused": {"why": "unavailable", "text": "Home is locked"}}}
+"screen"

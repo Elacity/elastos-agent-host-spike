@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn sha(bytes: &[u8]) -> String {
-    hex::encode(sha2::Sha256::digest(bytes))
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
 }
 
 pub(super) fn fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {

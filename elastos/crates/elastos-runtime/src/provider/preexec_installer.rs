@@ -81,6 +81,8 @@ fn sequence(count: usize, mut run: impl FnMut(Step) -> Result<(), i32>) -> Resul
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
 }
 #[repr(C)]
 struct PathAttr {
@@ -90,9 +92,13 @@ struct PathAttr {
 
 pub(super) struct Prepared {
     pub(super) worker: bool,
-    /// Engine, model-provider, and worker: chdir("/") and RLIMIT_CORE = 1 (0 on macOS)
+    /// Engine, model-provider, and worker: chdir to `folder` and RLIMIT_CORE = 1 (0 on macOS)
     /// before the filter installs. Other helpers keep the inherited cwd.
     pub(super) harden_process: bool,
+    /// `/`, and for the engine its own private library folder: there, and beside its
+    /// installed program, which its box does not list, it looks for the library that
+    /// fits this processor.
+    pub(super) folder: CString,
     plan: landlock_plan::Plan,
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
@@ -238,6 +244,7 @@ fn assemble_filter(
         inherit: None,
         worker,
         harden_process,
+        folder: c"/".into(),
         helper_netns: false,
         isolate_netns: None,
     })
@@ -271,6 +278,8 @@ pub(super) fn prepare_engine(
     // Abstract Unix sockets belong to a network namespace, and neither Landlock
     // nor the bind rule reaches them. Only the engine may bind and listen.
     prepared.isolate_netns = Some(inputs.netns);
+    let folder = std::os::unix::ffi::OsStrExt::as_bytes(inputs.lib_dir.as_os_str());
+    prepared.folder = CString::new(folder).map_err(|_| "engine library path contains NUL")?;
     Ok(prepared)
 }
 
@@ -353,8 +362,13 @@ pub(super) unsafe fn install(
                 libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long
             },
             Step::Create => {
+                // An older kernel takes the longer record while the rest is zero.
+                let reach = prepared.inherit.map(|_| prepared.plan.abi);
+                let (net, scoped) = reach.map_or((0, 0), landlock_plan::closed_reach);
                 let attr = RulesetAttr {
                     handled_access_fs: prepared.plan.handled,
+                    handled_access_net: net,
+                    scoped,
                 };
                 let fd = unsafe {
                     libc::syscall(
@@ -703,6 +717,130 @@ mod tests {
         libc::WEXITSTATUS(status)
     }
 
+    /// The box of the model provider has one way out, and it is the same one with
+    /// and without what newer kernels add. An older kernel than that gives no box.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_model_provider_has_one_way_out_on_older_and_newer_kernels() {
+        use super::super::super::model_plan::ModelInputs;
+        use std::io::Read as _;
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let door = base.join("hosted.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&door).unwrap();
+        let elsewhere = base.join("other.sock");
+        let _other = std::os::unix::net::UnixListener::bind(&elsewhere).unwrap();
+        let key = base.join("key");
+        std::fs::write(&key, b"fixture").unwrap();
+        let roots = [base.join("journal"), base.join("admitted")].map(|path| {
+            std::fs::create_dir(&path).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            (path, meta.dev(), meta.ino())
+        });
+        let text = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let (door_name, other_name, key_name) = (text(&door), text(&elsewhere), text(&key));
+        let admitted = helper_grant(RuntimeProviderId::Model);
+        let executable = std::env::current_exe().unwrap();
+        let inputs = ModelInputs {
+            roots,
+            sockets: Vec::new(),
+            own_network: false,
+            connections: elastos_common::handed_socket::serve(vec![door]).unwrap(),
+        };
+        let prepare = |abi| {
+            landlock_plan::with_kernel_abi_for_test(abi, || {
+                prepare_model(&admitted, &inputs, &executable)
+            })
+        };
+        for (abi, why) in [
+            (
+                Err("linux confinement refused: none".into()),
+                "refused: none",
+            ),
+            (Ok(2), "Landlock ABI 2"),
+        ] {
+            let refusal = prepare(abi).err().expect("no box, no start");
+            assert!(
+                refusal.starts_with("linux confinement refused"),
+                "{refusal}"
+            );
+            assert!(refusal.contains(why), "{refusal}");
+        }
+
+        /// Ask for a connection on the inherited channel, and write one byte.
+        unsafe fn ask(channel: i32, name: &std::ffi::CStr) -> bool {
+            let mut byte = 0_u8;
+            let mut control = [0_u64; 8];
+            let mut part = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let mut answer: libc::msghdr = std::mem::zeroed();
+            answer.msg_iov = &mut part;
+            answer.msg_iovlen = 1;
+            answer.msg_control = control.as_mut_ptr().cast();
+            answer.msg_controllen = std::mem::size_of_val(&control) as _;
+            let length = name.to_bytes().len();
+            if libc::write(channel, name.as_ptr().cast(), length) != length as isize
+                || libc::recvmsg(channel, &mut answer, 0) != 1
+            {
+                return false;
+            }
+            let header = libc::CMSG_FIRSTHDR(&answer);
+            if header.is_null() {
+                return false;
+            }
+            let given = libc::CMSG_DATA(header).cast::<i32>().read_unaligned();
+            libc::write(given, b"x".as_ptr().cast(), 1) == 1
+        }
+
+        let newest = landlock_plan::kernel_abi().expect("this kernel has no Landlock");
+        for abi in [3, newest] {
+            let prepared = prepare(Ok(abi)).unwrap();
+            let channel = inputs.connections.as_raw_fd();
+            let report = std::fs::File::open("/dev/null").unwrap();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                let code = unsafe {
+                    let refused =
+                        |result: i64| result < 0 && *libc::__errno_location() == libc::EACCES;
+                    let open = |name: &std::ffi::CStr| {
+                        libc::openat(libc::AT_FDCWD, name.as_ptr(), libc::O_RDONLY) as i64
+                    };
+                    let socket =
+                        |family: libc::c_int| libc::syscall(libc::SYS_socket, family, 1, 0);
+                    if install(&prepared, report.as_raw_fd(), -1).is_err() {
+                        1
+                    } else if !refused(socket(libc::AF_INET)) || !refused(socket(libc::AF_INET6)) {
+                        2
+                    } else if !refused(socket(libc::AF_UNIX)) {
+                        3
+                    } else if !refused(libc::syscall(libc::SYS_connect, channel, 0, 0)) {
+                        4
+                    } else if !refused(open(&key_name)) {
+                        5
+                    } else if ask(channel, &other_name) {
+                        6
+                    } else if !ask(channel, &door_name) {
+                        7
+                    } else {
+                        0
+                    }
+                };
+                unsafe { libc::_exit(code) };
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status), "ABI {abi}: wait status {status}");
+            assert_eq!(libc::WEXITSTATUS(status), 0, "ABI {abi}");
+            let mut byte = [0];
+            let (mut arrived, _) = listener.accept().unwrap();
+            arrived.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"x", "ABI {abi}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn chain_prepared(data: &Path) -> (super::Prepared, usize) {
         let abi = landlock_plan::kernel_abi().expect("this kernel has no Landlock");
@@ -790,7 +928,7 @@ mod tests {
         std::fs::write(&inputs.weight, b"verified weight").unwrap();
         let weight = Artifact {
             path: inputs.weight.clone(),
-            digest: format!("sha256:{:x}", Sha256::digest(b"verified weight")),
+            digest: format!("sha256:{}", hex::encode(Sha256::digest(b"verified weight"))),
         }
         .held()
         .unwrap();

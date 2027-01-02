@@ -34,8 +34,12 @@ An unlocked self-hosted Home trusts its owner and their host software. The
 Recovery Kit restores the same Profile signing seed and the same built-in Wallet
 private keys that were in the export. A new passkey controls sign-in only; it
 does not replace those keys. If your device or a Recovery Kit copy was stolen,
-move funds to new wallet keys and create a new Profile before you treat the old
-identity as closed.
+move funds to new wallet keys and
+exchange your identity key in This Home > Security.
+If you made and confirmed a **renewal file** before the theft, you need that
+file now. If you never confirmed one, each contact must call you and enter
+your 24 digits. [A stolen identity key](../SECURITY.md#a-stolen-identity-key)
+says what that can and cannot do.
 
 The [isolation plan](https://github.com/elastos/elastos-runtime/issues/173)
 records the remaining gates. Source checks describe this source tree. Accepted
@@ -252,14 +256,65 @@ Runtime admits installed identities and checks each requested effect. See
 [HOME_SHELL_HOST_CONTRACT.md](HOME_SHELL_HOST_CONTRACT.md) for the current
 identity, lifecycle, and intent contract.
 
-`elastos home --browser` puts a process of its own before Home. The browser front
-(`elastos-server/src/api/browser_front.rs`) accepts the browser's connections,
-reads its requests and passes a clean copy of each to Home over a private
-socket. It holds no key, and the operating system lets it open no file, start no
-program and reach nothing but that socket. Home answers only this child and
-makes every decision. Home still holds the keys beside the code of all pages,
-and what a browser sends, such as a session's cookie, passes through the front.
-The operators' commands `elastos gateway` and `elastos serve` keep one process.
+`elastos home --browser` runs as three processes. None of them listens for the
+other two on an address, and each ends with Home.
+
+- The browser front (`elastos-server/src/api/browser_front.rs`) accepts the
+  browser's connections, reads its requests and passes a clean copy of each to
+  Home over a private socket. It holds no key, and the operating system lets it
+  open no file, start no program and reach nothing but that socket.
+- Home serves the pages and decides who may do what. It opens none of the keys
+  below. What it holds in the place of one is text that only the running key
+  keeper can use, for one purpose, while the Home is open.
+- The key keeper (`elastos-server/src/key_keeper/`) has the Home's signing key,
+  the keys behind the passphrase, the keys of people's files, the key that signs
+  the permissions of apps (`signing_key`), and the signing keys of Profiles,
+  agents, the custody pool and the apps this Home offers. The keys that cover what
+  else is under the lock are there too: keys for online AI, the disk of Browser and a
+  maker's signing keys (`home_secrets.rs`), and the two halves of a Home that opens
+  by itself (`home_opens_itself.rs`). It answers a closed list of questions (`What`),
+  each of which names the person and what it is for, and `allowed.rs` lists what
+  may be signed and sealed for whom. For a [sealed stream or
+  letter](SEALED_CONNECTION.md#where-the-keys-are) it gives the keys of that one.
+  It starts the helpers that work with a key (Wallet, Library files, local app
+  files, DID) and hands them theirs. Other programs of
+  the same person cannot read its memory. macOS and Linux can promise that. On
+  another system the keeper does not start, and Home says why.
+
+Questions travel on lanes of a fixed number, and the keeper takes in only as much
+content as fits, so neither side can overrun the other. A keeper that ends has a
+successor at once. A Home with a passphrase is locked then, and its pages go on.
+Only the keys that this keeper had are gone: a Home that somebody has opened again
+with the successor stays open.
+Wallet opens again with the next unlock. In a Home without a passphrase it opens
+again by itself, and so it does when Wallet alone ends in an open Home. Files keep
+their format, so an older release opens the same Home.
+
+A Recovery Kit is put together and opened in the keeper. The phrase, the signing
+key of the Profile and the keys of Wallet accounts in it are only named to Home,
+also when a person brings back a Kit that has a password. The keeper checks the keys
+of what a person published in Creator against the key of their files.
+
+What passes through both the front and Home is what a person sends or takes: the
+cookie of a session, the passphrase while they type it, a Recovery Kit that they
+download or bring back without a password, and the key of one Wallet account that
+they ask Wallet to show or give to it. Through Home alone pass a key for online AI,
+which Home sends to that provider, the key of one Browser disk on its way to the
+machine that opens it, and a signing key that a command of the same account asks for
+while Home is open. Home runs as the person whose files these are,
+so the operating system would still let it open a key file.
+The operators' commands `elastos gateway` and `elastos serve` keep one process
+and open the keys themselves. So does a Runtime that Home starts for
+apps: a process of its own, with a permission key of its own in its own folder. The
+key keeper gives it the key of the files while Home is open.
+A [household](NO_SUPER_USER.md) starts the Home of each person with the
+processes of `elastos home --browser`.
+
+Small pictures of a person's photos come from the photo reader
+(`elastos-server/src/photo_reader.rs`), another process of its own. Home gives it
+the bytes of one photo and takes a picture back. It holds no key, and the
+operating system lets it open no file, start no program and reach nobody. See
+[PHOTOS.md](PHOTOS.md).
 
 Interaction equality is part of the same rule: a visible human action and an
 agent request must reach the same capability-scoped Runtime operation.
@@ -476,8 +531,9 @@ policy and validate every requested effect.
 
 ## Runtime interface
 
-The Component capsule contract is the checked `elastos:bus@v1` WIT surface, not
-a conceptual API in this document. Web projections, MicroVMs, and other
+The Component capsule contract is the set of checked interface packages under
+`elastos/wit/packages/`, of which each app names those it uses, not a conceptual
+API in this document. Apps of ElastOS 2.0.2 use `elastos:bus@v1`. Web projections, MicroVMs, and other
 substrates use documented, capsule-scoped Runtime adapters. Every ingress
 surface enters Runtime's authority and routing boundary. Runtime-owned
 operations terminate there; provider-backed effects use the provider registry.

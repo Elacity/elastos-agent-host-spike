@@ -12,8 +12,8 @@
 # this checkout's `capsules/home`; the GBA core built from a throwaway copy of
 # `examples/gba-viewer/core` under the work folder with the repo's
 # `scripts/build-component-capsule.sh`; three bundles, each signed by a publisher of its own
-# made for this run only: the core, the product page (`capsules/gba-emulator/browser`,
-# pinning the core) and the product ROM (`capsules/gba-ucity/ucity.gba`, pinning the
+# made for this run only: the core, the product page (`examples/gba-viewer/page/browser`,
+# pinning the core) and the product ROM (`capsules/gba-nonogram/nonogram.gba`, pinning the
 # page). The page assets and the ROM are staged byte-for-byte by
 # `examples/gba-viewer/prepare_bundles.py`, which derives both manifests. The browser
 # step is `journey-browser.mjs`.
@@ -161,7 +161,7 @@ python3 -I "$GV/prepare_bundles.py" --out "$WORK/bundles" --core-cid "$CORE" \
   --core-name gba-viewer-core --page-cid "$PAGE" || { not_expected "the content was not staged"; exit 1; }
 STAGED_PAGE=$(cid_of "$WORK/bundles/page"); CONTENT=$(cid_of "$WORK/bundles/content")
 sign "$CONTENT" of-content "$WORK/bundles-content.sig.json"
-echo "core:    $CORE"; echo "page:    $PAGE"; echo "content: $CONTENT ($(wc -c < "$WORK/bundles/content/ucity.gba" | sed 's/^ *//') bytes)"
+echo "core:    $CORE"; echo "page:    $PAGE"; echo "content: $CONTENT ($(wc -c < "$WORK/bundles/content/nonogram.gba" | sed 's/^ *//') bytes)"
 [ "$STAGED_PAGE" = "$PAGE" ] && as_expected "the staged page keeps the CID derived for it" || not_expected "the staged page has another CID"
 mkdir -p "$DATA/capsules/by-cid"
 K_CORE=$(pub_of "$WORK/bundles-core.sig.json"); K_PAGE=$(pub_of "$WORK/bundles-page.sig.json"); K_CONTENT=$(pub_of "$WORK/bundles-content.sig.json")
@@ -177,11 +177,11 @@ done
 ASK_CID="$CONTENT"
 if [ "$PLANT" = wrong-content-cid ]; then
   # A valid CID the store never staged, given the page's files in its slot: the slot no longer recomputes to it.
-  cp "$WORK/bundles/content/ucity.gba" "$WORK/wrong/ucity.gba"
+  cp "$WORK/bundles/content/nonogram.gba" "$WORK/wrong/nonogram.gba"
   python3 -I - "$WORK/bundles/content/capsule.json" "$WORK/wrong/capsule.json" <<'PYEOF'
 import json, sys
 manifest = json.load(open(sys.argv[1]))
-manifest["name"] = "gba-ucity-never-staged"
+manifest["name"] = "gba-nonogram-never-staged"
 json.dump(manifest, open(sys.argv[2], "w"), indent=2, sort_keys=True)
 PYEOF
   ASK_CID=$(cid_of "$WORK/wrong")
@@ -190,7 +190,7 @@ PYEOF
 fi
 if [ "$PLANT" = content-byte-flipped ]; then
   # One byte of the ROM changed where it is kept: its CID no longer names its bytes.
-  SLOT=$(find "$DATA/capsules/by-cid/$CONTENT" -name ucity.gba | head -1)
+  SLOT=$(find "$DATA/capsules/by-cid/$CONTENT" -name nonogram.gba | head -1)
   chmod u+w "$SLOT"  # the store keeps a staged slot read-only; this run changes it on purpose
   python3 -I - "$SLOT" <<'PYEOF'
 import sys

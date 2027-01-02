@@ -10,7 +10,7 @@ struct Home {
     principal_id: String,
     localhost_root: String,
     protection: PrincipalRootProtectionV1,
-    data_key: crate::auth::reads::RootDataKey,
+    data_key: crate::auth::RootDataKey,
 }
 
 impl Home {
@@ -1198,6 +1198,52 @@ mod stopped_with_a_passphrase {
             unlock(dir).unwrap();
             assert_protected(dir, &format!("cancelled after {asked}"));
         }
+    }
+
+    /// On a full disk a stopped run is finished in the room that Home kept, and so
+    /// is a file that somebody put there. A wrong passphrase and a key that nobody
+    /// typed leave the room to the person who comes.
+    #[test]
+    fn a_full_disk_lets_a_typed_passphrase_finish_what_waited() {
+        use crate::home_key_custody::HomeKekBackend as _;
+        for stopped in [true, false] {
+            let home = unprotected_home();
+            let dir = &home.path().canonicalize().unwrap();
+            if stopped {
+                assert!(stop_after(12, || protect(dir)).is_none());
+            } else {
+                protect(dir).unwrap();
+            }
+            HomeKeyVault::lock(dir);
+            if !stopped {
+                std::fs::write(file(dir, "photo.jpg"), b"a picture").unwrap();
+            }
+            let reserve = crate::disk_reserve::tests::kept(dir);
+            let _full = crate::install_transaction::tests::hold_available_bytes(dir, 0);
+            let typed = |phrase: &str| {
+                let phrase = Zeroizing::new(phrase.to_owned());
+                HomeKeyVault::wallet_candidate(dir, phrase, &|| Ok(()))
+            };
+            assert!(typed("another passphrase").is_err(), "{stopped}");
+            assert!(reserve.exists(), "{stopped}");
+            typed("test Home passphrase").unwrap();
+            assert!(!reserve.exists(), "{stopped}");
+        }
+
+        let home = unprotected_home();
+        let dir = &home.path().canonicalize().unwrap();
+        assert!(stop_after(12, || protect(dir)).is_none());
+        HomeKeyVault::lock(dir);
+        let reserve = crate::disk_reserve::tests::kept(dir);
+        let _full = crate::install_transaction::tests::hold_available_bytes(dir, 0);
+        let salt = crate::auth::recovery_archive_custody::rewrap_file(dir)
+            .unwrap()
+            .salt;
+        let phrase = Zeroizing::new("test Home passphrase".to_owned());
+        let key = phrase.derive_passphrase_kek(&salt).unwrap();
+        HomeKeyVault::wallet_candidate(dir, key, &|| Ok(())).unwrap();
+        assert!(!reads::protection_was_stopped(dir).unwrap());
+        assert!(reserve.exists(), "nobody typed the key");
     }
 
     /// Some callers unlock while they hold the lock of the files. The unlock

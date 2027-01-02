@@ -101,10 +101,11 @@ impl Market {
                 if event.is_none() && recent && offered == announced.0 {
                     continue;
                 }
+                let (notices, offered) = bundle_transfer::restore(&home, offered);
                 announced = (offered, tokio::time::Instant::now());
-                for n in bundle_transfer::restore(&home) {
+                for n in notices {
                     if let Ok(data) = notice_frame(&n) {
-                        let _ = self.1.broadcast(data).await;
+                        let _ = self.1.tell_everybody(data).await;
                     }
                 }
             }

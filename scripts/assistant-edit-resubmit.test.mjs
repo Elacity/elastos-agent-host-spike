@@ -1,11 +1,13 @@
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { chromium } from "./system-uiux-fixture.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 // The real Assistant capsule in Chromium; only Runtime responses are fixtures.
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
@@ -57,7 +59,7 @@ async function openAssistant(t, { firstReply = null, eventsPage = null, offers =
         if (url.pathname === "/api/apps/assistant/workspace-v2") {
           if (req.method === "PUT") {
             assert.equal(body.if_revision, stored.revision);
-            stored = { schema, revision: stored.revision + 1, document: body.document };
+            stored = { schema, revision: stored.revision + 1, document: savedDocument(body, stored.document) };
           } else if (first === "models") await wasRead.models;
           json(stored); return;
         }
@@ -101,7 +103,7 @@ async function openAssistant(t, { firstReply = null, eventsPage = null, offers =
       }
       const match = url.pathname.match(/^\/apps\/(assistant|home)\/(.*)$/);
       assert.ok(match, `Unexpected asset: ${url.pathname}`);
-      const base = resolve(root, "capsules", match[1], "browser");
+      const base = resolve(root, pageFolder(match[1]));
       const path = resolve(base, match[2] || "index.html");
       assert.ok(path.startsWith(`${base}/`));
       const bytes = await readFile(path);
@@ -145,8 +147,10 @@ async function openAssistant(t, { firstReply = null, eventsPage = null, offers =
     page, frame, composer, userRows, replies, creates, cancels, errors,
     userTexts: () => texts(userRows.locator(".agent-msg-body")),
     replyTexts: () => texts(replies),
-    send: async (question, reply) => {
+    // `early` is a press before Assistant knows a model: then the question stays in the field.
+    send: async (question, reply, { early = false } = {}) => {
       await composer.fill(question);
+      if (!early) await frame.locator("#agent-composer-send:enabled").waitFor({ timeout: 5000 });
       await composer.press("Enter");
       if (reply) await replies.filter({ hasText: reply }).waitFor();
     },
@@ -721,7 +725,7 @@ test("Before Assistant knows a model the first question stays in the field, and 
   const held = new Promise(done => { release = done; });
   t.after(() => release());
   const app = await openAssistant(t, { offers: [KINDS[0].offer], chosen: "", catalogReady: () => held, first: "chats" });
-  await app.send("Question 1");
+  await app.send("Question 1", null, { early: true });
   assert.equal(await app.composer.inputValue(), "Question 1");
   assert.equal(await app.frame.locator("#agent-composer-send").getAttribute("title"), CHECKING);
   release();

@@ -5,12 +5,12 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 import path from "node:path";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const { chromium } = requireProductSmokePlaywright();
-const capsuleRoot = path.join(repo, "capsules/library/browser");
+const capsuleRoot = path.join(repo, "scripts/fixtures/former-pages/library/browser");
 const principalRoot = "localhost://Users/repro";
 const documentsUri = `${principalRoot}/Documents`;
 const roots = [

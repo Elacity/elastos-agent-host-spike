@@ -120,6 +120,7 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
         |host: &String| needs.iter().any(|need| need.host == *host) || allows_host(home, host);
     // One answer for every refusal: a page learns nothing about the list.
     if owner_page().is_none() || allow.hosts.is_empty() || !allow.hosts.iter().all(named) {
+        tracing::warn!("a yes to web addresses came without an owner's page, or Home does not need one of them");
         return StatusCode::FORBIDDEN.into_response();
     }
     if !allow.hosts.iter().all(|host| can_list(host)) {
@@ -134,7 +135,11 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
         match consume_passkey_step_up_token(home, proof, &launch, 180, OPERATION, &intent) {
             Ok(()) => Ok(true),
             Err(error) if error.root_cause().is::<std::io::Error>() => Err(error),
-            Err(_) => Ok(false),
+            // The page learns nothing about it. Home's own log says why.
+            Err(error) => {
+                tracing::warn!("a yes to web addresses does not count: {error:#}");
+                Ok(false)
+            }
         }
     });
     match saved {
@@ -145,7 +150,10 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
         Err(error) if error.is::<TooManyGateways>() => {
             StatusCode::UNPROCESSABLE_ENTITY.into_response()
         }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error) => {
+            tracing::warn!("the web addresses could not be saved: {error:#}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
     }
 }
 
@@ -171,6 +179,40 @@ pub(super) async fn marketplace_allow(
     Json(change): Json<Allow>,
 ) -> Response {
     allow(state.0, headers, MARKETPLACE_CAPSULE_ID, change).await
+}
+
+/// The addresses on the owner's list, by the app that Home uses them for. Each
+/// address stands in one part only, so ending one part takes nothing from
+/// another. What no app of Home names is left over, for a publisher or an
+/// online model.
+pub(super) struct Uses {
+    pub(super) wallet: Vec<String>,
+    pub(super) marketplace: Vec<String>,
+    /// What Wallet and Marketplace both need.
+    pub(super) both: Vec<String>,
+    pub(super) others: Vec<String>,
+}
+
+pub(super) async fn uses(state: &GatewayState, listed: &[String]) -> Uses {
+    let host = |url: &str| url::Url::parse(url).ok()?.host_str().map(str::to_owned);
+    let mut wallet = Vec::from_iter(host(WALLET_PRICE_API_URL));
+    for network in BALANCE_NETWORKS {
+        wallet.extend(chain_hosts(state, Some(network)).await);
+    }
+    let mut marketplace = chain_hosts(state, None).await;
+    marketplace.extend(host(&MARKET_DIRECTORY.endpoint()));
+    let part = |of_wallet: bool, of_marketplace: bool| -> Vec<String> {
+        let listed = listed.iter().filter(|host| {
+            wallet.contains(host) == of_wallet && marketplace.contains(host) == of_marketplace
+        });
+        listed.cloned().collect()
+    };
+    Uses {
+        wallet: part(true, false),
+        marketplace: part(false, true),
+        both: part(true, true),
+        others: part(false, false),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,8 +266,8 @@ pub(super) fn notice(home: &FsPath) -> Option<HomeNotificationEntrySummary> {
         id: NOTICE_ID.into(),
         source_app: "system".into(),
         kind: "web_access_notice".into(),
-        title: "Some apps wait for your permission".into(),
-        body: "Since the last update, Wallet and Marketplace ask you before they check balances, prices or items outside this computer. Open them to allow it. For online models, allow it in System > Models > Web access.".into(),
+        title: say!("server.some_apps_wait_for_your_permission").into(),
+        body: say!("server.since_the_last_update_wallet_and_marketplace").into(),
         severity: "attention".into(),
         read: false,
         created_at,

@@ -10,6 +10,7 @@ import {
   MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES,
   createHomeClipboardFrameState,
   createHomeClipboardHost,
+  copyHomeRecoveryKey,
   copyHomeWalletConnectionLink,
   createHomeClipboardPrompt,
   copyShownText,
@@ -210,8 +211,6 @@ test("closed target and purpose policy accepts only approved writes", async () =
     ["chat-room", "profile.id", "did:key:zProfile"],
     ["wallet", "wallet.address", "0x1234"],
     ["wallet", "wallet.recovery-key", '{\n  "schema": "elastos.wallet.recovery-key/v1"\n}'],
-    ["wallet-metamask", "wallet.address", "0x2345"],
-    ["wallet-unisat", "wallet.address", "bc1qexample"],
     ["wallet-walletconnect", "wallet.address", "0x3456"],
     ["library", "resource.uri", "object:private/document-1"],
     ["library", "resource.identifier", "bafy-library-content"],
@@ -759,6 +758,21 @@ test("Home sign-in copies only bounded connection links from the top-level page"
   }
   await assert.rejects(copyHomeWalletConnectionLink(uri, { windowRef: { top }, clipboard }));
   assert.deepEqual(writes, [uri]);
+});
+
+test("a recovery key is copied only by Home's top page, and nothing else goes this way", async () => {
+  const written = [];
+  const clipboard = { writeText: async (text) => { written.push(text); } };
+  const top = {};
+  top.top = top;
+  const key = JSON.stringify({ schema: "elastos.wallet.recovery-key/v1", private_key_hex: "ab" });
+  await copyHomeRecoveryKey(key, { windowRef: top, clipboard });
+  assert.deepEqual(written, [key]);
+  for (const other of ["text", "{}", JSON.stringify({ schema: "other" }), null, `${key.slice(0, -1)},"note":"${"x".repeat(5000)}"}`]) {
+    await assert.rejects(copyHomeRecoveryKey(other, { windowRef: top, clipboard }));
+  }
+  await assert.rejects(copyHomeRecoveryKey(key, { windowRef: { top }, clipboard }));
+  assert.equal(written.length, 1);
 });
 
 // A clipboard as this device has it: every program writes to it, and only some browsers let a page look.

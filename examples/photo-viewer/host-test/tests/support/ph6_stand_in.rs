@@ -9,7 +9,7 @@ use capsule_bundle::{
     Installed, Loaded, Refusal, SignedClaim, TrustPolicy,
 };
 use capsule_v1_host_test::{
-    validate_component_imports, Bridge, StandInBinding, STAND_IN_TEST_PRINCIPAL,
+    validate_component_imports_for_manifest, Bridge, StandInBinding, STAND_IN_TEST_PRINCIPAL,
 };
 use elastos_common::CapsuleManifest;
 use serde_json::Value;
@@ -182,12 +182,13 @@ pub async fn open_content_stand_in(
         .bytes
         .get(entrypoint)
         .ok_or_else(|| before_run("imports", format!("staged core has no {entrypoint}")))?;
-    validate_component_imports(wasm).map_err(|reason| before_run("imports", reason))?;
     let manifest: CapsuleManifest = serde_json::from_slice(&core.bytes["capsule.json"])
         .map_err(|reason| before_run("manifest", reason))?;
     manifest
         .validate()
         .map_err(|reason| before_run("manifest", reason))?;
+    validate_component_imports_for_manifest(wasm, &manifest)
+        .map_err(|reason| before_run("imports", reason))?;
     let viewer = load(store, &dependencies.viewer.cid)?;
     std::fs::remove_dir_all(source_core).map_err(|reason| before_run("source", reason))?;
     arm_content_stand_in(

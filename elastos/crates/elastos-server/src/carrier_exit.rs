@@ -71,7 +71,7 @@ impl BrowserExitDrain {
         // its permit. Incoming streams release theirs after bounded accounting.
         tokio::time::timeout(std::time::Duration::from_secs(2), self.0.closed())
             .await
-            .context("Browser Exit is still closing. Try again.")?;
+            .context(say!("server.browser_exit_is_still_closing_try_again"))?;
         Ok(())
     }
 }
@@ -185,8 +185,8 @@ impl BrowserExitPermit {
 
     pub(super) async fn run_incoming(
         &self,
-        send: &mut iroh::endpoint::SendStream,
-        splice: impl AsyncFnOnce(&mut iroh::endpoint::SendStream) -> Result<()>,
+        send: &mut super::PeerSend,
+        splice: impl AsyncFnOnce(&mut super::PeerSend) -> Result<()>,
     ) -> Result<()> {
         // The splice owns the receive half and helper socket. The caller keeps
         // the send half during accounting. Only Off resets this stream.
@@ -198,7 +198,7 @@ impl BrowserExitPermit {
             }
             result = splice(send) => {
                 if result.is_err() {
-                    let _ = send.finish();
+                    send.finish_relay().await;
                 }
                 result
             }
@@ -250,7 +250,7 @@ pub(crate) fn sign_service_message(data_dir: &std::path::Path, payload: &mut Val
         bytes.len() <= MAX_SERVICE_MESSAGE_BYTES,
         "Services message is too large"
     );
-    let (signature, _) = crate::crypto::domain_separated_sign(&key, SERVICE_MESSAGE_DOMAIN, &bytes);
+    let (signature, _) = crate::crypto::sign_in_domain(&key, SERVICE_MESSAGE_DOMAIN, &bytes)?;
     payload["signature"] = Value::String(signature);
     Ok(())
 }
@@ -648,7 +648,8 @@ mod tests {
             // A splice error with Exit still On retains the usual stream finish.
             let (mut request, mut reply) = client.conn.open_bi().await.unwrap();
             request.write_all(b"open").await.unwrap();
-            let (mut send, _recv) = connection.accept_bi().await.unwrap();
+            let (send, _recv) = connection.accept_bi().await.unwrap();
+            let mut send = super::super::PeerSend::from(send);
             permit
                 .run_incoming(&mut send, async |_| anyhow::bail!("relay unavailable"))
                 .await
@@ -657,7 +658,8 @@ mod tests {
 
             let (mut request, mut reply) = client.conn.open_bi().await.unwrap();
             request.write_all(b"open").await.unwrap();
-            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            let (send, mut recv) = connection.accept_bi().await.unwrap();
+            let mut send = super::super::PeerSend::from(send);
             let splice = permit.run_incoming(&mut send, async move |_| {
                 recv.read_to_end(64).await?;
                 anyhow::bail!("Exit request ended before Off")

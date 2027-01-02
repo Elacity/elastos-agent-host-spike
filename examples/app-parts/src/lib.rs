@@ -14,12 +14,18 @@
 //! file in `modules/`. Home checks them when `elastos stage-bundle` installs the
 //! app and again at every start. The app checks them once more here, with the
 //! same code, and then asks ElastOS to run exactly the bytes it checked.
-wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
+wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2", "wit/modules-0.1"],
+    inline: "package elastos:parts-demo; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:modules/modules@0.1.0; }",
+    world: "elastos:parts-demo/app",
+    generate_all,
+});
 
-use elastos::bus::modules;
-use elastos::bus::types::{BusError, Event};
-use elastos::bus::ui::{present, Block, Button, Span};
+use elastos::core::types::BusError;
+use elastos::modules::modules;
+use elastos::ui::ui::{present, Block, Button, Span};
 use elastos_module_record::load_signed_wasm_dependencies;
+use exports::elastos::core::lifecycle::{Deed, Event, Input};
 
 const PART: &str = "greeting";
 
@@ -52,7 +58,7 @@ fn spans(text: &str) -> Vec<Span> {
     lines.into_iter().map(Span::Plain).collect()
 }
 
-fn screen(text: &str) -> Vec<Block> {
+fn screen(text: &str) -> Vec<Block<'_>> {
     vec![
         Block::Heading((1, vec![Span::Plain("Parts".into())])),
         Block::Paragraph(spans(text)),
@@ -64,7 +70,7 @@ fn screen(text: &str) -> Vec<Block> {
     ]
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
+impl exports::elastos::core::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         let part = checked_part(modules::inputs()?)?;
         let mut words = "hello".to_string();
@@ -74,7 +80,11 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
             present(screen(&String::from_utf8_lossy(&answer))).await?;
             words = loop {
                 match events.next().await {
-                    Some(Event::TextSubmitted((action, text))) if action == "ask" => break text,
+                    Some(Event::Input(Input {
+                        action,
+                        deed: Deed::Text(text),
+                        ..
+                    })) if action == "ask" => break text,
                     Some(Event::StopRequested) | None => return Ok(()),
                     Some(_) => {}
                 }

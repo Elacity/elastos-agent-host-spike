@@ -16,18 +16,59 @@ pub(crate) const MEDIA_TOOL_CHECK_TIMEOUT_MS: u64 = 3_000;
 /// (`tool_check_max_output_bytes`).
 pub(crate) const MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Media tools are imported on Unix only.
-#[cfg(not(unix))]
-pub(super) fn media_tool_start_refusal(_path: &Path, name: &str) -> Option<String> {
-    Some(format!(
-        "{name} cannot start: media tools are not supported on this system"
-    ))
+/// What a start check that did not pass found out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartCheck {
+    /// The tool cannot be used, and why.
+    Refused(String),
+    /// Nothing is known about the tool with this name: a busy computer starts a
+    /// program late, and a Mac looks a new one over first.
+    NoAnswer(String),
 }
 
-/// Why the tool at `path` cannot be used, or `None` when it starts.
+impl std::fmt::Display for StartCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(reason) => {
+                write!(f, "{}", super::invalid_media_provider_config(reason))
+            }
+            Self::NoAnswer(name) => write!(
+                f,
+                "{name} did not answer in time, which also happens on a busy computer; try again, and supply other media tools only if it never answers"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StartCheck {}
+
+/// Whether this error only says that a media tool did not answer yet.
+pub(crate) fn media_tool_gave_no_answer(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(StartCheck::NoAnswer(_)))
+}
+
+/// Media tools are imported on Unix only.
+#[cfg(not(unix))]
+pub(super) fn check_media_tool_start(_path: &Path, name: &str) -> Result<(), StartCheck> {
+    Err(StartCheck::Refused(format!(
+        "{name} cannot start: media tools are not supported on this system"
+    )))
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Which of the next checks on this thread get no answer in time.
+    pub(crate) static LATE_MEDIA_TOOLS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the tool at `path` starts, and why not.
 #[cfg(unix)]
-pub(super) fn media_tool_start_refusal(path: &Path, name: &str) -> Option<String> {
-    media_tool_start_refusal_within(
+pub(super) fn check_media_tool_start(path: &Path, name: &str) -> Result<(), StartCheck> {
+    #[cfg(test)]
+    if LATE_MEDIA_TOOLS.with_borrow_mut(|late| !late.is_empty() && late.remove(0)) {
+        return Err(StartCheck::NoAnswer(name.to_string()));
+    }
+    check_media_tool_start_within(
         path,
         name,
         Duration::from_millis(MEDIA_TOOL_CHECK_TIMEOUT_MS),
@@ -35,15 +76,17 @@ pub(super) fn media_tool_start_refusal(path: &Path, name: &str) -> Option<String
 }
 
 #[cfg(unix)]
-fn media_tool_start_refusal_within(path: &Path, name: &str, bound: Duration) -> Option<String> {
+fn check_media_tool_start_within(
+    path: &Path,
+    name: &str,
+    bound: Duration,
+) -> Result<(), StartCheck> {
     let reason = match run_version(path, bound) {
-        VersionRun::Answered => return None,
+        VersionRun::Answered => return Ok(()),
         VersionRun::CannotRun => format!(
             "{name} cannot start: it could not be run; supply working media tools and re-import"
         ),
-        VersionRun::TimedOut => format!(
-            "{name} cannot start: it did not answer -version within the start-check bound; supply working media tools and re-import"
-        ),
+        VersionRun::NoAnswer => return Err(StartCheck::NoAnswer(name.to_string())),
         VersionRun::Failed { stderr } => match missing_library(&stderr) {
             Some(library) => format!(
                 "{name} cannot start: it needs {library}, which is not installed; install it, or supply other media tools, and re-import"
@@ -54,7 +97,7 @@ fn media_tool_start_refusal_within(path: &Path, name: &str, bound: Duration) -> 
         },
     };
     tracing::warn!(tool = name, %reason, "media tool refused at import");
-    Some(reason)
+    Err(StartCheck::Refused(reason))
 }
 
 /// Where package managers keep the libraries of the tools that they install:
@@ -88,7 +131,7 @@ fn reachable(folders: &[impl AsRef<Path>]) -> Vec<std::path::PathBuf> {
 enum VersionRun {
     Answered,
     CannotRun,
-    TimedOut,
+    NoAnswer,
     Failed { stderr: Vec<u8> },
 }
 
@@ -123,7 +166,10 @@ fn run_version(path: &Path, bound: Duration) -> VersionRun {
     if let Some(search_path) = std::env::var_os("PATH") {
         command.env("PATH", search_path);
     }
-    let Ok(mut child) = command.spawn() else {
+    // The copy was written a moment ago. Another helper that Home starts now can
+    // still hold it open for writing, and Linux runs no such file.
+    let started = crate::install_transaction::retry_text_file_busy(|| command.spawn());
+    let Ok(mut child) = started else {
         return VersionRun::CannotRun;
     };
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -158,7 +204,7 @@ fn run_version(path: &Path, bound: Duration) -> VersionRun {
         }
         let _ = child.kill();
         let _ = child.wait();
-        return VersionRun::TimedOut;
+        return VersionRun::NoAnswer;
     };
     if status.success() {
         return VersionRun::Answered;
@@ -244,6 +290,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
+    fn media_tool_start_refusal(path: &Path, name: &str) -> String {
+        match check_media_tool_start(path, name) {
+            Err(StartCheck::Refused(reason)) => reason,
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
     fn tool(dir: &Path, script: &str) -> std::path::PathBuf {
         let path = dir.join("ffmpeg");
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -257,7 +310,7 @@ mod tests {
         let path = dir.path().join("ffmpeg");
         std::fs::write(&path, runnable_media_tool_for_test(b"ffmpeg")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(media_tool_start_refusal(&path, "ffmpeg"), None);
+        assert_eq!(check_media_tool_start(&path, "ffmpeg"), Ok(()));
     }
 
     /// `docs/MAC.md` takes the tools of Homebrew, and they load its libraries. Only a
@@ -268,7 +321,7 @@ mod tests {
         for bin in ["/opt/homebrew/bin", "/usr/local/bin"].map(Path::new) {
             for name in ["ffmpeg", "ffprobe", "cwebp", "dwebp"] {
                 if bin.join(name).exists() {
-                    assert_eq!(media_tool_start_refusal(&bin.join(name), name), None);
+                    assert_eq!(check_media_tool_start(&bin.join(name), name), Ok(()));
                     started += 1;
                 }
             }
@@ -304,7 +357,7 @@ mod tests {
             dir.path(),
             "echo \"$0: error while loading shared libraries: libavdevice.so.61: cannot open shared object file: No such file or directory\" >&2; exit 127",
         );
-        let reason = media_tool_start_refusal(&glibc, "ffmpeg").unwrap();
+        let reason = media_tool_start_refusal(&glibc, "ffmpeg");
         assert_eq!(
             reason,
             "ffmpeg cannot start: it needs libavdevice.so.61, which is not installed; install it, or supply other media tools, and re-import"
@@ -315,7 +368,7 @@ mod tests {
             dir.path(),
             "echo 'dyld[123]: Library not loaded: /opt/homebrew/opt/x264/lib/libx264.164.dylib' >&2; echo '  Referenced from: /secret/place/ffmpeg' >&2; kill -ABRT $$",
         );
-        let reason = media_tool_start_refusal(&dyld, "ffmpeg").unwrap();
+        let reason = media_tool_start_refusal(&dyld, "ffmpeg");
         assert!(reason.contains("it needs libx264.164.dylib,"), "{reason}");
         assert!(
             !reason.contains("/opt/homebrew") && !reason.contains("/secret"),
@@ -330,23 +383,40 @@ mod tests {
             dir.path(),
             "echo '/home/someone/secret: weird failure' >&2; exit 3",
         );
-        let reason = media_tool_start_refusal(&failing, "ffprobe").unwrap();
+        let reason = media_tool_start_refusal(&failing, "ffprobe");
         assert_eq!(
             reason,
             "ffprobe cannot start: it exited with an error when asked for -version; supply working media tools and re-import"
         );
-        let hanging = tool(dir.path(), "sleep 5");
-        let reason =
-            media_tool_start_refusal_within(&hanging, "ffmpeg", Duration::from_millis(200))
-                .unwrap();
-        assert_eq!(
-            reason,
-            "ffmpeg cannot start: it did not answer -version within the start-check bound; supply working media tools and re-import"
-        );
         let absent = dir.path().join("absent");
         assert!(media_tool_start_refusal(&absent, "ffmpeg")
-            .unwrap()
             .starts_with("ffmpeg cannot start: it could not be run;"));
+    }
+
+    /// A slow answer says nothing about the tool, so nobody is told to bring another.
+    #[test]
+    fn a_tool_that_does_not_answer_in_time_is_not_called_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = tool(dir.path(), "sleep 5");
+        let bound = Duration::from_millis(200);
+        let found = check_media_tool_start_within(&hanging, "ffmpeg", bound).unwrap_err();
+        assert_eq!(found, StartCheck::NoAnswer("ffmpeg".into()));
+        let said = found.to_string();
+        assert!(said.contains("did not answer in time") && said.contains("busy computer"));
+        assert!(!said.contains("cannot start"), "{said}");
+    }
+
+    /// Home writes the copy and runs it at once, while its other helpers start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_that_another_start_still_holds_open_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tool(dir.path(), "exit 0");
+        let writer = std::fs::OpenOptions::new().append(true).open(&path);
+        crate::install_transaction::tests::hold_until_busy(writer.unwrap());
+        assert_eq!(check_media_tool_start(&path, "ffmpeg"), Ok(()));
+        let seen = crate::install_transaction::TEXT_FILE_BUSY_SEEN.get();
+        assert!(seen >= 1, "the start must have met the open file");
     }
 
     #[test]

@@ -1,0 +1,23 @@
+# The fourth camera. It shares no code with the other three or with the app:
+# its maker had the public interface and the file camera-1.json, nothing else.
+[package]
+name = "warm-camera"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

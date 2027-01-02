@@ -34,6 +34,40 @@ pub(in crate::api::gateway) async fn wallet_receive_qr(
     }
 }
 
+static WALLET_PRICE_CACHE: OnceLock<tokio::sync::Mutex<Option<WalletPriceCache>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct WalletPriceCache {
+    data_dir: PathBuf,
+    as_of: u64,
+    prices: BTreeMap<String, WalletPriceQuote>,
+}
+
+impl WalletPriceCache {
+    /// Prices from after `now` are from before the clock was put back: nobody knows
+    /// how old they are.
+    fn current_at(&self, now: u64) -> bool {
+        now.checked_sub(self.as_of)
+            .is_some_and(|age| age <= WALLET_PRICE_CACHE_TTL_SECS)
+    }
+
+    // A failed fetch can use old prices only while this Home still uses the source.
+    fn usable_by(&self, data_dir: &FsPath) -> bool {
+        if self.data_dir != data_dir || validate_wallet_price_source().is_err() {
+            return false;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            url::Url::parse(WALLET_PRICE_API_URL).is_ok_and(|url| {
+                url.host_str()
+                    .is_some_and(|host| crate::carrier_www::allows_host(data_dir, host))
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        false
+    }
+}
+
 pub(in crate::api::gateway) async fn wallet_prices_response(
     data_dir: &FsPath,
     context: Option<&HomeLaunchTokenContext>,
@@ -42,8 +76,8 @@ pub(in crate::api::gateway) async fn wallet_prices_response(
     let cache = WALLET_PRICE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     {
         let guard = cache.lock().await;
-        if let Some(current) = guard.as_ref() {
-            if now.saturating_sub(current.as_of) <= WALLET_PRICE_CACHE_TTL_SECS {
+        if let Some(current) = guard.as_ref().filter(|entry| entry.usable_by(data_dir)) {
+            if current.current_at(now) {
                 return Ok(WalletPricesResponse {
                     as_of: current.as_of,
                     stale: false,
@@ -75,6 +109,7 @@ pub(in crate::api::gateway) async fn wallet_prices_response(
                 note: None,
             };
             *cache.lock().await = Some(WalletPriceCache {
+                data_dir: data_dir.to_path_buf(),
                 as_of: response.as_of,
                 prices: response.prices.clone(),
             });
@@ -100,7 +135,7 @@ pub(in crate::api::gateway) async fn wallet_prices_response(
                 );
             }
             let guard = cache.lock().await;
-            if let Some(current) = guard.as_ref() {
+            if let Some(current) = guard.as_ref().filter(|entry| entry.usable_by(data_dir)) {
                 Ok(WalletPricesResponse {
                     as_of: current.as_of,
                     stale: true,
@@ -163,13 +198,17 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices_at(
         }
     }
     let answer = async {
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         let status = response.status();
+        let read = outside_answer(&mut response).await;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("price source returned {}: {}", status, body.trim());
+            let (body, _) = read.unwrap_or_default();
+            let body = bounded_http_error_body(&String::from_utf8_lossy(&body));
+            anyhow::bail!("price source returned {status}: {body}");
         }
-        Ok(response.json::<serde_json::Value>().await?)
+        let (body, more) = read?;
+        anyhow::ensure!(!more, "price source answered with more than Home reads");
+        Ok(serde_json::from_slice::<serde_json::Value>(&body)?)
     };
     let payload = owner_web_access(data_dir, endpoint, answer).await?;
     wallet_prices_from_coingecko_payload(&payload, now)
@@ -187,7 +226,7 @@ pub(in crate::api::gateway) async fn owner_web_access<T>(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (data_dir, url, request);
-        anyhow::bail!("Web access is unavailable on this system.")
+        anyhow::bail!(say!("server.web_access_is_unavailable_on_this_system"))
     }
 }
 
@@ -326,4 +365,49 @@ pub(in crate::api::gateway) fn wallet_qr_svg(address: &str) -> anyhow::Result<St
     Ok(format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {view_size} {view_size}" shape-rendering="crispEdges" role="img" aria-label="Receive address QR"><rect width="100%" height="100%" fill="white"/><path d="{path}" fill="black"/></svg>"#
     ))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn cached_prices_belong_to_one_home_while_it_lists_the_source() {
+    let first = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let list = |home: &FsPath, enabled| {
+        crate::carrier_www::set_policy(home, enabled, Some(vec!["api.coingecko.com".into()]))
+            .unwrap();
+    };
+    let cached = WalletPriceCache {
+        data_dir: first.path().to_path_buf(),
+        as_of: now_ts(),
+        prices: BTreeMap::new(),
+    };
+    list(first.path(), true);
+    list(other.path(), true);
+    assert!(cached.usable_by(first.path()));
+    assert!(!cached.usable_by(other.path()));
+    list(first.path(), false);
+    assert!(!cached.usable_by(first.path()));
+    list(first.path(), true);
+    assert!(cached.usable_by(first.path()));
+    crate::carrier_www::set_policy(first.path(), true, Some(vec![])).unwrap();
+    assert!(!cached.usable_by(first.path()));
+}
+
+#[cfg(test)]
+#[test]
+fn prices_from_before_the_clock_was_put_back_are_not_current() {
+    let cached = WalletPriceCache {
+        data_dir: PathBuf::new(),
+        as_of: 1_000,
+        prices: BTreeMap::new(),
+    };
+    for (now, current) in [
+        (1_000, true),
+        (1_000 + WALLET_PRICE_CACHE_TTL_SECS, true),
+        (1_001 + WALLET_PRICE_CACHE_TTL_SECS, false),
+        (999, false),
+        (0, false),
+    ] {
+        assert_eq!(cached.current_at(now), current, "{now}");
+    }
 }

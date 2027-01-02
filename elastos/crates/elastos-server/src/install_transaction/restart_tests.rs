@@ -2928,3 +2928,382 @@ fn ready_python_support_repairs_exact_candidate_then_allows_undo() {
         assert!(!fixture.data.join(support::SCRATCH).exists());
     }
 }
+
+// ---- What an updater before 3.0 leaves after a power cut (older.rs) ----
+
+/// A Home of before whose app `probe` has several files and folders, updated up to
+/// the committed release by the updater that is installed.
+fn update_of_an_app_with_folders() -> (RestartFixture, InstallTransaction, [PathBuf; 2]) {
+    let fixture = RestartFixture::new();
+    let live = fixture.data.join("capsules/probe");
+    let next = fixture.root.path().join("next/probe");
+    for (folder, word) in [(&live, "old"), (&next, "new")] {
+        fs::create_dir_all(folder.join("browser/icons")).unwrap();
+        for name in [
+            "capsule.txt",
+            "browser/app.js",
+            "browser/style.css",
+            "browser/icons/a.png",
+        ] {
+            let bytes = format!("{word} {name}");
+            write_new(&folder.join(name), bytes.as_bytes(), 0o644).unwrap();
+        }
+        let named = folder.join(format!("only-{word}.txt"));
+        write_new(&named, b"", 0o644).unwrap();
+    }
+    let writer = fixture.writer();
+    prepare_release(&writer);
+    writer
+        .prepare_support(&[("capsules/probe".into(), next.clone())])
+        .unwrap();
+    writer.prepare_restart(restart_plan()).unwrap();
+    let saved = fixture.data.join(support::SCRATCH);
+    let copies = [saved.join("rollback-0"), saved.join("stage-0")];
+    (fixture, writer, copies)
+}
+
+/// Deletes as 2.0.2 did: file by file, in its own place. Leaves what is there after
+/// `steps`. `false` when the whole folder was gone before that.
+fn delete_in_place(folder: &Path, steps: &mut usize) -> bool {
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|it| it.unwrap().path())
+        .collect();
+    names.sort();
+    for path in names {
+        if *steps == 0 || path.is_dir() && delete_in_place(&path, steps) {
+            return true;
+        }
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+            *steps -= 1;
+        }
+    }
+    if *steps == 0 {
+        return true;
+    }
+    fs::remove_dir(folder).unwrap();
+    *steps -= 1;
+    false
+}
+
+/// The updater of 2.0.2 was deleting the old app to put the new one there, or the new
+/// one to put the old one back, when the power went. What is left is part of a saved
+/// copy, so the way back is free again.
+#[test]
+fn an_app_folder_that_an_older_updater_half_deleted_comes_back_whole() {
+    for back in [false, true] {
+        for cut in 0.. {
+            assert!(cut < 40, "the folder never goes");
+            let (fixture, writer, copies) = update_of_an_app_with_folders();
+            let live = fixture.data.join("capsules/probe");
+            if back {
+                writer.commit_checked(|| Ok(())).unwrap();
+                writer.interrupt_restoration();
+            } else {
+                writer.interrupt_activation();
+            }
+            let mut steps = cut;
+            let half = delete_in_place(&live, &mut steps);
+            drop(writer);
+
+            let writer = fixture.writer();
+            if half && cut > 0 {
+                let before = fixture.snapshot();
+                assert!(writer.restore_for_restart().is_err(), "nothing was wrong");
+                assert_eq!(fixture.snapshot(), before);
+            }
+            // The power goes a second time, while the repair removes what is left.
+            let going = fixture.data.join("capsules/.elastos.removing.probe");
+            if half && cut % 2 == 1 {
+                fs::rename(&live, &going).unwrap();
+            }
+            let settled = writer.settle_after_power_cut(true).unwrap();
+            assert_eq!(settled, Settled::HomeFinishes);
+            assert!(!going.exists());
+            writer.restore_for_restart().unwrap();
+            fixture.assert_release(&writer, true);
+            writer.verify_support(true).unwrap();
+            assert_eq!(
+                support::state(&live).unwrap(),
+                support::state(&copies[0]).unwrap()
+            );
+            if !half {
+                assert!(cut > 6);
+                break;
+            }
+        }
+    }
+}
+
+/// A word that somebody wrote into the half-deleted folder is in no saved copy.
+#[test]
+fn a_half_deleted_app_folder_with_something_else_in_it_stays() {
+    for (name, bytes) in [("browser/app.js", "changed"), ("browser/mine.txt", "mine")] {
+        let (fixture, writer, _) = update_of_an_app_with_folders();
+        writer.interrupt_activation();
+        let live = fixture.data.join("capsules/probe");
+        fs::remove_file(live.join("capsule.txt")).unwrap();
+        fs::write(live.join(name), bytes).unwrap();
+        let before = fixture.snapshot();
+        writer.settle_after_power_cut(true).unwrap();
+        assert!(writer.restore_for_restart().is_err());
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+/// The last thing that an updater does is to delete the saved copies. Cut there, the
+/// installed set is whole, and it does not matter how much of the copies is left.
+#[test]
+fn a_half_deleted_set_of_saved_copies_holds_nobody_up() {
+    for previous in [false, true] {
+        for cut in 1.. {
+            assert!(cut < 80, "the copies never go");
+            let (fixture, writer, _) = update_of_an_app_with_folders();
+            writer.commit_checked(|| Ok(())).unwrap();
+            if previous {
+                writer.restore_for_restart().unwrap();
+            }
+            let claim = started(&writer, previous);
+            match previous {
+                true => writer
+                    .record_ready(&claim.generation, PREVIOUS_PID)
+                    .unwrap(),
+                false => record_good(&writer, &claim.generation),
+            }
+            let mut steps = cut;
+            let half = delete_in_place(&fixture.data.join(support::SCRATCH), &mut steps);
+            drop(writer);
+
+            let writer = fixture.writer();
+            let settled = writer.settle_after_power_cut(true).unwrap();
+            assert_eq!(settled, Settled::HomeFinishes);
+            writer.repair_restart_support(previous).unwrap();
+            writer.finish_restart().unwrap();
+            fixture.assert_release(&writer, previous);
+            assert_no_transaction_scratch(&writer);
+            if !half {
+                break;
+            }
+        }
+    }
+}
+
+/// The copies stay when the installed set is not whole: then they are the way back.
+#[test]
+fn saved_copies_stay_while_the_installed_set_is_not_exact() {
+    let (fixture, writer, _) = update_of_an_app_with_folders();
+    writer.commit_checked(|| Ok(())).unwrap();
+    let claim = started(&writer, false);
+    record_good(&writer, &claim.generation);
+    fs::write(fixture.data.join("capsules/probe/capsule.txt"), b"other").unwrap();
+    let before = fixture.snapshot();
+    writer.settle_after_power_cut(true).unwrap();
+    assert_eq!(fixture.snapshot(), before);
+}
+
+/// A start of Home that was noted without its process number could still run. After
+/// the computer has started again, it does not.
+#[test]
+fn a_claimed_start_ends_with_the_restart_of_the_computer() {
+    for previous in [false, true] {
+        for restarted in [false, true] {
+            let fixture = RestartFixture::new();
+            let writer = fixture.activated();
+            if previous {
+                writer.restore_for_restart().unwrap();
+            }
+            writer.claim_start(previous).unwrap();
+            // The updater of 2.0.2 does not note the start of the computer.
+            let mut journal = writer.read_journal().unwrap().unwrap();
+            journal.restart.as_mut().unwrap().boot = None;
+            writer.write_journal(&journal).unwrap();
+            let claimed = writer.restart_record().unwrap();
+            assert!(claimed.start_may_run_unrecorded());
+
+            let settled = writer.settle_after_power_cut(restarted).unwrap();
+            assert_eq!(settled, Settled::HomeFinishes);
+            let now = writer.restart_record().unwrap();
+            if restarted {
+                let expected = match previous {
+                    true => RestartPhase::Restored,
+                    false => RestartPhase::CandidatePending,
+                };
+                assert_eq!((now.phase, now.generation.as_str()), (expected, ""));
+                writer.restore_for_restart().unwrap();
+                fixture.assert_release(&writer, true);
+            } else {
+                assert_eq!(
+                    (now.phase, now.generation),
+                    (claimed.phase, claimed.generation)
+                );
+            }
+        }
+    }
+}
+
+/// The gateway can have written its own receipt before the controller died.
+#[test]
+fn a_dead_gateway_identifies_the_unrecorded_start_on_this_boot() {
+    use crate::runtime_control::gateway_runtime_coord_path;
+    for previous in [false, true] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.activated();
+        if previous {
+            writer.restore_for_restart().unwrap();
+        }
+        let claim = writer.claim_start(previous).unwrap();
+        let mut journal = writer.read_journal().unwrap().unwrap();
+        journal.restart.as_mut().unwrap().boot = None;
+        writer.write_journal(&journal).unwrap();
+        let _offline = writer.recovery_lock().unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let birth = crate::update_controller::child::process_start(pid).unwrap();
+        let path = gateway_runtime_coord_path(&fixture.data);
+        let hash = InstallTransaction::installed_program_state(&fixture.binary)
+            .unwrap()
+            .unwrap();
+        let publish = |generation: &str, binary: &str| {
+            let coords = serde_json::json!({
+                "runtime_kind": "gateway", "api_url": "http://127.0.0.1:1", "attach_secret": "",
+                "pid": pid, "process_start": birth, "generation": generation, "binary_sha256": binary
+            });
+            fs::write(&path, coords.to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let look = || {
+            writer.settle_after_power_cut(false).unwrap();
+            writer.restart_record().unwrap()
+        };
+        publish(&claim.generation, &hash);
+        let live = look();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(live.phase, claim.phase);
+        publish(&"a".repeat(32), &hash);
+        assert_eq!(look().phase, claim.phase);
+        publish(&claim.generation, &sha256(b"another release"));
+        assert_eq!(look().phase, claim.phase);
+        publish(&claim.generation, &hash);
+        let found = look();
+        assert_eq!(
+            found.phase,
+            if previous {
+                RestartPhase::PreviousRunning
+            } else {
+                RestartPhase::CandidateRunning
+            }
+        );
+        assert_eq!(found.generation, claim.generation);
+        assert_eq!(found.pid, Some(pid));
+        assert_eq!(found.process_start, Some(birth));
+        assert_eq!(look().phase, found.phase);
+        fixture.assert_release(&writer, previous);
+    }
+}
+
+/// Without a restart plan nothing has started: the release of before stays or comes
+/// back, and nothing is pending.
+#[test]
+fn an_update_without_a_restart_plan_is_taken_back_whole() {
+    for phase in ["staging", "prepared", "committing"] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        prepare_release(&writer);
+        let mut journal = writer.read_journal().unwrap().unwrap();
+        if phase == "staging" {
+            journal.phase = Phase::Staging;
+            writer.write_journal(&journal).unwrap();
+        }
+        if phase == "committing" {
+            writer.interrupt_activation();
+        }
+        let settled = writer.settle_after_power_cut(false).unwrap();
+        assert_eq!(settled, Settled::Finished, "{phase}");
+        fixture.assert_release(&writer, true);
+        assert_no_transaction_scratch(&writer);
+        let again = writer.settle_after_power_cut(false).unwrap();
+        assert_eq!(again, Settled::Finished);
+    }
+}
+
+/// The start of Home finishes a cut update that still has its record.
+#[cfg(unix)]
+#[test]
+fn a_cut_update_with_its_record_is_finished_or_left_for_home() {
+    use crate::first_update::Finish;
+
+    // Nothing has started: the version of before comes back, and another program
+    // is installed if the cut came after the new one was put in place.
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    prepare_release(&writer);
+    writer.interrupt_activation();
+    drop(writer);
+    let finish = crate::first_update::finish_cut_update(&fixture.data, &fixture.binary).unwrap();
+    assert_eq!(
+        finish,
+        Finish::Done {
+            other_program: true
+        }
+    );
+    assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
+    fixture.assert_release(&fixture.writer(), true);
+
+    // Home has started: the start of Home does the rest.
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    drop(writer);
+    let finish = crate::first_update::finish_cut_update(&fixture.data, &fixture.binary).unwrap();
+    assert_eq!(finish, Finish::Home);
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+
+    // The computer has started again, so a claimed start cannot still run.
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    writer.claim_start(false).unwrap();
+    drop(writer);
+    let note = serde_json::json!({
+        "schema": "elastos.first-update/v1",
+        "binary": fixture.binary,
+        "boot": "before this start",
+        "parts": false
+    });
+    fs::write(
+        fixture.data.join("first-update.json"),
+        serde_json::to_vec(&note).unwrap(),
+    )
+    .unwrap();
+    let finish = crate::first_update::finish_cut_update(&fixture.data, &fixture.binary).unwrap();
+    assert_eq!(finish, Finish::Home);
+    let writer = fixture.writer();
+    let now = writer.restart_record().unwrap();
+    assert_eq!(
+        (now.phase, now.generation.as_str()),
+        (RestartPhase::CandidatePending, "")
+    );
+}
+
+/// System's updater takes up its own request again when nothing has started.
+#[test]
+fn system_goes_on_only_for_its_own_request_before_a_start() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    prepare_release(&writer);
+    drop(writer);
+    assert!(!InstallTransaction::system_goes_on(&fixture.data, &fixture.binary).unwrap());
+
+    let directory = fixture.data.join("update-controller");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("active-request.json"), b"{}").unwrap();
+    assert!(InstallTransaction::system_goes_on(&fixture.data, &fixture.binary).unwrap());
+
+    let writer = fixture.writer();
+    writer.prepare_restart(restart_plan()).unwrap();
+    drop(writer);
+    assert!(!InstallTransaction::system_goes_on(&fixture.data, &fixture.binary).unwrap());
+}

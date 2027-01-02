@@ -1551,7 +1551,11 @@ impl Provider for MockChainProvider {
     }
 }
 
-struct MockContentProvider;
+struct MockContentProvider {
+    /// Whether its publishes go into the process-wide list, which only tests that
+    /// hold `protected_content_gateway_mock_test_guard` may read or fill.
+    counted: bool,
+}
 
 const TWO_RUNTIME_LISTING_CID: &str = "bafybeibwzif2r5tn7z7cq4f5a2mmepmab4s4m5a2hqu5v4f4uzkd3t2u7m";
 
@@ -1941,10 +1945,10 @@ impl Provider for MockContentProvider {
                 }
             })),
             (Some("publish"), _, _) => {
-                mock_content_publish_requests()
-                    .lock()
-                    .unwrap()
-                    .push(request.clone());
+                if self.counted {
+                    let mut requests = mock_content_publish_requests().lock().unwrap();
+                    requests.push(request.clone());
+                }
                 // Whatever this mock publishes, it can serve back -- but only
                 // for a test that asked for it. Every publish here answers with
                 // the same CID, so recorded documents from different tests
@@ -3451,6 +3455,48 @@ impl Provider for MockPolicyBlockedExitProvider {
     }
 }
 
+/// The way out of a page closes at the second try only.
+struct MockExitThatClosesLate {
+    exit: MockAttachedExitProvider,
+    close_failures: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for MockExitThatClosesLate {
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.exit.handle(request).await
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        self.exit.schemes()
+    }
+
+    fn name(&self) -> &'static str {
+        self.exit.name()
+    }
+
+    async fn send_raw(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = |left: usize| left.checked_sub(1);
+        if request["op"] == "close_stream"
+            && self.close_failures.fetch_update(SeqCst, SeqCst, left).is_ok()
+        {
+            return Ok(json!({
+                "status": "error", "code": "close_stream_failed", "message": "not yet",
+            }));
+        }
+        let mut answer = self.exit.send_raw(request).await?;
+        if request["op"] == "open_stream" {
+            // As the real one says it: whose stream this is.
+            answer["data"]["principal_id"] = request["principal_id"].clone();
+        }
+        Ok(answer)
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for MockAttachedExitProvider {
     async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
@@ -3785,9 +3831,10 @@ impl Provider for MockBrowserEngineProvider {
                     .and_then(|value| value.as_bool()),
                 Some(false)
             );
+            // The disk is called encrypted exactly when its key comes with it.
             assert_eq!(
                 profile.get("encrypted").and_then(|value| value.as_bool()),
-                Some(false)
+                Some(request.pointer("/transport_secret/profile_disk_key").is_some())
             );
             assert_eq!(
                 profile.get("recoverable").and_then(|value| value.as_bool()),
@@ -4298,6 +4345,21 @@ impl Provider for MockReconciliatingBrowserEngineProvider {
                         "status": "error", "code": "launch_refused",
                         "message": "private engine diagnostic", "refusal": refusal,
                     }));
+                }
+                // As Browser's machine answers for a name that nobody has, for its
+                // own way out that is gone, and for a website that never answers.
+                for (page, why) in [
+                    ("no-website", "browser CDP navigation failed: net::ERR_EMPTY_RESPONSE"),
+                    ("no-way-out", "browser CDP navigation failed: net::ERR_PROXY_CONNECTION_FAILED"),
+                    ("no-answer", "browser initial navigation still reported timed out waiting for browser CDP response Page.navigate after Runtime route repair"),
+                    ("no-page", "timed out waiting for browser CDP response Runtime.evaluate"),
+                ] {
+                    if request["url"].as_str().is_some_and(|url| url.contains(page)) {
+                        return Ok(json!({
+                            "status": "error", "code": "engine_process_unavailable",
+                            "message": format!("Browser VM guest control HTTP 503: {why}"),
+                        }));
+                    }
                 }
                 if matches!(
                     self.failure,
@@ -5770,6 +5832,45 @@ impl MockWalletProvider {
         transaction_hash
     }
 
+    /// Another wallet sends the latest payment after its owner dismissed it here,
+    /// or said that it was not sent. It answers what the chain then has.
+    async fn send_latest_transaction_after_dismissal(&self, said_not_sent: bool) -> Value {
+        let hash = self.complete_latest_transaction_approval().await;
+        let mut approvals = self.approvals.lock().await;
+        let approval = approvals
+            .iter_mut()
+            .rev()
+            .find(|approval| approval["intent"] == "transaction_intent")
+            .expect("mock transaction approval");
+        approval["status"] = json!("rejected");
+        approval["approved_at"] = json!(crate::auth::now_ts());
+        approval["rejection_reason"] = json!(if said_not_sent {
+            elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON
+        } else {
+            elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON
+        });
+        if said_not_sent {
+            approval["wallet_outcome"] = json!("declined");
+        }
+        let result = approval["signed_result"].as_object_mut().unwrap();
+        result.remove("signed_transaction");
+        result.insert(
+            "schema".into(),
+            json!("elastos.wallet.external-transaction-result/v1"),
+        );
+        let payment = &approval["payload"];
+        json!({
+            "hash": hash,
+            "chainId": format!("0x{:x}", payment["chain_id"].as_u64().unwrap()),
+            "from": payment["from"],
+            "to": payment["to"],
+            "value": payment["value"],
+            "input": payment["data"],
+            "nonce": payment["nonce"],
+            "blockNumber": "0x2a",
+        })
+    }
+
     async fn send_legacy_raw(
         &self,
         request: &serde_json::Value,
@@ -6749,7 +6850,7 @@ impl MockWalletProvider {
                             && request["actor"] == "wallet");
                 // Like the Wallet itself: a signed payment stays signed.
                 if approval["status"] == "completed"
-                    && request["reason"] == elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON
+                    && elastos_wallet_contract::signed_payment_is_over(reason)
                 {
                     approval["rejection_reason"] = request["reason"].clone();
                     return Ok(json!({"status": "ok", "data": {"approval_request": approval.clone()}}));
@@ -7113,7 +7214,13 @@ impl MockWalletProvider {
                         "message": "validated Chain outcome authority does not match the approval"
                     }));
                 }
-                if approval.get("status").and_then(|value| value.as_str()) != Some("completed") {
+                // As the real one: signed here, or sent by another wallet after
+                // its owner had given it up.
+                let sent_after_given_up = approval["status"] == "rejected"
+                    && approval["connector_id"].is_string()
+                    && !approval["approved_at"].is_null()
+                    && approval["signed_result"].is_object();
+                if approval["status"] != "completed" && !sent_after_given_up {
                     return Ok(json!({
                         "status": "error",
                         "code": "invalid_request",

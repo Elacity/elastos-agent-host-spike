@@ -19,7 +19,7 @@ SCRIPT = REPO / "scripts/repeat-failed-test.py"
 # Lines of a real job log, with only the counts changed: 50 passed and 1 failed, three times a test that ran its own program
 # again, and four results that stand apart from their names.
 SPLIT = REPO / "scripts/fixtures/repeat-failed-test-split-result.txt"
-JOBS = ("lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-agents", "test-capsules")
+JOBS = ("lab-standin", "lab-operator-effects-macos", "test-elastos", "test-elastos-programs", "test-elastos-linked", "test-elastos-agents", "test-capsules")
 
 
 def load():

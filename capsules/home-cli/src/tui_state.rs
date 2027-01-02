@@ -131,8 +131,12 @@ impl TuiState {
         }
         let entries = app_entries(snapshot);
         let entry = entries.get(self.app_index.min(entries.len().saturating_sub(1)))?;
-        (entry.action_id.is_none() && entry.category == "Apps")
-            .then(|| format!("Open {} on the Desktop", entry.label))
+        (entry.action_id.is_none() && entry.category == say!("terminal.apps")).then(|| {
+            format!(
+                say!("terminal.open_label_on_the_desktop"),
+                label = entry.label
+            )
+        })
     }
 
     fn handle_mouse(&mut self, event: MouseEvent, cols: usize, snapshot: &HomeSnapshot) -> bool {

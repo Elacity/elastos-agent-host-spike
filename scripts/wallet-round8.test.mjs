@@ -27,7 +27,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(cons
     await pressSeen(wallet.locator('.connection-option').filter({hasText:kind}));
     if(kind==='WalletConnect'){
       await page.locator('.signin-dialog[data-state=pairing]').waitFor();
-      await page.locator('iframe[title=WalletConnect]').evaluate(frame=>frame.contentWindow.postMessage('fixture-pair','*'));
+      f.phone('fixture-pair');
     }
     await wallet.getByRole('button',{name:'Sign message',exact:true}).click();await wallet.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     await wallet.locator('.signin-dialog[data-state=passkey]').waitFor();

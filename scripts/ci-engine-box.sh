@@ -8,6 +8,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 binaries="${1:?binaries}" engine="${2:?engine archive}" model="${3:?model}" evidence="${4:?evidence folder}"
 shift 4
 mkdir -p "$evidence"
+# Assistant asks the model here, and it is a program since Home draws the apps itself.
+rustup target add wasm32-unknown-unknown
+scripts/build-component-capsule.sh capsules/assistant/sealed
 # Unix socket paths are short, so the throwaway Homes live directly in /tmp.
 root="$(mktemp -d /tmp/ebox.XXXXXX)"
 # Only a CI runner deletes the throwaway Homes; anywhere else they stay.

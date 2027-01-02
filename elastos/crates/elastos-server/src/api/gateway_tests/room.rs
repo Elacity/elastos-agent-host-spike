@@ -160,6 +160,7 @@ async fn room_session_bound_fixture(frame_lifetime: u64, outcome: &str, configur
     }
 }
 
+mod chat_app;
 mod contact_request;
 mod direct;
 
@@ -283,56 +284,6 @@ impl Provider for FixedTicketProvider {
             }
         }))
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn test_room_service_assets_serve() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
-    let app = gateway_router(test_state(dir.path()));
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/apps/chat-room/")
-                .header(HOST, "localhost:61180")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok()),
-        Some("text/html; charset=utf-8")
-    );
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("Chat"));
-
-    let wasm = app
-        .oneshot(
-            Request::builder()
-                .uri("/apps/chat-room/chat_room_ui_bg.wasm")
-                .header(HOST, "localhost:61180")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(wasm.status(), StatusCode::OK);
-    assert_eq!(
-        wasm.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok()),
-        Some("application/wasm")
-    );
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -791,8 +742,7 @@ async fn test_chat_room_session_start_connects_open_room_local_runtime() {
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = payload["route"].as_str().unwrap();
-    let token = test_launch_token_from_route(route);
+    let token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let response = app
         .oneshot(
@@ -840,8 +790,7 @@ async fn test_chat_room_join_link_create_returns_elastos_join_object() {
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = payload["route"].as_str().unwrap();
-    let token = test_launch_token_from_route(route);
+    let token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let start = app
         .clone()
@@ -927,8 +876,7 @@ async fn test_chat_room_join_link_create_rejects_caller_supplied_issuer_gateway(
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = payload["route"].as_str().unwrap();
-    let token = test_launch_token_from_route(route);
+    let token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let response = app
         .oneshot(
@@ -990,8 +938,7 @@ async fn test_chat_room_session_start_requires_active_local_member_for_seeded_ro
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = payload["route"].as_str().unwrap();
-    let token = test_launch_token_from_route(route);
+    let token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let denied = app
         .oneshot(
@@ -1049,8 +996,7 @@ async fn test_chat_room_session_start_connects_active_local_member() {
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = payload["route"].as_str().unwrap();
-    let token = test_launch_token_from_route(route);
+    let token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let response = app
         .oneshot(
@@ -1346,6 +1292,29 @@ async fn test_chat_room_configured_send_uses_signed_home_authority_and_scoped_po
     assert_eq!(poll["objects"].as_array().unwrap().len(), 1);
     assert_eq!(poll["objects"][0]["body"], "hello from collaboration");
     assert_eq!(poll["objects"][0]["from_current_session"], true);
+    // Chat's own search names it by the number that it has in Community.
+    let found = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/chat-room/find")
+        .header("x-elastos-home-token", token.as_str())
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"text":"collaboration"}"#))
+        .unwrap();
+    let found = app.clone().oneshot(found).await.unwrap();
+    assert_eq!(found.status(), StatusCode::OK);
+    let found = axum::body::to_bytes(found.into_body(), usize::MAX);
+    let found: serde_json::Value = serde_json::from_slice(&found.await.unwrap()).unwrap();
+    assert_eq!(
+        found["messages"],
+        json!([{
+            "id": first["seq"].to_string(),
+            "chat": "Community",
+            "from": "",
+            "mine": true,
+            "text": "hello from collaboration",
+            "at": poll["objects"][0]["created_at"],
+        }])
+    );
 
     let cookie_only_summary = app
         .clone()
@@ -1690,7 +1659,10 @@ async fn unconfigured_chat_room_access_policy_uses_strict_post_guard_decoding() 
 
 #[test]
 fn gateway_room_source_has_no_route_owned_resource_bridge() {
-    let source = include_str!("../gateway_room.rs");
+    let source = concat!(
+        include_str!("../gateway_room.rs"),
+        include_str!("../gateway_room/owner_answers.rs")
+    );
     for removed in [
         concat!("RoomTransport", "Bridge"),
         concat!("ROOM_", "TRANSPORT_"),
@@ -1703,7 +1675,12 @@ fn gateway_room_source_has_no_route_owned_resource_bridge() {
         assert!(!source.contains(removed), "stale route bridge: {removed}");
     }
 
-    let carrier_source = include_str!("../../carrier.rs");
+    let carrier_source = concat!(
+        include_str!("../../carrier.rs"),
+        include_str!("../../carrier/receipt_summaries.rs"),
+        include_str!("../../carrier/holder_announcements.rs"),
+        include_str!("../../carrier/gossip_cursor.rs"),
+    );
     assert!(
         !carrier_source.contains(concat!("room-sync", "-v1")),
         "retired Chat room-sync topic must be absent from Carrier source"
@@ -2105,7 +2082,7 @@ async fn test_chat_room_cookie_auth_prefers_home_room_session_over_browser_sessi
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let home_token = test_launch_token_from_route(payload["route"].as_str().unwrap());
+    let home_token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let native_session = app
         .clone()
@@ -2211,8 +2188,7 @@ async fn test_chat_room_shell_can_approve_browser_access_request() {
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let route = payload["route"].as_str().unwrap();
-    let home_token = test_launch_token_from_route(route);
+    let home_token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let request = app
             .clone()
@@ -3371,7 +3347,7 @@ async fn test_chat_contact_request_needs_configured_contacts() {
         .await
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let token = test_launch_token_from_route(payload["route"].as_str().unwrap());
+    let token = home_system::launched_or_issued(&payload, dir.path(), "chat-room", &authority);
 
     let response = app
         .oneshot(

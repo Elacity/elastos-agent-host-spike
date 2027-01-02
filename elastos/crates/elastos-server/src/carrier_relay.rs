@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Shared by every endpoint. The system resolver owns DNS; failure stays local
-/// to that policy. Irzhy reviews this choice before discovery is enabled.
+/// to that policy. Enable discovery only after policy review.
 pub(super) fn system_dns() -> iroh::dns::DnsResolver {
     system_dns_builder().build()
 }
@@ -1680,6 +1680,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_silent_relay_delays_only_the_outgoing_address() {
+        use super::super::{start_carrier_node_with_relay, CarrierGossipProvider};
+        use elastos_runtime::provider::Provider as _;
+        use futures_util::FutureExt as _;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::derive_did(&[75; 32]);
+        let start = start_carrier_node_with_relay(&key, &did, home.path().to_owned(), url);
+        let node = tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .unwrap()
+            .unwrap();
+        let peer = CarrierGossipProvider::new(node.gossip_state.clone());
+        let request = serde_json::json!({"op":"get_ticket"});
+        let mut outgoing = Box::pin(peer.send_raw(&request));
+        assert!(outgoing.as_mut().now_or_never().is_none());
+        let local = serde_json::json!({"op":"get_ticket","kept":true});
+        let answer = peer.send_raw(&local).now_or_never().unwrap().unwrap();
+        assert_eq!(answer["data"]["node_id"], node.endpoint.id().to_string());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(outgoing.await.unwrap()["status"], "ok");
+        tokio::time::resume();
+        assert_eq!(
+            peer.send_raw(&request).now_or_never().unwrap().unwrap()["status"],
+            "ok"
+        );
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_first_ticket_includes_the_answering_relay() {
+        use super::super::{
+            decode_ticket_endpoints, start_carrier_node_with_relay, CarrierGossipProvider,
+        };
+        use elastos_runtime::provider::Provider as _;
+        let (server, url) = real_relay().await;
+        let home = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::derive_did(&[234; 32]);
+        let node = start_carrier_node_with_relay(&key, &did, home.path().to_owned(), url.clone())
+            .await
+            .unwrap();
+        let peer = CarrierGossipProvider::new(node.gossip_state.clone());
+        let answer = peer
+            .send_raw(&serde_json::json!({"op":"get_ticket"}))
+            .await
+            .unwrap();
+        let endpoints = decode_ticket_endpoints(answer["data"]["ticket"].as_str().unwrap());
+        assert!(endpoints[0]
+            .relay_urls()
+            .any(|relay| relay.as_str() == url.as_str()));
+        node.shutdown().await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn pin_policy_rejects_foreign_explicit_dials() {
         let (pinned, pin) = real_relay().await;
         let (foreign, other) = real_relay().await;
@@ -1730,6 +1789,8 @@ mod tests {
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
                 module: None,
+                #[cfg(unix)]
+                same_computer: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[],
@@ -1826,6 +1887,8 @@ mod tests {
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
                 module: None,
+                #[cfg(unix)]
+                same_computer: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[],

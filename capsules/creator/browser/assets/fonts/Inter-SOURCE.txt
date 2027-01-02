@@ -1,0 +1,9 @@
+Inter Latin variable subset, Inter-latin-var.woff2
+Version 4.001, git-66647c0bb (embedded name table)
+Source https://github.com/rsms/inter/tree/66647c0bb
+Local subset https://github.com/elastos/elastos-runtime/blob/b3aa676704/capsules/_shared/fonts/Inter-latin-var.woff2
+SHA-256 c940764593d0fe5d596be327ca7558855e018039fb78509aa21921fd3644c3e4
+
+OFL.txt is the unchanged LICENSE from @fontsource/inter 5.1.1.
+The copyright matches the embedded font credit. The package supplies
+the licence. The binary is the Latin variable subset identified above.

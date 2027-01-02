@@ -12,7 +12,11 @@ use super::gateway_home_runtime::{
     stop_runtime_agent, stop_runtime_agent_for_cause, stop_runtime_agent_session,
 };
 use super::*;
-use crate::agents::{Caller, CodedRefusal, CreateRequest, Refused};
+use crate::agents::{Caller, CodedRefusal, Refused};
+
+#[path = "gateway_agent_identity.rs"]
+mod identity;
+pub(super) use identity::*;
 
 #[derive(Serialize)]
 struct CodedRefusalBody<'a> {
@@ -356,13 +360,6 @@ struct RetireRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RenameRequest {
-    agent_id: String,
-    display_name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActiveRequest {
     agent_id: String,
     active: bool,
@@ -385,8 +382,8 @@ impl AgentsOwner {
     }
 }
 
-/// The refusal every agent route gives a wallet sign-in. A wallet session has
-/// no passkey, and no wallet step-up policy for agent routes exists yet.
+/// The refusal every agent route gives an admin with a wallet session: it has no
+/// passkey, and no wallet step-up policy for agent routes exists yet.
 pub(in crate::api) const WALLET_SESSION_AGENT_REFUSAL: &str =
     "admin passkey required: a wallet sign-in cannot manage agents";
 
@@ -425,10 +422,10 @@ fn agents_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<Age
     let principal =
         crate::auth::load_principal_for_proof_binding(&state.data_dir, proof_binding_id)?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-    require_passkey_person(proof_binding_id, &principal)?;
     if !crate::auth::is_admin(&principal) {
         anyhow::bail!("admin passkey required");
     }
+    require_passkey_person(proof_binding_id, &principal)?;
     Ok(AgentsOwner { context, principal })
 }
 
@@ -523,6 +520,14 @@ pub(super) async fn agents_document(
             &owner.principal.principal_id,
             &request.agent_id,
         )?;
+        let root = &agent.record.localhost_root;
+        // The folder itself: the names in it. Like the list of agents, that
+        // takes no row in the audit, which keeps only the newest.
+        if request.path == "Documents" && request.content.is_none() {
+            let files = crate::object_store::agent_document_names(&state.data_dir, root)
+                .map_err(|_| Refused("agent documents cannot be listed".into()))?;
+            return Ok(serde_json::json!({"path": request.path, "files": files}));
+        }
         let details = serde_json::json!({"agent_id": request.agent_id,
             "operation": if request.content.is_some() { "write" } else { "read" }});
         let audit = |event, outcome| {
@@ -590,14 +595,14 @@ pub(super) async fn agents_document(
                 if missing {
                     return CodedRefusal {
                         code: "agent_document_missing",
-                        reason: "This file is not there.",
+                        reason: say!("server.this_file_is_not_there"),
                     }
                     .into();
                 }
-                Refused("Home could not open this file. It is damaged or too large.".into()).into()
+                Refused(say!("server.home_could_not_open_this_file_it_is_damaged").into()).into()
             })?;
             let content = String::from_utf8(bytes).map_err(|_| {
-                Refused("This file is not text, so Home cannot show it here.".into())
+                Refused(say!("server.this_file_is_not_text_so_home_cannot_show_it").into())
             })?;
             Ok(serde_json::json!({"path": request.path, "content": content}))
         })();
@@ -611,6 +616,68 @@ pub(super) async fn agents_document(
         )?;
         result
     })())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentScreenRequest {
+    agent_id: String,
+    #[serde(default)]
+    press: Option<AgentScreenPress>,
+}
+
+/// One of the screen's own buttons, on the screen that the owner looked at.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentScreenPress {
+    revision: u64,
+    action: String,
+}
+
+/// What a running agent shows its owner. It says what it waits for and how its
+/// last task ended. A press only tells the agent, and gives it no right.
+pub(super) async fn agents_screen(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    agents_response(agent_screen(&state, &headers, &body).await)
+}
+
+async fn agent_screen(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> anyhow::Result<serde_json::Value> {
+    let owner = agents_owner(state, headers)?;
+    let request: AgentScreenRequest = agents_request(body)?;
+    let agent = request.agent_id.as_str();
+    crate::agents::stored_agent_for_stop(&state.data_dir, &owner.principal.principal_id, agent)?;
+    let nothing = || serde_json::json!({"running": false, "revision": 0, "nodes": []});
+    let Some(runtime) = crate::api::agent_plane::plane_runtime(&state.data_dir) else {
+        return Ok(nothing());
+    };
+    let Some(session) = runtime.live_sessions_for_agent(agent).await.pop() else {
+        return Ok(nothing());
+    };
+    if let Some(press) = &request.press {
+        let gone = || Refused("this agent is not running".to_string());
+        let guests = runtime.component_guests().ok_or_else(gone)?;
+        guests
+            .press_v2_frame(Some(agent), &session, press.revision, &press.action)
+            .await
+            .map_err(|why| Refused(why.to_string()))?;
+    }
+    let mut screen = nothing();
+    screen["running"] = true.into();
+    if let Some(frame) = runtime.host_state().read_v2_frame(Some(agent), &session) {
+        let shown = crate::component::v2_frame_answer(&frame).map_err(|why| Refused(why.into()))?;
+        let mut shown: serde_json::Value = serde_json::from_slice(&shown)?;
+        for part in ["revision", "nodes"] {
+            screen[part] = shown[part].take();
+        }
+    }
+    Ok(screen)
 }
 
 /// The passkey step-up operation for turning agents on.
@@ -1313,58 +1380,6 @@ pub(super) async fn agents_disable(
     agents_response(disabled)
 }
 
-pub(super) async fn agents_create(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    agents_response(agents_owner(&state, &headers).and_then(|owner| {
-        let request: CreateRequest = agents_request(&body)?;
-        let admit = |agent_host: &str| {
-            crate::agent_admission::verify_agent_host(&state.data_dir, agent_host)
-        };
-        crate::agents::create(&state.data_dir, &owner.caller(), &request, admit, now_ts())
-    }))
-}
-
-/// Which installed apps an agent can be made from. It answers also while
-/// agents are off, so the page can say beside the switch that there are none.
-pub(super) async fn agents_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    agents_response(agents_owner(&state, &headers).map(|_| {
-        serde_json::json!({
-            "apps": crate::agent_admission::installed_agent_apps(&state.data_dir),
-        })
-    }))
-}
-
-pub(super) async fn agents_list(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    let owner = match agents_owner(&state, &headers) {
-        Ok(owner) => owner,
-        Err(error) => {
-            return agents_response(Err(error) as anyhow::Result<serde_json::Value>);
-        }
-    };
-    let _ = confirm_stopping_rows(&state.data_dir).await;
-    let live = live_agents(&state.data_dir).await;
-    agents_response((|| {
-        let agents = crate::agents::list(&state.data_dir, &owner.caller())?;
-        let mut rows = serde_json::json!(agents);
-        // Beside each agent stands how far it is with what it was allowed.
-        let owner_id = &owner.principal.principal_id;
-        let mut notes = super::gateway_inspect_actions::agent_plan_notes(&state.data_dir, owner_id);
-        for (row, agent) in rows.as_array_mut().into_iter().flatten().zip(&agents) {
-            if let Some(note) = notes.remove(agent.agent_id.as_str()) {
-                row["plan"] = serde_json::json!(note);
-            }
-            // Only an agent with a live session has this field.
-            if live.contains(&agent.agent_id) {
-                row["running"] = true.into();
-            }
-        }
-        Ok(serde_json::json!({ "agents": rows }))
-    })())
-}
-
 pub(super) async fn agents_retire(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -1504,23 +1519,6 @@ fn stop_is_a_refusal(error: &anyhow::Error) -> bool {
     text == crate::api::agent_plane::TASK_ENDED
         || text == "agent runtime is not running"
         || stop_found_no_live_guest(error)
-}
-
-pub(super) async fn agents_rename(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    agents_response(agents_owner(&state, &headers).and_then(|owner| {
-        let request: RenameRequest = agents_request(&body)?;
-        crate::agents::rename(
-            &state.data_dir,
-            &owner.caller(),
-            &request.agent_id,
-            &request.display_name,
-            now_ts(),
-        )
-    }))
 }
 
 /// A named refusal for turning one agent off, before any guest is stopped.

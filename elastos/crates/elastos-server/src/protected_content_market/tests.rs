@@ -194,6 +194,42 @@ fn sample_market_purchase_record() -> (String, RuntimeMarketItem, RuntimeMarketP
 }
 
 #[test]
+fn a_market_attempt_must_last_before_payment_and_on_retry() {
+    use elastos_common::durable_file::stop_after;
+
+    let dir = tempfile::tempdir().unwrap();
+    owner_only_dir(dir.path());
+    let (principal, item, record) = sample_market_purchase_record();
+    let create = || create_runtime_market_purchase(dir.path(), &record);
+    let mut answer = None;
+    assert!(stop_after(0, || answer = Some(create())).is_none());
+    assert!(answer.unwrap().is_err());
+    // The rename succeeded. A second press finds the same request and must
+    // still wait for the folders to reach disk before returning it.
+    assert!(runtime_market_purchase_path(dir.path(), &principal, &item)
+        .unwrap()
+        .is_file());
+    let mut retry = None;
+    assert!(stop_after(0, || retry = Some(create())).is_none());
+    assert!(retry.unwrap().is_err());
+    let by_item = || {
+        super::load_runtime_market_purchase_by_key(
+            dir.path(),
+            &principal,
+            &item.chain_namespace,
+            &item.ledger,
+            &item.token_id,
+        )
+    };
+    assert!(stop_after(0, by_item).is_none());
+    assert_eq!(by_item().unwrap().as_ref(), Some(&record));
+    let RuntimeMarketCreateOutcome::Existing(found) = create().unwrap() else {
+        panic!("the retry started a second purchase")
+    };
+    assert_eq!(*found, record);
+}
+
+#[test]
 fn market_purchase_round_trips_through_persist_and_load() {
     let dir = tempfile::tempdir().unwrap();
     owner_only_dir(dir.path());
@@ -247,7 +283,7 @@ fn load_runtime_market_purchase_refuses_symlinked_record() {
     assert!(load_runtime_market_purchase(dir.path(), &principal_id, &item).is_err());
 }
 
-// --- Fix round 1: path traversal via unvalidated item fields ---------------
+// --- Item paths stay under the purchase folder ---------------
 
 /// Recursively lists every regular file under `root`, relative to `root`.
 /// Used to prove a refused operation touched the filesystem nowhere at all,

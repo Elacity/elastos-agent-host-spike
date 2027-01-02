@@ -79,6 +79,8 @@ pub(super) fn create_pending_agent_plan_records(
         if model.is_none() && plan_steps::asks_model(step) {
             anyhow::bail!("this Home has no model for this agent plan");
         }
+        let marked = model.map(|model| plan_steps::model_of_step(model, &steps, records.len()));
+        let model = marked.as_ref();
         let operation = step["operation"].as_str().unwrap_or_default();
         let request_id = inspect_action_request_id(
             context.capsule_id,
@@ -118,6 +120,12 @@ pub(super) fn create_pending_agent_plan_records(
             agent_envelope: agent_envelope.clone(),
             part,
             model: model.cloned(),
+            owner_files: plan_steps::plan_files::OwnerFiles::of_step(
+                data_dir,
+                context.principal_id,
+                &steps,
+                records.len(),
+            ),
         };
         let request_binding = agent_plan_request_binding(&record)
             .ok_or_else(|| anyhow::anyhow!("agent plan requires a requester"))?;
@@ -128,6 +136,7 @@ pub(super) fn create_pending_agent_plan_records(
         record.request_binding = Some(request_binding);
         records.push(record);
     }
+    plan_steps::plan_files::check_card(&records)?;
     let open = super::store::load_agent_plan_records(data_dir)?;
     let open_ids: Vec<&str> = open
         .iter()
@@ -212,6 +221,12 @@ pub(super) fn agent_plan_request_binding(
     if let Some(model) = &record.model {
         body["model"] = json!({"id": model.offer_id, "title": model.title, "outside": model.outside,
                 "tokens": model.most_tokens, "revision": model.revision});
+        if model.leaves_home {
+            body["model"]["leaves_home"] = json!(true);
+        }
+    }
+    if let Some(files) = &record.owner_files {
+        body["owner_files"] = json!(files.bound());
     }
     Some(inspect_action_request_binding(
         &record.request_id,
@@ -267,9 +282,9 @@ pub(super) fn check_agent_signature(
         required: &["ed25519"],
         optional: &[],
     };
-    let checked = || -> anyhow::Result<bool> {
+    let checked = || -> anyhow::Result<Option<bool>> {
         let (Some(agent), Some(envelope)) = (&record.requester_id, &record.agent_envelope) else {
-            return Ok(false);
+            return Ok(None);
         };
         let (content, signer) = verify_envelope(
             &serde_json::to_vec(envelope)?,
@@ -289,20 +304,33 @@ pub(super) fn check_agent_signature(
             None => (1, 1),
         };
         let step = number.checked_sub(1).and_then(|at| steps.get(at));
-        Ok(
-            crate::agents::live_agent_did(data_dir, &record.principal_id, agent)? == Some(signer)
+        let owners = steps.iter().any(plan_steps::plan_files::names_owner_file);
+        let signed_by_it =
+            crate::agents::live_agent_signing_did(data_dir, &record.principal_id, agent)?
+                == Some(signer)
                 && signed == signed_content(&context, &signed["plan"], record.created_at)
                 && steps.len() == of
-                && step == Some(&record.request),
-        )
+                && step == Some(&record.request)
+                && (owners || record.owner_files.is_none());
+        Ok(signed_by_it.then_some(owners))
     };
     match checked() {
-        Ok(true) => Ok(()),
-        Ok(false) => anyhow::bail!(NOT_THE_AGENTS_PLAN),
+        Ok(Some(true)) if record.owner_files.is_none() => Err(plan_steps::plan_files::Older.into()),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => anyhow::bail!(NOT_THE_AGENTS_PLAN),
         Err(error) => {
             tracing::warn!("{NOT_THE_AGENTS_PLAN}: {error:#}");
             anyhow::bail!(NOT_THE_AGENTS_PLAN)
         }
+    }
+}
+
+/// The code of a step that `check_agent_signature` refused.
+pub(super) fn refused_code(why: &anyhow::Error) -> &'static str {
+    if why.is::<plan_steps::plan_files::Older>() {
+        plan_steps::plan_files::OLDER
+    } else {
+        "agent_signature_refused"
     }
 }
 
@@ -353,11 +381,13 @@ fn agent_plan_step(step: &Value) -> anyhow::Result<Value> {
     if let Some(field) = super::super::provider_proxy_runtime_metadata_field(&body) {
         anyhow::bail!("agent plan step request must not predeclare Runtime metadata field {field}");
     }
-    Ok(json!({
+    let typed = json!({
         "scheme": scheme,
         "operation": operation,
         "request": body,
-    }))
+    });
+    plan_steps::plan_files::check_step(&typed)?;
+    Ok(typed)
 }
 
 #[cfg(test)]

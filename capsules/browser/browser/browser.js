@@ -1,7 +1,8 @@
-import { navigateBrowserAddress } from "./browser-address-navigation.js?v=browser-20261113a";
+import "./words.js";
+import { navigateBrowserAddress } from "./browser-address-navigation.js?v=browser-20261230a";
 import { startBrowser } from "./browser-startup.js?v=browser-20261110c";
 import { observeBrowserStage, createBrowserFrameFence } from "./browser-resize.js?v=browser-20261031d";
-import { createBrowserLocationController } from "./browser-location.js?v=browser-20261224a";
+import { createBrowserLocationController } from "./browser-location.js?v=browser-20261230b";
 import {
   DEFAULT_URL,
   createRuntimeApi,
@@ -17,7 +18,7 @@ import {
 } from "./browser-clipboard.js?v=browser-20261022d";
 import {
   createHomeClipboardClient,
-} from "/apps/home/home-clipboard-client.js?v=home-20261111a";
+} from "/apps/home/home-clipboard-client.js?v=home-20261227a";
 import {
   createRuntimePageCleanupController,
   runtimePageOwner,
@@ -34,7 +35,7 @@ import {
   isMissingRuntimePageError,
   requestedDisplayMode,
 } from "./browser-status.js?v=browser-20261222a";
-import { createBrowserRemoteDisplay } from "./browser-remote-display.js?v=browser-20261224a";
+import { createBrowserRemoteDisplay } from "./browser-remote-display.js?v=browser-20261231a";
 import { engineChoiceHidden, renderServiceSelection } from "./browser-service-selection.js?v=browser-20261015a";
 
 const STATUS_TTL_MS = 4200;
@@ -51,7 +52,7 @@ const PAGE_HEARTBEAT_INTERVAL_MS = 60_000;
 const BROWSER_OPEN_POLL_INTERVAL_MS = 250;
 const BROWSER_OPEN_POLL_TIMEOUT_MS = 5 * 60_000;
 // While a window close waits for Runtime to settle an open, the frame repeats
-// "pending" this often; Home extends the close on each one (shell-windows.js).
+// "pending" this often; Home extends the close on each one.
 const HOME_CLOSE_PENDING_NOTICE_MS = 10_000;
 const WINDOW_CLOSE_OPEN_POLL_MS = 1_000;
 // Each ownership probe of a window close has its own deadline, so one hung
@@ -63,10 +64,10 @@ const PRODUCT_DISPLAY_MODE = "webrtc_remote_display";
 const GUARANTEE_MECHANISM_MICROVM = "mechanism_microvm";
 const GUARANTEE_OPERATOR_RBI = "operator_rbi";
 const GUARANTEE_POLICY_WEBVIEW = "policy_webview";
-const LOCAL_EXIT_LABEL = "This Home";
-const LOCAL_EXIT_SUMMARY = "Websites can see the address of the computer that runs Home.";
-const DEFAULT_ENGINE_LABEL = "Automatic";
-const DEFAULT_ENGINE_SUMMARY = "Browser chooses where to display pages.";
+const LOCAL_EXIT_LABEL = say("browser.this_home");
+const LOCAL_EXIT_SUMMARY = say("browser.websites_can_see_the_address_of_the_computer");
+const DEFAULT_ENGINE_LABEL = say("browser.automatic");
+const DEFAULT_ENGINE_SUMMARY = say("browser.browser_chooses_where_to_display_pages");
 const BROWSER_WINDOW_CLOSE_REQUEST_TYPE =
   "elastos.browser.window-close.request/v1";
 const BROWSER_WINDOW_CLOSE_RESULT_TYPE =
@@ -178,7 +179,7 @@ let currentRemoteExitId = "";
 
 function openInternetControl(target, query = {}) {
   if (!homeParentOrigin || window.top === window) {
-    showStatus("Open Inbox from Home to change this.", { sticky:true });
+    showStatus(say("browser.open_inbox_from_home_to_change_this"), { sticky:true });
     return;
   }
   window.top.postMessage({ type:"home:open-target", homeToken:launchToken, target, query }, homeParentOrigin);
@@ -225,7 +226,7 @@ function renderInternetConsent(consent) {
   statusNode.hidden = !allowed;
   setLoading(allowed && document.body.dataset.loading === "true");
   document.querySelector("#browser-internet-request").hidden = allowed;
-  document.querySelector("#browser-internet-value").textContent = `Opening websites: ${allowed ? "Allowed" : "Off"}`;
+  document.querySelector("#browser-internet-value").textContent = (allowed ? say("browser.opening_websites_allowed") : say("browser.opening_websites_off"));
   // Inbox has nothing about Browser for a guest, so nothing here sends them there.
   const askOwner = consent?.ask_owner === true;
   document.querySelector("#browser-internet-settings").hidden = askOwner;
@@ -243,18 +244,18 @@ function renderInternetConsent(consent) {
   statusNode.dataset.visible = "false";
   const waiting = consent?.status === "requested" && !expired;
   document.querySelector("#browser-internet-heading").textContent = off
-    ? "Browser is not allowed to open websites." : waiting && !askOwner
-    ? "Waiting for your answer." : "Browser can't open websites yet";
+    ? say("browser.browser_is_not_allowed_to_open_websites") : waiting && !askOwner
+    ? say("browser.waiting_for_your_answer") : say("browser.browser_cant_open_websites_yet");
   const hint = document.querySelector("#browser-internet-hint");
   hint.hidden = (off || waiting) && !askOwner && !internetWaitingForStop && !internetRequestError;
   hint.textContent = internetWaitingForStop
-    ? "Browser is still closing its websites. It asks you when that is done."
+    ? say("browser.browser_is_still_closing_its_websites_it_asks")
     : internetRequestError || (askOwner
       ? friendlyOpenError({ payload: { code: "browser_internet_owner_required" } })
-      : "Type a website address to open it.");
+      : say("browser.type_a_website_address_to_open_it"));
   const button = document.querySelector("#browser-internet-review");
   button.hidden = askOwner || !off && !waiting;
-  button.textContent = off ? "Open Inbox" : "Show the question";
+  button.textContent = off ? say("browser.open_inbox") : say("browser.show_the_question");
   button.dataset.off = String(off);
 }
 
@@ -304,7 +305,7 @@ async function requestInternetNavigation(value) {
           try {
             consent = await fetchJson("/api/apps/browser/internet", {signal:stopWaitSignal});
           } catch (error) {
-            if (stopWaitSignal.aborted) throw new Error("Browser is still closing its websites. Try again in a moment.");
+            if (stopWaitSignal.aborted) throw new Error(say.english("browser.browser_is_still_closing_its_websites_try"));
             throw error;
           }
         } while (consent.stop_pending === true);
@@ -416,6 +417,7 @@ const {
   clearAddressDraft,
   getCurrentUrl,
   isAddressEditing,
+  keepAddressDraft,
   markAddressDraftEdited,
   resetAddressToCurrent,
   setCurrentUrl,
@@ -427,7 +429,7 @@ function showStatus(message, { sticky = false, forMs = STATUS_TTL_MS } = {}) {
   statusNode.replaceChildren();
   const textNode = document.createElement("span");
   textNode.className = "browser-status-message";
-  textNode.textContent = message;
+  textNode.textContent = say.again(message);
   statusNode.append(textNode);
   const canCopy = Boolean(sticky && message && homeClipboard.canRequest());
   statusNode.dataset.copyable = canCopy ? "true" : "false";
@@ -435,19 +437,19 @@ function showStatus(message, { sticky = false, forMs = STATUS_TTL_MS } = {}) {
     const copyButton = document.createElement("button");
     copyButton.className = "browser-status-copy";
     copyButton.type = "button";
-    copyButton.textContent = "Copy";
-    copyButton.setAttribute("aria-label", "Copy Browser status message");
+    copyButton.textContent = say("browser.copy");
+    copyButton.setAttribute("aria-label", say("browser.copy_browser_status_message"));
     copyButton.addEventListener("click", async (event) => {
       event.preventDefault();
       event.stopPropagation();
       try {
-        await homeClipboard.writeText(message);
-        copyButton.textContent = "Copied";
+        await homeClipboard.writeText(textNode.textContent);
+        copyButton.textContent = say("browser.copied");
       } catch {
-        copyButton.textContent = "Copy failed";
+        copyButton.textContent = say("browser.copy_failed");
       }
       window.setTimeout(() => {
-        copyButton.textContent = "Copy";
+        copyButton.textContent = say("browser.copy");
       }, 1200);
     });
     statusNode.append(copyButton);
@@ -472,7 +474,7 @@ function browserAuthorityRenewalRequestId() {
       (byte) => byte.toString(16).padStart(2, "0"),
     ).join("")}`;
   }
-  throw new Error("Browser requires browser crypto for authority renewal");
+  throw new Error(say.english("browser.browser_requires_browser_crypto_for_authority"));
 }
 
 function clearBrowserAuthorityRenewalRequest() {
@@ -600,7 +602,7 @@ function requestHomeRelaunch(reason) {
   }
   relaunchRequested = true;
   browserAuthorityRenewalAttempts = 0;
-  showStatus(reason || "Browser session expired. Reopening from Home...", {
+  showStatus(reason || say("browser.browser_session_expired_reopening_from_home"), {
     sticky: true,
   });
   try {
@@ -610,7 +612,7 @@ function requestHomeRelaunch(reason) {
   } catch (_error) {
     clearBrowserAuthorityRenewalRequest();
     relaunchRequested = false;
-    showStatus("Browser session could not be refreshed.", { sticky: true });
+    showStatus(say("browser.browser_session_could_not_be_refreshed"), { sticky: true });
     return false;
   }
 }
@@ -931,14 +933,14 @@ const runtimePageCleanup = createRuntimePageCleanupController({
       !unloadCleanupStarted
     ) {
       showStatus(
-        "Runtime closed the Browser session, but the profile save failed. You can open the address again.",
+        say("browser.runtime_closed_the_browser_session_but_the"),
         { sticky: true },
       );
       return;
     }
     if (applied && failure && !unloadCleanupStarted) {
       showStatus(
-        "Runtime confirmed the failed Browser session closed. You can open the address again or choose another Browser Engine.",
+        say("browser.runtime_confirmed_the_failed_browser_session"),
         { sticky: true },
       );
       return;
@@ -949,7 +951,7 @@ const runtimePageCleanup = createRuntimePageCleanupController({
       !unloadCleanupStarted
     ) {
       showStatus(
-        "Runtime confirmed the Browser session closed after cleanup reconciliation. Refresh Browser to open a new session.",
+        say("browser.runtime_confirmed_the_browser_session_closed"),
         { sticky: true },
       );
     }
@@ -986,9 +988,11 @@ async function closeRuntimePage(
 
 function runtimeOwnedFailureSummary(kind) {
   if (kind === "viewer_elsewhere") {
-    return "Browser shows websites only on the computer that runs Home. On that computer, close this Browser window, then open Browser again.";
+    return say("browser.browser_shows_websites_only_on_the_computer");
   }
-  return "This page stopped working. Close this Browser window, then open Browser again.";
+  if (kind === "viewer_no_h264") return say("browser.this_web_browser_cannot_show_websites_no_h264");
+  if (kind === "viewer_no_picture_format") return say("browser.this_web_browser_cannot_show_websites");
+  return say("browser.this_page_stopped_working_close_this_browser");
 }
 
 async function failRuntimeOwnedPage(kind, message) {
@@ -1017,7 +1021,7 @@ async function failRuntimeOwnedPage(kind, message) {
 
 function cleanupPendingError(outcome) {
   const error = new Error(
-    "Browser cleanup is pending. Runtime has not confirmed a terminal close; the existing page is retained and no replacement will open.",
+    say.english("browser.browser_cleanup_is_pending_runtime_has_not"),
   );
   error.cleanupOutcome = outcome;
   return error;
@@ -1157,7 +1161,7 @@ async function closeHomeBrowserWindow(message) {
           homeWindowTerminalCloseConfirmed = true;
         } else {
           showStatus(
-            "Runtime ownership is not settled. Close Browser again to retry.",
+            say("browser.runtime_ownership_is_not_settled_close"),
             { sticky: true },
           );
         }
@@ -1204,7 +1208,7 @@ async function closeHomeBrowserWindow(message) {
         owner,
       });
       showStatus(
-        "Runtime cleanup is pending. Close Browser again to retry.",
+        say("browser.runtime_cleanup_is_pending_close_browser"),
         { sticky: true },
       );
     }
@@ -1217,7 +1221,7 @@ async function closeHomeBrowserWindow(message) {
       pendingHomeWindowCloseDelivery = null;
     }
     showStatus(
-      "Runtime cleanup could not be confirmed. Close Browser again to retry.",
+      say("browser.runtime_cleanup_could_not_be_confirmed_close"),
       { sticky: true },
     );
     await postHomeBrowserWindowCloseResult(message, owner, null, _error);
@@ -1464,7 +1468,7 @@ function settleRemoteDisplayFailure(
     closeRemoteDisplay();
     showStatus(failureKind === "viewer_elsewhere"
       ? runtimeOwnedFailureSummary(failureKind)
-      : "The Browser display could not reconnect. Reload Browser to retry.", { sticky: true });
+      : say("browser.the_browser_display_could_not_reconnect"), { sticky: true });
     return Promise.resolve();
   }
   return failRuntimeOwnedPage(failureKind, message);
@@ -1558,12 +1562,12 @@ async function fetchPageStatus({
     status?.schema !== "elastos.browser.page-status/v1" ||
     status.page_id !== currentPage.page_id
   ) {
-    const error = new Error("Browser could not read the page status.");
+    const error = new Error(say.english("browser.browser_could_not_read_the_page_status"));
     error.runtimeOwnedFailureKind = "malformed_response";
     throw error;
   }
   if (status.direct_network !== false) {
-    const error = new Error("Browser reported an unsafe network setup.");
+    const error = new Error(say.english("browser.browser_reported_an_unsafe_network_setup"));
     error.runtimeOwnedFailureKind = "malformed_response";
     throw error;
   }
@@ -1594,41 +1598,24 @@ function handleFileChooserFromStatus(status) {
   }
   lastLibraryFilePickerRequestId = chooser.request_id;
   libraryPickerRequest = { requestId: chooser.request_id, pageId: currentPage?.page_id, consumed: false };
-  showStatus("Choose a Library item for Browser.");
   openLibraryFilePicker();
 }
 
+// The Browser app has its own file button. This earlier page cannot receive
+// a selection from the Library app. Retire the request once per page.
 function openLibraryFilePicker() {
-  if (!window.parent || window.parent === window) {
-    showStatus("Open Library from Home to choose a Browser file.", {
-      sticky: true,
-    });
-    return false;
-  }
-  window.top.postMessage(
-    {
-      type: "home:open-target",
-      homeToken: launchToken,
-      target: "library",
-      requestId: libraryPickerRequest?.requestId,
-      documentNonce: libraryPickerDocumentNonce,
-      query: {
-        mode: "attach",
-        returnTarget: "browser",
-      },
-    },
-    homeParentOrigin,
-  );
-  return true;
+  libraryPickerRequest.consumed = true;
+  showStatus(say("browser.open_the_browser_app_to_choose_a_file"), { sticky: true });
+  return false;
 }
 
 function fileNameFromLibraryPayload(payload) {
-  const name = String(payload?.fileName || payload?.title || "Library item")
+  const name = String(payload?.fileName || payload?.title || say("browser.library_item"))
     .replace(/[\0\r\n]/g, "")
     .split(/[\\/]/)
     .pop()
     .trim();
-  return name || "Library item";
+  return name || say("browser.library_item");
 }
 
 async function base64FromBlob(blob) {
@@ -1648,11 +1635,11 @@ async function handleLibraryFilePickerSelection(payload) {
       !payload?.pickerId || !payload?.deliveryId || currentPage?.page_id !== request.pageId) return false;
   request.consumed = true;
   if (!payload?.blob || typeof payload.blob.arrayBuffer !== "function") {
-    showStatus("Library did not return file bytes for Browser.", { sticky: true });
+    showStatus(say("browser.library_did_not_return_file_bytes_for_browser"), { sticky: true });
     return false;
   }
   if (payload.blob.size > LIBRARY_FILE_PICKER_MAX_BYTES) {
-    showStatus("Browser file picker accepts Library items up to 16 MiB.", {
+    showStatus(say("browser.browser_file_picker_accepts_library_items_up"), {
       sticky: true,
     });
     return false;
@@ -1660,7 +1647,7 @@ async function handleLibraryFilePickerSelection(payload) {
   const fileName = fileNameFromLibraryPayload(payload);
   const contentBase64 = await base64FromBlob(payload.blob);
   if (libraryPickerRequest !== request || currentPage?.page_id !== request.pageId) return false;
-  showStatus(`Inserting ${fileName}...`);
+  showStatus(say("browser.inserting_file_name", { fileName }));
   const response = await sendBrowserInput(
     {
       type: "file_upload",
@@ -1678,7 +1665,7 @@ async function handleLibraryFilePickerSelection(payload) {
   if (libraryPickerRequest !== request || currentPage?.page_id !== request.pageId ||
       response?.accepted !== true || response?.file_upload?.request_id !== request.requestId) return false;
   lastLibraryFilePickerRequestId = "";
-  showStatus(`Inserted ${fileName}.`);
+  showStatus(say("browser.inserted_file_name", { fileName }));
   return true;
 }
 
@@ -1686,7 +1673,7 @@ async function handlePageObservationFailure(error, owner) {
   if (unloadCleanupStarted || !sameRuntimePageOwner(currentRuntimePageOwner(), owner)) return false;
   if (requestFreshRuntimeAuthority(error)) return false;
   if (error.runtimeTransportFailure === true) {
-    showStatus("Connection interrupted. Browser is reconnecting.");
+    showStatus(say("browser.connection_interrupted_browser_is"));
     return true;
   }
   await failRuntimeOwnedPage(
@@ -1826,7 +1813,7 @@ function syncViewFromResponse(response, { dimensions = true } = {}) {
   if (response && Object.hasOwn(response, "page_question")) {
     pageQuestion.show(response.page_question);
     if (response.page_question && response.accepted === false) {
-      showStatus("Answer the question on this page first.");
+      showStatus(say("browser.answer_the_question_on_this_page_first"));
     }
   }
   if (typeof response?.can_go_back === "boolean") {
@@ -1912,7 +1899,7 @@ async function sendBrowserInput(
   }
   const queue = browserInputQueue;
   if (queue.pending >= MAX_PENDING_BROWSER_INPUTS) {
-    throw new Error("Browser input is busy. Check the page before typing again.");
+    throw new Error(say.english("browser.browser_input_is_busy_check_the_page_before"));
   }
   queue.pending += 1;
   // Runtime text insertion must settle before a later key or pointer action.
@@ -1921,7 +1908,7 @@ async function sendBrowserInput(
       return;
     }
     if (queue.failed) {
-      throw new Error("Browser input was canceled after a failed operation.");
+      throw new Error(say.english("browser.browser_input_was_canceled_after_a_failed"));
     }
     // Moves of a drag that already ended must not re-press the guest button.
     if (isStale?.()) {
@@ -1998,7 +1985,7 @@ async function awaitDatachannelInputSettled() {
       (remoteDisplay?.currentInputChannelGeneration?.() ?? 0) !== datachannelSendGeneration
     ) {
       lastDatachannelInputAt = 0;
-      throw new Error("Browser input is still being delivered. Check the page before typing again.");
+      throw new Error(say.english("browser.browser_input_is_still_being_delivered_check"));
     }
     if (Number(remoteDisplay?.inputBufferedAmount?.() || 0) > 0) {
       datachannelDrainedAt = 0;
@@ -2013,7 +2000,7 @@ async function awaitDatachannelInputSettled() {
       return;
     }
     if (now >= deadline) {
-      throw new Error("Browser input is still being delivered. Check the page before typing again.");
+      throw new Error(say.english("browser.browser_input_is_still_being_delivered_check"));
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -2043,7 +2030,7 @@ async function dispatchBrowserInput(
     !requiresRuntimeRoute
   ) {
     if (!remoteDisplay?.inputChannelOpen()) {
-      throw new Error("Browser remote-display input channel is not open.");
+      throw new Error(say.english("browser.browser_remote_display_input_channel_is_not"));
     }
     remoteDisplay.sendInputMessages(encodeDatachannelInput(event));
     noteDatachannelSend();
@@ -2077,7 +2064,7 @@ async function dispatchBrowserInput(
       if (!sameRuntimePageOwner(currentRuntimePageOwner(), inputOwner)) {
         return;
       }
-      recoverMissingRuntimePage(error, "Browser session was released.");
+      recoverMissingRuntimePage(error, say("browser.browser_session_was_released"));
       throw error;
     }
     if (!sameRuntimePageOwner(currentRuntimePageOwner(), inputOwner)) {
@@ -2085,7 +2072,7 @@ async function dispatchBrowserInput(
     }
     if (event?.type === "file_upload" &&
         (currentPage?.page_id !== inputPageId || libraryPickerRequest?.requestId !== event.request_id)) {
-      throw new Error("The Browser file request changed. Check the page before trying again.");
+      throw new Error(say.english("browser.the_browser_file_request_changed_check_the"));
     }
     if (event?.type === "resize" && response?.resize_error) return response;
     handleFileChooserFromStatus(response);
@@ -2102,7 +2089,7 @@ async function dispatchBrowserInput(
       focusRemoteInput();
     }
     if (response?.accepted !== true && !response?.actual_url && !response?.file_chooser) {
-      throw new Error("Browser could not send that input.");
+      throw new Error(say.english("browser.browser_could_not_send_that_input"));
     }
     return response;
   }
@@ -2162,7 +2149,7 @@ async function commitBrowserAuthority(event) {
   let ok = false;
   try {
     if (unloadCleanupStarted || homeWindowCloseInFlight || homeWindowTerminalCloseConfirmed || unsettledRuntimeOpen) {
-      throw new Error("Browser could not continue. Try again in a moment.");
+      throw new Error(say.english("browser.browser_could_not_continue_try_again_in_a"));
     }
     // Old-launch observations cannot retire a page during credential renewal.
     stopPageStatusPolling();
@@ -2172,7 +2159,7 @@ async function commitBrowserAuthority(event) {
       { signal: AbortSignal.timeout(10000) });
     const previousSummary = browserSummary || await window.__elastosBrowserRestoreBoot?.summaryPromise;
     if (!previousSummary?.principal_id || summary?.principal_id !== previousSummary.principal_id) {
-      throw new Error("Home could not confirm your account. Close Browser, then open it again from Home.");
+      throw new Error(say.english("browser.home_could_not_confirm_your_account_close"));
     }
     const launchIdentity = token => {
       try {
@@ -2182,10 +2169,10 @@ async function commitBrowserAuthority(event) {
     };
     const previousIdentity = launchIdentity(launchToken);
     if (!previousIdentity || previousIdentity !== launchIdentity(data.freshHomeToken)) {
-      throw new Error("Home could not refresh Browser. Close it, then open it again from Home.");
+      throw new Error(say.english("browser.home_could_not_refresh_browser_close_it_then"));
     }
     if (unloadCleanupStarted || homeWindowCloseInFlight || homeWindowTerminalCloseConfirmed) {
-      throw new Error("Browser is closing or has closed.");
+      throw new Error(say.english("browser.browser_is_closing_or_has_closed"));
     }
     launchToken = data.freshHomeToken;
     setLaunchToken(launchToken);
@@ -2216,7 +2203,7 @@ window.addEventListener("message", (event) => {
   if (event.source === window.top && event.origin === homeParentOrigin &&
       event.data?.type === "elastos.home.authority.request/v1" && event.data.homeToken === launchToken &&
       Object.keys(event.data).sort().join(",") === "homeToken,type") {
-    requestHomeRelaunch("Renewing Browser session");
+    requestHomeRelaunch(say("browser.renewing_browser_session"));
     return;
   }
 
@@ -2336,8 +2323,8 @@ function selectedBrowserEngine(summary = browserSummary) {
 
 function browserEngineKindLabel(engine) {
   const substrate = String(engine?.backing_substrate || "").toLowerCase();
-  if (["remote_operator_vm", "operator_rbi"].includes(substrate)) return "Another computer";
-  return ["local_microvm", "host_policy_webview"].includes(substrate) ? "This computer" : "Page display";
+  if (["remote_operator_vm", "operator_rbi"].includes(substrate)) return say("browser.another_computer");
+  return ["local_microvm", "host_policy_webview"].includes(substrate) ? say("browser.this_computer") : say("browser.page_display");
 }
 
 function browserEngineLabel(adapterId = selectedBrowserEngineId) {
@@ -2347,7 +2334,7 @@ function browserEngineLabel(adapterId = selectedBrowserEngineId) {
   const engine = visibleBrowserEngines(browserSummary).find(
     (candidate) => candidate.id === adapterId,
   );
-  return engine ? engine.display_name || engine.label || browserEngineKindLabel(engine) : "Selected page display";
+  return engine ? engine.display_name || engine.label || browserEngineKindLabel(engine) : say("browser.selected_page_display");
 }
 
 function browserEngineSummary(engine) {
@@ -2363,16 +2350,16 @@ function updateSettingsTitle() {
   }
   const engineText = engineSummaryNode?.textContent || DEFAULT_ENGINE_SUMMARY;
   const exitText = exitSummaryNode?.textContent || LOCAL_EXIT_SUMMARY;
-  settingsButton.title = `Browser settings: ${engineText} ${exitText}`;
+  settingsButton.title = say("browser.browser_settings_engine_text_exit_text", { engineText, exitText });
 }
 
 function remoteCarrierExitLabel(exit) {
   const name = String(exit?.contact_name || exit?.display_name || exit?.label || "").trim();
-  return name || "Another connection";
+  return name || say("browser.another_connection");
 }
 
 function remoteCarrierExitSummary(_exit) {
-  return "Websites can see the address of the connection Browser uses.";
+  return say("browser.websites_can_see_the_address_of_the");
 }
 
 function browserExitLabel(remoteExitId = selectedRemoteExitId) {
@@ -2382,7 +2369,7 @@ function browserExitLabel(remoteExitId = selectedRemoteExitId) {
   const exit = visibleRemoteCarrierExits(browserSummary).find(
     (candidate) => candidate.id === remoteExitId,
   );
-  return exit ? remoteCarrierExitLabel(exit) : "Another connection";
+  return exit ? remoteCarrierExitLabel(exit) : say("browser.another_connection");
 }
 
 function syncExitSelect(summary) {
@@ -2395,12 +2382,12 @@ function syncExitSelect(summary) {
     selectedId: selectedRemoteExitId,
     defaultLabel: LOCAL_EXIT_LABEL,
     labelForService: remoteCarrierExitLabel,
-    unavailableLabel: "Selected connection (unavailable)",
+    unavailableLabel: say("browser.selected_connection_unavailable"),
   });
   const summaryText = selectedExit
     ? remoteCarrierExitSummary(selectedExit)
     : selectedRemoteExitId
-    ? "The selected connection is unavailable. Choose another connection."
+    ? say("browser.the_selected_connection_is_unavailable_choose")
     : LOCAL_EXIT_SUMMARY;
   if (exitSummaryNode) {
     exitSummaryNode.textContent = summaryText;
@@ -2418,11 +2405,11 @@ function syncEngineSelect(summary) {
     selectedId: selectedBrowserEngineId,
     defaultLabel: DEFAULT_ENGINE_LABEL,
     labelForService: (engine) => engine.display_name || engine.label || browserEngineKindLabel(engine),
-    unavailableLabel: "Selected page display (unavailable)",
+    unavailableLabel: say("browser.selected_page_display_unavailable"),
   });
   if (engineSummaryNode) {
     engineSummaryNode.textContent = selectedBrowserEngineId && !selectedEngine
-      ? "The selected page display is unavailable. Choose another display."
+      ? say("browser.the_selected_page_display_is_unavailable")
       : browserEngineSummary(selectedEngine);
   }
   const hidden = engineChoiceHidden(engines, selectedBrowserEngineId);
@@ -2553,14 +2540,14 @@ function browserOpenJobError(status) {
   const message =
     error.message ||
     error.error ||
-    "Browser Engine failed to start cleanly. Refresh Browser, or choose another Browser Engine.";
+    say("browser.browser_engine_failed_to_start_cleanly_4");
   const next = new Error(message);
   next.status = error.http_status || 500;
   next.payload = error;
   return next;
 }
 
-async function waitForRuntimeOpen(response, signal = null) {
+async function waitForRuntimeOpen(response, signal, startedAt) {
   if (response?.schema === "elastos.browser.open-result/v1") {
     return response;
   }
@@ -2571,22 +2558,24 @@ async function waitForRuntimeOpen(response, signal = null) {
     return response;
   }
   // Not the clock: it can be put back, and the seconds on the screen with it.
-  const startedAt = performance.now();
-  while (performance.now() - startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS) {
+  const remaining = () => BROWSER_OPEN_POLL_TIMEOUT_MS - (performance.now() - startedAt);
+  while (remaining() > 0) {
     const elapsedSeconds = Math.round((performance.now() - startedAt) / 1000);
     showStatus(
       elapsedSeconds >= BROWSER_OPEN_ELAPSED_VISIBLE_SECONDS
-        ? `Starting Browser… ${elapsedSeconds}s`
-        : "Starting Browser…",
+        ? say("browser.starting_browser_elapsed_seconds_s", { elapsedSeconds })
+        : say("browser.starting_browser"),
       { sticky: true },
     );
-    await wait(BROWSER_OPEN_POLL_INTERVAL_MS);
+    await wait(Math.min(BROWSER_OPEN_POLL_INTERVAL_MS, remaining()));
+    if (remaining() <= 0) break;
     if (signal?.aborted) {
-      throw new Error("Browser window is closing.");
+      throw new Error(say.english("browser.browser_window_is_closing"));
     }
     const status = await fetchJson(response.status_url, { method: "GET", signal });
+    if (remaining() <= 0) break;
     if (status?.schema !== "elastos.browser.open-status/v1") {
-      throw new Error("Browser did not finish starting.");
+      throw new Error(say.english("browser.browser_did_not_finish_starting"));
     }
     if (status.status === "completed") {
       return status.result;
@@ -2596,7 +2585,7 @@ async function waitForRuntimeOpen(response, signal = null) {
     }
   }
   throw new Error(
-    "Browser Engine startup is still pending. Refresh Browser, or choose another Browser Engine.",
+    say.english("browser.browser_engine_startup_is_still_pending"),
   );
 }
 
@@ -2631,7 +2620,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
   const isEngineSwitch =
     Boolean(currentPage?.page_id) && browserEngineId !== currentBrowserEngineId;
   setLoading(true);
-  showStatus(`Opening ${visibleAddress} using ${engineLabel} and ${exitLabel}...`, {
+  showStatus(say("browser.opening_visible_address_using_engine_label", { visibleAddress, engineLabel, exitLabel }), {
     sticky: true,
   });
   let openedOwner = null;
@@ -2650,10 +2639,10 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
     if (previousPage?.page_id || stalePage?.page_id) {
       showStatus(
         isExitSwitch
-          ? "Closing the current page before changing connection..."
+          ? say("browser.closing_the_current_page_before_changing")
           : isEngineSwitch
-            ? "Closing current Browser session before switching Browser Engine..."
-          : "Closing previous Browser page...",
+            ? say("browser.closing_current_browser_session_before")
+          : say("browser.closing_previous_browser_page"),
         { sticky: true },
       );
     }
@@ -2672,7 +2661,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
       !sameRuntimePageOwner(ownerAfterClose, previousOwner)
     ) {
       throw new Error(
-        "Browser ownership changed while cleanup was pending. No replacement page was opened.",
+        say.english("browser.browser_ownership_changed_while_cleanup_was"),
       );
     }
     if (currentPage?.page_id) {
@@ -2686,12 +2675,12 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
     lastRequestedUrl = nextUrl;
     clearAddressDraft();
     setCurrentUrl(nextUrl, { blur: true });
-    showStatus(`Opening ${engineLabel} with ${exitLabel}...`, {
+    showStatus(say("browser.opening_engine_label_with_exit_label", { engineLabel, exitLabel }), {
       sticky: true,
     });
     const body = {
       url: nextUrl,
-      reason: "open browser page",
+      reason: say("browser.open_browser_page"),
       viewer: browserViewerSettings(),
       display_mode: displayMode,
       guarantee_level: guaranteeLevel,
@@ -2713,36 +2702,53 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
       startedAt: performance.now(),
     };
     if (networkAbort.signal.aborted) {
-      throw new Error("Browser window is closing.");
+      throw new Error(say.english("browser.browser_window_is_closing"));
     }
     runtimePostStarted = true;
     runtimeOwnershipTerminallyAbsent = false;
     unsettledRuntimeOpen = openSettlement;
-    let accepted;
+    // The POST and all status bodies share one deadline. Close keeps its
+    // own signal and the settlement even if a response never finishes.
+    const startup = new AbortController();
+    const cancel = () => startup.abort();
+    networkAbort.signal.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(cancel, BROWSER_OPEN_POLL_TIMEOUT_MS);
+    let response;
     try {
-      accepted = await fetchJson("/api/apps/browser/open", {
-        method: "POST",
-        body,
-        signal: networkAbort.signal,
-      });
+      let accepted;
+      try {
+        accepted = await fetchJson("/api/apps/browser/open", {
+          method: "POST",
+          body,
+          signal: startup.signal,
+        });
+      } catch (error) {
+        settleInitialRuntimeOpenPostFailure(openSettlement, error);
+        throw error;
+      }
+      if (
+        accepted?.schema === "elastos.browser.open-accepted/v1" &&
+        typeof accepted.status_url === "string"
+      ) {
+        openSettlement.statusUrl = accepted.status_url;
+      }
+      response = await waitForRuntimeOpen(accepted, startup.signal, openSettlement.startedAt);
     } catch (error) {
-      settleInitialRuntimeOpenPostFailure(openSettlement, error);
+      if (startup.signal.aborted && !networkAbort.signal.aborted && !error.status) {
+        throw new Error(say.english("browser.browser_engine_startup_is_still_pending"));
+      }
       throw error;
+    } finally {
+      clearTimeout(timer);
+      networkAbort.signal.removeEventListener("abort", cancel);
     }
-    if (
-      accepted?.schema === "elastos.browser.open-accepted/v1" &&
-      typeof accepted.status_url === "string"
-    ) {
-      openSettlement.statusUrl = accepted.status_url;
-    }
-    const response = await waitForRuntimeOpen(accepted, networkAbort.signal);
     const openedPage = runtimeOpenResultPage(response);
     if (!openedPage) {
-      throw new Error("Browser did not open the page.");
+      throw new Error(say.english("browser.browser_did_not_open_the_page"));
     }
     openSettlement.page = openedPage;
     if (remoteExitId && response?.stream_session?.backend !== remoteExitId) {
-      throw new Error("Browser could not use the selected connection.");
+      throw new Error(say.english("browser.browser_could_not_use_the_selected_connection"));
     }
     currentPage = openedPage;
     browserInternetInterrupted = false;
@@ -2766,7 +2772,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
     canGoBack = false;
     canGoForward = false;
     updateMetricsNode(null);
-    showStatus("Browser session ready. Connecting display...", {
+    showStatus(say("browser.browser_session_ready_connecting_display"), {
       sticky: true,
     });
     const actualUrl = openedPage.actual_url || openedPage.url || nextUrl;
@@ -2776,7 +2782,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
     });
     if (currentDisplayMode !== "webrtc_remote_display") {
       throw new Error(
-        `Browser display mode ${currentDisplayMode || "none"} is not supported by this host.`,
+        say.english("browser.browser_display_mode_current_display_mode_is", { currentDisplayMode: currentDisplayMode || "none" }),
       );
     }
     // Signaling stays cancellable by Close until the display is connected.
@@ -2786,7 +2792,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
     startPageStatusPolling();
     startPageHeartbeat();
     if (!remoteDisplay.isTrackReady()) {
-      showStatus("Remote display negotiated. Waiting for video...", {
+      showStatus(say("browser.remote_display_negotiated_waiting_for_video"), {
         sticky: true,
       });
     }
@@ -2810,8 +2816,9 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
       if (outcome?.state !== "terminal") {
         throw cleanupPendingError(outcome);
       }
-      throw new Error(
-        "Runtime confirmed the failed Browser session closed. You can open the address again or choose another Browser Engine.",
+      throw new Error(error.runtimeOwnedFailureKind?.startsWith("viewer_no_")
+        ? runtimeOwnedFailureSummary(error.runtimeOwnedFailureKind)
+        : say.english("browser.runtime_confirmed_the_failed_browser_session"),
       );
     }
     if (isAuthoritySessionError(error) && requestHomeRelaunch(friendlyOpenError(error))) {
@@ -2830,7 +2837,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
 async function navigateAddress(value) {
   return navigateBrowserAddress({
     browserInternetAllowed, requestInternetNavigation, normalizeUrl, currentBrowserUrl,
-    sameBrowserStreamTarget, clearAddressDraft, currentPage, browserInternetInterrupted,
+    sameBrowserStreamTarget, clearAddressDraft, keepAddressDraft, currentPage, browserInternetInterrupted,
     requestRuntimeOpen, selectedBrowserEngineId, currentBrowserEngineId, selectedRemoteExitId,
     currentRemoteExitId, isBrowserErrorUrl, showStatus, visibleAddressForUrl,
     addressInput, setLoading, statusNode, sendBrowserInput,
@@ -2906,7 +2913,7 @@ settingsButton?.addEventListener("click", (event) => {
     void Promise.all([
       fetchBrowserSummary(),
       browserInternetGranted(fetchJson, granted => {
-        document.querySelector("#browser-internet-value").textContent = `Opening websites: ${granted ? "Allowed" : "Off"}`;
+        document.querySelector("#browser-internet-value").textContent = (granted ? say("browser.opening_websites_allowed") : say("browser.opening_websites_off"));
       }),
     ]).catch((error) => {
       showStatus(friendlyOpenError(error), { sticky: true });
@@ -2969,8 +2976,10 @@ refreshButton.addEventListener("click", () => {
 });
 
 async function resetBrowserProfile() {
+  // Who may not open websites can still empty the profile, and reads what came of it.
+  statusNode.hidden = false;
   if (!launchToken) {
-    showStatus("Browser profile reset requires a Browser launch token.", { sticky: true });
+    showStatus(say("browser.browser_profile_reset_requires_a_browser"), { sticky: true });
     return;
   }
   const activePage = currentPage;
@@ -2982,7 +2991,7 @@ async function resetBrowserProfile() {
       ? rememberedPage
       : null;
   setLoading(true);
-  showStatus("Closing Browser page before profile reset...", { sticky: true });
+  showStatus(say("browser.closing_browser_page_before_profile_reset"), { sticky: true });
   try {
     const activeClose = await closeRuntimePage(activePage, {
       explicitRetry: true,
@@ -2995,7 +3004,7 @@ async function resetBrowserProfile() {
     const ownerAfterClose = currentRuntimePageOwner();
     if (ownerAfterClose && !sameRuntimePageOwner(ownerAfterClose, activeOwner)) {
       throw new Error(
-        "Browser ownership changed while cleanup was pending. The profile was not reset.",
+        say.english("browser.browser_ownership_changed_while_cleanup_was_2"),
       );
     }
     if (currentPage?.page_id) {
@@ -3011,8 +3020,8 @@ async function resetBrowserProfile() {
     });
     showStatus(
       response?.removed_profile_disk
-        ? "Browser profile reset. Open the address again."
-        : "Browser profile was already clear.",
+        ? say("browser.browser_profile_reset_open_the_address_again")
+        : say("browser.browser_profile_was_already_clear"),
       { sticky: true },
     );
   } catch (error) {
@@ -3053,8 +3062,8 @@ const stageResize = observeBrowserStage({
   onError: error => {
     // After the retry also fails, pointer input resumes on a frame the guest can still be showing.
     showStatus(resizeFrameFence.recover()
-      ? "Browser could not confirm the new size."
-      : error?.message || "Browser could not resize the page. Resize the window to try again.");
+      ? say("browser.browser_could_not_confirm_the_new_size")
+      : error?.message || say("browser.browser_could_not_resize_the_page_resize_the"));
   },
 });
 window.addEventListener("pagehide", () => stageResize.stop(), { once: true });
@@ -3095,13 +3104,13 @@ async function attachRecoveredDisplay(summary, owner) {
   const validGeneration = value => typeof value === "string" && /^display:[a-f0-9]{32}$/.test(value);
   const validRequest = value => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
   if (summary?.engine_adapter?.display_attach_supported !== true || !validGeneration(display?.display_generation)) {
-    throw new Error("Browser needs an update to restore this display. Close Browser to finish the session.");
+    throw new Error(say.english("browser.browser_needs_an_update_to_restore_this"));
   }
   const pending = summary.sessions.recoverable_page.display_attachment;
   if (pending && (pending.schema !== "elastos.browser.display-attachment/v1" ||
       !["pending", "ready", "failed"].includes(pending.state) ||
       !validRequest(pending.request_id) || !validGeneration(pending.previous_display_generation))) {
-    throw new Error("Runtime could not check the pending Browser display attachment.");
+    throw new Error(say.english("browser.runtime_could_not_check_the_pending_browser"));
   }
   const request = displayAttachRequestForRecovery(
     owner.page_id,
@@ -3147,7 +3156,7 @@ async function attachRecoveredDisplay(summary, owner) {
       result.request_id !== request.request_id || result.previous_display_generation !== request.display_generation ||
       !validGeneration(result.display_generation) || result.display_generation === request.display_generation ||
       !offerValid(result.initial_offer) || !offerValid(result.audio_offer)) {
-    throw new Error("Runtime could not restore the Browser display.");
+    throw new Error(say.english("browser.runtime_could_not_restore_the_browser_display"));
   }
   return { ...display, display_generation: result.display_generation,
     initial_offer: result.initial_offer, audio_offer: result.audio_offer };
@@ -3167,18 +3176,18 @@ async function restoreRuntimePageViewer(summary) {
   const sessions = summary?.sessions;
   if (sessions?.schema !== "elastos.browser.session-capacity/v1" ||
       !Object.hasOwn(sessions, "recoverable_page")) {
-    throw new Error("Browser could not check its current session. Reload Browser to retry.");
+    throw new Error(say.english("browser.browser_could_not_check_its_current_session"));
   }
   if (sessions.recoverable_page === null) {
     if (sessions.status !== "configured" || sessions.fresh_start_allowed !== true) {
-      throw new Error("Runtime is still resolving Browser session ownership. Reload Browser to retry.");
+      throw new Error(say.english("browser.runtime_is_still_resolving_browser_session"));
     }
     return false;
   }
   const page = recoverableRuntimePage(summary);
   if (!page || (page.recovery_state === "active" &&
       page.page_id !== sessions.recoverable_page.engine_page?.page_id)) {
-    throw new Error("Browser could not restore its current session.");
+    throw new Error(say.english("browser.browser_could_not_restore_its_current_session"));
   }
   const selection = sessions.recoverable_page.service_selection;
   if (page.recovery_state === "active" &&
@@ -3186,17 +3195,17 @@ async function restoreRuntimePageViewer(summary) {
        selection?.schema !== "elastos.browser.service-selection/v1" ||
        typeof selection.engine_id !== "string" || selection.engine_id.length > 512 ||
        typeof selection.exit_id !== "string" || selection.exit_id.length > 512)) {
-    throw new Error("Runtime could not restore the Browser service selection.");
+    throw new Error(say.english("browser.runtime_could_not_restore_the_browser_service"));
   }
   const owner = runtimePageOwner(page, nextPageGeneration);
-  if (!owner) throw new Error("Runtime could not restore Browser cleanup authority.");
+  if (!owner) throw new Error(say.english("browser.runtime_could_not_restore_browser_cleanup"));
   currentPage = page;
   resetPageInputDelivery();
   currentPageGeneration = nextPageGeneration++;
   runtimeOwnershipTerminallyAbsent = false;
   if (page.recovery_state === "cleanup_pending") {
     publishRuntimePageForHost(currentPage);
-    showStatus("Browser session cleanup is pending. Close Browser to retry.", { sticky: true });
+    showStatus(say("browser.browser_session_cleanup_is_pending_close"), { sticky: true });
     setLoading(false);
     return true;
   }
@@ -3205,13 +3214,13 @@ async function restoreRuntimePageViewer(summary) {
   selectedRemoteExitId = currentRemoteExitId = selection.exit_id;
   syncEngineSelect(summary);
   syncExitSelect(summary);
-  showStatus("Restoring the Browser display...", { sticky: true });
+  showStatus(say("browser.restoring_the_browser_display"), { sticky: true });
   startPageHeartbeat();
   let statusPromise = null;
   try {
     // Page status is diagnostic; attach replaces offers within retained Runtime authority.
     if (currentPage.display_session?.mode !== "webrtc_remote_display") {
-      throw new Error("Runtime could not restore the Browser display.");
+      throw new Error(say.english("browser.runtime_could_not_restore_the_browser_display"));
     }
     statusPromise = fetchPageStatus({ history: "replace", forceAddress: true });
     const display = await attachRecoveredDisplay(summary, owner);
@@ -3220,7 +3229,7 @@ async function restoreRuntimePageViewer(summary) {
       return true;
     }
     if (display.mode !== "webrtc_remote_display") {
-      throw new Error("Runtime could not restore the Browser display.");
+      throw new Error(say.english("browser.runtime_could_not_restore_the_browser_display"));
     }
     currentDisplayMode = display.mode;
     syncDisplayInputFromSession(display);

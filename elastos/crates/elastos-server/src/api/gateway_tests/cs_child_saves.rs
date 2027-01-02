@@ -340,19 +340,29 @@ pub(in crate::api) fn assert_stored_protected(
 }
 
 /// What a child holds before any row touches it, each with its reason.
-pub(in crate::api) const CHILD_OWN: &[&str] = &[
-    // The lock file a read of the child's sign-in state leaves; the check
-    // below makes such a read itself. It holds no state: no `auth-state.json`
-    // is beside it unless a row lists one.
-    "ElastOS/System/Auth/audit-chain-required.json.lock",
+const CHILD_OWN: &[&str] = &[
     // The child's own device key, made by `load_or_create_did`.
     "identity/device.key",
     // The identity store's lock file, made with the key.
     "identity/identity.lock",
 ];
+/// The lock file that a read of the child's sign-in state leaves, once the child
+/// has a sign-in folder; each check makes such a read itself. It holds no state.
+/// Without that folder a read makes nothing.
+const CHILD_READ: &str = "ElastOS/System/Auth/audit-chain-required.json.lock";
+
+/// All files of a child that holds its own and `also`, in order.
+pub(in crate::api) fn files_of_child(also: &[&str]) -> Vec<String> {
+    let folder = "ElastOS/System/Auth/";
+    let read = also.iter().any(|file| file.starts_with(folder));
+    let all = CHILD_OWN.iter().chain(also).copied();
+    let mut all: Vec<_> = all.chain(read.then_some(CHILD_READ)).collect();
+    all.sort_unstable();
+    all.into_iter().map(str::to_owned).collect()
+}
 
 impl ParentPerson {
-    /// The entire child data folder holds exactly `CHILD_OWN` plus `also`, the
+    /// The entire child data folder holds exactly its own files plus `also`, the
     /// child's sign-in state stores no record, no protection and no session
     /// at all (so none for the person), and the child still reads the
     /// parent's sign-in state. Every difference is reported. Returns the
@@ -360,12 +370,7 @@ impl ParentPerson {
     pub(in crate::api) fn assert_child_holds_only(&self, row: &str, also: &[&str]) -> usize {
         let child = self.child.path();
         let mut problems = Vec::new();
-        let mut expected: Vec<String> = CHILD_OWN
-            .iter()
-            .chain(also)
-            .map(|s| s.to_string())
-            .collect();
-        expected.sort();
+        let expected = files_of_child(also);
         let state = crate::auth::load_auth_state(child).unwrap();
         let found = tree(child);
         answer(row, "child data folder holds", format!("{found:?}"));

@@ -1,3 +1,4 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import {
   accountName,
@@ -18,6 +19,7 @@ export function createWalletAccountActions({
   copyText,
   currentSheet = () => ({ live: () => true }),
   fetchJson,
+  flowHost = () => modalNode,
   flowRow,
   flowStaticRow,
   getSelectedAccountId,
@@ -65,7 +67,7 @@ export function createWalletAccountActions({
       ? ". Sites in Browser need a built-in address" : "";
     const rows = [
       flowRow(
-        getSelectedAccountId() === account.account_id ? "Show default wallet" : "Show in hero",
+        getSelectedAccountId() === account.account_id ? say("wallet.show_default_wallet") : say("wallet.show_in_hero"),
         account.network,
         () => {
           closeModal();
@@ -76,40 +78,40 @@ export function createWalletAccountActions({
           }
         },
       ),
-      flowRow("Rename", "Change display name", () => openRenameAccount(account)),
-      flowRow("Receive", "Show QR code", () => renderReceiveAddress(account)),
-      flowRow("Copy address", shortAddress(account.address), async () => {
+      flowRow(say("wallet.rename"), say("wallet.change_display_name"), () => openRenameAccount(account)),
+      flowRow(say("wallet.receive_2"), say("wallet.show_qr_code"), () => renderReceiveAddress(account)),
+      flowRow(say("wallet.copy_address"), shortAddress(account.address), async () => {
         const sheet = currentSheet();
         if (!await copyIfHere(account.address, account.group_key)) return;
         if (sheet.live()) closeModal();
-        showStatus("Address copied.", "success");
+        showStatus(say("wallet.address_copied"), "success");
       }),
       flowRow(
-        "Use by default",
-        `${grouped.length > 1 ? "Choose the chain" : defaultIntentLabel(account)}${sites}`,
+        say("wallet.use_by_default"),
+        `${grouped.length > 1 ? say("wallet.choose_the_chain") : defaultIntentLabel(account)}${sites}`,
         () => openDefaultAccountChoice(account),
       ),
     ];
     if (isPasskeyManagedAccount(account)) {
       rows.push(
         flowRow(
-          "Show recovery key",
-          grouped.length > 1 ? "Choose the chain" : "Requires passkey",
+          say("wallet.show_recovery_key"),
+          grouped.length > 1 ? say("wallet.choose_the_chain") : say("wallet.requires_passkey"),
           () => openRecoveryAccountChoice(account),
         ),
       );
     }
     rows.push(
-      flowRow("Delete address", "Delete from Wallet", () => confirmDeleteAccount(account)),
+      flowRow(say("wallet.delete_address"), say("wallet.delete_from_wallet"), () => confirmDeleteAccount(account)),
     );
-    openFlowModal("Address", account.name, rows);
+    openFlowModal(say("wallet.address"), account.name, rows);
   }
 
   function openRenameAccount(account) {
     const form = document.createElement("form");
     form.className = "wallet-flow-form";
     const field = document.createElement("label");
-    field.append(document.createTextNode("Address name"));
+    field.append(document.createTextNode(say("wallet.address_name")));
     const input = document.createElement("input");
     input.name = "label";
     input.autocomplete = "off";
@@ -121,7 +123,7 @@ export function createWalletAccountActions({
       form.append(
         textNode(
           "p",
-          `This address is on ${groupedAccountRecords(account).length} chains. The new name is for all of them.`,
+          say("wallet.this_address_is_on_count_chains_the_new_name", { count: groupedAccountRecords(account).length }),
           "wallet-flow-hint",
         ),
       );
@@ -132,9 +134,9 @@ export function createWalletAccountActions({
         showStatus(String(error.message || error), "error"),
       );
     });
-    openFlowModal("Rename address", account.network, [form], [
-      modalButton("Cancel", closeModal, true),
-      modalButton("Save", () => form.requestSubmit()),
+    openFlowModal(say("wallet.rename_address"), account.network, [form], [
+      modalButton(say("wallet.cancel"), closeModal, true),
+      modalButton(say("wallet.save"), () => form.requestSubmit()),
     ]);
     input.focus();
     input.select();
@@ -144,12 +146,13 @@ export function createWalletAccountActions({
     const data = new FormData(form);
     const label = readText(data.get("label"));
     if (!label) {
-      showStatus("Enter an address name.", "error");
+      showStatus(say("wallet.enter_an_address_name"), "error");
       return;
     }
-    const button = modalNode.querySelector(
+    const button = flowHost().querySelector(
       ".wallet-modal-actions .wallet-button:not(.wallet-button-secondary)",
     );
+    if (button?.disabled) return;
     setBusy(button, true);
     const sheet = currentSheet();
     try {
@@ -161,7 +164,7 @@ export function createWalletAccountActions({
         }),
       ));
       if (sheet.live()) closeModal();
-      showStatus(`${label} renamed.`, "success", { safe: true });
+      showStatus(say("wallet.label_renamed", { label }), "success", { safe: true });
       await refreshWalletState();
     } catch (error) {
       showStatus(String(error.message || error), "error");
@@ -175,20 +178,21 @@ export function createWalletAccountActions({
     const warning = document.createElement("p");
     warning.className = "wallet-flow-hint";
     warning.append(
-      "Delete ",
+      `${say("wallet.delete")} `,
       elastosSheet.nameNode(account.name),
       grouped.length > 1
-        ? ` from this Wallet, on all ${grouped.length} chains. Export the recovery key first if you may need it later. Passkey confirmation is required for each chain.`
-        : " from this Wallet. Export the recovery key first if this is a built-in address you may need later. Passkey confirmation is required.",
+        ? ` ${say("wallet.from_this_wallet_on_all_count_chains_export", { count: grouped.length })}`
+        : ` ${say("wallet.from_this_wallet_export_the_recovery_key")}`,
     );
-    openFlowModal("Delete address", account.network, [warning], [
-      modalButton("Cancel", closeModal, true),
-      modalButton("Delete", () => deleteAccount(account), true, true),
+    openFlowModal(say("wallet.delete_address"), account.network, [warning], [
+      modalButton(say("wallet.cancel"), closeModal, true),
+      modalButton(say("wallet.delete"), () => deleteAccount(account), true, true),
     ]);
   }
 
   async function deleteAccount(account) {
-    const button = modalNode.querySelector(".wallet-modal-actions .wallet-button-danger");
+    const button = flowHost().querySelector(".wallet-modal-actions .wallet-button-danger");
+    if (button?.disabled) return;
     setBusy(button, true);
     const sheet = currentSheet();
     const ids = accountIds(account);
@@ -219,8 +223,8 @@ export function createWalletAccountActions({
       }
       const all = deleted === ids.length;
       // Say what Home did delete, then why it stopped.
-      const count = all ? `${account.name} deleted.`
-        : deleted ? `${deleted} of ${ids.length} addresses deleted.` : failed ? "" : "Nothing was deleted.";
+      const count = all ? say("wallet.name_deleted", { name: account.name })
+        : deleted ? say("wallet.deleted_of_count_addresses_deleted", { deleted, count: ids.length }) : failed ? "" : say("wallet.nothing_was_deleted");
       const result = `${count} ${failed}`.trim();
       showStatus(result, failed ? "error" : all ? "success" : "muted");
       if (!deleted) return;
@@ -228,7 +232,7 @@ export function createWalletAccountActions({
       if (all) clearAccountSelection();
       notifyHomeSummaryChanged();
       await refreshWalletState().catch((error) =>
-        showStatus(`${result} ${publicWalletText(error.message || error, "Wallet could not refresh the list.")}`, "error"));
+        showStatus(`${result} ${publicWalletText(error.message || error, say("wallet.wallet_could_not_refresh_the_list"))}`, "error"));
     } finally {
       setBusy(button, false);
     }
@@ -237,16 +241,16 @@ export function createWalletAccountActions({
   async function showRecoveryKey(account) {
     if (!isPasskeyManagedAccount(account)) {
       openInfoModal(
-        "Recovery",
-        "This address is controlled by an external approval method. Recover it from that wallet.",
+        say("wallet.recovery"),
+        say("wallet.this_address_is_controlled_by_an_external"),
         { safe: true },
       );
       return;
     }
-    openFlowModal("Passkey required", "Confirm with your passkey to view this address recovery key.", [
+    openFlowModal(say("wallet.passkey_required"), say("wallet.confirm_with_your_passkey_to_view_this"), [
       textNode(
         "p",
-        "The key is shown only after fresh passkey verification. Store it offline.",
+        say("wallet.the_key_is_shown_only_after_fresh_passkey"),
         "wallet-flow-hint",
       ),
     ]);
@@ -269,7 +273,7 @@ export function createWalletAccountActions({
       renderRecoveryKey(account, payload);
     } catch (error) {
       if (!sheet.live()) return;
-      openInfoModal("Recovery", String(error.message || error));
+      openInfoModal(say("wallet.recovery"), String(error.message || error));
     }
   }
 
@@ -286,26 +290,26 @@ export function createWalletAccountActions({
     const recoveryKeyText = JSON.stringify(recoveryKey, null, 2);
     const note = textNode(
       "p",
-      "Use the full Wallet recovery key JSON below to restore this built-in address.",
+      say("wallet.use_the_full_wallet_recovery_key_json_below"),
       "wallet-flow-hint",
     );
     const never = textNode(
       "p",
-      "Whoever has this key can take the coins at this address. Nobody from ElastOS ever asks for it, for your Recovery Kit, its password or your passphrase.",
+      say("wallet.whoever_has_this_key_can_take_the_coins_at"),
       "wallet-flow-hint",
     );
     const key = textNode("code", recoveryKeyText, "wallet-secret");
     const details = [
-      flowStaticRow("Address", readText(account.name) || accountName(account)),
-      flowStaticRow("Chain", readText(account.network) || chainLabel(readText(account.chain_namespace))),
-      flowStaticRow("Address", shortAddress(account.address)),
+      flowStaticRow(say("wallet.address"), readText(account.name) || accountName(account)),
+      flowStaticRow(say("wallet.chain"), readText(account.network) || chainLabel(readText(account.chain_namespace))),
+      flowStaticRow(say("wallet.address"), shortAddress(account.address)),
     ];
-    const copy = modalButton("Copy key", async (button) => {
+    const copy = modalButton(say("wallet.copy_key"), async (button) => {
       await copyText(recoveryKeyText, "wallet.recovery-key");
       pulseCopied(button);
     });
-    openFlowModal("Recovery key", "Keep this private.", [note, never, key, ...details], [
-      modalButton("Done", closeModal, true),
+    openFlowModal(say("wallet.recovery_key"), say("wallet.keep_this_private"), [note, never, key, ...details], [
+      modalButton(say("wallet.done"), closeModal, true),
       copy,
     ]);
   }
@@ -323,7 +327,7 @@ export function createWalletAccountActions({
     });
     if (sheet.live()) closeModal();
     showStatus(
-      `${readText(displayName) || accountName(account)} is now the default for ${defaultIntentLabel(account).toLowerCase()}.`,
+      say("wallet.display_name_is_now_the_default_for_default", { displayName: readText(displayName) || accountName(account), defaultIntentLabel: defaultIntentLabel(account).toLowerCase() }),
       "success",
       { safe: true },
     );
@@ -357,8 +361,8 @@ export function createWalletAccountActions({
       return setDefaultAccount(account);
     }
     openFlowModal(
-      "Use by default",
-      "Choose the chain",
+      say("wallet.use_by_default"),
+      say("wallet.choose_the_chain"),
       grouped.map((record) =>
         flowRow(
           exactRecordLabel(record),
@@ -374,8 +378,8 @@ export function createWalletAccountActions({
       return showRecoveryKey(account);
     }
     openFlowModal(
-      "Recovery key",
-      "Choose the chain",
+      say("wallet.recovery_key"),
+      say("wallet.choose_the_chain"),
       grouped.map((record) =>
         flowRow(
           exactRecordLabel(record),
@@ -423,7 +427,7 @@ export function createWalletAccountActions({
         await copyText(address);
       } else if (!await copyIfHere(address)) return;
       pulseCopied(button);
-      showStatus(hash ? "Transaction hash copied." : "Address copied.", "success");
+      showStatus(hash ? say("wallet.transaction_hash_copied") : say("wallet.address_copied"), "success");
     } catch (error) {
       showStatus(String(error.message || error), "error");
     } finally {

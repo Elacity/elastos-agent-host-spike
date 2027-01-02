@@ -22,7 +22,10 @@ pub(super) async fn chat_conversations_of_this_home(
 }
 
 /// A record that cannot be looked at is never called a missing one.
-fn never_had_a_conversation(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
+pub(super) fn never_had_a_conversation(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> bool {
     [
         "People/contact-state.json",
         "People/profile-contact-state.json",
@@ -58,8 +61,8 @@ struct PeopleCollaborationPresenceSnapshot {
 }
 
 #[derive(Serialize)]
-struct PeopleCollaborationPresenceRecord {
-    profile_did: String,
+pub(super) struct PeopleCollaborationPresenceRecord {
+    pub(super) profile_did: String,
     display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     handle: Option<String>,
@@ -123,6 +126,24 @@ pub(super) async fn chat_room_presence_heartbeat(
                     .into_response();
             }
         };
+    presence_heartbeat(&state, &presentation).await
+}
+
+/// Home's own Chat app has Community in front of its person. The same as the
+/// page's heartbeat, and as quiet about a person who is not shown.
+pub(super) async fn community_is_open(state: &GatewayState, context: &HomeLaunchTokenContext) {
+    if let Ok(presentation) = authenticated_presence_presentation_for_context(state, context) {
+        let response = presence_heartbeat(state, &presentation).await;
+        if !response.status().is_success() {
+            tracing::warn!(status = %response.status(), "Community presence was not renewed");
+        }
+    }
+}
+
+async fn presence_heartbeat(
+    state: &GatewayState,
+    presentation: &AuthenticatedPresencePresentation,
+) -> Response {
     let Some(port) = state.collaboration_presence_product_port.as_ref() else {
         return Json(HomeCollaborationPresenceResult {
             configured: false,
@@ -154,7 +175,7 @@ pub(super) async fn chat_room_presence_heartbeat(
         })
         .into_response();
     };
-    if let Err(error) = prepare_person_presence(port, &presentation, &granted, now_ts()) {
+    if let Err(error) = prepare_person_presence(port, presentation, &granted, now_ts()) {
         return home_error_response(error);
     }
     Json(HomeCollaborationPresenceResult {
@@ -193,7 +214,7 @@ pub(super) async fn people_collaboration_presence(
         Err(HomePresenceAuthenticationError::Internal) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "People Profile is unavailable",
+                say!("server.people_profile_is_unavailable"),
             )
                 .into_response();
         }
@@ -222,11 +243,11 @@ pub(super) async fn people_collaboration_presence(
         Ok(authority) => authority,
         Err(error) => return home_error_response(error),
     };
-    let removed = match removed_contacts_for_presence(authority.as_ref()) {
-        Ok(removed) => removed,
+    let unseen = match never_online(authority.as_ref()) {
+        Ok(unseen) => unseen,
         Err(error) => return home_error_response(error),
     };
-    let online = people_presence_online_records(&snapshot, local_profile_did, &removed);
+    let online = people_presence_online_records(&snapshot, local_profile_did, &unseen);
     Json(PeopleCollaborationPresenceSnapshot {
         schema: PEOPLE_PRESENCE_SNAPSHOT_SCHEMA,
         configured: true,
@@ -237,28 +258,27 @@ pub(super) async fn people_collaboration_presence(
     .into_response()
 }
 
-pub(super) fn removed_contacts_for_presence(
+/// Whom People and Chat do not show as online. Without contacts nobody is
+/// removed or blocked.
+pub(super) fn never_online(
     authority: Option<&gateway_home_system::ConfiguredContactAuthority>,
-) -> anyhow::Result<Vec<crate::collaboration_contact_store::CollaborationRemovedContact>> {
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
     match authority {
-        None => Ok(Vec::new()),
-        Some(authority) => Ok(authority.store.snapshot()?.removed().to_vec()),
+        None => Ok(Default::default()),
+        Some(authority) => authority.store.read_only_snapshot()?.never_online(),
     }
 }
 
-fn people_presence_online_records(
+pub(super) fn people_presence_online_records(
     snapshot: &crate::collaboration_presence::CollaborationPresenceSnapshot,
     local_profile_did: &str,
-    removed: &[crate::collaboration_contact_store::CollaborationRemovedContact],
+    unseen: &std::collections::BTreeSet<String>,
 ) -> Vec<PeopleCollaborationPresenceRecord> {
     snapshot
         .records()
         .iter()
         .filter(|record| record.sender_profile_did() != local_profile_did)
-        .filter(|record| {
-            gateway_home_system::frozen_removed_presentation(removed, record.sender_profile_did())
-                .is_none()
-        })
+        .filter(|record| !unseen.contains(record.sender_profile_did()))
         .map(|record| PeopleCollaborationPresenceRecord {
             profile_did: record.sender_profile_did().to_string(),
             display_name: record.display_name().to_string(),
@@ -355,7 +375,7 @@ fn presence_subject<'a>(
     let Some(profile) =
         gateway_home_system::load_profile_authority_for_context(&state.data_dir, context)?
     else {
-        anyhow::bail!("Create your Profile before choosing how Community shows you.");
+        anyhow::bail!(say!("server.create_your_profile_before_choosing_how"));
     };
     Ok(Some((
         port,
@@ -414,9 +434,23 @@ pub(super) fn community_presence_state(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> Option<&'static str> {
-    let (_, _, scope) = presence_subject(state, context).ok()??;
-    crate::collaboration_presence_grant::state(&state.data_dir, context.principal_id(), &scope)
-        .ok()?
+    known_community_presence(state, context).ok()?
+}
+
+/// The same for a list that says when Home could not look. Where there is no
+/// Community, and before a person has a Profile, it shows nobody.
+pub(super) fn known_community_presence(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Option<&'static str>> {
+    let Some(port) = state.collaboration_presence_product_port.as_ref() else {
+        return Ok(None);
+    };
+    let (data_dir, person) = (&state.data_dir, context.principal_id());
+    if gateway_home_system::load_profile_authority_for_context(data_dir, context)?.is_none() {
+        return Ok(None);
+    }
+    crate::collaboration_presence_grant::state(data_dir, person, &port.presence_scope())
 }
 
 /// Whether this person still has to say how Community shows them. No, where
@@ -527,16 +561,16 @@ pub(super) async fn system_community_presence_update(
 
 /// The only place a presence token is minted or revoked: the person's own
 /// answer in Inbox or System, for the principal of that launch token.
-async fn set_community_presence(
+pub(super) async fn set_community_presence(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     decision: crate::collaboration_presence_grant::PresenceDecision,
 ) -> anyhow::Result<()> {
     let (port, profile_did, scope) = presence_subject(state, context)?
-        .ok_or_else(|| anyhow::anyhow!("Community is unavailable on this Home."))?;
-    let authority = port
-        .presence_authority()
-        .ok_or_else(|| anyhow::anyhow!("Community presence is not available on this Home."))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("server.community_is_unavailable_on_this_home")))?;
+    let authority = port.presence_authority().ok_or_else(|| {
+        anyhow::anyhow!(say!("server.community_presence_is_not_available_on_this"))
+    })?;
     let shows = matches!(
         decision,
         crate::collaboration_presence_grant::PresenceDecision::Always
@@ -544,9 +578,7 @@ async fn set_community_presence(
     );
     // A yes from now would show the person as soon as somebody rejoins.
     if shows && !port.community_joined() {
-        anyhow::bail!(
-            "This Home has left Community. An owner can choose Rejoin Community in System first."
-        );
+        anyhow::bail!(say!("server.this_home_has_left_community_an_owner_can"));
     }
     crate::collaboration_presence_grant::set_presence_grant(
         authority,
@@ -590,14 +622,14 @@ pub(super) async fn answer_community_presence_request(
         .find_map(|(prefix, decision)| Some((*decision, action_id.strip_prefix(prefix)?)))?;
     let answer = async {
         let (_, _, scope) = presence_subject(state, context)?
-            .ok_or_else(|| anyhow::anyhow!("Community is unavailable on this Home."))?;
+            .ok_or_else(|| anyhow::anyhow!(say!("server.community_is_unavailable_on_this_home")))?;
         let open = crate::collaboration_presence_grant::open_request_at(
             &state.data_dir,
             context.principal_id(),
             &scope,
         )?;
         if open.map(|at| at.to_string()).as_deref() != Some(request) {
-            anyhow::bail!("That Community request is no longer open.");
+            anyhow::bail!(say!("server.that_community_request_is_no_longer_open"));
         }
         set_community_presence(state, context, decision).await?;
         Ok(presence_answer_text(decision).to_string())
@@ -611,20 +643,15 @@ fn presence_answer_text(
 ) -> &'static str {
     use crate::collaboration_presence_grant::PresenceDecision;
     match decision {
-        PresenceDecision::Always => "Community shows you while your Home is online.",
-        PresenceDecision::WhileOpen => "Community shows you while Community is open.",
-        PresenceDecision::Later => "Not now. Choose Join in Community when you want to.",
-        _ => "Hidden. Change it in System → Security, under Community.",
+        PresenceDecision::Always => say!("server.community_shows_you_while_your_home_is_online"),
+        PresenceDecision::WhileOpen => say!("server.community_shows_you_while_community_is_open"),
+        PresenceDecision::Later => say!("server.not_now_choose_join_in_community_when_you"),
+        _ => say!("server.hidden_change_it_in_system_security_under"),
     }
 }
 
-const COMMUNITY_PRESENCE_REQUEST_BODY: &str = "Community members would see your name, your \
-    Profile ID, this Home's device address, and that your Home is online, announced every 15 \
-    seconds while you are shown. Every Home in Community sees it, including the seed's Community \
-    node. It lets members see who is online and lets you load earlier posts. Change it any time \
-    in System → Security, under Community. Also when you are hidden, the Community server gets \
-    your name and your Home's address while you are signed in. Leave Community stops sending \
-    your name.";
+const COMMUNITY_PRESENCE_REQUEST_BODY: &str =
+    say!("server.community_members_would_see_your_name_your_2");
 
 /// The open question. Home puts it into Community, with Inbox's own page.
 pub(super) fn community_presence_request_notification(
@@ -651,7 +678,7 @@ pub(super) fn community_presence_request_notification(
         id: "community-presence:permission".to_string(),
         source_app: CHAT_ROOM_CAPSULE_ID.to_string(),
         kind: "community_presence_request".to_string(),
-        title: "Show yourself in Community?".to_string(),
+        title: say!("server.show_yourself_in_community").to_string(),
         body: COMMUNITY_PRESENCE_REQUEST_BODY.to_string(),
         action_ref: Some(HomeNotificationActionSummary {
             app: INBOX_CAPSULE_ID.to_string(),
@@ -719,6 +746,11 @@ async fn publish_runtime_owned_presence_pass(
     let scope = port.presence_scope();
     let auth_data_dir = super::gateway_home_token::home_launch_auth_data_dir(data_dir);
     for principal in crate::auth::active_passkey_principals(data_dir)? {
+        // Their new Home announces somebody who moved there.
+        #[cfg(unix)]
+        if crate::person_move::closed(data_dir, &principal.principal_id) {
+            continue;
+        }
         if crate::auth::stored_principal_record(&auth_data_dir, &principal.principal_id)?.is_none()
         {
             tracing::warn!(principal_id = %principal.principal_id,
@@ -1754,14 +1786,8 @@ mod tests {
                     40,
                 ),
             ]);
-        let removed = [
-            crate::collaboration_contact_store::CollaborationRemovedContact::for_test_with_handle(
-                "did:key:zbob",
-                "Bob",
-                "bob",
-            ),
-        ];
-        let online = people_presence_online_records(&snapshot, "did:key:zlocal", &removed);
+        let unseen = ["did:key:zbob".to_string()].into();
+        let online = people_presence_online_records(&snapshot, "did:key:zlocal", &unseen);
         assert_eq!(online.len(), 1);
         assert_eq!(online[0].display_name, "Alice");
         assert_eq!(online[0].handle.as_deref(), Some("alice"));
@@ -1770,7 +1796,7 @@ mod tests {
         let production = source.split("#[cfg(test)]").next().unwrap();
         assert!(
             production
-                .contains("people_presence_online_records(&snapshot, local_profile_did, &removed)"),
+                .contains("people_presence_online_records(&snapshot, local_profile_did, &unseen)"),
             "People presence drops a removed contact from the online list"
         );
     }

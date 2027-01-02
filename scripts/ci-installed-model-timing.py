@@ -218,7 +218,7 @@ class ModelTimingObserver:
             if len(self.events) >= 512:
                 break
             try:
-                output = subprocess.check_output(["ps", "-ww", "-axo", "pid=,ppid=,args="], text=True, timeout=1)
+                output = subprocess.check_output(["ps", "-ww", "-axo", "pid=,ppid=,args="], text=True, errors="replace", timeout=1)
                 rows = {}
                 for line in output.splitlines():
                     fields = line.strip().split(None, 2)

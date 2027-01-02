@@ -68,11 +68,33 @@ struct EncryptedEnvelope {
     ciphertext: String,
 }
 
+/// What the stored credentials are encrypted under, or who opens them.
+enum StoreKey {
+    Here(Zeroizing<[u8; 32]>),
+    Kept(std::sync::Arc<dyn crate::KeyHolder>),
+}
+
+impl StoreKey {
+    fn open(&self, sealed: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        match self {
+            Self::Here(key) => decrypt_data(key, sealed).map(Zeroizing::new),
+            Self::Kept(holder) => holder.open_credentials(sealed),
+        }
+    }
+
+    fn seal(&self, plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Here(key) => encrypt_data(key, plain),
+            Self::Kept(holder) => holder.seal_credentials(plain),
+        }
+    }
+}
+
 /// Manages credential persistence on disk
 pub struct IdentityStore {
     path: PathBuf,
     pub(crate) data: Option<IdentityData>,
-    device_key: Zeroizing<[u8; 32]>,
+    key: StoreKey,
     loaded_digest: Option<[u8; 32]>,
     #[cfg(test)]
     save_fault: Option<files::SaveFault>,
@@ -280,6 +302,7 @@ fn object_helper_runtime_did() -> anyhow::Result<(ed25519_dalek::SigningKey, Str
 /// Read the existing device identity for authority checks. Initialization and
 /// recovery own creation and durability; this path only validates current files.
 pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
+    crate::signer::may_open_keys(data_dir)?;
     let files = IdentityFiles::open_existing(data_dir)?;
     let key = require_device_key(&files)?;
     Ok(derive_did(&key))
@@ -288,7 +311,51 @@ pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::Sign
 /// Open the installed key under the existing identity lock and verify any
 /// credentials. Only bootstrap may create missing identity files.
 pub fn load_existing_device_key(data_dir: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    crate::signer::may_open_keys(data_dir)?;
     require_device_key(&IdentityFiles::open_existing(data_dir)?)
+}
+
+/// The key of a Home for the process that keeps it. It answers while the process
+/// that serves Home holds the identity lock for a save, so it does not wait for
+/// that lock. The file is only ever replaced as a whole.
+#[cfg(unix)]
+pub struct KeptDeviceKey {
+    data_dir: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+#[cfg(unix)]
+impl KeptDeviceKey {
+    /// A new Home gets its key here.
+    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+        let key = load_or_create_device_key(data_dir)?;
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            key,
+        })
+    }
+
+    /// The key, while the file still holds the one this process started with.
+    pub fn key(&self) -> anyhow::Result<&Zeroizing<[u8; 32]>> {
+        let now = files::read_device_key_without_lock(&self.data_dir)?
+            .ok_or_else(|| anyhow::anyhow!("identity device.key is missing"))?;
+        if now.as_slice() != self.key.as_ref() {
+            anyhow::bail!("identity device.key changed or is corrupt");
+        }
+        Ok(&self.key)
+    }
+
+    pub fn signing_key(&self) -> anyhow::Result<ed25519_dalek::SigningKey> {
+        Ok(derive_did(self.key()?).0)
+    }
+
+    pub fn open_credentials(&self, sealed: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        decrypt_data(self.key()?, sealed).map(Zeroizing::new)
+    }
+
+    pub fn seal_credentials(&self, plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+        encrypt_data(self.key()?, plain)
+    }
 }
 
 fn require_device_key(files: &IdentityFiles) -> anyhow::Result<Zeroizing<[u8; 32]>> {
@@ -312,6 +379,10 @@ pub fn load_authority_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::Sig
 /// Read a public device DID through the checked identity descriptors. A launch
 /// can omit a missing identity; initialization alone owns its creation.
 pub fn load_optional_existing_did(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    if let Some(holder) = crate::signer::key_holder(data_dir) {
+        return holder.did().map(Some);
+    }
+    crate::signer::may_open_keys(data_dir)?;
     let Some(files) = IdentityFiles::open_existing_optional(data_dir)? else {
         return Ok(None);
     };
@@ -320,6 +391,9 @@ pub fn load_optional_existing_did(data_dir: &Path) -> anyhow::Result<Option<Stri
 
 /// Load the locally persisted DID nickname, if present.
 pub fn load_nickname(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    if let Some(holder) = crate::signer::key_holder(data_dir) {
+        return holder.nickname();
+    }
     let device_key = load_or_create_device_key(data_dir)?;
     load_nickname_with_device_key(data_dir, &device_key)
 }
@@ -535,6 +609,7 @@ pub fn device_key_path(data_dir: &Path) -> PathBuf {
 /// Returns 32 random bytes wrapped in `Zeroizing`. The key file is created
 /// with 0600 permissions on Unix.
 pub fn load_or_create_device_key(data_dir: &Path) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    crate::signer::may_open_keys(data_dir)?;
     let files = IdentityFiles::open(data_dir)?;
     if let Some(key) = read_device_key(&files)? {
         files.sync_changes()?;
@@ -644,11 +719,14 @@ impl IdentityStore {
     /// Loads or creates the device key automatically.
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
         let path = data_dir.join("identity").join("credentials.json");
-        let device_key = load_or_create_device_key(data_dir)?;
+        let key = match crate::signer::key_holder(data_dir) {
+            Some(holder) => StoreKey::Kept(holder),
+            None => StoreKey::Here(load_or_create_device_key(data_dir)?),
+        };
         Ok(Self {
             path,
             data: None,
-            device_key,
+            key,
             loaded_digest: None,
             #[cfg(test)]
             save_fault: None,
@@ -670,13 +748,16 @@ impl IdentityStore {
                 .and_then(Path::parent)
                 .ok_or_else(|| anyhow::anyhow!("identity store has no data root"))?,
         )?;
-        let key = Zeroizing::new(
-            files
-                .read(c"device.key")?
-                .ok_or_else(|| anyhow::anyhow!("identity device.key is missing"))?,
-        );
-        if key.as_slice() != self.device_key.as_ref() {
-            anyhow::bail!("identity device.key changed or is corrupt");
+        // A holder checks the key file itself each time it is asked.
+        if let StoreKey::Here(held) = &self.key {
+            let key = Zeroizing::new(
+                files
+                    .read(c"device.key")?
+                    .ok_or_else(|| anyhow::anyhow!("identity device.key is missing"))?,
+            );
+            if key.as_slice() != held.as_ref() {
+                anyhow::bail!("identity device.key changed or is corrupt");
+            }
         }
         Ok(files)
     }
@@ -685,7 +766,7 @@ impl IdentityStore {
         self.data = None;
         self.loaded_digest = None;
         if let Some(raw) = files.read(c"credentials.json")? {
-            let plaintext = decrypt_data(&self.device_key, &raw)?;
+            let plaintext = self.key.open(&raw)?;
             let data: IdentityData = serde_json::from_slice(&plaintext)?;
             validate_credentials(&data)?;
             self.loaded_digest = Some(Sha256::digest(&raw).into());
@@ -724,7 +805,7 @@ impl IdentityStore {
             return Ok(());
         };
         validate_credentials(data)?;
-        let encrypted = encrypt_data(&self.device_key, &serde_json::to_vec(data)?)?;
+        let encrypted = self.key.seal(&serde_json::to_vec(data)?)?;
         files.replace(
             c"credentials.json",
             &encrypted,

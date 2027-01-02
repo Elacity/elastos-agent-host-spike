@@ -1,35 +1,64 @@
-//! The Bus v1 WIT glue: `WitBus` implements `Bus` over the generated
-//! `elastos:bus@v1` imports, and `lifecycle_run` is the body of every guest's
-//! `lifecycle.run`.
+//! The one-shot viewers use the core package. Keep their parsers synchronous
+//! and finish each streamed call, including its trailer, before returning.
 
-use crate::wit::elastos::bus::{capabilities, providers, runtime, types};
-use crate::{App, Bus, BusFailure, InvokeReply, Refusal};
+use crate::wit::elastos::core::types::BusError;
+use crate::wit::elastos::core::{capabilities, providers, runtime, types};
+use crate::{v2, App, Bus, BusFailure, CallError, InvokeReply, Refusal};
+use wit_bindgen::{block_on, StreamReader, StreamResult};
 
-/// The Component ABI every Bus v1 guest here is built for.
-pub const EXPECTED_RUNTIME_ABI: &str = "elastos.component/v1";
+pub const EXPECTED_RUNTIME_ABI: &str = "elastos:core@0.1.0";
+pub type Events = StreamReader<types::Event>;
 
-pub struct WitBus;
+crate::v2_error_conversions!(BusError);
+crate::v2_byte_stream!(Bytes, StreamReader<u8>, StreamResult);
 
-fn from_wit(err: types::BusError) -> BusFailure {
-    match err {
-        types::BusError::Denied(message) => BusFailure::Denied(message),
-        types::BusError::NotFound(message) => BusFailure::NotFound(message),
-        types::BusError::Invalid(message) => BusFailure::Invalid(message),
-        types::BusError::Unavailable(message) => BusFailure::Unavailable(message),
-        types::BusError::Timeout(message) => BusFailure::Timeout(message),
-        types::BusError::Internal(message) => BusFailure::Internal(message),
+pub struct WitBus {
+    listing_limit: u64,
+    // The launch bridge only serves whole objects. Keep one for successive
+    // windows (listing chunks, image headers and JPEG segment probes).
+    launch: Option<(String, String, Vec<u8>)>,
+}
+
+impl WitBus {
+    pub fn new(listing_limit: u64) -> Self {
+        Self {
+            listing_limit,
+            launch: None,
+        }
     }
 }
 
-pub fn to_wit(failure: BusFailure) -> types::BusError {
-    match failure {
-        BusFailure::Denied(message) => types::BusError::Denied(message),
-        BusFailure::NotFound(message) => types::BusError::NotFound(message),
-        BusFailure::Invalid(message) => types::BusError::Invalid(message),
-        BusFailure::Unavailable(message) => types::BusError::Unavailable(message),
-        BusFailure::Timeout(message) => types::BusError::Timeout(message),
-        BusFailure::Internal(message) => types::BusError::Internal(message),
-    }
+pub fn to_wit(failure: BusFailure) -> BusError {
+    failure.into()
+}
+
+fn invoke(
+    resource: &str,
+    operation: &str,
+    params: Vec<u8>,
+    grant: &str,
+    cap: usize,
+) -> Result<InvokeReply, BusFailure> {
+    let request = types::InvokeRequest {
+        resource: resource.to_string(),
+        operation: operation.to_string(),
+        params,
+        grant: Some(grant.to_string()),
+    };
+    block_on(async {
+        let (status, stream, trailer) = providers::invoke(request, None).await?;
+        let body = v2::read_bounded(
+            Bytes(stream),
+            async { trailer.await.map_err(Into::into) },
+            cap,
+            crate::READ_CHUNK_BYTES as usize,
+        )
+        .await?;
+        Ok(InvokeReply {
+            status: status.status,
+            body,
+        })
+    })
 }
 
 impl Bus for WitBus {
@@ -39,13 +68,56 @@ impl Bus for WitBus {
         action: &str,
         reason: &str,
     ) -> Result<String, BusFailure> {
-        capabilities::request(&types::CapabilityRequest {
-            resource: resource.to_string(),
-            actions: vec![action.to_string()],
-            reason: reason.to_string(),
-        })
+        block_on(capabilities::request(
+            resource.to_string(),
+            vec![action.to_string()],
+            reason.to_string(),
+        ))
         .map(|grant| grant.id)
-        .map_err(from_wit)
+        .map_err(Into::into)
+    }
+
+    fn read_bytes(
+        &mut self,
+        uri: &str,
+        grant: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, CallError> {
+        let cap = usize::try_from(length)
+            .map_err(|_| CallError::Shape("read length is too large".into()))?;
+        if let Some(path) = uri
+            .strip_prefix("localhost://launch/content/")
+            .or_else(|| uri.strip_prefix("elastos://launch/content/"))
+        {
+            if !matches!(&self.launch, Some((name, token, _)) if name == uri && token == grant) {
+                self.launch = None;
+                let limit = if path.is_empty() {
+                    self.listing_limit
+                } else {
+                    16 * 1024 * 1024
+                };
+                let params = serde_json::json!({ "max_bytes": limit });
+                let reply = invoke(
+                    uri,
+                    "read",
+                    params.to_string().into_bytes(),
+                    grant,
+                    usize::try_from(limit)
+                        .map_err(|_| CallError::Shape("launch read limit is too large".into()))?,
+                )
+                .map_err(CallError::Bus)?;
+                self.launch = Some((uri.into(), grant.into(), reply.body));
+            }
+            let (_, _, bytes) = self.launch.as_ref().unwrap();
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let rest = bytes.get(start..).unwrap_or_default();
+            return Ok(rest[..rest.len().min(cap)].to_vec());
+        }
+        let params = serde_json::json!({ "offset": offset, "length": length });
+        invoke(uri, "read", params.to_string().into_bytes(), grant, cap)
+            .map(|reply| reply.body)
+            .map_err(CallError::Bus)
     }
 
     fn invoke(
@@ -55,17 +127,8 @@ impl Bus for WitBus {
         body: &[u8],
         grant: &str,
     ) -> Result<InvokeReply, BusFailure> {
-        providers::invoke(&types::InvokeRequest {
-            resource: resource.to_string(),
-            operation: operation.to_string(),
-            body: body.to_vec(),
-            grant: Some(grant.to_string()),
-        })
-        .map(|reply| InvokeReply {
-            status: reply.status,
-            body: reply.body,
-        })
-        .map_err(from_wit)
+        // Write and digest replies are JSON within one bridge frame.
+        invoke(resource, operation, body.to_vec(), grant, 1024 * 1024)
     }
 }
 
@@ -86,5 +149,6 @@ pub fn lifecycle_run(
             app.name
         )));
     }
-    run(&mut WitBus).map_err(|refusal| to_wit(refusal.to_bus_failure(app)))
+    run(&mut WitBus::new(app.max_input_bytes))
+        .map_err(|refusal| to_wit(refusal.to_bus_failure(app)))
 }

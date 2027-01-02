@@ -26,7 +26,7 @@ set -euo pipefail
 
 VIEWER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${VIEWER_DIR}/../.." && pwd)"
-WIT="${REPO_ROOT}/elastos/wit/elastos-bus-v1.wit"
+WIT="${REPO_ROOT}/elastos/wit/packages-earlier"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 
 # A part of this gate that could not run is never reported as "OK". Each such
@@ -225,7 +225,7 @@ hash_gate archive-viewer --artifact "${HASH_ARTIFACT}" --falsify
 
 cargo fmt --manifest-path "${VIEWER_DIR}/Cargo.toml" --all -- --check
 cargo clippy --locked --manifest-path "${VIEWER_DIR}/Cargo.toml" --all-targets -- -D warnings
-# The Bus v1 component glue: the same crate built for the guest's target.
+# The core component bindings: the same crate built for the guest's target.
 cargo clippy --locked --manifest-path "${VIEWER_DIR}/Cargo.toml" \
     --target wasm32-unknown-unknown -- -D warnings
 cargo test --locked --manifest-path "${VIEWER_DIR}/Cargo.toml"

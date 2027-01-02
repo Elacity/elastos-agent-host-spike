@@ -27,7 +27,13 @@ const RESULT = "__elastosBrowserWalletRuntimeResult";
 async function until(read, label) {
   const deadline = Date.now() + 10_000;
   for (;;) {
-    const value = await read();
+    let value = null;
+    try {
+      value = await read();
+    } catch (error) {
+      // A page that is just leaving cannot be asked: not yet, as a person would see it.
+      if (error?.cdpCode !== -32000 || !/navigated or closed/.test(error.message)) throw error;
+    }
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`did not happen within 10 s: ${label}`);
     await sleep(25);

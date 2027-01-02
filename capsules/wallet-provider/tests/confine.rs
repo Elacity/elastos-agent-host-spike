@@ -11774,7 +11774,7 @@ fn seccomp_program_denies_by_default_and_lists_no_undeclared_call() {
 /// A declaration that drops `storage` and claims the storage subpath form under
 /// the startup-root-directory baseline id, keeping that entry's justification,
 /// is refused by both builders with the pin table's reason, and neither builds
-/// a filter or a ruleset (found by Codex's re-review of #1085). Runs on every
+/// a filter or a ruleset. Runs on every
 /// OS: it starts no process and calls no kernel.
 ///
 /// Falsifier: WP246 skips the pinned-claim check in the seccomp builder, and
@@ -16139,7 +16139,7 @@ fn seccomp_confined_journey(name: &str, binary: &Path, declared: &Value, test_na
         "the journey fixture must already carry an inherited filter"
     );
     eprintln!("journey fixture before provider launch: Seccomp: 2 (inherited)");
-    // Ran on spark1.local: aarch64, Ubuntu 24.04.4, kernel 6.17.0-1029-nvidia.
+    // Test platform: aarch64, Ubuntu 24.04.4, kernel 6.17.0-1029-nvidia.
     // The deny marker is EACCES (13). Each unfiltered answer differed from it on
     // that host: ptrace(PTRACE_TRACEME) returned 0, mount answered ENOENT (2),
     // bpf answered EINVAL (22) and keyctl(KEYCTL_GET_KEYRING_ID, session
@@ -22437,13 +22437,13 @@ fn edit_removes(edit: &Value, target: &Path, form: &str) -> bool {
         && !profile_forms(new).iter().any(|candidate| candidate == form)
 }
 
-/// Uses the runner's `examples/agent-host` base and filesystem resolution.
+/// Uses the runner's `capsules/agent-host` base and filesystem resolution.
 /// Like Python's `Path`, components discard `.` and repeated separators while
 /// preserving the root and `..`. The runner replaces the final directory entry,
 /// so resolve its parent, retaining a final symlink's own name.
 fn runner_edit_path(file: &str) -> Option<PathBuf> {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/agent-host")
+        .join("../../capsules/agent-host")
         .join(file)
         .components()
         .collect();
@@ -22662,7 +22662,7 @@ fn both_file_profiles_bind_one_storage_parameter_contract() {
 /// `capsules/wallet-provider/confine.sb` and each provider's
 /// `tests/fixtures/confine/declared-rights.json`. That file is a lab stand-in
 /// for the Runtime generator's input and not a manifest field; the profile
-/// rules are evidence for Anders to review and not accepted rights. Each
+/// rules are evidence for a review and not accepted rights. Each
 /// profile's allow forms and each declared rule meet one to one, the shared
 /// rules keep their named rights, the two startup forms are claimed by
 /// `startup-root-directory` and `startup-sysctl` whenever the profile holds
@@ -25054,7 +25054,7 @@ impl M1Summaries {
         format!(
             "{part}\n\n\
              Written sentence: One journey starts both providers.\n\n\
-             Counting rule, as `lab/redteam/acceptance/C8.md` words it: a complete journey.\n\n\
+             Counting rule, the same for each check: a complete journey.\n\n\
              {M1_JOURNEY_LABEL} `{journey}`\n\
              in `capsules/{WALLET_PROVIDER}/{CONFINEMENT_TEST_FILE}`.\n\n\
              Files at their commits:\n\n\

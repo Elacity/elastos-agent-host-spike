@@ -258,7 +258,7 @@ target before acting.
   keys; changes on the seed or existing installed Homes; deleting branches;
   other secrets and credentials.
 
-The operator runs production signing with Anders's approval. Named isolated
+The operator runs production signing with the release owner's approval. Named isolated
 fixtures may generate disposable keys and signatures in CI; their trust stays
 separate from real Homes and production keys. Fork PRs and publication jobs use
 GitHub-hosted runners.
@@ -283,7 +283,7 @@ their unit targets.
 Use the [local pre-push procedure](scripts/README.md#local-pre-push-gate) to
 activate the hook and share the local heavy-build lease across worktrees.
 Reproduce an unclear failed Mac install, update, or Home startup step locally
-under that lease before pushing. Review a large diff with Opus before long Mac
+under that lease before pushing. Obtain an independent review of a large diff before long Mac
 CI. Record the command and result in the owning issue; source checks and an
 operator reminder alone do not prove that installed step.
 
@@ -318,18 +318,18 @@ capsules, provider config, and `components.json`.
   Security code, including gateway, auth, provider launchers, confinement,
   signing, publish/update, install.sh and workflows, also needs a posted
   `Independent adversarial review ... VERDICT: PASS` from a different model
-  family than its author. Codex authors run `elastos-pr-review <PR>` themselves
+  family than its author. Authors run `elastos-pr-review <PR>` themselves
   and verify that the posted verdict covers the current candidate.
 - Agents merge their own task PRs after the current checks and reviews pass.
   Keep explicit human acceptance gates recorded in the owning issue. Request
-  `irzhywau` for security follow-up: he reviews merged security task PRs, and a
+  the designated security reviewer for follow-up. This reviewer checks merged security task PRs, and a
   finding goes into an existing issue or a revert when it reopens a hole.
-  When he authors a security task PR, Anders conducts the follow-up review.
-  Weekly release PRs still need his approval before merge and tag; when he is
-  the author, Anders reviews. Also request the feature owner when required.
+  When the security reviewer authors a task PR, the release owner conducts the follow-up review.
+  Weekly release PRs still need the security reviewer’s approval before merge and tag. When the security reviewer is
+  the author, the release owner reviews. Also request the feature owner when required.
 - Use one development review round per coherent change. Resolve findings in
   that round and fix their cause before requesting the current verdict. Scope
-  decisions belong to Anders. Ask before adding new diagnostic tooling.
+  decisions belong to the product owner. Ask before adding new diagnostic tooling.
 - Keep commits authority-bound and reviewable: one coherent concern per commit,
   with its own verification commands.
 - Preserve commit history by default. Ask before amending, squashing, rebasing
@@ -355,6 +355,31 @@ capsules, provider config, and `components.json`.
   belong in the owning GitHub issue. Contract versions,
   dependency pins, and artifact provenance stay with the contract or artifact
   they identify.
+
+### Agent Host changes
+
+These rules hold for `capsules/agent-host` and for what it asks of Runtime:
+
+- The guest records proposals, Runtime authorizes, and a provider performs the
+  effect. A screen of Home shows state and is never a grant.
+- Fail closed. No grant, an empty grant or an unknown settlement stops the
+  effect and says why.
+- Write the invariant, the refusals and the names of the tests first, then the
+  code. Copy ideas of other agents, never their code.
+- For each claim, break the code on purpose, see its test fail, and undo it. A
+  claim without that is not a claim.
+- The list of interfaces that the component imports is checked by a test.
+  Changing it is a security change: say so, and get an independent adversarial
+  review.
+- A warning of the WebAssembly build fails the change. Component files, model
+  weights and VM images stay out of commits.
+- Report each change with: branch and full commit; the changed files, one line
+  each; the invariant; the refusals and what the code returns; each test command
+  with its result line; what did not run here, and why; what was broken on
+  purpose and which test failed; the imports, unchanged or changed; the
+  principles it touches; and what is not proven. If a test cannot run on a
+  machine, say so and leave the test as it is.
+- When a question of security stays open, stop and report. Do not guess past it.
 
 ## Verification Gate
 
@@ -515,7 +540,7 @@ Cosmopolitan Libc may be researched for small C/C++ helper binaries, but it is
 not a drop-in answer for Rust workspace packaging, Chromium, WebView, GPU/audio,
 microVM isolation, or `.dmg` distribution.
 
-## Cursor Cloud specific instructions
+## Cloud agents
 
 This section is durable guidance for Cloud Agents. The startup update script
 already installs `just` (`cargo install just`) and the `wasm32-unknown-unknown`

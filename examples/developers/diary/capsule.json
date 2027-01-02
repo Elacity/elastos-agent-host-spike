@@ -1,0 +1,8 @@
+{
+  "asks": [
+    {
+      "resource": "localhost://Users/self/.AppData/diary/page.txt",
+      "actions": ["read", "write"]
+    }
+  ]
+}

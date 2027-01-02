@@ -3,9 +3,10 @@
 // says so, and the sentence has to be read again.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import { spoken } from "./words.mjs";
 import test from "node:test";
 
-const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = (path) => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 const line = (text) => text.replace(/\s+/g, " ").trim();
 const server = "elastos/crates/elastos-server/src/";
 const RELEASE = "docs/RELEASE_3.0.md";
@@ -24,12 +25,9 @@ test("the release note names what stays readable on the disk of a locked Home", 
   // Each row of the storage table that says "No", in the words of the note.
   // storage-documentation.test.mjs asks for the exact cells of that table.
   const words = {
-    "Browser profile": "your sign-ins to websites in Browser",
-    "Model provider credentials": "your keys for online AI",
     "Model run records": "the latest AI answers",
     Notifications: "your notices",
     "Community history": "the Community messages",
-    "Publisher key and app catalog": "the key that signs the apps you publish",
     Spaces: "the files in Spaces",
   };
   const table = read("SECURITY.md").split("| Data and storage path |")[1].split("\n\n")[0];
@@ -41,43 +39,96 @@ test("the release note names what stays readable on the disk of a locked Home", 
   for (const said of [...Object.values(words), "the titles of your documents", "the records of Wallet requests"]) {
     assert.ok(limit.includes(said), `the note does not say that a reader of the disk gets ${said}`);
   }
+  // What the lock covers since it covers every secret, in rows that say so too.
+  for (const [name, said] of Object.entries({ "Browser profile": "your sign-ins to websites in Browser",
+    "Model provider credentials": "your keys for online AI", "Publisher key and app catalog": "the key that signs the apps you publish" })) {
+    assert.ok(limit.split("Somebody who can read your disk")[0].includes(said), said);
+    assert.match(table, new RegExp(`\\n\\| ${name}: [^|]+\\| [^|]*from the first unlock with a Home passphrase; until then plain`), name);
+  }
   assert.match(limit, /Turn on the disk encryption of your computer/);
   assert.match(limit, /\(\.\.\/SECURITY\.md#stored-keys-and-recovery\)/);
+});
+
+test("the notes that System shows before the update say what the lock does not hide, as the release note does", () => {
+  const known = entry("elastos/CHANGELOG.md", "Known issue: the lock does not hide everything.");
+  const limit = entry(RELEASE, "**The lock does not hide everything.**");
+  for (const said of ["the latest AI answers", "your notices", "the titles of your documents", "the files in Spaces", "files you share from Library"]) {
+    assert.ok(known.includes(said) && limit.includes(said), said);
+  }
+  // What the lock covers is no longer among the things that a reader of the disk gets.
+  assert.doesNotMatch(known, /sign-ins to websites|keys for online AI/);
+});
+
+test("the security page lists at its top what is open, and README and the release note lead there", () => {
+  const security = read("SECURITY.md");
+  const top = line(security.split("\n## Open today\n")[1].split("\n## ")[0]);
+  const findings = security.split("\n## Open Findings\n")[1].split("\n## ")[0].split("\n### ").slice(1)
+    .map((text) => [text.split("\n")[0], text.match(/\*\*Severity:\*\* (\w+)/)[1]]);
+  const listed = [...top.matchAll(/\[([^\]]+)\]\(#[\w-]+\) \((Critical|High|Medium|Low)\)/g)].map((found) => found.slice(1));
+  assert.deepEqual(listed, findings, "the list has each open finding and no other");
+  assert.match(line(security), /No such signed review exists yet\./);
+  assert.match(line(security), /Home can currently obtain every app's capability, so a compromised Home can reach those apps' authority\. The target/);
+  for (const [path, link] of [["README.md", "SECURITY.md#open-today"], [RELEASE, "../SECURITY.md#open-today"]]) {
+    const text = line(read(path));
+    assert.ok(text.includes(`](${link})`), path);
+    assert.match(text, /[Nn]o independent security review exists yet/, path);
+    assert.match(text, /Home itself is trusted\./, path);
+  }
+  assert.match(entry("elastos/CHANGELOG.md", "Known issue: Home itself is trusted."), /No independent security review exists yet\./);
+});
+
+test("the release note says what is new in Chat, Search and Library as the code does it", () => {
+  const direct = `${server}collaboration_direct_messages`;
+  assert.match(read(`${direct}/content.rs`), /pub\(crate\) const MAX_FILE_BYTES: u64 = 100_000_000;/);
+  assert.match(read(`${direct}/waiting.rs`), /is delivered however long the friend's Home is\n\/\/! off\./);
+  assert.match(line(read("docs/SEARCH.md")), /It never looks into chats: it opens Chat with the words/);
+  for (const [path, mark] of [[RELEASE, "**"], ["elastos/CHANGELOG.md", ""]]) {
+    const start = path === RELEASE ? [`${mark}Search${mark} finds`, `${mark}In a chat with a friend${mark} you`, `${mark}In Library${mark} you`]
+      : ["Search finds your files, people", "In a chat with a friend you can send photos and files, up to 100 MB each. A message", "In Library you can share a file with one person. The"];
+    const [search, chat, share] = start.map((text) => entry(path, text));
+    assert.match(search, /It never looks into your chats: it opens Chat with your words\.$/);
+    assert.match(chat, /up to 100 MB each\. A message waits until your friend's Home has it/);
+    assert.match(share, /A copy that somebody saved stays with them\.$/);
+  }
 });
 
 test("the release note says that a file shared in 2.0.2 stays readable on the disk", () => {
   // The storage table: what Library publishes is plain. The record of a share
   // from 2.0.2 does not name its copy, so stopping it leaves the copy there.
   assert.match(read("SECURITY.md"), /^\| Library files and records [^\n]* published bytes in `ipfs-repo` \|[^\n]*published bytes and shared index are plain/m);
-  assert.match(read(`${server}library.rs`), /let \(Some\(root\), Some\(id\)\) = \(&record\.stored_root, &record\.publication_id\) else \{\s*return if shared \{/);
+  assert.match(read(`${server}library.rs`), /let \(Some\(root\), Some\(id\)\) = \(copy\.root, copy\.id\) else \{\s*let note = if shared \{/);
   const limit = entry(RELEASE, "**The lock does not hide everything.**");
   assert.match(limit, /They can also see [^.]*the files you share from Library\./);
   assert.match(limit, /A file that you shared in 2\.0\.2 stays readable there after you stop sharing it\./);
 });
 
-test("the release note says that a message from an app can be lost although it was delivered", () => {
-  // The queue has no form for the disk, and the sender hears `delivered` once the message is in it.
+test("the release note says how long a delivered message from an app waits, and how many can", () => {
+  // The message is on the disk before the queue has it, and the sender hears `delivered` after both.
   const inbox = read(`${server}collaboration_direct_messages/app_inbox.rs`);
-  assert.match(inbox, /\n#\[derive\(Default\)\]\npub\(super\) struct AppInbox \{\n {4}messages: VecDeque<Value>,/);
-  assert.match(line(read("docs/BUS_V2.md")), /queues up to 64 messages per person in memory, [^.]*; a restart of Home drops them\./);
+  assert.match(inbox, /\n {8}self\.store_received\([^;]*\)\?;\n {8}self\.messages\.push_back\(message\);\n {8}Ok\(\(\)\)\n/);
+  assert.match(inbox, /\nconst MAX_QUEUED: usize = 64;/);
+  assert.match(inbox, /\nconst MAX_FROM_ONE: usize = MAX_QUEUED \/ 4;/);
+  const bus = line(read("docs/BUS_V2.md"));
+  assert.match(bus, /stores a message on its disk before it says `delivered`/);
+  assert.match(bus, /Up to 64 messages wait for each person, at most 16 of them from one contact, [^.]*\. No message is dropped to make room/);
 
   const limits = read(RELEASE).split("\n## Known limits\n")[1];
-  assert.match(limits, /\*\*A message that an app sends to a person can be lost\.\*\*/);
-  const limit = entry(RELEASE, "**A message that an app sends to a person can be lost.**");
-  assert.match(limit, /The app says "delivered" when the other person's Home has the message\./);
-  assert.match(limit, /If that Home starts again before one of that person's apps has taken the message, it is gone\./);
+  assert.doesNotMatch(limits, /can be lost\.\*\*/);
+  const limit = entry(RELEASE, "**Messages between apps wait until an app takes them.**");
+  assert.match(limit, /Your Home keeps up to 64 for you, also when it starts again, and at most 16 of them from one contact\./);
+  assert.match(limit, /After that the apps of your contacts hear that there is no room\./);
 });
 
 test("the release note and the install guide say how a guest who lost every passkey comes back", () => {
   // Home takes a kit of another account from an admin only.
   assert.match(read(`${server}api/auth_gateway.rs`), /admin passkey required for full recovery bundle reassignment/);
-  const system = read("capsules/system/browser/system.js");
+  const system = read("capsules/home/browser/settings/system.js");
   const limits = read(RELEASE).split("\n## Known limits\n")[1];
   assert.match(limits, /\*\*A guest who lost every passkey needs an admin first\.\*\*/);
   const guide = line(read("docs/INSTALL.md").split("\nA guest who lost every passkey ")[1].split("\n## ")[0]);
   for (const text of [entry(RELEASE, "**A guest who lost every passkey needs an admin first.**"), guide]) {
-    assert.match(text, /creates a new guest account\. An admin (?:then )?chooses \*\*Make admin\*\* for it in \**System > Accounts/);
-    assert.match(text, /(?:Then|After that) the guest imports the Recovery Kit of the old account in \**System > Security/);
+    assert.match(text, /creates a new guest account\. An admin (?:then )?chooses \*\*Make admin\*\* for it in \**This Home > Accounts/);
+    assert.match(text, /(?:Then|After that) the guest imports the Recovery Kit of the old account in \**This Home > Security/);
     for (const button of ["Make admin", "Make guest"]) {
       assert.ok(text.includes(`**${button}**`), `${button}: ${text}`);
       assert.ok(system.includes(`textContent = "${button}"`), button);
@@ -92,16 +143,43 @@ test("the update guide ends with what to do with the copy that opens without the
   assert.match(line(read("SECURITY.md")), /with its existing `recovery-archive\.key` and `wallet-key\.hex`, without the protection of a passphrase/);
   assert.match(line(read(UPGRADE)), /The copy opens your private files and your Wallet accounts without a passphrase\./);
 
-  const update = read(UPGRADE).split("\n## The update\n")[1].split("\n## ")[0];
+  const update = read(UPGRADE).split("\n## The update\n")[1].split("\n### ")[0];
   const last = line(update.split(/\n(?=\d+\. )/).at(-1).split("\n\n")[0]);
   assert.match(last, /^\d+\. \*\*When 3\.0 works, move the copy away or delete it\.\*\*/);
   assert.match(last, /without your passphrase/);
   assert.match(last, /an encrypted disk/);
   assert.match(last, /Without the copy you cannot go back to 2\.0\.2\./);
-  // The folder that an app gets now has the publisher's key in its name, so no
-  // app opens the files that stayed in the old one. The copy still opens them.
-  assert.match(read(`${server}app_data.rs`), /folder: format!\("\{\}\.\{\}", name\.to_ascii_lowercase\(\), &key\[\.\.32\]\)/);
-  assert.match(last, /The copy still opens files of step 2 that you did not save again\. If there are any, move the copy and do not delete it\./);
+});
+
+test("the first install command follows the copy instructions and publisher check", () => {
+  const signer = read("docs/INSTALL.md").split("## Compare and change the release signer")[1].match(/did:key:\w+/)[0];
+  for (const path of ["README.md", "docs/INSTALL.md"]) {
+    const text = read(path);
+    const command = text.indexOf("curl -fsSL https://elastos.elacitylabs.com/install.sh | bash");
+    assert.ok(command > 0, path);
+    const before = line(text.slice(0, command));
+    assert.match(before, /2\.0\.2.*version 3.*cannot go back to version 2/i, path);
+    assert.match(before, /Stop Home.*copy the whole data folder and the program/i, path);
+    assert.ok(before.includes("UPGRADE_FROM_2.0.2.md#before-the-update"), path);
+    assert.match(before, /Compare .*Maintainer key:.*Ctrl\+C/i, path);
+    assert.ok(before.includes(signer), path);
+  }
+});
+
+test("the advice after theft puts the renewal file beside the key exchange", () => {
+  for (const path of ["README.md", "docs/INSTALL.md"]) {
+    const advice = entries(path).find(text => text.includes("exchange your identity key"));
+    assert.match(advice, /renewal file.*before the theft/i, path);
+    assert.match(advice, /never confirmed one.*24 digits/, path);
+  }
+});
+
+test("the 2.0.2 version check has its own retry advice", () => {
+  const guide = entry("docs/INSTALL.md", "**Did the version check time out?**");
+  assert.match(guide, /slow or busy computer.*first start.*version check timed out/);
+  for (const text of [guide, entry(RELEASE, "**Install it, or update.**")]) {
+    assert.match(text, /2\.0\.2.*5 seconds.*Home stays on 2\.0\.2\. Try the update again\./);
+  }
 });
 
 test("the update guide says what to do when a slow line sends Home back to 2.0.2", () => {
@@ -114,6 +192,17 @@ test("the update guide says what to do when a slow line sends Home back to 2.0.2
   assert.ok(slow, "the guide does not name the message of a start that took too long");
   assert.match(slow, /Home keeps what already arrived, so choose \*\*Update and restart Home\*\* again/);
   assert.match(slow, /in a terminal, which has no such limit: run `elastos update`, then `elastos home --browser`/);
+});
+
+test("the update guide names the way on when an update in a terminal has no way back", () => {
+  const program = read(`${server}first_update.rs`);
+  // The keeper copies the parts beside the update. Its no stops the update, a slow disk alone does not.
+  assert.match(program, /fn wait_for_keeper\([^]*?cannot: Some\(why\), \.\.\s*\}\) => anyhow::bail!\(why\),[^]*?if Instant::now\(\) >= deadline \{\s*return Ok\(\(\)\);/);
+  assert.match(program, /before_the_first_change\(\)\s*\.context\([^;]*"Home could not prepare recovery\. [^"]*unchanged\. Start Home and update in System > About\."/);
+  const slow = entries(UPGRADE).find((text) => text.includes('"Home could not prepare recovery"'));
+  assert.ok(slow, "the guide does not name the message of an update without a way back");
+  assert.match(slow, /the disk is full, or it did not answer in time\. A disk that is only slow does not stop the update\. Nothing has changed, and 2\.0\.2 is still there\. Make room if the disk is full\. Then start Home and update in \*\*System > About\*\*/);
+  assert.match(slow, /use the install command, which has no such limit: `curl -fsSL https:\/\/elastos\.elacitylabs\.com\/install\.sh \| bash`/);
 });
 
 test("who saves a kit or a copy for 3.0 reads what the kit leaves out and what the copy opens", () => {
@@ -147,7 +236,15 @@ test("whoever updates from 2.0.2 reads before it to keep the computer on until H
     assert.match(text, /[Kk]eep the computer powered and do not close it until Home is back/);
   }
   assert.match(entry(RELEASE, "**Install it, or update.**"), /UPGRADE_FROM_2\.0\.2\.md#the-update/);
-  assert.match(entry(UPGRADE, "Did the update stop halfway?"), /Run `elastos home --browser`/);
+  const halfway = entry(UPGRADE, "Did the update stop halfway?");
+  assert.match(halfway, /sign in to this computer again and wait a minute\. Then run `elastos home --browser`/);
+  // The new program leaves the entry, and it can only do so where the system has such a sign-in.
+  assert.match(read(`${server}first_update.rs`), /Library\/LaunchAgents[^]*systemd\/user/);
+  assert.match(halfway, /one entry that runs at your next sign-in and then removes itself/);
+  const entries202 = read(`${server}first_update.rs`).match(/org\.elastos\.first-update\.plist|elastos-first-update\.service/g);
+  for (const file of new Set(entries202)) assert.ok(read("docs/INSTALL.md").includes(file), `the install guide does not name ${file}`);
+  assert.equal(new Set(entries202).size, 2);
+  assert.match(halfway, /without `systemd` has no such sign-in: if 2\.0\.2 tells you there to run `elastos update`, do that/);
 });
 
 test("whoever updates from 2.0.2 reads before it how much room it needs", () => {
@@ -165,10 +262,38 @@ test("whoever updates from 2.0.2 reads before it how much room it needs", () => 
   ]) {
     assert.match(text, /[Hh]ave at least 5 GB free.*, or 10 GB if you use Browser/);
   }
-  for (const text of [entry("elastos/CHANGELOG.md", "Have at least 5 GB free"), entry(RELEASE, "**Install it, or update.**"),
-    entry(UPGRADE, "Did the update stop halfway?")]) {
-    assert.match(text, /make room.*Nothing is lost\./);
+  const recovery = read("scripts/update-hop-compare.py");
+  assert.match(recovery, /cli_interrupt_update\(process, directory, manifest, stop, existing\)[^]*?digest\(binary\) == before\["binary"\][^]*?cli_home_snapshot\(manifest, home_path\) == before/);
+  for (const text of [
+    entry("elastos/CHANGELOG.md", "Have at least 5 GB free"),
+    entry(RELEASE, "**Install it, or update.**"),
+    entry(UPGRADE, "Did the update stop halfway?"),
+  ]) {
+    assert.match(text, /make room.*elastos home --browser/);
+    assert.match(text, /test.*program and the data it tracks stay unchanged/);
+    assert.match(text, /go back to 2\.0\.2.*copy/);
+    assert.doesNotMatch(text, /Nothing is lost/i);
   }
+  assert.match(entry(UPGRADE, "`elastos update --rollback-to`"), /What you did after the copy is not in it\./);
+});
+
+test("the install page shows the Undo message for both 2.1 test releases", () => {
+  const guide = line(read("docs/INSTALL.md").split("### A Home that ran 2.1")[1].split("### ")[0]);
+  const message = JSON.parse(read("words/en/cli.json"))["cli.this_home_cannot_go_back_from_installed"];
+  for (const version of ["2.1.0-rc.4", "2.1.0-rc.5"]) {
+    const first = message.split(" {reason}")[0].replace("{installed_version}", "3.0.0").replace("{version}", version);
+    assert.ok(guide.includes(first), first);
+  }
+});
+
+test("the install page distinguishes the desktop pins from the phone Dock", () => {
+  const guide = line(read("docs/INSTALL.md"));
+  const places = read("capsules/home-desk/src/places.rs");
+  const pins = places.match(/const FIRST_PINS: [^=]+ = (\[[^;]+\]);/)[1];
+  assert.deepEqual(JSON.parse(pins.replace(/,\s*\]/, "]")), ["chat-room", "people", "browser", "library", "wallet", "marketplace", "system"]);
+  assert.match(guide, /Chat, People, Browser \(if available\), Library, Wallet, Marketplace and System beside Assistant and Apps/);
+  assert.match(places, /PHONE_DOCK: usize = 4;[^]*dock\.truncate\(PHONE_DOCK\)/);
+  assert.match(guide, /On a phone, the Dock shows Assistant and the first four available apps/);
 });
 
 test("the changelog, the release note and the install guide say the same of a Home that ran 2.1", () => {
@@ -190,17 +315,24 @@ test("the changelog, the release note and the install guide say the same of a Ho
   }
 });
 
-test("the old app saves its files again, and nobody is told to move them by hand", () => {
+test("the files of an app for 2.0.2 come along under its name, and nobody is told to move them by hand", () => {
   // The label on a protected file names its place. A moved one stays closed.
   assert.match(line(read(`${server}auth.rs`)), /is labelled for \{label_path\}, so Home will not open it here/);
   for (const text of [
-    entry(UPGRADE, "**Let your own apps save their files again.**"),
-    entry(RELEASE, "**Some files of apps you wrote yourself for 2.0.2 are not opened.**"),
+    entry(UPGRADE, "**Did you write an app for 2.0.2?**"),
+    entry(RELEASE, "**Apps you wrote yourself for 2.0.2 keep their files.**"),
   ]) {
-    assert.match(text, /let it save a copy in Documents/);
-    assert.match(text, /Do not move the files by hand/);
+    assert.match(text, /\[(?:the )?same name\]\((?:UPGRADE_FROM_2\.0\.2\.md)?#if-you-made-an-app-for-202\)/);
+    assert.match(text, /Do not move (?:them|the files) by hand/);
     assert.doesNotMatch(text, /Move (?:them|the files)/);
   }
+  // The guide names each folder that Home looks in, and no other.
+  const looked = read(`${server}old_app_files/files.rs`).match(/const HOME_PLACES: \[&str; \d+\] = \[([^\]]*)\];/)[1];
+  const places = [".AppData", ...[...looked.matchAll(/"([A-Za-z]+)"/g)].map((found) => found[1])];
+  const keeps = entry(UPGRADE, "`.AppData/<app name>` now leads to a new folder");
+  assert.match(keeps, /a card in \*\*Inbox\*\* asks you whether it gets the files that an app with this name saved in 2\.0\.2/);
+  const told = keeps.split("the folder with the app's name in ")[1].split(". ")[0];
+  assert.deepEqual([...told.matchAll(/`([^`]+)`/g)].map((found) => found[1]).sort(), places.sort());
 });
 
 test("the note and the changelog say that Documents only reads, and how to change a text", () => {
@@ -247,7 +379,7 @@ test("the install guide says when Home looks for updates by itself", () => {
   for (const said of [
     `${first / 60} to ${(first + spread / 20) / 60} minutes after it starts`,
     `about every ${every / 3600} to ${(every + spread) / 3600} hours`,
-    `**${text("SWITCH_LABEL")}** in **System > About**`,
+    `**${text("SWITCH_LABEL")}** in **This Home > About**`,
     sees,
     `"${text("NOTICE_TITLE")}"`,
   ]) {
@@ -284,9 +416,9 @@ test("the pages say that the Community server gets the name of a person who is h
   // The person reads it where they choose: in the Inbox question and in System.
   const said = "Also when you are hidden, the Community server gets your name and your Home's address while you are signed in. Leave Community stops sending your name.";
   const question = read(`${server}api/gateway_collaboration_presence.rs`)
-    .match(/const COMMUNITY_PRESENCE_REQUEST_BODY: &str = "([^"]*)";/)[1].replace(/\\\n\s*/g, "");
+    .match(/const COMMUNITY_PRESENCE_REQUEST_BODY: &str =\s*"([^"]*)";/)[1].replace(/\\\n\s*/g, "");
   assert.ok(question.endsWith(said), question);
-  const row = read("capsules/system/browser/index.html").split('id="community-presence-row"')[1].split("</div>\n                <div id=")[0];
+  const row = read("capsules/home/browser/settings/index.html").split('id="community-presence-row"')[1].split("</div>\n                <div id=")[0];
   assert.ok(row.endsWith(said), row);
 });
 
@@ -294,7 +426,7 @@ test("Leave Community says what stays on: the news of published apps", () => {
   // The choice moves the Community topic. Every Home joins this other one at its start.
   assert.match(read(`${server}collaboration_startup.rs`), /\(false, false\) => Some\(link\.leave\(\)\.await\)/);
   assert.match(read(`${server}carrier.rs`), /let known = community_bootstrap_node_ids\.iter\(\);\s*state\.meeting_points = known[\s\S]{0,400}for id in &state\.meeting_points \{[\s\S]{0,400}join_gossip_topic_direct\(&mut state, TOPIC, peers\)/);
-  const system = read("capsules/system/browser/system.js").match(/"(Community and Public stopped on this Home\.[^"]*)"/)[1];
+  const system = read("capsules/home/browser/settings/system.js").match(/"(Community and Public stopped on this Home\.[^"]*)"/)[1];
   assert.equal(system, "Community and Public stopped on this Home. Home still exchanges news of published apps with other Homes, and they can see its address.");
   assert.match(line(read("docs/COLLABORATION_NETWORK_PROFILE.md")), /joins it through the same Community node, and stays in it after \*\*Leave Community\*\*/);
   assert.match(line(read("SECURITY.md")), /Homes also pass on news of published apps\. They meet for that through the Community node, also after Leave Community/);
@@ -344,7 +476,9 @@ test("the documents say who can run apps on a Home and that each app has its own
 test("the security page says what the process that starts the apps holds", () => {
   const source = read(`${server}api/home_lock_gateway.rs`);
   // At unlock Home hands this process the key made from the passphrase.
-  assert.match(source, /async fn give_key\([^}]*HomeKeyVault::passphrase_kek\(dir\)\?;[^}]*"unlock-home"/);
+  assert.match(source, /async fn give_key_here\([^}]*HomeKeyVault::passphrase_kek\(dir\)\?;[^}]*\};\s*let opened = ask_managed\(coords, "unlock-home", body\)/);
+  // The process that keeps the keys gives this one its key, when there is one.
+  assert.match(source, /async fn give_key\([^}]*return give_key_here\(dir, coords\)\.await;/);
   const paragraph = read("SECURITY.md").split("\n\n").map(line)
     .find((text) => text.startsWith("In an installed Home, a second Runtime process"));
   assert.ok(paragraph, "the security page has its paragraph on that process");
@@ -371,13 +505,17 @@ test("the release note says when a Home with a passphrase locks by itself", () =
   // The time runs from an owner's last renewed session, and only an owner's counts.
   assert.match(custody, /let default = crate::auth::AUTH_SESSION_TTL_SECS;/);
   assert.match(custody, /let last_activity = expires_at\.saturating_sub\(crate::auth::AUTH_SESSION_TTL_SECS\);/);
-  assert.match(custody, /&& auth::is_admin\(&person\)/);
-  assert.match(read(`${server}wallet_key_custody.rs`), /if !passphrase_set\(&home\) \|\| crate::home_key_custody::active_session\(&home, &auth\) \{\s*return Ok\(\(\)\);/);
+  assert.match(custody, /\n    crate::auth::reads::owner_session_remains\(dir, \|session, now\| \{/);
+  assert.match(read(`${server}auth/reads.rs`), /fn owner_session_remains\([^]{0,1800}?\.is_some_and\(\|person\| person\.retired_at\.is_none\(\) && is_admin\(person\)\)/);
+  assert.match(read(`${server}wallet_key_custody.rs`), /let stays = \|\| !by_hand && crate::home_key_custody::active_session\(&home, &auth\);\s*if !passphrase_set\(&home\) \|\| stays\(\) \{\s*return Ok\(\(\)\);/);
   const auth = read(`${server}api/auth_gateway.rs`);
-  assert.match(auth, /pub async fn sign_out_session\([^{]*\{[^]{0,400}?after_sign_out\(&state, &principal, &response\.session_id\)\.await/);
-  assert.match(auth, /\nasync fn after_sign_out\([^{]*\{[^}]*lock_after_sign_out\(state, principal\)\.await/);
-  assert.match(auth, /\nasync fn lock_after_sign_out\([^{]*\{[^}]*Some\(principal\.to_owned\(\)\);[^}]*lock_for_sign_out\(&state\.data_dir, registry, who\)\.await\?/);
-  assert.match(read(`${server}wallet_key_custody.rs`), /async fn lock_for_sign_out\([^{]*\{[^}]*lock_unless_active\(&home, registry, who, held\)\.await/);
+  assert.match(auth, /pub async fn sign_out_session\([^{]*\{[^]{0,400}?after_sign_out\(&state, &principal, &response\.session_id, by_hand\)\.await/);
+  // Only an owner's Lock Screen goes past an owner who is active, and only where nobody has to be there.
+  assert.match(auth, /let by_hand = owner_locks_by_hand\(&state, &headers, &body\);/);
+  assert.match(auth, /chose\.lock\s*&& crate::home_opens_itself::is_on\(dir\)\s*&& super::home_lock_gateway::owner_session\(dir, headers, false\)\.is_ok\(\)/);
+  assert.match(auth, /\nasync fn after_sign_out\([^{]*\{[^}]*lock_after_sign_out\(state, principal, by_hand\)\.await/);
+  assert.match(auth, /\nasync fn lock_after_sign_out\([^{]*\{[^}]*Some\(principal\.to_owned\(\)\);[^}]*lock_for_sign_out\(&state\.data_dir, registry, who, by_hand\)\s*\.await\?/);
+  assert.match(read(`${server}wallet_key_custody.rs`), /async fn lock_for_sign_out\([^{]*\{[^}]*if by_hand \{[^}]*\}\s*let mut lock =\s*tokio::spawn\(async move \{ lock_unless_active\(&home, registry, who, by_hand, held\)\.await/);
   assert.match(line(read("SECURITY.md")), /Home locks when its last signed-in owner signs out or uses Lock Screen\./);
 
   const text = entry(RELEASE, "Such a Home also locks by itself:");
@@ -427,16 +565,22 @@ test("the release note says where an update asks for the passkey, and where onli
   // The command in a terminal asks for a y, and with --yes for nothing.
   assert.match(read(`${server}update.rs`), /if !auto_confirm && std::io::stdin\(\)\.is_terminal\(\) \{\s*eprint!\("\\n  Proceed\? \[y\/N\] "\);/);
   const updates = read(RELEASE).split("\n## Updates\n")[1].split("\n## ")[0];
-  assert.match(line(updates), /^- In System, you approve each update with your passkey\. The command `elastos update` in a terminal does not ask for one\./);
+  assert.match(line(updates), /^- In This Home, you approve each update with your passkey\. The command `elastos update` in a terminal does not ask for one\./);
 
-  // Both systems start the helper with the socket for online models. Elsewhere System says that they do not work.
+  // Both systems start the helper with the socket for online models. Where this Home cannot, System says so, with the reason that it knows.
   const online = line(read(RELEASE).split("\n## Online AI models\n")[1].split("\n## ")[0]);
   assert.match(online, /^- Online AI models now work on Linux too, as on a Mac\./);
   assert.doesNotMatch(line(read(RELEASE)), /[Oo]nline AI models do not work/);
-  const provider = read(`${server}api/gateway_home_system_ai_provider.rs`);
-  assert.match(provider, /const HOSTED_CONNECTIONS: bool = cfg!\(any\(target_os = "macos", target_os = "linux"\)\);/);
-  assert.match(provider, /\["hosted_external_https"\] = serde_json::json!\(if HOSTED_CONNECTIONS \{\s*"consent_required"\s*\} else \{\s*"paused"/);
-  assert.match(read("capsules/system/browser/system.js"), /egressNote\.hidden = latestStatus\.hosted_external_https !== "paused";\s*egressNote\.textContent = egressNote\.hidden \? "" : "Online AI models do not work on this Home yet\.";/);
+  assert.match(read(`${server}api/gateway_home_system_ai_provider.rs`), /"consent_required"\s*\} else \{\s*"paused"\s*\};\s*result\["hosted_external_https"\] = serde_json::json!\(mode\);/);
+  assert.match(read("capsules/home/browser/settings/system.js"), /egressNote\.hidden = latestStatus\.hosted_external_https !== "paused";\s*egressNote\.textContent = egressNote\.hidden \? ""\s*: hostedSetupRefusal\(latestStatus\.hosted_external_https_reason\) \|\| "Online AI models do not work on this Home yet\.";/);
+});
+
+test("the audit protocol page includes both parts of the scope digest", () => {
+  const record = read(`${server}audit_record.rs`);
+  assert.match(record, /type ScopeLists = \(\[Vec<String>; 6\], Outside\);/);
+  assert.match(record, /type Outside = BTreeMap<String, Vec<String>>;/);
+  assert.match(record, /outside\.values_mut\(\)\.for_each\(\|files\| files\.sort_unstable\(\)\)/);
+  assert.match(line(read("docs/security-audit/PROTOCOL.md")), /`\[surfaces, outside\]`.*sorted by reason.*sorted by path/);
 });
 
 test("the review's list says why it leaves out the agents, and the security page how many files", () => {
@@ -465,17 +609,30 @@ test("README and the guides say what a Home passphrase protects on the disk and 
   }
   for (const path of ["SECURITY.md", "docs/INSTALL.md"]) {
     const text = line(read(path));
-    assert.match(text, /A complete data-folder copy contains the keys needed to read the protected data\. Once a Home passphrase is set, these keys are encrypted with it, and a copy made since then needs that passphrase to open the protected data\. The passphrase does not protect the rest of the copy, such as your website sign-ins in Browser, your keys for online AI and the publisher key\. The (?:table above|\[storage table\]\(\.\.\/SECURITY\.md#stored-keys-and-recovery\)) says which data stays plain\./, path);
+    assert.match(text, /A complete data-folder copy contains the keys needed to read the protected data\. Once a Home passphrase is set, these keys are encrypted with it, and a copy made since then needs that passphrase to open the protected data\. That includes your website sign-ins in Browser, your keys for online AI and the publisher key\. The (?:table above|\[storage table\]\(\.\.\/SECURITY\.md#stored-keys-and-recovery\)) says which data stays plain\./, path);
     assert.doesNotMatch(text, /opens only with (?:that|the|your) passphrase/, path);
   }
+  // Browser's disk goes under the lock beside other work, and a lock does not end that (sealed_disk.rs).
+  assert.match(line(read("docs/INSTALL.md")), /Home needs a moment to put your website sign-ins under it\. Make the copy when \*\*System > Security\*\* no longer says that something can be read\./);
+  assert.match(line(read("SECURITY.md")), /A lock or a sign-out in that time does not end it:/);
   // The page says the same after a change (home-passphrase-change.test.mjs).
   for (const path of ["SECURITY.md", "docs/INSTALL.md", "docs/RELEASE_3.0.md"]) {
     assert.match(line(read(path)), /from before the change still opens with the old/, path);
   }
-  // The three that the sentence names are rows that the storage table marks as not encrypted.
+  // The three that the sentence names are rows that the storage table marks as covered.
   for (const name of ["Browser profile", "Model provider credentials", "Publisher key and app catalog"]) {
-    assert.match(read("SECURITY.md"), new RegExp(`\\n\\| ${name}: [^|]+\\| No\\b`), name);
+    assert.match(read("SECURITY.md"), new RegExp(`\\n\\| ${name}: [^|]+\\| [^|]*from the first unlock with a Home passphrase; until then plain`), name);
   }
+});
+
+test("every page that tells of a stolen key names what the exchange needs", () => {
+  // Home makes the file, and an exchange counts by it: SECURITY.md, "A stolen identity key".
+  for (const path of ["README.md", "SECURITY.md", "docs/ARCHITECTURE.md", "docs/CAPSULE_MODEL.md", "docs/CAPSULE_AUTHORING.md", "docs/INSTALL.md"]) {
+    const text = line(read(path)).replaceAll("*", "");
+    assert.match(text, /exchange your identity key/, path);
+    assert.ok(text.includes("If you made and confirmed a renewal file before the theft, you need that file now. If you never confirmed one, each contact must call you and enter your 24 digits."), path);
+  }
+  assert.ok(line(read("website/elastos/index.html")).includes("exchange your identity key in System. Make a renewal file there before you need it."));
 });
 
 test("README names the box of the model provider as the code starts it", () => {
@@ -489,16 +646,24 @@ test("README names the box of the model provider as the code starts it", () => {
 test("the first steps speak of this version and not of 2.0.0", () => {
   const text = line(read("docs/GETTING_STARTED.md"));
   assert.doesNotMatch(text, /\b2\.0\.\d/);
-  assert.match(text, /On some Linux ARM64 computers you can \[turn Browser on\]\(INSTALL\.md#jetson\); on Linux x86-64 there is none\./);
-  assert.match(line(read("docs/INSTALL.md")), /## Jetson .*Home lists Browser on supported Linux ARM64 computers; .*Linux x86-64 keeps Browser hidden/);
+  assert.match(text, /On some Linux ARM64 computers you can \[turn Browser on\]\(INSTALL\.md#jetson\); on Linux x86-64 choose a remote Browser Engine\./);
+  assert.match(line(read("docs/INSTALL.md")), /## Jetson .*Home lists Browser on supported Linux ARM64 computers; .*Linux x86-64 .*local Browser Engine.*More.*Settings.*Pages are shown by.*Pages go out through/);
+  const setup = read("words/en/cli.json");
+  assert.match(setup, /local Browser Engine.*More.*Settings.*Pages are shown by/);
+  assert.doesNotMatch(setup, /Browser is not available on this computer yet/);
   // Both guides name the same apps, and Documents opens only a text that somebody chose in Library.
   const apps = [text, line(read("docs/INSTALL.md"))].map((guide) => guide.match(/The current default Home exposes (.*?)\. On Apple Silicon Macs it also exposes Browser\./)?.[1]);
   assert.equal(apps[0], apps[1]);
   assert.match(apps[0], /, Library, .*\. Documents has no icon: it shows a text that you open in Library$/);
   assert.doesNotMatch(text, /Open Documents\b/);
-  // Home looks at the revision and then writes, with nothing held between, so the advice stays.
-  assert.match(read(`${server}library.rs`), /check_revision_in_context\(data_dir, context, &target\.uri, if_revision\)\?;[^{}]*match create_only \{[^{}]*false => context\.write\(/);
-  assert.match(text, /Library can lose a save when the same file is saved from two places at once, or renamed, moved or deleted while it saves \(#480\)\./);
+  // A save replaces only the file that was looked at, and a move takes only that one away. Both look again where no other
+  // save of Home can come between. An app may leave out which version it has read.
+  assert.match(read(`${server}library.rs`), /let seen = see_revision\(data_dir, context, &target, if_revision\)\?;[^]{0,700}Some\(seen\) => context\.replace_seen\(data_dir, uri, path, bytes, seen\),/);
+  assert.match(read(`${server}library/moving.rs`), /match old\.remove_as_marked\(mark\) \{/);
+  assert.match(read("elastos/crates/elastos-common/src/held_path.rs"), /self\.alone\(\|\| \{\s*stays = !still\(\)\?;\s*match stays \{\s*true => Err\([^)]*\)\),\s*false => rename_over_at\(/);
+  assert.match(read(`${server}resource_bridge.rs`), /None => crate::auth::write_principal_root_object\(/);
+  assert.match(text, /Two windows can work on the same file\. If both save it, or one renames, moves or deletes it while the other saves, the one that comes too late changes nothing and says so\. Open the file again there\. An app that does not say which version it has read can still replace a newer one\./);
+  assert.doesNotMatch(text, /can lose a save/);
 });
 
 test("the documents say what looking at files leaves in Home's record", () => {
@@ -509,7 +674,7 @@ test("the documents say what looking at files leaves in Home's record", () => {
     /matches!\(op, "roots" \| "list" \| "stat" \| "read" \| "status" \| "events"\)/);
   // An app that opens a file leaves an entry: a viewer page this one, Documents the one of the Bus.
   assert.match(body(read(`${server}api/viewer_gateway.rs`), "viewer_object_request"),
-    /append_viewer_library_audit\([^;]*"library\.viewer\.requested",[^;]*\)\?;\s*let response = /);
+    /append_viewer_library_audit\([^;]*"library\.viewer\.requested",[^;]*\)\?;\s*let answer = /);
   assert.match(read(`${server}resource_bridge.rs`),
     /emit_component_invoke_audit\(bridge_ctx, &audit_id, &dispatch, "requested", None\);\s*if !manifest_allows_resource\(/);
   // So does a download.
@@ -535,45 +700,86 @@ test("the release note marks what is still on a branch, and only that", () => {
   assert.match(read("capsules/wallet/browser/wallet-requests.js"), /Wallet cannot show what this would sign\. [^"]*you can only reject it\./);
   // Until System has a button that ends a share, the note marks that line. The
   // mark and the line that explains it go when System has the button.
-  const joined = /"Stop sharing"/.test(read("capsules/system/browser/system.js"));
+  const joined = /"Stop sharing"/.test(read("capsules/home/browser/settings/system.js"));
   const marked = entries(RELEASE).filter((text) => text.includes("(comes with claude/"));
   assert.deepEqual(marked.map((text) => text.split("**")[1]), joined ? [] : [undefined, "System > Models"],
     "one line of the note explains the mark, and the shared models carry it");
   // A person starts a share in System > Sharing, and every Home has that app.
-  assert.match(read("capsules/system/browser/index.html"), /<h1 id="sharing-title" class="pc2-section-title">Sharing<\/h1>/);
-  assert.ok(JSON.parse(read("components.json")).profiles.home.components.includes("services"));
+  assert.match(read("capsules/home/browser/settings/index.html"), /<h1 id="sharing-title" class="pc2-section-title">Sharing<\/h1>/);
+  const apps = JSON.parse(read("components.json")).profiles.home.components;
+  assert.ok(apps.includes("system") && !apps.includes("services"));
+  assert.match(read("capsules/system/src/view.rs"), /"What you share"/);
   assert.match(line(note), /You can share such a model with your contacts in \*\*System > Sharing\*\*\. It goes on answering them while your Home is locked\./);
   // A person who holds the pass installs a paid app, and Marketplace sells the
   // pass. Only Buy looks at an app without asking for its pass.
   assert.match(read(`${server}third_party_install.rs`), /fetch_offered\(runtime, endpoint, home, p, false\)/);
-  assert.match(read("capsules/marketplace/browser/src/app-pass.js"), /post\("buy", /);
+  assert.match(read("scripts/fixtures/former-pages/marketplace/browser/src/app-pass.js"), /post\("buy", /);
   assert.match(read(`${server}runtime.rs`), /match self\.installer\.get\(\) \{\s*_ if unbought => \{\}\s*Some\(person\) => \{\s*let held = self\.check_pass\(manifest, Some\(person\.as_str\(\)\)\)\.await;/);
-  assert.match(line(note), /You can buy the pass of a paid app, but not sell one from Home yet\.\*\* .{0,140}Marketplace then shows the price, and the app installs when the pass is in your Wallet\./);
+  assert.match(line(note), /\*\*Paid apps are off until the owner turns them on\.\*\* In Marketplace, open \*\*Paid apps\*\* and press \*\*Turn on paid apps\*\*\. Marketplace then shows the price of a paid app, and the app installs when the pass is in your Wallet\. There you also put the pass of your own app up for sale\./);
+  // The place, the button and what they ask of Home. No guide sends a person to a terminal for it.
+  assert.match(read("scripts/fixtures/former-pages/marketplace/browser/index.html"), /id="open-paid-apps"[^]*?<span class="store-nav-label-text">Paid apps<\/span>/);
+  const sheet = read("scripts/fixtures/former-pages/marketplace/browser/src/paid-apps.js");
+  assert.match(sheet, /"Turn on paid apps"/);
+  assert.match(sheet, /ask\("paid-apps", \{ on \}\)/);
+  assert.match(sheet, /ask\("passes\/sell", body\)/);
+  assert.match(read(`${server}paid_apps.rs`), /Ok\(Some\(word\)\) => word,\s*Ok\(None\) => \{\s*protected_content_enabled\(data_dir\)/);
+  assert.doesNotMatch(line(note), /config set protected_content/);
+  // Each pass is sold once, for good, in a channel that the maker names.
+  const selling = read(`${server}api/gateway_marketplace_sell.rs`);
+  assert.match(selling, /const BUY_ONCE: u16 = 1;/);
+  assert.match(line(note), /\*\*A pass that is on sale stays as it is\.\*\* Home cannot change its price or number, and does not make a second pass for the same app\. You need a channel on the chain where your wallet may publish; Home does not make one\./);
 });
 
 test("the release note says how long an app keeps a right and where to take it back, and how many apps run", () => {
   // Inbox says how long a yes holds, and System takes one right back.
   const lasts = read(`${server}api/gateway_inbox.rs`).match(/const YES_LASTS: &str = "([^"]+)";/)[1];
   assert.equal(lasts, "This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it.");
-  assert.match(read("capsules/system/browser/index.html"), /<h2 id="app-rights-title"[^>]*>What apps may do<\/h2>[^]*?You can take back one right, and the app keeps the others\.[^<]* What it has already read, it keeps\./);
-  assert.match(read("capsules/system/browser/app-rights-section.js"), /fetchJson\(`\$\{PATH\}\/withdraw`/);
+  assert.match(read("capsules/home/browser/settings/index.html"), /<h2 id="app-rights-title"[^>]*>What apps may do<\/h2>[^]*?You can take back one right, and the app keeps the others\.[^<]* What it has already read, it keeps\./);
+  assert.match(read("capsules/home/browser/settings/app-rights-section.js"), /fetchJson\(`\$\{PATH\}\/withdraw`/);
   const right = entry(RELEASE, "**You can take back one right that you gave an app.**");
-  assert.match(right, /\*\*System > Security\*\* shows what each app that runs now may do\./);
+  assert.match(right, /\*\*This Home > Security\*\* shows what each app that runs now may do\./);
   assert.match(right, /keeps its other rights, and what it has already read\./);
   assert.match(right, /lasts until the app ends, Home locks or you sign out everywhere\. Closing the window does not end the app\.$/);
 
   const apps = read("elastos/crates/elastos-compute/src/providers/component.rs");
   const [, most] = apps.match(/const V2_RESIDENT_CAP_PRODUCTION: usize = (\d+);/);
-  assert.match(read("capsules/home-gui/browser/shell-windows.js"), /This Home is already running as many apps as it can\./);
+  assert.match(read("capsules/home/browser/gui/desk/contents.js"), /Too many apps are open\. Close one that you do not need\. One that nobody looks at makes room: yours after 2 minutes, somebody else's after an hour\./);
   const many = entry(RELEASE, `**Home runs at most ${most} installed apps at once, for everybody together.**`);
   assert.match(many, /so does an app whose window is closed/);
-  assert.match(many, /start Home again\.$/);
+  // An app at rest is not ended. Signing out ends no app while an owner is signed in, or in a Home without a passphrase, so
+  // that is not named as a way to close them.
+  assert.match(many, /rests, and goes on where it was when you come back or when something arrives for it\./);
+  assert.match(read("elastos/crates/elastos-compute/src/providers/component/places.rs"), /own \+ PROCESS <= left \/ 2/);
+  assert.match(many, /An app on a screen or at work does not rest\./);
+  assert.match(many, /One person can keep about 40 small apps open\. Large apps need more room, so fewer may fit\./);
+  const change = entry("elastos/CHANGELOG.md", "You can open more apps than Home runs at once.");
+  assert.match(change, /If you have no app running, one app of a person with several can rest for you, even if it is on a screen or at work\./);
+  assert.doesNotMatch(change, /One person cannot take the places of the others/);
+  assert.match(many, /late with what it wanted to do at a set time, and no app runs while this computer sleeps\./);
+  const refusal = entry(RELEASE, "**When Home does not open one more app, it says why.**");
+  assert.match(refusal, /close the window of one or wait a moment, and try again\. You lose nothing\./);
+  assert.match(refusal, /as many open as Home keeps for one person, the one that nobody has looked at for longest closes for the next: your own after 2 minutes, somebody else's after an hour\. It is told first, so that it can save\.$/);
+  // Busy also means the apps had no time to rest. The sentence must not claim
+  // that they are on a screen or at work.
+  assert.doesNotMatch(refusal, /If the open apps are on a screen or at work/);
+  assert.doesNotMatch(
+    read("capsules/home/browser/gui/desk/contents.js"),
+    /The apps that run now are on a screen or at work/,
+  );
+  assert.match(read("capsules/home/browser/gui/desk/contents.js"), /Close the window of one, or wait a moment\./);
+  assert.match(entry(RELEASE, "**People, Documents and some other apps have one page for all windows.**"),
+    /stays in the window where you typed it, and is there again when the app shows that field\. It is gone when you reload Home's page, sign out or start Home again\.$/);
+  assert.match(read("capsules/home/browser/gui/desk/contents.js"), /You have as many apps open as this Home keeps for one person\. Close the window of one that you do not need\. After 2 minutes it makes room for another one\./);
   // Home's own sealed apps take a place too.
   for (const app of ["documents", "people", "archive-manager"]) {
-    assert.equal(JSON.parse(read(`capsules/${app}/capsule.json`)).bus_contract, "elastos:bus@2.0.0", app);
+    const manifest = JSON.parse(read(`capsules/${app}/capsule.json`));
+    assert.ok(manifest.execution === "component" && manifest.wit_interfaces, app);
   }
-  assert.match(apps, /\n {12}read_budget: super::bus2_stream::ReadBudget::new\(\),/);
-  entry(RELEASE, "**All apps share the room for reading files.**");
+  // Each start of an app has its own room for reading files, so no note says that they share one.
+  assert.match(apps, /\n {16}reads: super::bus2_stream::ReadBudget::new\(\),\n/);
+  assert.match(apps, /\n {12}reads: instance\.reads\.clone\(\),\n/);
+  assert.doesNotMatch(apps, /read_budget:/);
+  assert.doesNotMatch(read(RELEASE), /share the room for reading/);
 });
 
 test("the release note says what two agents, or two windows, can do to each other", () => {
@@ -597,24 +803,26 @@ test("the release note says when a paid app stays closed", () => {
   assert.match(read(`${server}access_gate.rs`), /unwrap_or_else\(\|_\| Err\(AccessDenial::Unavailable\("it took too long"\.into\(\)\)\)\)/);
   assert.match(entry(RELEASE, "**A paid app opens only while Home can check your pass.**"), /Without a connection it stays closed\.$/);
   assert.match(read(`${server}api/gateway_web_access.rs`), /for host in chain_hosts\(state, None\)\.await \{\s*add\(Some\(host\), "purchases", None\);/);
-  assert.match(read("capsules/marketplace/browser/web-access.js"), /const hosts = \[\.\.\.new Set\(\[\.\.\.items, \.\.\.purchases, \.\.\.apps\]\)\];/);
+  assert.match(read("scripts/fixtures/former-pages/marketplace/browser/web-access.js"), /const hosts = \[\.\.\.new Set\(\[\.\.\.items, \.\.\.purchases, \.\.\.apps\]\)\];/);
   assert.match(entry(RELEASE, "**To check a pass, Home needs all of several web addresses.**"),
     /Open Marketplace: it names them, and the owner allows them together\.$/);
 });
 
-test("the release note says what comes after 3.0, as the checks promise it", () => {
-  const later = line(read(RELEASE).split("\n## What comes later\n")[1].split("\n## ")[0]);
-  assert.match(later, /The part of Home that talks to your web browser holds no keys\. Home itself still holds them\./);
-  assert.match(read("docs/V3_WIRING_STATUS.md"), /\| CORE-2 hands the gateway a public identity from a separate authority \| not yet wired/);
-  assert.match(later, /Marketplace does not install an app from another person that brings one\./);
+test("the release note describes the current limits for app developers", () => {
+  const limits = line(read(RELEASE).split("\n## Limits for app developers\n")[1].split("\n## ")[0]);
+  // A program of its own holds the keys here, so the note no longer names that as something to come.
+  assert.doesNotMatch(limits, /\bkeys?\b/);
+  assert.match(read("docs/V3_WIRING_STATUS.md"), /\| CORE-2 keeps the keys of a Home in a process of their own \| wired `start` at/);
+  assert.match(limits, /Marketplace does not install an app from another person that brings one\./);
   assert.match(read(`${server}app_install.rs`), /This app needs a helper program of its own\. Home cannot install such apps yet\./);
-  assert.match(later, /Today they only send messages to a person\./);
+  assert.match(limits, /Today an app asks an app of one of your contacts and gets the answer while that app is open\./);
+  assert.match(read(`${server}collaboration_direct_messages/app_calls.rs`), /if !calls\.is_answered\(&question\.service\) \{\s*return Err\(NOT_ACCEPTED\);/);
   const packages = readdirSync(new URL("../elastos/wit/packages/", import.meta.url)).map((name) => name.replace(/-[\d.]+$/, ""));
-  assert.deepEqual(packages.sort(), ["core", "messaging", "modules", "ui"], "a new interface needs its words in the note");
-  assert.match(later, /the four of today \(core, screen, parts of an app, messages\)/);
+  assert.deepEqual([...new Set(packages)].sort(), ["access", "carrier", "commands", "core", "home-view", "messaging", "modules", "ui", "webspace"], "a new interface needs its words in the note");
+  assert.match(limits, /eight versioned interfaces \(core, screen, parts of an app, messages, files, connections, commands, the pass of a paid app\)/);
   assert.match(line(read("docs/CAPSULE_AUTHORING.md")), /its own copy of the app library in `lib\/`, so it builds without this repository and without a package registry entry for it\./);
   assert.match(read("elastos/crates/elastos-capsule-os/Cargo.toml"), /\npublish = false\n/);
-  assert.match(later, /an app library to download\. Today each \[new project\]\(CAPSULE_AUTHORING\.md#create-and-build\) brings it\. So far a script tested the way to a first preview, not a new developer\./);
+  assert.match(limits, /There is no separate app library to download\. Each \[new project\]\(CAPSULE_AUTHORING\.md#create-and-build\) includes a copy\. The preview test runs a script\. It measures the steps on a prepared computer, not the time a new developer needs\./);
   assert.doesNotMatch(read(RELEASE), /\b(?:Internet|network|Carrier|DID)\b/i);
 });
 
@@ -654,7 +862,7 @@ test("the command guide says that a passkey belongs to one address", () => {
     .find((text) => text.includes("set gateway_allowed_hosts"));
   for (const said of [
     "A passkey works only at the address where it was made",
-    "System cannot add one for another address",
+    "This Home cannot add one for another address",
     "The owner moves with their Recovery Kit, as [after losing every passkey](INSTALL.md#data-keys-and-backups), with the new address in the command.",
     "That ends the owner's older passkeys and wallet sign-in methods, also at the first address.",
   ]) {
@@ -665,7 +873,7 @@ test("the command guide says that a passkey belongs to one address", () => {
 test("the app guide says how to publish an app for other people, with the numbers of the code", () => {
   const guide = read("docs/CAPSULE_AUTHORING.md").split("\n## Publish an app for other people\n")[1]?.split("\n## ")[0];
   assert.ok(guide, "the guide has its part on publishing an app");
-  const publish = read(`${server}main.rs`).split("/// Publish a capsule through the content availability provider")[1].split("\n    },")[0];
+  const publish = read(`${server}main.rs`).split('#[command(about = "Publish a capsule through the content availability provider")]')[1].split("\n    },")[0];
   assert.match(publish, /#\[arg\(long\)\]\s+bundle: bool,[^}]*requires = "bundle"[^}]*key: Option<PathBuf>/);
   assert.match(guide, /^elastos publish dist\/bundle --bundle$/m);
   for (const command of ["elastos catalog revoke <bundle_cid> --reason <text>", "elastos catalog refresh --publisher"]) {
@@ -695,7 +903,7 @@ test("the app guide says how to publish an app for other people, with the number
 test("the guides do not describe the policy file, and the update guide says who answers now", () => {
   // Nothing that starts a Runtime sets or reads the names of the old helper.
   const names = /(?<![\w-])policy\.json|ELASTOS_POLICY_FILE|ELASTOS_SHELL_MODE/;
-  for (const path of ["main.rs", "serve_cmd.rs", "server_infra.rs", "supervisor.rs", "share_cmd.rs"]) {
+  for (const path of ["main.rs", "serve_cmd.rs", "server_infra.rs", "server_infra/from_environment.rs", "supervisor.rs", "supervisor_capsule_launch.rs", "share_cmd.rs"]) {
     assert.doesNotMatch(read(`${server}${path}`), names, `${path} uses it again: read the update guide again`);
   }
   const docs = readdirSync(new URL("../docs/", import.meta.url), { recursive: true })
@@ -733,8 +941,50 @@ test("the documents promise no microVM capsule while the release publishes no gu
   assert.deepEqual(passages.filter(([, text]) => !/not available in this release/i.test(text)), []);
 });
 
+test("Sell an app follows the paid starter and the refusal on a new Home", () => {
+  const guide = read("docs/developers/paid.md");
+  const starter = read(`${server}init/starter_paid.rs.in`);
+  for (const call of ["Pass::of(MANIFEST)", "pass.check(home).await"]) {
+    assert.ok(starter.includes(call) && guide.includes(call), call);
+  }
+  assert.doesNotMatch(guide, /export_paid_app!|pass::check::/);
+  assert.doesNotMatch(read("docs/developers/index.md"), /cannot install \[paid apps\]/);
+  const refusal = JSON.parse(read("words/en/server.json"))["server.this_home_cannot_check_the_pass_for_this_app"];
+  assert.ok(guide.includes(`Error: Home declined. ${refusal}`));
+});
+
+test("the members example uses the chain name that Home looks up", () => {
+  const chain = read(`${server}protected_content_config.rs`).match(/fn base_mainnet\(\) -> Self \{\s*Self \{\s*id: "([^"]+)"/)[1];
+  assert.equal(JSON.parse(read("examples/developers/members/capsule.json")).access.chain, chain);
+  assert.ok(read("docs/developers/paid.md").includes("`" + chain + "`"));
+});
+
+test("the paid app guide distinguishes the preview from the starter test", () => {
+  const paid = line(read("docs/CAPSULE_AUTHORING.md").split("#### A paid app")[1].split("####")[0]);
+  assert.match(paid, /`elastos capsule dev` stops before the paid app starts/);
+  const testName = "without_a_pass_the_content_stays_away";
+  assert.ok(read(`${server}init/starter_paid.rs.in`).includes(`fn ${testName}()`));
+  assert.ok(paid.includes(`cargo test ${testName}`));
+});
+
+for (const [path, heading] of [
+  ["docs/GETTING_STARTED.md", "## Create a capsule"],
+  ["docs/CAPSULE_AUTHORING.md", "### A new app with the installed program"],
+]) {
+  test(`${path} uses the release preview worker without a setup step`, () => {
+    assert.match(read("scripts/prepare-release-platform.sh"), /assert_runtime_brings_preview_worker "\$RUNTIME"/);
+    const guide = line(read(path).split(heading + "\n")[1].split("\n##")[0]);
+    assert.doesNotMatch(guide, /elastos setup/);
+    assert.match(guide, /release [^.]*worker/i);
+  });
+  test(`${path} lists the Linux compiler before the first app build`, () => {
+    const beforeBuild = read(path).split(heading + "\n")[1].split("elastos capsule build")[0];
+    assert.match(line(beforeBuild), /Linux[^.]*`cc`/);
+  });
+}
+
 test("the guides make a new app with the one command whose printed steps work", () => {
-  const steps = read(`${server}init.rs`).match(/const BUS2_NEXT_STEPS: &str = "((?:  elastos capsule \w+\n)+)/)[1]
+  const steps = read(`${server}init.rs`).replaceAll("\\n", "\n").match(/const BUS2_NEXT_STEPS: &str =\s*"((?:  elastos capsule \w+\n)+)/)[1]
     .trim().split(/\n\s*/);
   assert.deepEqual(steps, ["build", "sign", "dev"].map((step) => `elastos capsule ${step}`));
   const start = read("docs/GETTING_STARTED.md").split("\n## Create a capsule\n")[1].split("\n## ")[0];
@@ -747,6 +997,20 @@ test("the guides make a new app with the one command whose printed steps work", 
     assert.doesNotMatch(read(path), /elastos init (?:<name>|[a-z][\w-]*)(?! --type content)(?![\w-])/, path);
   }
 });
+
+for (const [guide, heading] of [
+  ["GETTING_STARTED.md", "## Create a capsule"],
+  ["CAPSULE_AUTHORING.md", "### A new app with the installed program"],
+]) {
+  test(`${guide} explains the standalone preview`, () => {
+    assert.match(read("scripts/prepare-release-platform.sh"), /^assert_runtime_brings_preview_worker "\$RUNTIME" "\$PLATFORM"/m);
+    assert.match(read("scripts/build-glibc-runtime.sh"), /^assert_runtime_brings_preview_worker "\$BUILT" "\$PLATFORM second"$/m);
+    const section = line(read(`docs/${guide}`).split(`\n${heading}\n`)[1].split(/\n#+ /)[0]);
+    assert.doesNotMatch(section, /`elastos setup`/);
+    assert.match(section, /without setting up Home/);
+    assert.match(section, /preview worker/);
+  });
+}
 
 test("the wiring status names the speed check that the installed run starts", () => {
   const [, named] = read("docs/V3_WIRING_STATUS.md").match(/PERF-1 measures performance \(`(scripts\/[\w.-]+)`\)/);
@@ -884,7 +1148,7 @@ test("every setting that the documents name is one that the code has", () => {
       if (found.isDirectory()) {
         if (!skipped.has(found.name) && !found.name.startsWith("target")) walk(`${folder}${found.name}/`);
       } else if (/\.(?:rs|sh|py|mjs|js|yml|toml|service|in)$|^justfile$/.test(found.name) && !found.name.startsWith("document-facts")) {
-        for (const name of readFileSync(new URL(`${folder}${found.name}`, root), "utf8").match(/\bELASTOS_[A-Z0-9_]+/g) || []) code.add(name);
+        for (const name of spoken(readFileSync(new URL(`${folder}${found.name}`, root), "utf8")).match(/\bELASTOS_[A-Z0-9_]+/g) || []) code.add(name);
       }
     }
   };
@@ -921,8 +1185,32 @@ test("the site guides say on which system the site programs are there", () => {
   assert.equal(programs.match(/missing_site_program\(\s*std::env::consts::OS/g).length, 3);
 });
 
+test("the release page names the screen of the People package that Home installs", () => {
+  const card = JSON.parse(read("capsules/_next/people/capsule.json"));
+  assert.equal(card.name, "people");
+  assert.match(read("scripts/setup-source-home.sh"), /people\) printf .*capsules\/_next\/people"/);
+  assert.match(read("scripts/publish-release.sh"), /wallet\|people\) echo "capsules\/_next\/\$\{capsule\}"/);
+  const profile = JSON.parse(read("components.json")).profiles.home.components;
+  for (const folder of ["_next/people", "chat-room/app", "inbox/sealed"]) {
+    const app = JSON.parse(read(`capsules/${folder}/capsule.json`));
+    assert.ok(profile.includes(app.name), app.name);
+    assert.ok(app.wit_interfaces["elastos:ui@0.3"], app.name);
+  }
+  assert.ok(JSON.parse(read("capsules/documents/capsule.json")).wit_interfaces["elastos:ui@0.2"]);
+  const row = read("docs/V3_TRUTH_IN_LABELING.md").split("\n").find(text => text.startsWith("| TIL-03 |"));
+  assert.match(row, /Documents uses typed frames \(`ui@0\.2`\)/);
+  assert.match(row, /The release ships [^.]*People, Chat, Inbox and Browser as sealed `ui@0\.3` components/);
+});
+
+test("the wiring page separates the former People frame from the release screen", () => {
+  const list = read("docs/V3_WIRING_STATUS.md");
+  assert.match(list, /APP-2 selects typed frames .*capsules\/_next\/people\/capsule.json/);
+  assert.match(list, /APP-2 sends People's and Chat's calls .*People, Chat and Inbox use the larger screen/);
+  assert.doesNotMatch(list, /still installs the pages of People and Chat/);
+});
+
 test("the wiring list cites main.rs by a checked line or by a name", () => {
-  // demo-rong-truth-matrix.test.mjs checks the lines that stand behind a full path.
+  // demo-truth-matrix.test.mjs checks the lines that stand behind a full path.
   const list = read("docs/V3_WIRING_STATUS.md");
   assert.doesNotMatch(list, /(?<!\/)main\.rs:\d/);
   const names = [...list.matchAll(/`([\w:]+)` in `main\.rs`/g)].map(([, name]) => name);
@@ -931,9 +1219,137 @@ test("the wiring list cites main.rs by a checked line or by a name", () => {
   for (const name of names) assert.ok(source.includes(name), `main.rs has no ${name}`);
 });
 
+test("the install guide follows Home's instructions for an interrupted update", () => {
+  const installer = read("scripts/install.sh");
+  const words = JSON.parse(read("words/en/cli.json"));
+  const first = words["cli.update_finish_first"];
+  assert.ok(first.startsWith(words["cli.a_home_update_is_already_in_progress"] + " {open} and do what it says, then try again."));
+  assert.ok(installer.includes(JSON.stringify(first)));
+  assert.match(installer, /open="Run " \+ shlex\.quote\(str\(binary\)\) \+ " home --browser"/);
+  assert.match(installer, /run install\.sh again to restore it/);
+  const guide = read("docs/INSTALL.md");
+  const restart = line(guide.split("computer loses power while Home restarts")[1].split("**Terminal.**")[0]);
+  const remove = line(guide.split("## Remove ElastOS")[1].split("\n## ")[0]);
+  assert.match(restart, /`elastos home --browser`.*follow Home's instructions/i);
+  assert.doesNotMatch(restart, /it finishes the update or goes back/);
+  assert.match(remove, /\bqueued\b.*`elastos home --browser`.*follow Home's instructions/i);
+  assert.match(remove, /run `install\.sh` again/i);
+});
+
+test("what a person reads about updates has no technical words", () => {
+  const avoid = /\b(?:[Ii]nternet|[Nn]etworks?|[Cc]arrier|DID)\b/;
+  // What ends with a full stop is for a person; the rest is for the log.
+  const sentences = (file) => [...read(file).matchAll(/"((?:[^"\\\n]|\\.)* (?:[^"\\\n]|\\.)*)"/g)].map(([, text]) => text)
+    .filter((text) => text.endsWith("."));
+  const files = ["update_controller.rs", "update_controller/archive_repair.rs", "api/gateway_home_update.rs", "api/gateway_update_notice.rs"].map((file) => `${server}${file}`);
+  const found = files.flatMap(sentences);
+  assert.ok(found.some((text) => text.includes("can see the address your Home connects from")), "the sentences are read");
+  // The page has other settings too, so only its sentences about updates count.
+  const page = sentences("capsules/home/browser/settings/system.js").filter((text) => /\bupdate\b/i.test(text));
+  assert.ok(page.some((text) => text.includes("could not reach the update source")), "and those of the page");
+  assert.deepEqual([...found, ...page].filter((text) => avoid.test(text)), []);
+});
+
+test("System gives Linux users with an existing engine a separate installer command to copy", () => {
+  const guide = read(UPGRADE).split("\n### With a model on Linux\n")[1];
+  const command = guide.match(/^ +(curl .*install\.sh \| bash)$/m)[1];
+  const notes = entries("elastos/CHANGELOG.md");
+  const engine = entry("elastos/CHANGELOG.md", "Do you use Linux with an Intel or AMD processor");
+  assert.match(engine, /2\.0\.2.*button.*elastos update.*Ctrl\+C/);
+  const next = notes.indexOf(engine) + 1;
+  assert.equal(notes[next], `- For this AI engine, copy the text inside the quotes into the terminal and press Enter. "${command}".`);
+  assert.match(notes[next + 1], /elastos home --browser/);
+});
+
+test("automatic recovery after an early power cut has a Linux systemd requirement", () => {
+  // The only entry on Linux that repairs at the next sign-in is a unit of systemd.
+  assert.match(read(`${server}first_update.rs`), /let unit = \|settings: PathBuf\| settings\.join\("systemd\/user\/elastos-first-update\.service"\);/);
+  for (const step of [
+    entry("elastos/CHANGELOG.md", "While this update runs"),
+    entry(RELEASE, "**Install it, or update.**"),
+    entry(UPGRADE, "Did the update stop halfway?"),
+  ]) {
+    assert.match(step, /Linux without `?systemd`?.*2\.0\.2.*elastos update.*elastos home --browser/);
+  }
+});
+
+test("the update texts include a Home that removed its last model and still has the engine", () => {
+  // The engine folder decides whether 2.0.2 tries to replace it. Removing a
+  // model leaves that folder, so a Home with no model now still meets the old updater.
+  assert.match(read(`${server}setup.rs`), /if name == "llama-server"[\s\S]*?if !bundle\.exists\(\) \{\s*return InstallState::Missing;/);
+  const reclaim = read(`${server}api/capsule_inventory/preparation.rs`).split("inventory.remove_admitted(&retirement.admission_id)?;")[1].split("state.retirement = None;")[0];
+  assert.doesNotMatch(reclaim, /llama\.cpp|llama-server|remove_protected_tree/);
+  for (const text of [
+    line(read(UPGRADE).split("\n## Before the update\n")[1].split("\n1. ")[0]),
+    line(read(UPGRADE).split("\n### With a model on Linux\n")[1].split("\n## ")[0]),
+    entry(RELEASE, "**Install it, or update.**"),
+    entry("elastos/CHANGELOG.md", "Do you use Linux with an Intel or AMD processor"),
+  ]) {
+    assert.match(text, /last model/, text);
+    assert.match(text, /engine/, text);
+  }
+});
+
+test("the speed promise does not cover every Intel and AMD processor", () => {
+  // The first library needs no more than any x86-64 processor has. On that
+  // library the notes of this branch measured writing at 6 to 7 tokens a
+  // second, against 6.5 to 7.3 of the old engine.
+  for (const text of [
+    line(read(UPGRADE)),
+    line(read(RELEASE)),
+    entry("elastos/CHANGELOG.md", "Do you use Linux with an Intel or AMD processor"),
+    entry(RELEASE, "On Linux with an Intel or AMD processor"),
+  ]) {
+    assert.doesNotMatch(text, /many times faster/, text);
+  }
+  assert.match(entry(RELEASE, "On Linux with an Intel or AMD processor"), /about as fast/);
+  assert.match(line(read(UPGRADE)), /about as fast/);
+  assert.match(
+    entry("elastos/CHANGELOG.md", "Do you use Linux with an Intel or AMD processor"),
+    /about as fast/,
+  );
+});
+
 test("the changelog promises no way to take a person out of a room while Chat has no control for it", () => {
   // With a control in Chat, say in the changelog what ends for that person, and read this again.
   assert.doesNotMatch(read("capsules/chat-room-ui/src/lib.rs"), /members\/remove/);
   const news = read("elastos/CHANGELOG.md").split("\n## [Unreleased]\n")[1].split("\n## ")[0];
   assert.doesNotMatch(news, /out of (?:a|the) room/);
+});
+
+test("a document names a local service by its present name", () => {
+  // Home still takes the old `elastos://` spelling from an installed app; nobody should learn it. docs/audits keeps
+  // what was written on its day.
+  const list = read("elastos/crates/elastos-common/src/localhost.rs").match(/LOCAL_SERVICE_NAMES: &\[&str\] = &\[([^\]]*)\]/)[1];
+  const services = [...list.matchAll(/"([\w-]+)"/g)].map(([, name]) => name);
+  assert.ok(services.length > 20, "the list of local services was not read");
+  const old = new RegExp(`elastos://(?:${[...services, "picker"].join("|")})(?![\\w:-])[^\\s\`|,)]*`, "g");
+  const files = [...readdirSync(new URL("../docs", import.meta.url), { recursive: true }).map((name) => `docs/${name}`),
+    ...readdirSync(new URL("../elastos/wit", import.meta.url), { recursive: true }).map((name) => `elastos/wit/${name}`)]
+    .filter((name) => /\.(?:md|wit)$/.test(name) && !name.startsWith("docs/audits/"));
+  assert.ok(files.includes("docs/NAMESPACES.md") && files.includes("elastos/wit/packages/core-0.1/package.wit"));
+  // What Home itself does for an app has these exact names, and they have no other spelling. So has the right to show who
+  // is in Community, which people gave under this name.
+  const own = read("elastos/crates/elastos-common/src/localhost.rs").match(/HOME_SERVICE_NAMES: &\[&str\] = &\[([^\]]*)\]/)[1];
+  const exact = new RegExp(`^elastos://home/(?:<service>|${[...own.matchAll(/"([\w-]+)"/g)].map(([, name]) => name).join("|")})"?$`);
+  const presence = "elastos://chat/presence";
+  assert.ok(read(`${server}collaboration_presence.rs`).includes(`const PRESENCE_RESOURCE: &str = "${presence}";`));
+  const found = files.flatMap((name) => (read(name).match(old) ?? [])
+    .filter((uri) => !exact.test(uri) && !uri.startsWith(`${presence}/`)).map((uri) => `${name}: ${uri}`));
+  // The Exit of another person's Home is not local, and has this name. A saved yes for WalletConnect carries its name
+  // as it was first written.
+  const grant = "elastos://wallet/walletconnect/internet";
+  assert.ok(read(`${server}api/gateway_walletconnect.rs`).includes(`const RESOURCE: &str = "${grant}";`));
+  assert.deepEqual(found.sort(), ["docs/CARRIER.md: elastos://exit/open_stream", "docs/NAMESPACES.md: elastos://exit/open_stream",
+    `docs/WALLET_SIGNIN.md: ${grant}`]);
+});
+
+test("combining service programs puts the bundle in a new folder", () => {
+  const kit = read(server + "service_kit.rs");
+  assert.match(kit, /!out\.try_exists\(\)\?/);
+  const guide = entry("docs/CAPSULE_AUTHORING.md", "**Several kinds of computers.**");
+  const command = guide.match(/`elastos service build weather --add ([^\s`]+) --out ([^\s`]+)`/);
+  assert.ok(command, "give the combined bundle its own output folder");
+  assert.notEqual(command[2], command[1]);
+  assert.notEqual(command[2], "weather/dist/0.1.0");
 });

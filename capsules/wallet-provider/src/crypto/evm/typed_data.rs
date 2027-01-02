@@ -172,6 +172,13 @@ pub(crate) fn eip712_encode_value(
     types: &serde_json::Map<String, Value>,
 ) -> Result<[u8; 32], String> {
     let base_type = eip712_base_type(field_type);
+    // Check the declaration even when an array has no elements.
+    let is_struct = types.contains_key(base_type);
+    let width = if is_struct {
+        None
+    } else {
+        eip712_integer_width(base_type)?
+    };
     if eip712_is_array(field_type) {
         let values = value
             .as_array()
@@ -182,8 +189,11 @@ pub(crate) fn eip712_encode_value(
         }
         return Ok(keccak256_bytes(&encoded));
     }
-    if types.contains_key(base_type) {
+    if is_struct {
         return eip712_hash_struct(base_type, value, types);
+    }
+    if let Some(bits) = width {
+        return eip712_encode_integer(base_type, bits, value);
     }
     match base_type {
         "string" => value
@@ -215,12 +225,6 @@ pub(crate) fn eip712_encode_value(
             let bytes = hex_prefixed_bytes(address, Some(20), "typed data address")?;
             Ok(left_pad_32(&bytes))
         }
-        _ if base_type == "uint" || base_type.starts_with("uint") => {
-            parse_json_uint256(value, "typed data uint")
-        }
-        _ if base_type == "int" || base_type.starts_with("int") => {
-            parse_json_int256(value, "typed data int")
-        }
         _ if base_type.starts_with("bytes") => {
             let size: usize = base_type[5..]
                 .parse()
@@ -240,6 +244,36 @@ pub(crate) fn eip712_encode_value(
     }
 }
 
+fn eip712_integer_width(ty: &str) -> Result<Option<usize>, String> {
+    let Some(width) = ty.strip_prefix("uint").or_else(|| ty.strip_prefix("int")) else {
+        return Ok(None);
+    };
+    let bits = width.parse::<usize>().ok().filter(|bits| {
+        (8..=256).contains(bits) && bits.is_multiple_of(8) && bits.to_string() == width
+    });
+    bits.map(Some)
+        .ok_or_else(|| "typed data integer width is invalid".to_string())
+}
+
+fn eip712_encode_integer(ty: &str, bits: usize, value: &Value) -> Result<[u8; 32], String> {
+    let signed = ty.starts_with("int");
+    let (word, negative) = if signed {
+        parse_json_int256(value, "typed data int")?
+    } else {
+        (parse_json_uint256(value, "typed data uint")?, false)
+    };
+    // Check the sign against the input even at 256 bits, where there are
+    // no leading bytes to detect a change of sign.
+    let first = 32 - bits / 8;
+    let padding = if negative { 0xff } else { 0 };
+    if word[..first].iter().any(|&byte| byte != padding)
+        || (signed && (word[first] & 0x80 != 0) != negative)
+    {
+        return Err(format!("typed data {ty} value is out of range"));
+    }
+    Ok(word)
+}
+
 pub(crate) fn parse_json_uint256(value: &Value, label: &str) -> Result<[u8; 32], String> {
     if let Some(raw) = value.as_str() {
         return parse_uint256(raw, label);
@@ -252,19 +286,19 @@ pub(crate) fn parse_json_uint256(value: &Value, label: &str) -> Result<[u8; 32],
     ))
 }
 
-pub(crate) fn parse_json_int256(value: &Value, label: &str) -> Result<[u8; 32], String> {
+fn parse_json_int256(value: &Value, label: &str) -> Result<([u8; 32], bool), String> {
     if let Some(raw) = value.as_i64() {
         if raw < 0 {
-            return parse_negative_i128(raw as i128);
+            return Ok((parse_negative_i128(raw as i128)?, true));
         }
-        return Ok(left_pad_32(&(raw as u64).to_be_bytes()));
+        return Ok((left_pad_32(&(raw as u64).to_be_bytes()), false));
     }
     if let Some(raw) = value.as_str() {
         if let Some(abs) = raw.strip_prefix('-') {
             let positive = parse_uint256(abs, label)?;
-            return twos_complement_256(&positive);
+            return Ok((twos_complement_256(&positive)?, true));
         }
-        return parse_uint256(raw, label);
+        return Ok((parse_uint256(raw, label)?, false));
     }
     Err(format!("{label} value must be a string or integer"))
 }
@@ -621,6 +655,77 @@ mod uf_typed_data_tests {
             hash_of(message_with("tuple", json!({}))).unwrap_err(),
             "unsupported EIP-712 field type tuple"
         );
+    }
+
+    #[test]
+    fn integer_width_must_be_explicit_and_byte_aligned() {
+        assert_eq!(
+            hash_of(message_with("uint7[]", json!([]))).unwrap_err(),
+            "typed data integer width is invalid"
+        );
+        for ty in [
+            "uint", "int", "uintFOO", "uint7", "int0", "int264", "uint08", "int+8",
+        ] {
+            assert_eq!(
+                hash_of(message_with(ty, json!(1))).unwrap_err(),
+                "typed data integer width is invalid",
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_values_must_fit_the_declared_width() {
+        for (ty, value) in [
+            ("uint8", json!(256)),
+            ("int8", json!(128)),
+            ("int8", json!(-129)),
+            ("int8", json!(256)),
+            ("int8", json!(-257)),
+            ("int16", json!("-0x8001")),
+            ("int256", json!(format!("0x8{}", "0".repeat(63)))),
+            ("int256", json!("-115792089237316195423570985008687907853269984665640564039457584007913129639935")),
+        ] {
+            assert_eq!(
+                hash_of(message_with(ty, value)).unwrap_err(),
+                format!("typed data {ty} value is out of range")
+            );
+        }
+    }
+
+    #[test]
+    fn integer_limits_encode_with_the_correct_extension() {
+        let types = serde_json::Map::new();
+        for width in (8..=256).step_by(8) {
+            let start = 32 - width / 8;
+            let mut unsigned = [0; 32];
+            unsigned[start..].fill(0xff);
+            let mut max = unsigned;
+            max[start] = 0x7f;
+            let mut min = [0xff; 32];
+            min[start] = 0x80;
+            min[start + 1..].fill(0);
+            let zeros = "0".repeat(width / 4 - 1);
+            for (ty, raw, word) in [
+                (
+                    format!("uint{width}"),
+                    format!("0x{}", "f".repeat(width / 4)),
+                    unsigned,
+                ),
+                (
+                    format!("int{width}"),
+                    format!("0x7{}", "f".repeat(width / 4 - 1)),
+                    max,
+                ),
+                (format!("int{width}"), format!("-0x8{zeros}"), min),
+            ] {
+                assert_eq!(
+                    eip712_encode_value(&ty, &json!(raw), &types),
+                    Ok(word),
+                    "{ty}"
+                );
+            }
+        }
     }
 
     /// Falsifier: read a boolean as `0` or `1`, so a JSON `true` signs as the

@@ -1,5 +1,6 @@
 //! Runtime forwards closed model requests to its exact owned engine generation.
 
+use elastos_common::local_engine::{release_reason, ReleaseReason};
 use std::io;
 #[cfg(target_os = "macos")]
 use std::mem::size_of;
@@ -109,7 +110,7 @@ fn transient_accept_error(error: &io::Error) -> bool {
 async fn finish_response(client: &mut UnixStream, result: io::Result<()>, response_started: bool) {
     if let Err(error) = result {
         if !response_started {
-            let _ = refusal(client, &error.to_string()).await;
+            let _ = start_refusal(client, &error.to_string().into()).await;
         }
     }
 }
@@ -174,24 +175,24 @@ async fn forward(
         ));
     }
     let body_length = request_body_length(&request, route)?;
-    owner.assigned(slot).await.map_err(io::Error::other)?;
+    let offer = owner.assigned(slot).await.map_err(io::Error::other)?;
     if route == b"POST /release HTTP/1.1" {
         let mut body = [0u8; 64];
         let body = &mut body[..body_length];
         tokio::time::timeout(HEADER_TIMEOUT, client.read_exact(body))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "model release body timeout"))??;
-        let _reason = release_reason(body)?;
-        let result = owner.release(Some(slot)).await;
+        let rest = matches!(release_reason(body)?, ReleaseReason::Rest);
         *response_started = true;
-        return match result {
-            Ok(()) => {
-                client
-                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                    .await
+        let response: &[u8] = if rest && owner.may_rest(offer.id.clone()).await {
+            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n"
+        } else {
+            if let Err(reason) = owner.release(Some(slot)).await {
+                return start_refusal(client, &reason.into()).await;
             }
-            Err(reason) => refusal(client, &reason).await,
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
         };
+        return client.write_all(response).await;
     }
     let _activity = owner.activity();
     let mut disconnect = [0; 1];
@@ -380,14 +381,6 @@ pub(super) fn matches_generation(stream: &UnixStream, generation: (u32, u64)) ->
     peer_pid(stream).ok() == Some(generation.0) && process_birth(generation.0) == Some(generation.1)
 }
 
-async fn refusal(client: &mut UnixStream, reason: &str) -> io::Result<()> {
-    start_refusal(
-        client,
-        &elastos_common::local_engine::StartRefusal::from(reason),
-    )
-    .await
-}
-
 async fn start_refusal(
     client: &mut UnixStream,
     reason: &elastos_common::local_engine::StartRefusal,
@@ -403,20 +396,17 @@ async fn copy_request_body(
     mut remaining: usize,
     buffer: &mut [u8],
 ) -> io::Result<()> {
-    let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
+    // The time of the sender. What the engine needs to take a part is not its fault.
+    let mut deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
     while remaining > 0 {
         let size = remaining.min(buffer.len());
-        let count = tokio::time::timeout_at(deadline, client.read(&mut buffer[..size]))
+        tokio::time::timeout_at(deadline, client.read_exact(&mut buffer[..size]))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "model request body timeout"))??;
-        if count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated model body",
-            ));
-        }
-        engine.write_all(&buffer[..count]).await?;
-        remaining -= count;
+        let writes = tokio::time::Instant::now();
+        engine.write_all(&buffer[..size]).await?;
+        deadline += writes.elapsed();
+        remaining -= size;
     }
     Ok(())
 }
@@ -435,27 +425,6 @@ async fn copy_response(
         *response_started = true;
         client.write_all(&buffer[..count]).await?;
     }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Release {
-    reason: ReleaseReason,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ReleaseReason {
-    Stop,
-    Idle,
-    Pressure,
-    Shutdown,
-    Switch,
-    Fault,
-}
-fn release_reason(body: &[u8]) -> io::Result<ReleaseReason> {
-    let release: Release = serde_json::from_slice(body)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid release reason"))?;
-    Ok(release.reason)
 }
 
 /// The kernel's start time of a live process. Together with the pid it names one process.
@@ -649,6 +618,33 @@ mod tests {
         .await
         .expect("body read held a connection past the deadline");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_slow_engine_does_not_use_up_the_time_of_the_sender() {
+        let (mut reader, mut writer) = tokio::io::duplex(64);
+        let (mut engine, mut takes) = tokio::io::duplex(1);
+        let (began, begins) = tokio::sync::oneshot::channel();
+        let sender = tokio::spawn(async move {
+            writer.write_all(&[b'a'; 64]).await.unwrap();
+            begins.await.unwrap();
+            // The rest is not there yet when the broker asks for it.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            writer.write_all(&[b'b'; 64]).await.unwrap();
+        });
+        let slow = tokio::spawn(async move {
+            tokio::time::sleep(HEADER_TIMEOUT + Duration::from_millis(200)).await;
+            began.send(()).unwrap();
+            let mut taken = Vec::new();
+            takes.read_to_end(&mut taken).await.unwrap();
+            taken
+        });
+        copy_request_body(&mut reader, &mut engine, 128, &mut [0; 64])
+            .await
+            .expect("the sender was in time");
+        drop(engine);
+        sender.await.unwrap();
+        assert_eq!(slow.await.unwrap(), [[b'a'; 64], [b'b'; 64]].concat());
     }
 
     #[tokio::test]
@@ -1299,7 +1295,9 @@ mod tests {
 
     #[test]
     fn release_has_one_closed_reason_and_exact_headers() {
-        for reason in ["stop", "idle", "pressure", "shutdown", "switch", "fault"] {
+        for reason in [
+            "stop", "idle", "rest", "pressure", "shutdown", "switch", "fault",
+        ] {
             assert!(release_reason(format!(r#"{{"reason":"{reason}"}}"#).as_bytes()).is_ok());
         }
         for body in [

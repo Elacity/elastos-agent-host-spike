@@ -1,3 +1,4 @@
+import "./words.js";
 export const RUNTIME_PAGE_CLOSE_TIMEOUT_MS = 8_000;
 export const RUNTIME_PAGE_CLEANUP_RETRY_DELAYS_MS = [1_200, 3_000, 7_000];
 export const MAX_TRACKED_RUNTIME_PAGE_CLEANUPS = 4;
@@ -8,6 +9,8 @@ export const RUNTIME_OWNED_PAGE_FAILURE_KINDS = Object.freeze([
   "timeout",
   "no_first_frame",
   "viewer_elsewhere",
+  "viewer_no_h264",
+  "viewer_no_picture_format",
 ]);
 
 function runtimeOwnedPageFailure(failure) {
@@ -16,7 +19,7 @@ function runtimeOwnedPageFailure(failure) {
     typeof failure !== "object" ||
     !RUNTIME_OWNED_PAGE_FAILURE_KINDS.includes(failure.kind)
   ) {
-    throw new TypeError("a supported Runtime-owned page failure is required");
+    throw new TypeError(say.english("browser.a_supported_runtime_owned_page_failure_is"));
   }
   return Object.freeze({
     kind: failure.kind,
@@ -137,10 +140,10 @@ export function createRuntimePageCleanupController({
   createAbortController = () => new AbortController(),
 } = {}) {
   if (typeof closePage !== "function") {
-    throw new TypeError("closePage is required");
+    throw new TypeError(say.english("browser.closepage_is_required"));
   }
   if (!Number.isInteger(maxTracked) || maxTracked < 1) {
-    throw new TypeError("maxTracked must be a positive integer");
+    throw new TypeError(say.english("browser.maxtracked_must_be_a_positive_integer"));
   }
   const records = new Map();
   let sequence = 0;

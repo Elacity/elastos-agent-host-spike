@@ -13,6 +13,7 @@ struct Launch<'a> {
     storage: &'a mut FakeBus,
     content: Option<BTreeMap<String, Vec<u8>>>,
     refuse: Option<BusFailure>,
+    image_error: Option<BusFailure>,
     output: BTreeMap<String, Vec<u8>>,
     asked: Vec<(String, String)>,
     read: Vec<String>,
@@ -28,6 +29,7 @@ impl<'a> Launch<'a> {
             storage,
             content,
             refuse: None,
+            image_error: None,
             output: BTreeMap::new(),
             asked: Vec::new(),
             read: Vec::new(),
@@ -57,7 +59,7 @@ impl Bus for Launch<'_> {
         action: &str,
         reason: &str,
     ) -> Result<String, BusFailure> {
-        if !resource.starts_with("elastos://launch/") {
+        if !resource.starts_with("localhost://launch/") {
             return self.storage.request(resource, action, reason);
         }
         self.asked.push((resource.to_string(), action.to_string()));
@@ -80,7 +82,7 @@ impl Bus for Launch<'_> {
         body: &[u8],
         grant: &str,
     ) -> Result<InvokeReply, BusFailure> {
-        if !resource.starts_with("elastos://launch/") {
+        if !resource.starts_with("localhost://launch/") {
             return self.storage.invoke(resource, operation, body, grant);
         }
         let body: Value = serde_json::from_slice(body).unwrap();
@@ -93,9 +95,10 @@ impl Bus for Launch<'_> {
         match (operation, grant) {
             ("read", "launch-content") if resource.starts_with(LAUNCH_CONTENT) => {
                 self.read.push(resource.to_string());
-                let bytes = match &resource[LAUNCH_CONTENT.len()..] {
-                    "" => Self::listing(content),
-                    path => content.get(path).cloned().ok_or_else(not_found)?,
+                let bytes = match (&resource[LAUNCH_CONTENT.len()..], &self.image_error) {
+                    ("", _) => Self::listing(content),
+                    (_, Some(error)) => return Err(error.clone()),
+                    (path, None) => content.get(path).cloned().ok_or_else(not_found)?,
                 };
                 let start = body["offset"].as_u64().unwrap_or(0) as usize;
                 let length = body["length"].as_u64().unwrap() as usize;
@@ -105,7 +108,7 @@ impl Bus for Launch<'_> {
                     json!({"status": "ok", "data": {"content": window, "size": window.len()}}),
                 ))
             }
-            ("write", "launch-output") if resource.starts_with("elastos://launch/output/") => {
+            ("write", "launch-output") if resource.starts_with("localhost://launch/output/") => {
                 let bytes: Vec<u8> = serde_json::from_value(body["content"].clone()).unwrap();
                 self.output.insert(resource.to_string(), bytes);
                 Ok(launch_reply(json!({"status": "ok", "data": {"size": 0}})))
@@ -773,7 +776,7 @@ fn a_launched_photo_set_plays_from_the_launch_and_its_output() {
     let mut launch = Launch::of(&mut storage, Some(&files));
     let text = crate::run(&mut launch).expect("the set plays");
 
-    let launch_name = |path: &str| format!("{LAUNCH_CONTENT}{path}");
+    let launch_name = |path: &str| format!("localhost://launch/content/{path}");
     assert_eq!(
         launch.asked,
         [
@@ -788,7 +791,10 @@ fn a_launched_photo_set_plays_from_the_launch_and_its_output() {
     );
     assert!(!launch.read.contains(&launch_name("notes.txt")));
     assert_eq!(launch.output.len(), 1);
-    assert_eq!(launch.output[LAUNCH_PLAYLIST_URI], text.as_bytes());
+    assert_eq!(
+        launch.output["localhost://launch/output/playlist.json"],
+        text.as_bytes()
+    );
     let playlist: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(playlist["album"], LAUNCH_CONTENT);
     let uris: Vec<&str> = playlist["items"]
@@ -810,6 +816,31 @@ fn a_launched_photo_set_plays_from_the_launch_and_its_output() {
         storage.calls
     );
     assert!(storage.written.is_empty());
+}
+
+#[test]
+fn a_non_size_invalid_header_stops_the_launch_before_writing() {
+    let mut storage = FakeBus::default();
+    let files = [
+        ("images/01.png", png(1, 1, 64)),
+        ("images/02.jpg", jpeg(2, 2)),
+    ];
+    let mut launch = Launch::of(&mut storage, Some(&files));
+    let error = BusFailure::Invalid("invalid read request".into());
+    launch.image_error = Some(error.clone());
+
+    let refusal = crate::run(&mut launch).unwrap_err();
+    let first = "localhost://launch/content/images/01.png";
+    assert_eq!(
+        refusal,
+        Refusal::Call {
+            resource: first.into(),
+            error: CallError::Bus(error),
+        }
+    );
+    assert_eq!(launch.read, [LAUNCH_CONTENT, first]);
+    assert!(launch.output.is_empty());
+    assert_nothing_written(&storage);
 }
 
 /// Not launched with content: the launch name answers `not_found`, and the

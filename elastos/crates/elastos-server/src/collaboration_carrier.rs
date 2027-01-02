@@ -429,7 +429,7 @@ impl JoinedCollaborationNetwork {
     async fn local_node_id(&self) -> anyhow::Result<String> {
         let response = self
             .carrier
-            .send_raw(&serde_json::json!({ "op": "get_ticket" }))
+            .send_raw(&serde_json::json!({ "op": "get_ticket", "kept": true }))
             .await
             .context("Carrier local endpoint lookup failed for collaboration recovery")?;
         require_bounded_response(&response)?;
@@ -845,15 +845,19 @@ impl CommunityRecoveryView {
             )
         };
         let detail = match state {
-            "connected" => "Community is connected.".to_string(),
-            "starting" => "Connecting to Community…".to_string(),
-            "waiting_for_peers" => "Community is waiting for another Home.".to_string(),
+            "connected" => say!("server.community_is_connected").to_string(),
+            "starting" => say!("server.connecting_to_community").to_string(),
+            "waiting_for_peers" => say!("server.community_is_waiting_for_another_home").to_string(),
             _ => match next_retry_seconds {
                 Some(wait) => {
                     let unit = if wait == 1 { "second" } else { "seconds" };
-                    format!("Reconnecting to Community. Next check in {wait} {unit}.")
+                    format!(
+                        say!("server.reconnecting_to_community_next_check_in_wait"),
+                        wait = wait,
+                        unit = unit
+                    )
                 }
-                None => "Reconnecting to Community…".to_string(),
+                None => say!("server.reconnecting_to_community").to_string(),
             },
         };
         CommunityRecoverySnapshot {
@@ -1816,6 +1820,31 @@ mod tests {
                 "op": "gossip_join_peers", "topic": topic, "peers": [missing.node_id],
             })]
         );
+    }
+
+    #[tokio::test]
+    async fn community_repair_uses_a_local_ticket_while_the_relay_is_silent() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("http://{}/", silent.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::derive_did(&[76; 32]);
+        let node = crate::carrier::start_carrier_node_with_relay(
+            &key,
+            &did,
+            home.path().to_owned(),
+            relay,
+        )
+        .await
+        .unwrap();
+        let (signer, _) = generate_keypair();
+        let profile = verified_profile(&signer, "starting", 1, None, vec![ticket_for(73)]);
+        let carrier = crate::carrier::CarrierGossipProvider::new(node.gossip_state.clone());
+        let joined = JoinedCollaborationNetwork::pending(Arc::new(carrier), &profile).unwrap();
+        let role = tokio::time::timeout(Duration::from_secs(5), joined.recovers_its_link()).await;
+        assert!(role.unwrap().unwrap());
+        node.shutdown().await;
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ use elastos_bundle_identity::{
 use elastos_common::{
     localhost, CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType,
     ManifestAsk, PinnedManifest, PinnedManifestError, ProviderAuthority, RequirementKind,
-    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
+    ELASTOS_BUS_V1_CONTRACT,
 };
 use elastos_compute::providers::ModuleBundle;
 use elastos_runtime::signature::SignatureVerifier;
@@ -50,7 +50,7 @@ pub const BUNDLE_SIGNATURE_DOMAIN: &str = "elastos.capsule.bundle.v1";
 pub const BUNDLE_SIGNATURE_SCHEMA: &str = "elastos.capsule.bundle-signature/v1";
 
 /// What the Runtime tells the person about an approved publisher.
-pub const TRUST_INPUT_LINE: &str = "Trust follows the fingerprint you approved.";
+pub const TRUST_INPUT_LINE: &str = say!("server.trust_follows_the_fingerprint_you_approved");
 
 /// The most a walk of a bundle may take in, at staging and at every start.
 ///
@@ -92,6 +92,8 @@ pub enum PartRefusal {
     OtherSigner,
     /// The part's own record is damaged or belongs to other bytes.
     BadRecord,
+    /// The app says that somebody else made it, and it carries no signature.
+    NoSignature,
     /// The app started without a publisher this Home accepts.
     Unsigned,
     BadFile,
@@ -213,6 +215,9 @@ pub enum BundleRefusal {
     AccessDenied(String),
     /// The paid-item check could not run. The text is the denial.
     AccessUnavailable(String),
+    /// A service or a WebSpace of another maker that Home does not take. The text says why,
+    /// in words for the owner and for the maker.
+    ServiceRefused(String),
 }
 
 impl BundleRefusal {
@@ -220,22 +225,65 @@ impl BundleRefusal {
     /// the terminal. `None` where only the code is known.
     pub(crate) fn advice(&self) -> Option<String> {
         match self {
+            BundleRefusal::Requirement { name, refusal }
+                if matches!(refusal.as_ref(), BundleRefusal::Missing(_)) =>
+            {
+                Some(format!(
+                    say!("server.this_app_needs_name_get_it_again"),
+                    name = name
+                ))
+            }
             BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
-            BundleRefusal::MemberKindRefused(why) if why.starts_with(kind_word(BundleKind::Provider)) => Some(crate::app_install::NEEDS_HELPER.into()),
-            BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
+            BundleRefusal::MemberKindRefused(why)
+                if why.starts_with(kind_word(BundleKind::Provider)) =>
+            {
+                Some(crate::app_install::NEEDS_HELPER.into())
+            }
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                Some(say!("server.these_files_are_installed_from_another").into())
+            }
             // Removing the app would not help: the other publisher's app has a
             // folder of its own, and there the saved data looks lost.
-            BundleRefusal::PublisherChanged(key) => Some(format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")),
-            BundleRefusal::PaidAppNotInstallable => Some("Home cannot install a paid app yet.".into()),
-            BundleRefusal::AccessDenied(_) => Some("You need the pass for this app. Add the wallet that holds it to Home, then install the app.".into()),
-            BundleRefusal::AccessUnavailable(why) => Some(match crate::access_gate::AccessDenial::from_text(why).code() {
-                "access_not_supported" => "This Home cannot check the pass for this app. The app was not installed.",
-                "access_web" => "Home may not ask for your pass yet. The app was not installed. An owner can allow it in System > Models > Web access.",
-                _ => "Home could not check your pass right now. The app was not installed. Try again.",
-            }.into()),
-            BundleRefusal::ClosedToVisitors => Some("Visitors cannot open installed apps on this Home.".into()),
-            BundleRefusal::HomeIsUpdating => Some("Home is being updated. Install the app afterwards.".into()),
-            BundleRefusal::NotTried(_) => Some("Home could not check this app now. It was not installed. Try again.".into()),
+            BundleRefusal::PublisherChanged(key) => Some(format!(
+                say!("server.the_files_of_this_app_now_carry_another"),
+                key = key
+            )),
+            BundleRefusal::PaidAppNotInstallable => {
+                Some(say!("server.home_cannot_install_a_paid_app_yet").into())
+            }
+            BundleRefusal::AccessDenied(why) => Some(
+                match crate::access_gate::AccessDenial::from_text(why).code() {
+                    "access_no_copy" => say!("server.you_have_no_copy_of_this_app_that_you_can"),
+                    _ => say!("server.you_need_the_pass_for_this_app_add_the_wallet"),
+                }
+                .into(),
+            ),
+            BundleRefusal::AccessUnavailable(why) => Some(
+                match crate::access_gate::AccessDenial::from_text(why).code() {
+                    "access_not_supported" => {
+                        say!("server.this_home_cannot_check_the_pass_for_this_app")
+                    }
+                    "access_web" => say!("server.home_may_not_ask_for_your_pass_yet_the_app"),
+                    "access_wallet_yes" => {
+                        say!("server.your_wallet_has_to_say_yes_the_app_was_not")
+                    }
+                    "access_contract_wallet" => {
+                        say!("server.a_contract_wallet_holds_the_pass_the_app_was_not")
+                    }
+                    _ => say!("server.home_could_not_check_your_pass_right_now_the"),
+                }
+                .into(),
+            ),
+            BundleRefusal::ClosedToVisitors => {
+                Some(say!("server.visitors_cannot_open_installed_apps_on_this").into())
+            }
+            BundleRefusal::ServiceRefused(why) => Some(why.clone()),
+            BundleRefusal::HomeIsUpdating => {
+                Some(say!("server.home_is_being_updated_install_the_app").into())
+            }
+            BundleRefusal::NotTried(_) => {
+                Some(say!("server.home_could_not_check_this_app_now_it_was_not").into())
+            }
             _ => None,
         }
     }
@@ -290,6 +338,7 @@ impl BundleRefusal {
                 PartRefusal::NotPinned => "bundle_part_not_pinned",
                 PartRefusal::OtherSigner => "bundle_part_other_signer",
                 PartRefusal::BadRecord => "bundle_part_bad_record",
+                PartRefusal::NoSignature => "bundle_part_no_signature",
                 PartRefusal::Unsigned => "bundle_part_unsigned",
                 PartRefusal::BadFile => "bundle_part_bad_file",
                 PartRefusal::TooLarge => "bundle_part_too_large",
@@ -299,6 +348,7 @@ impl BundleRefusal {
             BundleRefusal::Requirement { refusal, .. } => refusal.code(),
             BundleRefusal::AccessDenied(_) => "access_denied",
             BundleRefusal::AccessUnavailable(_) => "access_unavailable",
+            BundleRefusal::ServiceRefused(_) => "bundle_service_refused",
         }
     }
 }
@@ -406,6 +456,9 @@ impl fmt::Display for BundleRefusal {
                     PartRefusal::BadRecord => {
                         "has a signature of its own that is damaged or does not fit it"
                     }
+                    PartRefusal::NoSignature => {
+                        "does not carry the signature of the maker that the app names"
+                    }
                     PartRefusal::Unsigned => "has no signature this Home accepts",
                     PartRefusal::BadFile => "is not a file an app can load",
                     PartRefusal::TooLarge => {
@@ -427,6 +480,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
                 write!(f, "{code}: {why}")
             }
+            BundleRefusal::ServiceRefused(why) => write!(f, "{code}: {why}"),
         }
     }
 }
@@ -603,8 +657,7 @@ pub(crate) fn legacy_installed_pins(
 ) -> Result<SignedMembers, BundleRefusal> {
     let mut left = BUNDLE_WALK_BUDGET;
     let open = |id: &LabCid, left: &mut Budget| {
-        let walked = walk_folder(&locate_bundle_slot(dir, id)?, *left)?;
-        *left = budget_after(*left, &walked.report);
+        let walked = walk_under(&locate_bundle_slot(dir, id)?, left)?;
         if walked.bundle.cid() != *id {
             return Err(BundleRefusal::CidMismatch {
                 asked: id.to_string(),
@@ -849,9 +902,12 @@ pub(crate) fn signed_bundle<'a>(
     Ok(SignedBundle { bundle, accepted })
 }
 
-/// The release a signed root answers to. A provider always answers to it. An
-/// app does unless [`release_for_app`] finds the owner's approval, and so does
-/// a connection module: the owner approves that one by itself before its use.
+/// The release a signed root answers to. An app does unless [`release_for_app`]
+/// finds the owner's approval, and so does a connection module: the owner
+/// approves that one by itself before its use. A provider always answers to it,
+/// but for one: a service under a name that only its own maker can have is
+/// judged as that maker's apps are, by that whole name. It cannot take the
+/// place of anything of this Home.
 #[cfg(unix)]
 pub(crate) fn release_for_root<'p>(
     pins: Option<&'p crate::capsule_record::ReleasePins>,
@@ -862,10 +918,15 @@ pub(crate) fn release_for_root<'p>(
     let module = || {
         admit_bundle_manifest(root).is_ok_and(|bundle| bundle.kind == BundleKind::CarrierLibrary)
     };
-    if root.manifest_role() == "provider" && !(pins.is_some() && module()) {
-        return pins;
-    }
-    release_for_app(pins, verifier, signer_did, root.manifest_name())
+    let name = match root.manifest_role() {
+        "provider" => match crate::outside_services::own_name(root, signer_did) {
+            Some(name) => name,
+            None if pins.is_some() && module() => root.manifest_name().to_owned(),
+            None => return pins,
+        },
+        _ => root.manifest_name().to_owned(),
+    };
+    release_for_app(pins, verifier, signer_did, &name)
 }
 
 /// The release an app, and everything it pins, answers to. A release judges
@@ -1680,7 +1741,12 @@ pub(crate) async fn admit_capsule(
             (
                 archive.manifest_bytes.clone(),
                 archive.remaining_closure_budget,
-                admit_loose_records(&archive.entrypoint, &archive.parts, publisher)?,
+                admit_loose_records(
+                    &archive.entrypoint,
+                    &archive.parts,
+                    publisher,
+                    &record_manifest(Some(&archive.manifest_bytes))?.part_makers,
+                )?,
             )
         }
         CapsuleSource::ReleaseFolder(folder) | CapsuleSource::HeldWalk(folder, _) => {
@@ -1948,13 +2014,19 @@ fn admit_staged_provider_in(
     release: ManifestRelease<'_>,
 ) -> Result<Option<AdmittedBundle>, BundleRefusal> {
     if bundle.manifest_role() != "provider" {
-        if record_manifest(bundle.entry(MANIFEST_FILE))?.is_modular_bus() {
-            let app = admit_bundle_manifest(bundle)?;
-            crate::component::validate_component_imports_for_manifest(
-                &app.component,
-                &app.manifest,
-            )
-            .map_err(BundleRefusal::NotAComponent)?;
+        let app = record_manifest(bundle.entry(MANIFEST_FILE))?;
+        if app.uses_bounded_bus() {
+            match admit_bundle_manifest(bundle) {
+                // A viewer or a service of Home's own release has a field that
+                // no installed app may have. It is stored, and only the start
+                // by its bundle refuses it. What it imports is checked here.
+                Ok(_) | Err(BundleRefusal::ManifestFieldRefused(_)) => {}
+                Err(refusal) => return Err(refusal),
+            }
+            if let Some(program) = bundle.entry(&app.entrypoint) {
+                crate::component::validate_component_imports_for_manifest(program, &app)
+                    .map_err(BundleRefusal::NotAComponent)?;
+            }
         }
         return Ok(None);
     }
@@ -2012,9 +2084,14 @@ pub(crate) fn stored_provider_surface(
     }
     Ok(match admit_bundle_manifest(&bundle) {
         Ok(admitted) => Some(ComparedProvider {
-            admitted,
+            // No release speaks for a service of another maker.
             #[cfg(unix)]
-            approval_may_move: pins.is_none(),
+            approval_may_move: pins.is_none()
+                || admitted
+                    .surface
+                    .provider_scheme()
+                    .is_ok_and(elastos_common::outside_service::claims_to_be),
+            admitted,
             #[cfg(not(unix))]
             approval_may_move: true,
         }),
@@ -2085,7 +2162,7 @@ fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
         .is_some_and(|provides| provides_is_carrier(&provides))
 }
 
-fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusal> {
+pub(crate) fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusal> {
     let bytes = bytes.ok_or_else(|| {
         BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
     })?;
@@ -2240,7 +2317,7 @@ pub(crate) fn admit_module_record(
             manifest.entrypoint
         ))
     })?;
-    admit_entrypoint_records(binary, sidecar, parts, signer_did)
+    admit_entrypoint_records(binary, sidecar, parts, signer_did, &manifest.part_makers)
 }
 
 /// The same check for an app whose files came without a walk: out of a signed
@@ -2249,12 +2326,13 @@ pub(crate) fn admit_loose_records(
     entrypoint: &[u8],
     files: &[(String, Vec<u8>)],
     signer_did: &str,
+    makers: &BTreeMap<String, String>,
 ) -> Result<Option<ModuleBundle>, BundleRefusal> {
     let files = || files.iter().map(|(path, bytes)| (&path[..], &bytes[..]));
     let record = files()
         .find(|(path, _)| *path == MODULE_RECORD_FILE)
         .map(|(_, bytes)| bytes);
-    admit_entrypoint_records(entrypoint, record, app_parts(files())?, signer_did)
+    admit_entrypoint_records(entrypoint, record, app_parts(files())?, signer_did, makers)
 }
 
 /// A bundle that brings parts loads them or does not start.
@@ -2296,6 +2374,7 @@ pub(crate) fn admit_entrypoint_records(
     sidecar: Option<&[u8]>,
     parts: Vec<(String, Vec<u8>)>,
     signer_did: &str,
+    makers: &BTreeMap<String, String>,
 ) -> Result<Option<ModuleBundle>, BundleRefusal> {
     use elastos_module_record::{
         split_module_record, verify_module_record, ModuleLoadError, ModuleRecordError,
@@ -2329,6 +2408,13 @@ pub(crate) fn admit_entrypoint_records(
         name: name.to_string(),
         why,
     };
+    // A maker is named for a part that is there, or the name says nothing.
+    if let Some(name) = makers
+        .keys()
+        .find(|name| !parts.iter().any(|(part, _)| part == *name))
+    {
+        return Err(part(name, PartRefusal::Missing));
+    }
     if !embedded {
         // Only the record inside the entrypoint reaches the app's own loader.
         if let Some((name, _)) = parts.first() {
@@ -2355,16 +2441,22 @@ pub(crate) fn admit_entrypoint_records(
             }
         })?;
     for (name, bytes) in admitted.parts() {
-        // The app's pin authorizes a part. A part that also carries a record
-        // of its own has to carry the same publisher's.
+        // The app's pin authorizes a part. The build puts a record of its own
+        // into each part too, and that one has to be the same publisher's and
+        // say the name under which the app uses the part. A part of an older
+        // app has none. When the app's signed manifest says that somebody else
+        // made a part, it has to carry that maker's signature.
+        let other_maker = makers.get(name).map(String::as_str);
+        let maker = other_maker.unwrap_or(signer_did);
         match elastos_module_record::module_record_sections(bytes) {
-            Ok(0) => {}
+            Ok(0) if other_maker.is_none() => {}
+            Ok(0) => return Err(part(name, PartRefusal::NoSignature)),
             Ok(_) => {
                 let signed_by =
-                    |did: &str| elastos_module_record::verify_signed_wasm(bytes, &[], &[did]);
-                if signed_by(signer_did).is_err() {
+                    |did: &str| elastos_module_record::verify_signed_part(bytes, name, &[did]);
+                if signed_by(maker).is_err() {
                     // A name in a record says nothing until its signature holds.
-                    let other = claimed_creator(bytes).filter(|did| did != signer_did);
+                    let other = claimed_creator(bytes).filter(|did| did != maker);
                     let other = other.is_some_and(|did| signed_by(&did).is_ok());
                     return Err(match other {
                         true => part(name, PartRefusal::OtherSigner),
@@ -2384,7 +2476,7 @@ pub(crate) fn admit_entrypoint_records(
     if sidecar.is_some() {
         return Err(BundleRefusal::RecordUnparsed(RECORD_TWICE.into()));
     }
-    Ok((!admitted.is_empty()).then_some(admitted))
+    Ok((!admitted.is_empty()).then(|| admitted.with_part_makers(makers.clone())))
 }
 
 /// Close the pins of an already checked root before staging writes it.
@@ -2468,6 +2560,10 @@ async fn staged_without_release(
 ) -> Result<AdmittedFolder, BundleRefusal> {
     let bundle = signed.bundle();
     let provider = admit_staged_provider(bundle)?;
+    if let Some(provider) = &provider {
+        let signer = &signed.accepted().signer_did;
+        crate::outside_services::Service::of(bundle, provider, signer)?;
+    }
     let parts = admit_module_record(bundle, &signed.accepted().signer_did)?;
     let manifest = bundle
         .entry(MANIFEST_FILE)
@@ -2821,6 +2917,13 @@ pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle,
     Ok(WalkedBundle { bundle, report })
 }
 
+/// Walks one of several folders that share a budget: the next one has what is left.
+pub(crate) fn walk_under(folder: &Path, left: &mut Budget) -> Result<WalkedBundle, BundleRefusal> {
+    let walked = walk_folder(folder, *left)?;
+    *left = budget_after(*left, &walked.report);
+    Ok(walked)
+}
+
 fn plain_requirement(name: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
     !matches!(name, "" | "." | "..") && name.bytes().all(plain)
@@ -2999,7 +3102,7 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 20] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 21] = [
     // What it is called.
     "schema",
     "name",
@@ -3038,11 +3141,17 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 20] = [
     // manifest type's own rules for asks hold here as everywhere. A capsule
     // whose manifest has none is started sealed and can ask for nothing.
     "asks",
+    // A program's paid item, or the pass of a connection module.
     "access",
+    // Who made the parts that are not the publisher's own. It adds a check.
+    "part_makers",
 ];
 
 /// Extra keys accepted only for a provider bundle.
-pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 2] = ["provides", "authority"];
+/// `interfaces` says what a service of another maker takes and gives. It is no
+/// authority, `outside_services` holds it to the operations, and no other
+/// provider may have it.
+pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 3] = ["provides", "authority", "interfaces"];
 
 /// What a bundle is, as a start by CID tells them apart by the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3244,16 +3353,16 @@ fn admit_bundle_manifest_in(
     if let Some(wide) = asked.find(|ask| normalize_resource_path(ask).ends_with("://*")) {
         return Err(BundleRefusal::AskTooWide(wide.clone()));
     }
-    // The v2 Bus is taken by name only: `manifest.validate()` above is the
-    // one rule for its WIT hash, and has already refused a wrong, missing or
-    // upper-case one. Whether a v2 component may start is the start's call.
+    // `manifest.validate()` above is the one rule for the interfaces an app
+    // names, and has already refused a wrong, missing or upper-case digest.
+    // Whether such a component may start is the start's call.
     let component_of_the_contract = manifest.role == CapsuleRole::App
         && manifest.capsule_type == CapsuleType::Wasm
         && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ElastosComponentV1)
         && matches!(manifest.execution, None | Some(CapsuleExecution::Component))
         && matches!(
             manifest.bus_contract.as_deref(),
-            None | Some(ELASTOS_BUS_V1_CONTRACT) | Some(ELASTOS_BUS_V2_CONTRACT)
+            None | Some(ELASTOS_BUS_V1_CONTRACT)
         );
     // What this bundle is, by its manifest. Content is passive by the one
     // list of that condition, with one field excused: its requirement, which
@@ -3275,6 +3384,13 @@ fn admit_bundle_manifest_in(
             if ask_reaches_a_runtime_resource(&ask.resource) {
                 return Err(invalid(ask_refusal(&ask.resource)));
             }
+        }
+        // Only a service of another maker is held to what it says there.
+        let service = elastos_common::localhost::service_name(provides).unwrap_or_default();
+        let judged = elastos_common::outside_service::claims_to_be(service)
+            && !manifest.interfaces.is_empty();
+        if keys.contains_key("interfaces") && !judged {
+            return Err(BundleRefusal::ManifestFieldRefused("interfaces".into()));
         }
         if carrier_library {
             BundleKind::CarrierLibrary
@@ -3313,8 +3429,12 @@ fn admit_bundle_manifest_in(
             manifest.bus_contract
         )));
     };
-    if keys.contains_key("access") && (kind != BundleKind::Program || manifest.access.is_none()) {
+    let may_have_access = matches!(kind, BundleKind::Program | BundleKind::CarrierLibrary);
+    if keys.contains_key("access") && (!may_have_access || manifest.access.is_none()) {
         return Err(BundleRefusal::ManifestFieldRefused("access".into()));
+    }
+    if keys.contains_key("part_makers") && kind != BundleKind::Program {
+        return Err(BundleRefusal::ManifestFieldRefused("part_makers".into()));
     }
     let component = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
         invalid(format!(
@@ -3441,148 +3561,8 @@ fn release_member_edges(
     Ok(edges)
 }
 
-/// The path rules of `ResourceId::normalize` (elastos-runtime
-/// `capability/token.rs`): after the scheme, drop empty and `.` segments.
-/// The ask guard uses it to tell a spelling the Runtime's own normalizer
-/// rewrites from one it compares as written. A `..` segment stays: the
-/// Runtime's own matcher keeps it too, and it covers no Runtime-owned name.
-fn normalize_resource_path(resource: &str) -> String {
-    match resource.find("://") {
-        Some(scheme_end) => {
-            let (scheme, rest) = resource.split_at(scheme_end + 3);
-            let segments: Vec<&str> = rest
-                .split('/')
-                .filter(|segment| !segment.is_empty() && *segment != ".")
-                .collect();
-            format!("{scheme}{}", segments.join("/"))
-        }
-        None => resource.to_string(),
-    }
-}
-
-/// Ask characters after the scheme separator. Query and fragment markers
-/// have a separate guard so each parser boundary has a direct regression test.
-fn ask_path_characters(rest: &str) -> bool {
-    !rest.is_empty()
-        && rest.split('/').all(|segment| segment != "..")
-        && rest.bytes().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'*')
-        })
-}
-
-fn ask_has_query_or_fragment(resource: &str) -> bool {
-    resource.contains(['?', '#'])
-}
-
-fn ask_has_final_wildcard(rest: &str) -> bool {
-    !rest.contains('*')
-        || rest
-            .strip_suffix("/*")
-            .is_some_and(|base| !base.contains('*'))
-}
-
-pub(crate) fn ask_is_canonical(resource: &str) -> bool {
-    if let Some(rest) = resource.strip_prefix("elastos://") {
-        return rest != "*" && !rest.is_empty() && normalize_resource_path(resource) == resource;
-    }
-    let Some(rest) = resource.strip_prefix("localhost://") else {
-        return false;
-    };
-    if rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
-        return false;
-    }
-    localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
-        || (localhost::parse_local_service_uri(resource).is_some()
-            && !ask_has_query_or_fragment(rest)
-            && ask_has_final_wildcard(rest))
-}
-
-fn ask_refusal(resource: &str) -> String {
-    if resource
-        .strip_prefix("localhost://")
-        .and_then(|rest| rest.split('/').next())
-        .is_some_and(localhost::is_elastos_network_name)
-    {
-        format!("ask {resource:?} requires elastos://")
-    } else if ask_matches_runtime_resource(resource) {
-        format!("ask {resource:?} names a resource reserved for Runtime")
-    } else {
-        format!("ask {resource:?} must use a canonical resource name")
-    }
-}
-
-/// The Runtime backend predicate owns backend names. Localhost storage belongs
-/// to the Runtime at the elastos root, including all descendants. Canonical,
-/// lowercase asks make this comparison independent of filesystem case rules.
-fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
-    if ask_has_query_or_fragment(resource) {
-        return true;
-    }
-    let Some(rest) = resource
-        .strip_prefix("elastos://")
-        .or_else(|| resource.strip_prefix("localhost://"))
-    else {
-        return true;
-    };
-    if !ask_path_characters(rest) || !ask_has_final_wildcard(rest) || !ask_is_canonical(resource) {
-        return true;
-    }
-    ask_matches_runtime_resource(resource)
-}
-
-pub(crate) fn ask_matches_runtime_resource(resource: &str) -> bool {
-    if localhost::is_system_only_backend_resource(resource) {
-        return true;
-    }
-    resource.strip_prefix("localhost://").is_some_and(|rest| {
-        let name = rest.split('/').next().unwrap_or_default();
-        name == "*" || name.eq_ignore_ascii_case("elastos")
-    })
-}
-
-/// Admission and installation must agree on the single name a provider owns.
-/// Keep the signed spelling on the surface, including a legacy service alias.
-fn provides_names_a_scoped_resource(provides: &str) -> Result<&str, String> {
-    let invalid = || format!("provides {provides:?} must name one service, with an optional /*");
-    let rest = provides
-        .strip_prefix("localhost://")
-        .or_else(|| provides.strip_prefix("elastos://"))
-        .ok_or_else(invalid)?;
-    let name = rest.strip_suffix("/*").unwrap_or(rest);
-    if localhost::is_localhost_root_name(name) {
-        return Err(format!("provides {provides:?} names a Home folder"));
-    }
-    if provides.starts_with("localhost://") && localhost::is_elastos_network_name(name) {
-        return Err(format!("provides {provides:?} requires elastos://"));
-    }
-    if !provider_name_grammar(name) {
-        return Err(invalid());
-    }
-    if localhost::is_system_only_backend_resource(provides) {
-        return Err(format!("provides {provides:?} names a system-only service"));
-    }
-    if elastos_runtime::provider::scheme_is_reserved(name) {
-        return Err(format!("provider_scheme_reserved: {name}"));
-    }
-    if !provides_is_carrier(provides)
-        && localhost::parse_local_service_uri(&localhost::canonicalize_resource_uri(provides))
-            .is_none()
-    {
-        return Err(invalid());
-    }
-    Ok(name)
-}
-
-/// The provider-name grammar of the provides allowlist: one lowercase ASCII
-/// name, `[a-z][a-z0-9-]{0,62}`.
-fn provider_name_grammar(name: &str) -> bool {
-    let mut chars = name.chars();
-    name.len() <= 63
-        && matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
-        && chars.all(|rest| rest.is_ascii_lowercase() || rest.is_ascii_digit() || rest == '-')
-}
+mod resources;
+pub(crate) use resources::*;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -4098,11 +4078,16 @@ pub(crate) mod tests {
             "bundle_closure_too_deep: a pin sits below depth 4 (requirement Y)"
         );
         assert_eq!(cycle.code(), diamond.code());
-        let runtime = include_str!("runtime.rs");
+        let runtime = concat!(
+            include_str!("runtime.rs"),
+            include_str!("runtime_retention.rs"),
+            include_str!("runtime_activation_end.rs"),
+        );
         assert!(runtime.contains("judge_closure("));
         assert!(!runtime.contains("seen.get_mut"));
         let old_walker = ["fn follow", "_pin("].concat();
         assert!(!include_str!("bundle_admission.rs").contains(&old_walker));
+        assert!(!include_str!("bundle_admission/resources.rs").contains(&old_walker));
     }
 
     /// The archive guard sees a Carrier whose manifest pins a dependency.
@@ -4931,7 +4916,10 @@ pub(crate) mod tests {
 
     /// This file's code without its tests.
     fn production() -> &'static str {
-        let source = include_str!("bundle_admission.rs");
+        let source = concat!(
+            include_str!("bundle_admission/resources.rs"),
+            include_str!("bundle_admission.rs")
+        );
         &source[..source.find("#[cfg(test)]").expect("the tests module")]
     }
 

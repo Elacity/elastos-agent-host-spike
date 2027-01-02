@@ -10,7 +10,7 @@ use crate::collaboration_network::VerifiedCollaborationNetworkProfile;
 use crate::collaboration_profile_authority::{
     signed_profile_document_for_test, with_signing_scope_for_test,
 };
-use crate::custody_consent::{lock_custody_writes, DecisionOutbox, NodeConsentHandler};
+use crate::custody_consent::{lock_custody_writes, DecisionOutbox, NodeConsentHandler, NodeTicket};
 use crate::custody_consent_protocol::{
     prepare_custody_message, verify_custody_message, CustodyDeclineCode, CustodyMessageRefusal,
     CUSTODY_SIGNING_SCOPE,
@@ -245,7 +245,7 @@ fn owner_with(custody_enabled: bool) -> Owner {
     crate::custody_pool_setup::create_signing_key(&data_dir).unwrap();
     let (trusted, _) = generate_keypair();
     let outbox = Arc::new(FakeOutbox::default());
-    let handler = NodeConsentHandler::new(outbox.clone(), Arc::new(|| None))
+    let handler = NodeConsentHandler::new(outbox.clone(), NodeTicket::Carrier(None))
         .with_owner_requests(data_dir.clone(), outbox.clone());
     Owner {
         _dir: dir,
@@ -1253,7 +1253,7 @@ async fn a_request_over_carrier_comes_back_approved_with_the_node_card() {
     let owner = pair.service_a.custody_message_service();
     let node = pair.service_b.custody_message_service();
     owner.set_handler(Arc::new(
-        NodeConsentHandler::new(Arc::new(owner.downgrade()), Arc::new(|| None))
+        NodeConsentHandler::new(Arc::new(owner.downgrade()), NodeTicket::Carrier(None))
             .with_owner_requests(owner_root.clone(), Arc::new(owner.downgrade()))
             .with_pool_notices(owner_root.clone(), Arc::new(owner.downgrade())),
     ));
@@ -1261,7 +1261,7 @@ async fn a_request_over_carrier_comes_back_approved_with_the_node_card() {
     let ticket = crate::carrier::local_carrier_connect_ticket(&endpoint);
     node.set_handler(Arc::new(NodeConsentHandler::new(
         Arc::new(node.downgrade()),
-        Arc::new(move || Some(crate::carrier::local_carrier_connect_ticket(&endpoint))),
+        NodeTicket::Carrier(Some(endpoint)),
     )));
     let owner_profile = crate::collaboration_profile_authority::load_profile_authority(
         &owner_root,

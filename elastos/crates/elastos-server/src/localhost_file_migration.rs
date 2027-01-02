@@ -89,9 +89,9 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use elastos_common::localhost::file_backed_prefixes;
 use elastos_runtime::provider;
-
 #[cfg(unix)]
-const LOCALHOST_FILE_KEY_INFO: &[u8] = b"elastos-localhost-file-v1";
+pub(crate) use elastos_server::crypto::localhost_file_key;
+
 #[cfg(unix)]
 const LOCALHOST_MIGRATION_MARKER: &str = "localhost-file-key-v1";
 #[cfg(unix)]
@@ -444,128 +444,13 @@ pub(crate) fn set_localhost_migration_root_for_test(root: &Path) {
 }
 
 #[cfg(unix)]
-fn relative_os_path(path: &Path) -> PathBuf {
-    MIGRATION_ROOT.with(|root| {
-        let root = root.borrow();
-        if path == root.as_path() {
-            PathBuf::from(root.file_name().unwrap_or(path.as_os_str()))
-        } else {
-            path.strip_prefix(root.as_path())
-                .unwrap_or(path)
-                .to_path_buf()
-        }
-    })
-}
-
+#[path = "localhost_file_migration_messages.rs"]
+mod messages;
 #[cfg(unix)]
-fn display_os(os: &std::ffi::OsStr) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    if let Some(text) = os.to_str() {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    for byte in os.as_bytes() {
-        if byte.is_ascii_graphic() || *byte == b' ' {
-            out.push(char::from(*byte));
-        } else {
-            out.push_str(&format!("\\x{byte:02x}"));
-        }
-    }
-    out
-}
-
-#[cfg(unix)]
-fn relative_path(path: &Path) -> String {
-    relative_os_path(path)
-        .components()
-        .map(|component| display_os(component.as_os_str()))
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-#[cfg(unix)]
-fn localhost_refused(path: &Path, why: &str) -> anyhow::Error {
-    let rel = relative_path(path);
-    if why == "forged" {
-        return anyhow::anyhow!("{rel} is not the migration record. Delete {rel}, then restart.");
-    }
-    if why == "cannot be sealed" {
-        return anyhow::anyhow!("{rel} cannot be sealed. Remove it, then restart.");
-    }
-    if why == "mismatch" {
-        return anyhow::anyhow!(
-            "{rel} does not match this Home (restored or copied folder, changed device key). Restore the matching identity/device.key, or move AppCapsules, ElastOS, Local, Users, and UsersAI aside to start empty, then restart."
-        );
-    }
-    if why == "escapes" {
-        return anyhow::anyhow!(
-            "{rel} names a path outside the Home folder. Move the journal out of the folder, then restart."
-        );
-    }
-    let (cause, remedy) = if why.contains("directory link") {
-        (
-            "a directory link",
-            "Replace the link with a directory, then restart.",
-        )
-    } else if why.contains("changed") {
-        ("changed while read", "Leave it unchanged, then restart.")
-    } else if why.contains("marker link") {
-        ("linked", "Remove the link, then restart.")
-    } else if why.contains("decrypt") {
-        return anyhow::anyhow!(
-            "{rel} does not decrypt. Restore identity/device.key, or move the file out of the folder, then restart."
-        );
-    } else if why.contains("socket") {
-        ("a socket", "Remove the socket, then restart.")
-    } else if why.contains("not a directory") {
-        (
-            "not a directory",
-            "Replace it with a directory, then restart.",
-        )
-    } else if why.contains("pipe") {
-        ("a pipe", "Remove the pipe, then restart.")
-    } else if why.contains("locked") {
-        ("locked", "Stop the other Home, then restart.")
-    } else if why.contains("not a file") {
-        ("not a file", "Remove the directory, then restart.")
-    } else if why.contains("not a regular") {
-        (
-            "not a regular file",
-            "Replace it with a regular file, then restart.",
-        )
-    } else if why.contains("cut off") {
-        (
-            "cut off or damaged",
-            "Move it out of the folder, then restart.",
-        )
-    } else if why.contains("another path") {
-        ("linked from another path", "Remove the other names for this file, or copy it to a new name and delete it, then restart.")
-    } else if why.contains("link") {
-        (
-            "linked",
-            "Replace the link with a regular file, then restart.",
-        )
-    } else {
-        ("not readable", "Make it readable, then restart.")
-    };
-    anyhow::anyhow!("{rel} is {cause}. {remedy}")
-}
-
-#[cfg(unix)]
-fn localhost_write_refused(path: &Path, io_text: &str) -> anyhow::Error {
-    let rel = relative_path(path);
-    anyhow::anyhow!(
-        "{rel} could not be written ({io_text}). Free space, or fix the folder's permissions, then restart."
-    )
-}
-
-#[cfg(unix)]
-fn localhost_volume_refused(path: &Path) -> anyhow::Error {
-    let rel = relative_path(path);
-    anyhow::anyhow!(
-        "{rel} could not be written: it and identity/localhost-file-migration are on different volumes, and a rewrite cannot cross volumes. Put both on the Home folder's volume: move the folder or file that is on another volume into a plain folder on the Home folder's volume, then restart."
-    )
-}
+use messages::{
+    localhost_refused, localhost_volume_refused, localhost_write_refused, relative_os_path,
+    relative_path,
+};
 
 #[cfg(unix)]
 fn note_progress() {
@@ -611,20 +496,6 @@ fn kept_mode(mode: u32) -> u32 {
     } else {
         0o600
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn localhost_file_key(device_key: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
-    if *device_key == [0u8; 32] {
-        anyhow::bail!(
-            "identity/device.key is all zero. Restore a device key that is not all zero, then restart."
-        );
-    }
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, device_key);
-    let mut okm = [0u8; 32];
-    hk.expand(LOCALHOST_FILE_KEY_INFO, &mut okm)
-        .map_err(|_| anyhow::anyhow!("localhost file key expansion failed"))?;
-    Ok(okm)
 }
 
 #[cfg(unix)]
@@ -886,7 +757,8 @@ fn over_hard_sentence(names: &[String]) -> String {
     let mut named = 0;
     for name in names.iter().take(4) {
         let line = format!(
-            "{name} is larger than this process can read. Move it out of the folder, then restart."
+            say!("cli.name_is_larger_than_this_process_can_read"),
+            name = name
         );
         let hold = hold_for(named + 1);
         if !put(line, hold) {
@@ -909,7 +781,11 @@ fn over_hard_sentence(names: &[String]) -> String {
             ("files", "are", "them")
         };
         let more = format!(
-            "{rest} more {noun} {verb} larger than this process can read. Move {whom} out of the folder, then restart."
+            say!("cli.rest_more_noun_verb_larger_than_this_process"),
+            rest = rest,
+            noun = noun,
+            verb = verb,
+            whom = whom
         );
         let _ = put(more, 0);
     }
@@ -1670,6 +1546,9 @@ fn plan_for_this_home(
 #[cfg(unix)]
 pub(crate) fn localhost_marker_mismatches(data_dir: &Path) -> bool {
     use zeroize::Zeroize;
+    if let Some(keeper) = elastos_server::key_keeper::LocalApps::of(data_dir) {
+        return keeper.other_marker();
+    }
     let device_key = match elastos_identity::load_or_create_device_key(data_dir) {
         Ok(key) => key,
         Err(_) => return false,
@@ -1798,11 +1677,9 @@ fn sweep_identity_temps(identity: &Path) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn write_localhost_marker(marker: &Path, record: &[u8]) -> anyhow::Result<()> {
-    let identity = marker.parent().ok_or_else(|| {
-        anyhow::anyhow!(
-            "identity/localhost-file-key-v1 is not readable. Make it readable, then restart."
-        )
-    })?;
+    let identity = marker
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.identity_localhost_file_key_v1_is_not")))?;
     ensure_identity_dir(identity)?;
     replace_file_fsync_rename(marker, record, 0o600, None)
         .map_err(|err| migration_io(marker, "cannot be replaced", err))?;
@@ -1990,11 +1867,12 @@ pub(crate) enum LocalhostBringup {
 }
 
 /// Local apps stay off with this sentence while the second pass rewrites old files.
-pub(crate) const LOCALHOST_FILES_MOVING: &str = "Local app files are moving to the new key.";
+pub(crate) const LOCALHOST_FILES_MOVING: &str =
+    say!("cli.local_app_files_are_moving_to_the_new_key");
 pub(crate) const LOCALHOST_FILES_CHECKING: &str = elastos_server::local_apps::LOCAL_APPS_CHECKING;
 /// While files still need moving and an update can roll back, nothing moves and no marker is written.
 pub(crate) const LOCALHOST_FILES_PENDING_UPDATE: &str =
-    "Local apps come back on when the update finishes.";
+    say!("cli.local_apps_come_back_on_when_the_update");
 
 /// The folders of `ElastOS` that Home does not use itself. Only their names are
 /// read: an app of an older Home may have saved files there.
@@ -2029,6 +1907,22 @@ pub(crate) fn localhost_bringup(data_dir: &Path, device_key: &[u8; 32]) -> Local
         Ok(config) => LocalhostBringup::Start(config),
         Err(err) => refused(data_dir, err.to_string()),
     }
+}
+
+/// [`localhost_bringup`] for a Home whose key keeper has the key. The keeper keeps
+/// the settings of the helper too, so none are in the answer.
+pub(crate) fn kept_bringup(data_dir: &Path) -> LocalhostBringup {
+    #[cfg(unix)]
+    if let Some(keeper) = elastos_server::key_keeper::LocalApps::of(data_dir) {
+        return match keeper.bring_up() {
+            Ok(()) => LocalhostBringup::Start(Default::default()),
+            Err(sentence) => refused(data_dir, sentence),
+        };
+    }
+    refused(
+        data_dir,
+        say!("cli.home_has_no_key_for_its_local_apps").to_string(),
+    )
 }
 
 /// The first refusal stays, except the checking, moving and pending-update sentences, which a later walk replaces.
@@ -2144,6 +2038,12 @@ pub(crate) fn prepare_managed_localhost_files(
 pub(crate) fn prepare_localhost_files(data_dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
+        if let Some(keeper) = elastos_server::key_keeper::LocalApps::of(data_dir) {
+            if let Some(sentence) = keeper.get_ready()? {
+                elastos_server::local_apps::set_local_apps_refusal(data_dir, Some(sentence));
+            }
+            return Ok(());
+        }
         set_migration_root(data_dir);
         if let Err(err) = (|| -> anyhow::Result<()> {
             if !encrypted_roots_absent(data_dir)? {
@@ -2151,7 +2051,10 @@ pub(crate) fn prepare_localhost_files(data_dir: &Path) -> anyhow::Result<()> {
             }
             #[cfg(test)]
             LEGACY_PREPARE_KEY_READS.with(|slot| slot.set(slot.get() + 1));
-            let device_key = elastos_identity::load_or_create_device_key(data_dir).map_err(|_| anyhow::anyhow!("identity/device.key cannot be read. Make it readable, or restore it with the identity/credentials.json it belongs to, then restart."))?;
+            let device_key =
+                elastos_identity::load_or_create_device_key(data_dir).map_err(|_| {
+                    anyhow::anyhow!(say!("cli.identity_device_key_cannot_be_read_make_it"))
+                })?;
             if let LocalhostBringup::Refuse(sentence) = localhost_bringup(data_dir, &device_key) {
                 return Err(anyhow::anyhow!(sentence));
             }

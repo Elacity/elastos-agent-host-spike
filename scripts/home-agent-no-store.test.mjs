@@ -4,9 +4,9 @@ import test from "node:test";
 
 // While third-party admission is closed (#217), Assistant is not a store.
 // It may ask Home to open Marketplace. It does not buy, install, or publish.
-const assistant = new URL("../capsules/assistant/", import.meta.url);
+const assistant = new URL("../capsules/assistant/sealed/", import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL("capsule.json", assistant), "utf8"));
-const browser = new URL("browser/", assistant);
+const browser = new URL("./fixtures/former-pages/assistant/browser/", import.meta.url);
 const sources = readdirSync(browser)
   .filter((name) => name.endsWith(".js"))
   .map((name) => readFileSync(new URL(name, browser), "utf8"));
@@ -37,7 +37,7 @@ test("the Assistant page only asks Home to open Marketplace or a confirmed web l
     for (const match of text.matchAll(/interface: "([^"]+)", method: "([^"]+)"/g)) {
       invokes.add(`${match[1]} ${match[2]}`);
     }
-    for (const match of text.matchAll(/postMessage\(\{ type: "([^"]+)"/g)) messages.add(match[1]);
+    for (const match of text.matchAll(/(?:postMessage|passOn)\(\{ type: "([^"]+)"/g)) messages.add(match[1]);
   }
   for (const route of routes) {
     assert.match(
@@ -47,5 +47,6 @@ test("the Assistant page only asks Home to open Marketplace or a confirmed web l
     );
   }
   assert.deepEqual([...invokes], ["elastos.assistant.model content.retention"]);
-  assert.deepEqual([...messages].sort(), ["home:app-ready", "home:open-external", "home:open-target"]);
+  // The shared keyboard file gives a key that the app does not use back to Home.
+  assert.deepEqual([...messages].sort(), ["elastos:home-key", "home:app-ready", "home:open-external", "home:open-target"]);
 });

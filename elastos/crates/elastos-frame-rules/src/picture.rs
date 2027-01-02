@@ -144,3 +144,42 @@ fn webp(bytes: &[u8]) -> Option<Size> {
     }
     still.filter(|size| canvas.is_none_or(|canvas| canvas == *size))
 }
+/// The size of a GIF file. It may move; each of its pictures has to stay
+/// inside the size at its start, because a browser makes room for the largest.
+pub fn gif_size(bytes: &[u8]) -> Option<Size> {
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let table = |packed: u8| {
+        if packed & 0x80 == 0 {
+            0
+        } else {
+            3 << ((packed & 7) + 1)
+        }
+    };
+    let blocks = |mut at: usize| loop {
+        let len = usize::from(*bytes.get(at)?);
+        at += 1 + len;
+        if len == 0 {
+            return Some(at);
+        }
+    };
+    let size = (little(bytes, 6, 2)?, little(bytes, 8, 2)?);
+    let mut at = 13 + table(*bytes.get(10)?);
+    let mut pictures = 0;
+    loop {
+        match *bytes.get(at)? {
+            0x21 => at = blocks(at + 2)?,
+            0x2C => {
+                let side = |place: usize| little(bytes, at + place, 2);
+                if side(1)? + side(5)? > size.0 || side(3)? + side(7)? > size.1 {
+                    return None;
+                }
+                at = blocks(at + 11 + table(*bytes.get(at + 9)?))?;
+                pictures += 1;
+            }
+            0x3B => return (pictures > 0).then_some(size),
+            _ => return None,
+        }
+    }
+}

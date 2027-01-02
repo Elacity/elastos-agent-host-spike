@@ -14,11 +14,18 @@ use axum::{
 };
 use std::path::PathBuf;
 
-pub(super) const REFUSED: &str = "Guests cannot save on this Home.";
+pub(super) const REFUSED: &str = say!("server.guests_cannot_save_on_this_home");
 /// A guest proves a passkey for this alone: removing an account needs one.
 const LEAVE: &str = "auth.account.remove";
 /// Provider operations share one route, so the operation decides.
-const PROVIDER: &str = "/api/provider/:scheme/:op";
+pub(super) const PROVIDER: &str = "/api/provider/:scheme/:op";
+
+/// The parts of an app's larger screen share one route too, so the part decides.
+const SCREEN: &str = "/api/apps/:app/screen/:part";
+/// What a guest does in an app and what they answer it. What the app saves for
+/// them is refused where it saves, a yes in `gateway_screen`, and a file of
+/// their device gets no copy here.
+const SCREEN_PARTS: &[&str] = &["say", "answer"];
 
 /// Routes a guest may call although they are not plain reads.
 const OPEN_TO_GUESTS: &[&str] = &[
@@ -46,6 +53,7 @@ const OPEN_TO_GUESTS: &[&str] = &[
     "/api/auth/wallet/cancel",
     "/api/auth/wallet/signin/begin",
     "/api/auth/wallet/signin/complete",
+    "/api/auth/wallet/signin/phone",
     "/api/auth/wallet/signin/select",
     // Open an app. The Runtime puts a Component app's files in guest storage.
     "/api/apps/home/external-link",
@@ -55,11 +63,17 @@ const OPEN_TO_GUESTS: &[&str] = &[
     "/api/home/launch/content",
     // Take back what they allowed an app. This only takes something away.
     "/api/apps/system/app-rights/withdraw",
-    // Use an open Component app.
+    // Use an open Component app, or the desktop that shows it.
+    "/api/apps/home/desk",
     "/api/apps/home/frame/change",
     "/api/apps/home/frame/press",
+    "/api/apps/home/frame/shown",
     "/api/apps/home/frame/submit",
     "/api/apps/home/press",
+    "/api/apps/home/screen-news",
+    // The openings of apps in a browser tab. Home keeps them in memory only.
+    "/api/apps/home/tab",
+    "/api/apps/home/window-closed",
     // Draws a code and keeps nothing.
     "/api/wallet/qr",
 ];
@@ -79,7 +93,7 @@ pub(super) async fn refuse_guest_saves(
     next.run(request).await
 }
 
-fn refusal() -> Response {
+pub(super) fn refusal() -> Response {
     let body = serde_json::json!({
         "status": "error", "code": "guest_save_refused", "error": REFUSED, "message": REFUSED,
     });
@@ -110,6 +124,17 @@ pub(super) fn is_visitor(data_dir: &std::path::Path, id: &str) -> bool {
 }
 
 impl GatewayState {
+    /// The refusal of everything that would stay after this visitor signs out,
+    /// for one of Home's services that calls a page's functions itself.
+    pub(super) fn why_nothing_is_kept(
+        &self,
+        context: &HomeLaunchTokenContext,
+    ) -> Option<&'static str> {
+        let visits =
+            crate::host_trust::hosts_visitors(&self.data_dir) && !self.keeps_reads(context);
+        visits.then_some(REFUSED)
+    }
+
     /// Whether Home may record what this person has read. Not for a visitor.
     pub(super) fn keeps_reads(&self, context: &HomeLaunchTokenContext) -> bool {
         !is_visitor(&self.data_dir, context.principal_id())
@@ -131,14 +156,23 @@ fn open_to_guests(request: &Request) -> bool {
         return false;
     };
     if route.as_str() == PROVIDER {
-        let mut names = request.uri().path().rsplit('/');
-        let (op, scheme) = (names.next(), names.next());
-        return op.zip(scheme).is_some_and(|(op, scheme)| {
-            crate::provider_resource::provider_operation_action(scheme, op)
-                == Some(elastos_runtime::capability::Action::Read)
-        });
+        return only_reads(request.uri().path());
+    }
+    if route.as_str() == SCREEN {
+        let part = request.uri().path().rsplit('/').next();
+        return part.is_some_and(|part| SCREEN_PARTS.contains(&part));
     }
     OPEN_TO_GUESTS.contains(&route.as_str())
+}
+
+/// Whether the provider operation that this path names changes nothing.
+pub(super) fn only_reads(path: &str) -> bool {
+    let mut names = path.rsplit('/');
+    let (op, scheme) = (names.next(), names.next());
+    op.zip(scheme).is_some_and(|(op, scheme)| {
+        crate::provider_resource::provider_operation_action(scheme, op)
+            == Some(elastos_runtime::capability::Action::Read)
+    })
 }
 
 #[cfg(all(test, unix))]

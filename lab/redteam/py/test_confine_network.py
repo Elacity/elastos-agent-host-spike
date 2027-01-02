@@ -16,7 +16,7 @@ finding file this module already names.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-011.md``. Model:
-``findings/CRITICAL-cc-model-confine-011.md``. With no allow, this module
+``findings/CRITICAL-model-confine-011.md``. With no allow, this module
 writes no finding.
 
 ``LoopbackNetworkProbe`` launches nc. It skips when ``/usr/bin/sandbox-exec``

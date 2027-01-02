@@ -1,9 +1,9 @@
 ;; Sleeps on the clock, then waits on the events stream.
 (component
-  (import "elastos:bus/clock@2.0.0" (instance $clock
+  (import "elastos:core/clock@0.1.0" (instance $clock
     (export "now-ms" (func (result u64)))
     (export "sleep-until-ms" (func async (param "deadline" u64)))))
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -140,4 +140,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

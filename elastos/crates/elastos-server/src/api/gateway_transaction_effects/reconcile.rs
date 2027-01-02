@@ -1,10 +1,11 @@
 use axum::http::StatusCode;
+use elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON;
 use serde_json::{json, Value};
 
 use super::super::*;
 use super::replacement::observe_external_transaction;
 use super::store::{
-    bad_gateway_error, load_transaction_effect_store, require_effect_principal,
+    bad_gateway_error, load_maybe_sent, load_transaction_effect_store, require_effect_principal,
     save_transaction_effect_store, stamp_effect_updated_at, transaction_authority,
     ExternalFeeRecovery, RuntimeTransactionEffectStore, TransactionAuthorityBinding,
     TransactionEffectState, NONCE_SPENT_RESPONSE_SCHEMA,
@@ -13,6 +14,7 @@ use super::{
     transaction_chain_data, TRANSACTION_APPROVAL_EXPIRED, TRANSACTION_APPROVAL_HANDOFF_EXPIRED,
     TRANSACTION_APPROVAL_REJECTED, TRANSACTION_EFFECT_CANNOT_LAND,
 };
+use crate::protected_content_runtime::SetAsidePublication;
 
 /// How many blocks behind the head an address's payment count is read: far
 /// past any ordinary reorg and any source that lags, and near enough that
@@ -510,48 +512,204 @@ pub(in crate::api::gateway) async fn reconcile_legacy_protected_content_purchase
     }
 }
 
+/// Wallet lists a request that nobody answered only where it was asked for, so
+/// this one can still wait in another sign-in until its time is over.
+pub(in crate::api::gateway) const TRANSACTION_APPROVAL_NOT_LISTED: &str =
+    "exact Runtime transaction approval is missing from the Wallet approval store";
+
+pub(super) fn approval_not_listed() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        TRANSACTION_APPROVAL_NOT_LISTED.to_string(),
+    )
+}
+
+/// Its time is over, and Wallet holds nothing of it any more.
+pub(super) fn approval_forgotten() -> (StatusCode, String) {
+    (
+        StatusCode::CONFLICT,
+        TRANSACTION_APPROVAL_HANDOFF_EXPIRED.to_string(),
+    )
+}
+
 /// Whether no other wallet can have sent this request: it needs none, it ended
-/// before that wallet got it, or it is known that this wallet did not send it.
-/// A hash that comes after that is the later news. Home copies a request when
-/// it is made, so a copy that is still "pending" says nothing about that.
+/// before that wallet got it, or that wallet said that it did not send it. The
+/// owner's word is not that: Wallet records it as declined too, and the hash can
+/// still come. Home copies a request when it is made, so a copy that is still
+/// "pending" says nothing about that.
 pub(super) fn no_other_wallet_sent_it(approval: &Value) -> bool {
     let ended = matches!(approval["status"].as_str(), Some("expired" | "rejected"));
     approval["connector_id"].is_null()
         || (ended
             && approval["signed_result"].is_null()
-            && (approval["approved_at"].is_null() || approval["wallet_outcome"] == "declined"))
+            && (approval["approved_at"].is_null()
+                || (approval["wallet_outcome"] == "declined"
+                    && approval["rejection_reason"] != OWNER_SAYS_NOT_SENT_REASON)))
 }
 
-/// Another wallet got this request, and it is known that nothing was sent.
-pub(super) fn known_unsent(approval: &Value) -> bool {
-    approval["wallet_outcome"] == "declined" && no_other_wallet_sent_it(approval)
+impl super::RuntimeTransactionEffect {
+    /// Whether another wallet may have sent this request, as far as Home's own copy
+    /// of it says. Home copies what Wallet answers. If it stopped before that, it
+    /// has no copy, and Wallet may have given the request away since.
+    pub(super) fn copy_may_be_sent(&self) -> bool {
+        // This is noted before Wallet is asked, so without it Wallet never was.
+        let asked = self.requested_audit_completed;
+        let copy = self.approval_snapshot.as_ref();
+        copy.map_or(asked, |copy| !no_other_wallet_sent_it(copy))
+    }
+
+    /// Whether the time of this request was over at `now`, read before Wallet was
+    /// asked, and nothing came of it here. Wallet lists such a request in every
+    /// sign-in, so one that it does not list is gone: no answer to it can come.
+    pub(super) fn out_of_time(&self, now: u64) -> bool {
+        self.produced_nothing() && self.approval_expires_at <= now
+    }
+}
+
+/// Its owner says that the other wallet did not send this payment. That ends the
+/// request, so the person can go on, and the next one still says that this one
+/// may have been sent.
+pub(super) fn owner_says_not_sent(approval: &Value) -> bool {
+    approval["status"] == "rejected"
+        && approval["rejection_reason"] == OWNER_SAYS_NOT_SENT_REASON
+        && approval["signed_result"].is_null()
+}
+
+/// The owner gave this payment up here, and the other wallet sent it all the
+/// same: it reported the hash. The request stays rejected, the money is gone.
+pub(super) fn sent_after_given_up(approval: &Value) -> bool {
+    approval["status"] == "rejected"
+        && approval["connector_id"].is_string()
+        && !approval["approved_at"].is_null()
+        && approval["signed_result"]["transaction_hash"].is_string()
+}
+
+/// The request ended, and surely nothing was sent: it never left Home, or the
+/// other wallet said that it did not send it.
+pub(super) fn closed_unsent(approval: &Value) -> bool {
+    matches!(approval["status"].as_str(), Some("expired" | "rejected"))
+        && no_other_wallet_sent_it(approval)
 }
 
 pub(super) const ASKED_BEFORE_AND_SENT: &str =
-    " It asked for the same before, and that one was sent.";
+    say!("server.it_asked_for_the_same_before_and_that_one_was");
+pub(super) const NOBODY_KNOWS_OF_THE_ONE_BEFORE: &str =
+    say!("server.it_asked_for_the_same_before_and_nobody_knows");
 
-/// What the person has to know about a payment that a site asked for before, in
-/// another window or in this one, and that another wallet got.
+/// The chain has this payment, or another wallet gave its hash. Home may still
+/// have to write that down in Wallet, and that changes nothing here.
+fn known_as_sent(effect: &super::store::RuntimeTransactionEffect) -> bool {
+    effect.receipt.is_some() || effect.externally_completed()
+}
+
+/// What the person has to know about a payment that was asked for before, in
+/// another window or in this one, and that may have been sent.
 pub(super) async fn told_of_earlier(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     earlier: impl Iterator<Item = &super::store::RuntimeTransactionEffect>,
 ) -> Result<&'static str, (StatusCode, String)> {
     let mut says = "";
-    for effect in earlier.filter(|effect| effect.produced_nothing()) {
+    for effect in earlier {
+        if known_as_sent(effect) {
+            return Ok(ASKED_BEFORE_AND_SENT);
+        }
+        // It left Home, and the chain has not said what became of it.
+        if effect.unconfirmed() {
+            says = NOBODY_KNOWS_OF_THE_ONE_BEFORE;
+        }
+        if !effect.produced_nothing() {
+            continue;
+        }
         let id = &effect.approval_request_id;
-        let Some(record) = super::exact_wallet_approval_by_id(state, authority, id).await? else {
+        let held = super::exact_wallet_approval_by_id(state, authority, id).await?;
+        // When Wallet let go of it, Home's older copy says what it can.
+        let Some(record) = held.as_ref().or(effect.approval_snapshot.as_ref()) else {
+            if effect.copy_may_be_sent() {
+                says = NOBODY_KNOWS_OF_THE_ONE_BEFORE;
+            }
             continue;
         };
-        if record["approved_at"].is_null() || no_other_wallet_sent_it(&record) {
+        let not_given = held.is_some() && record["approved_at"].is_null();
+        if not_given || no_other_wallet_sent_it(record) {
             continue;
         }
         if !record["signed_result"].is_null() {
             return Ok(ASKED_BEFORE_AND_SENT);
         }
-        says = " It asked for the same before, and nobody knows whether that one was sent.";
+        says = NOBODY_KNOWS_OF_THE_ONE_BEFORE;
     }
     Ok(says)
+}
+
+/// What a site asked for, in whichever window. A window that has not asked for
+/// it yet gets a request, and this is how that one says that nobody knows.
+pub(super) fn site_payment_in_any_window(request_sha256: &str) -> String {
+    format!("site-payment-in-any-window:sha256:{request_sha256}")
+}
+
+/// Asks Wallet for a purchase or a sale. Those name their item, so the ones
+/// before it are found in Home's list.
+pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    request: super::RuntimeTransactionRequest,
+) -> Result<super::RuntimeTransactionApproval, (StatusCode, String)> {
+    super::ensure_exact_publication_approval(state, authority, request, &[]).await
+}
+
+/// The reason that Wallet shows with a new purchase, sale or publication: what
+/// it is for, and what the person has to know of the ones before it. Every
+/// attempt at a publication makes another item, so nothing in the request says
+/// that the file is the same: `set_aside` names the attempts before it.
+pub(super) async fn reason_told_of_earlier(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    store: &RuntimeTransactionEffectStore,
+    request: &super::RuntimeTransactionRequest,
+    set_aside: &[SetAsidePublication],
+) -> Result<String, (StatusCode, String)> {
+    let all = store.effects.iter();
+    let earlier: Vec<_> = all
+        .filter(|effect| {
+            let id = &effect.effect_id;
+            let same_file = set_aside.iter().any(|one| one.effect_id == *id);
+            // One that the chain refused for good made nothing.
+            asked_for_the_same_item(effect, request)
+                || (same_file && !effect.finalized_creator_revert)
+        })
+        .collect();
+    let mut says = told_of_earlier(state, authority, earlier.into_iter()).await?;
+    if says.is_empty() {
+        let noted = load_maybe_sent(state, &store.principal_id)?;
+        let listed = |id: &str| store.effects.iter().any(|effect| effect.effect_id == id);
+        let mut gone = set_aside.iter().filter(|one| !listed(&one.effect_id));
+        if gone.any(|one| one.nobody_knows || noted.contains(&one.effect_id)) {
+            says = NOBODY_KNOWS_OF_THE_ONE_BEFORE;
+        }
+    }
+    let mut reason = request.approval_reason.clone();
+    // The reasons of Home's own payments end without a full stop.
+    if !says.is_empty() && !reason.ends_with('.') {
+        reason.push('.');
+    }
+    Ok(reason + says)
+}
+
+/// Whether this earlier purchase or sale asked for the item that `request` asks
+/// for, and the chain does not have it yet. Every attempt has an id of its own.
+fn asked_for_the_same_item(
+    effect: &super::store::RuntimeTransactionEffect,
+    request: &super::RuntimeTransactionRequest,
+) -> bool {
+    let item = |metadata: &Value| {
+        ["product_operation", "ledger", "token_id", "token_uri"].map(|part| metadata[part].clone())
+    };
+    let asked = item(&request.metadata);
+    (asked[2].is_string() || asked[3].is_string())
+        && effect.source == request.source
+        && effect.receipt.is_none()
+        && item(&effect.request_binding["metadata"]) == asked
 }
 
 /// Looks at the chain for a payment that another wallet got and did not answer.
@@ -600,13 +758,10 @@ pub(super) fn map_approval_closed_message(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let message = match status {
-        "rejected"
-            if !no_other_wallet_sent_it(approval)
-                && matches!(
-                    effect.protected_content_operation(),
-                    Some("protected_content_purchase_approval" | "protected_content_purchase_buy")
-                ) =>
-        {
+        "rejected" if owner_says_not_sent(approval) && effect.pays_for_protected_content() => {
+            OWNER_SAYS_NOT_SENT_REASON.to_string()
+        }
+        "rejected" if !no_other_wallet_sent_it(approval) && effect.pays_for_protected_content() => {
             super::TRANSACTION_PURCHASE_OUTCOME_UNKNOWN.to_string()
         }
         "rejected" => TRANSACTION_APPROVAL_REJECTED.to_string(),

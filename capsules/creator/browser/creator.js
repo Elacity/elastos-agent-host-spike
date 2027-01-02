@@ -1,56 +1,8 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-// Creator — uploads a file through the Library transport, protects it, and
-// lists copies at a price, in one flow.
-//
-// The upload transport in `providerApi`/`uploadObject*` below is copied
-// verbatim from capsules/library/browser/src/api.js:26-103 (minus the
-// DELETE-based cancel-on-error step: that route stays Library-only),
-// and `decimalIntegerToHexQuantity` from capsules/library/browser/src/model.js:
-// 177-190. Capsules are independently sandboxed with no shared module graph,
-// so this is a deliberate copy, not an import.
-//
-// This is a faithful structural port of the dkms Creator UI (title,
-// description, cover thumbnail, access-method grid, category, resale
-// royalty, royalty split, AI-licensing/adult/legal checkboxes, free-preview
-// settings, and the encode/publish tech-progress panel). dkms's separate
-// enable-trading step is deliberately NOT ported into the MINT flow: the
-// contract fulfils the mint without an ERC-1155 operator approval, so a mint
-// raises exactly one wallet effect and there is no second step to offer while
-// listing. An operator approval is still how secondary trading works -- an
-// owner selling some of the Access Tokens or Royalty Shares they hold must
-// authorize the operator that moves them -- so a resale surface will need its
-// own equivalent of this step. It just does not belong here.
-//
-// The publish request carries `protection.listing` with the title,
-// description, cover, category and the adult/licensing/legal flags, which
-// become the Elacity metadata folder the mint's token URI resolves to. It
-// also carries the terms the chain call is built from: the access method, the
-// resale cut when that method offers resale, the royalty split, and the
-// decimal scale the price was expressed in.
-//
-// The royalty split is sent only as the creator's own rows and only when they
-// name real addresses: see collectRoyaltyUnits. Free-preview is rendered
-// without being sent and keeps a hint saying so.
-//
-// The channel and the currency are both chosen, and both come from the host:
-// the channels this creator may publish into, and the tokens a sale may be
-// priced in. Neither is invented here, because a form offering a channel the
-// mint cannot use, or a six-decimal token to an eighteen-decimal mint, makes a
-// promise the chain then breaks -- the second of those listed an asset a
-// million times under its intended price. The price is sent as the amount
-// typed, and the host scales it by the chosen token's own decimals, so there
-// is no scale for this page to declare and none to get wrong.
-//
-// The one dkms surface omitted outright is the wallet picker: that route does
-// not exist here, and the host resolves the publishing account itself.
+// Notes: docs/CREATOR_PAGE.md, "The whole page".
 
-// How a pending publish is resumed. The person budget is the generous one:
-// approving in a connector means leaving this page, finding the wallet and
-// coming back. The chain budget is short because nothing is being asked of
-// anyone — if Base has not produced evidence in two minutes, something is
-// wrong and saying so beats spinning. Finality is different: the transaction
-// is already confirmed and Base finalizes it in about 15 minutes, so that wait
-// gets a budget well past it.
+// Notes: docs/CREATOR_PAGE.md, "PENDING_POLL_INTERVAL_MS".
 const PENDING_POLL_INTERVAL_MS = 3000;
 const PENDING_PERSON_BUDGET_MS = 5 * 60 * 1000;
 const PENDING_CHAIN_BUDGET_MS = 2 * 60 * 1000;
@@ -71,50 +23,43 @@ const MAX_UINT256 = (1n << 256n) - 1n;
 const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-// Extension -> MIME for types browsers report unreliably (often "" or
-// octet-stream). Ported from dkms's EXT_MIME table.
-const EXT_MIME = {
-  epub: "application/epub+zip",
-  cbz: "application/vnd.comicbook+zip",
-  pdf: "application/pdf",
-  svg: "image/svg+xml",
-  md: "text/markdown",
-  markdown: "text/markdown",
-  txt: "text/plain",
-  json: "application/json",
-  glb: "model/gltf-binary",
-  gltf: "model/gltf+json",
-  stl: "model/stl",
-  obj: "model/obj",
-  ply: "model/mesh",
-};
+// Media types for the endings that a browser often does not know. The names are
+// those of the public list: https://www.iana.org/assignments/media-types/
+const MEDIA_TYPE_OF = new Map(Object.entries({
+  "text/plain": "txt",
+  "text/markdown": "md",
+  "image/svg+xml": "svg",
+  "application/json": "json",
+  "application/pdf": "pdf",
+  "application/epub+zip": "epub",
+  "application/vnd.comicbook+zip": "cbz",
+  "model/gltf+json": "gltf",
+  "model/gltf-binary": "glb",
+  "model/obj": "obj",
+  "model/stl": "stl",
+}).map(([type, ending]) => [ending, type]));
 
-// The extensions Runtime can protect. Runtime types a file by its name alone
-// (`mime_for_name` in elastos/crates/elastos-server/src/library.rs) and refuses
-// to publish anything that table leaves as `application/octet-stream` (see
-// RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE there). Library applies the
-// same one-value rule to an object's server-reported type; Creator has no
-// object yet when a file is picked, so it carries a copy of the table's keys.
-// creator.test.mjs reads the Rust table and fails if the two differ.
-export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set([
-  "md", "txt", "html", "json", "png", "jpg", "jpeg", "gif", "pdf", "tar", "zip",
+// Notes: docs/CREATOR_PAGE.md, "RUNTIME_PROTECTABLE_EXTENSIONS".
+const OBJECT_EXTENSIONS = ["md", "txt", "html", "json", "png", "jpg", "jpeg", "gif", "pdf", "tar", "zip"];
+const MEDIA_EXTENSIONS = new Set([
   "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "mk3d", "webm", "ogv", "asf", "avi",
   "flv", "f4v", "mpg", "mpeg", "vob", "ts", "m2t", "m2ts", "mts", "wmv",
   "mp3", "mp2", "m2a", "mpa", "m4a", "m4b", "aac", "wav", "flac", "ogg", "oga",
   "opus", "mka", "wma",
 ]);
+export const RUNTIME_PROTECTABLE_EXTENSIONS = new Set([...OBJECT_EXTENSIONS, ...MEDIA_EXTENSIONS]);
 
 // Of those, the ones that no app shows to a buyer: Elacity Reader has no view
 // for them and Elacity Player does not play them. creator.test.mjs asks Reader.
 const EXTENSIONS_NOBODY_CAN_OPEN = new Set(["html", "tar", "zip"]);
 const NOBODY_CAN_OPEN_MESSAGE =
-  "Nobody could open this file after buying it. Use an image (PNG, JPG, GIF), a PDF, a text, or a video.";
+  say("creator.nobody_could_open_this_file_after_buying_it");
 
 // The largest cover Home takes (RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES in library.rs).
 const COVER_MAX_BYTES = 2 * 1024 * 1024;
 
 const UNSUPPORTED_TYPE_MESSAGE =
-  "This file type cannot be protected yet. Use an image (PNG, JPG, GIF), a PDF, or a video.";
+  say("creator.this_file_type_cannot_be_protected_yet_use_an");
 
 // The real default primary-sale split applied when an asset is listed: the
 // creator receives 950 of 1000 royalty units and the protocol owner 50. The
@@ -140,15 +85,7 @@ const CURRENCY_DECIMALS = {
   USDC: 6,
 };
 
-// The pay token every mint from this Runtime settles in: the chain's own coin,
-// which is eighteen decimals. The price crosses to the host as an integer of
-// that token's smallest unit, so this is also the scale the host is told the
-// price was expressed in -- and it refuses a mint whose scale does not match
-// the token it will actually settle in.
-//
-// Offering a six-decimal token here while the mint settles in an
-// eighteen-decimal one produced a listing a million times under its intended
-// price, so the choice is not offered until the pay token itself is.
+// Notes: docs/CREATOR_PAGE.md, "NATIVE_PRICE_DECIMALS".
 const NATIVE_PRICE_DECIMALS = 18;
 
 
@@ -169,27 +106,27 @@ export function creatorRecoveryCoverageNotice(coverage) {
   const finalizedCount = Number(coverage.finalized_count) || 0;
   const unavailableCount = Number(coverage.unavailable_count) || 0;
   if (status === "outdated") {
-    const items = missingCount === 1 ? "1 minted item" : `${missingCount} minted items`;
+    const items = say("creator.missing_count_minted_items", { missingCount });
     return {
       fingerprint: `outdated:${missingCount}:${finalizedCount}:${unavailableCount}`,
-      eyebrow: "Update Recovery Kit",
-      text: `Recovery records for ${items} are missing from your last Recovery Kit. Save a new Recovery Kit to include them. Keep copies of your files backed up separately.`,
+      eyebrow: say("creator.update_recovery_kit"),
+      text: say("creator.recovery_records_for_items_are_missing_from", { items }),
     };
   }
   if (status === "unknown" && finalizedCount > 0) {
     return {
       fingerprint: `unknown:${missingCount}:${finalizedCount}:${unavailableCount}`,
-      eyebrow: "Update Recovery Kit",
-      text: "Home cannot verify which creator recovery records your earlier Recovery Kit includes. Save a new Recovery Kit to record its coverage. Keep copies of your files backed up separately.",
+      eyebrow: say("creator.update_recovery_kit"),
+      text: say("creator.home_cannot_verify_which_creator_recovery"),
     };
   }
   if (status === "unavailable") {
     const text = unavailableCount > 0
-      ? `Recovery records for ${unavailableCount === 1 ? "1 minted item" : `${unavailableCount} minted items`} are unavailable on this Home. A new Recovery Kit can include the other available records. Keep copies of your files backed up separately.`
-      : "Home could not check creator Recovery Kit coverage. Refresh System and try again.";
+      ? say("creator.recovery_records_for_unavailable_count_minted", { unavailableCount })
+      : say("creator.home_could_not_check_creator_recovery_kit");
     return {
       fingerprint: `unavailable:${missingCount}:${finalizedCount}:${unavailableCount}`,
-      eyebrow: "Recovery Kit check",
+      eyebrow: say("creator.recovery_kit_check"),
       text,
     };
   }
@@ -221,19 +158,6 @@ export function creatorHandoffUriWithinBounds(uri) {
     return false;
   }
   return true;
-}
-
-/** Parse a Library handoff query object from Home shell navigation. */
-export function libraryHandoffFromQueryObject(query) {
-  if (!query || typeof query !== "object" || Array.isArray(query)) {
-    return null;
-  }
-  return libraryHandoffFromSearchParams({
-    get(key) {
-      const value = query[key];
-      return value == null ? null : String(value);
-    },
-  });
 }
 
 /** Merge unfinished-protection answers from multiple Library folders. */
@@ -297,7 +221,7 @@ export async function collectUnfinishedProtectionFolderUris(roots, listFolder) {
 }
 
 export const LIBRARY_HANDOFF_BUSY_MESSAGE =
-  "Finish the current publish before opening another file.";
+  say("creator.finish_the_current_publish_before_opening");
 
 export function libraryHandoffApplyPlan({ submitting, listed }) {
   if (submitting) {
@@ -332,26 +256,25 @@ export async function copyTextToClipboard(text, doc = document) {
 /** Use the server's typed failure to name the step that needs attention. */
 export function creatorPublicErrorMessage(message, error) {
   if (error?.handoffRecovery) {
-    return "Your mint settled. Ask the custody pool operator to recover delivery " +
-      error.handoffRecovery + " before finishing the listing.";
+    return say("creator.your_mint_settled_ask_the_custody_pool", { handoffRecovery: error.handoffRecovery });
   }
   switch (error?.poolNodeRefused?.code) {
     case "provisioning_refused":
-      return "A custody Home in this hosting pool declined the key share for this file.";
+      return say("creator.a_custody_home_in_this_hosting_pool_declined");
     case "storage_full":
-      return "A custody Home in this hosting pool has run out of storage.";
+      return say("creator.a_custody_home_in_this_hosting_pool_has_run");
     case "storage_max_unset":
-      return "A custody Home in this hosting pool needs a storage limit before it can accept this file.";
+      return say("creator.a_custody_home_in_this_hosting_pool_needs_a");
   }
   if (error?.walletDefault) {
-    return "Open Wallet and check the default account for this network, then try again.";
+    return say("creator.open_wallet_and_check_the_default_account_for");
   }
   if (error?.walletDrift) {
-    return "This file was started with a different account. Open Wallet and select its original account as the default.";
+    return say("creator.this_file_was_started_with_a_different");
   }
   const text = String(message || "").trim();
   if (!text || /\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
-    return "This Home could not protect the file.";
+    return say("creator.this_home_could_not_protect_the_file");
   }
   return text;
 }
@@ -368,13 +291,13 @@ export function creatorPublicErrorMessage(message, error) {
 export function targetUriFor(rootUri, fileName) {
   const name = String(fileName ?? "");
   if (!name || name === "." || name === "..") {
-    throw new Error("Choose a file with a name.");
+    throw new Error(say.english("creator.choose_a_file_with_a_name"));
   }
   if (name.includes("/") || name.includes("..")) {
-    throw new Error("File name must not contain a path separator.");
+    throw new Error(say.english("creator.file_name_must_not_contain_a_path_separator"));
   }
   if (CONTROL_CHAR_RE.test(name)) {
-    throw new Error("File name must not contain control characters.");
+    throw new Error(say.english("creator.file_name_must_not_contain_control_characters"));
   }
   const root = String(rootUri || "").replace(/\/+$/, "");
   return `${root}/Creator/${name}`;
@@ -447,7 +370,7 @@ export function libraryHandoffFromSearchParams(params) {
   if (!creatorHandoffUriWithinBounds(uri)) {
     return null;
   }
-  const nameRaw = String(source.get("library_name") || "").trim() || uri.split("/").pop() || "File";
+  const nameRaw = String(source.get("library_name") || "").trim() || uri.split("/").pop() || say("creator.file");
   if (nameRaw.length > 256) {
     return null;
   }
@@ -463,12 +386,12 @@ export function libraryHandoffRevisionRefusal(handoffRevision, currentRevision) 
   const expected = String(handoffRevision || "").trim();
   const actual = String(currentRevision || "").trim();
   if (!expected) {
-    return "This Library handoff has no revision. Open the file from Library again.";
+    return say("creator.this_library_handoff_has_no_revision_open_the");
   }
   if (expected === actual) {
     return "";
   }
-  return "This Library file changed after you opened it from Library. Open it from Library again, then protect and list.";
+  return say("creator.this_library_file_changed_after_you_opened_it");
 }
 
 /** Stat revision to publish, or throws when the handoff revision drifted. */
@@ -486,74 +409,6 @@ export function revisionForPublish(libraryHandoffActive, handoffRevision, statRe
     return statRevisionForLibraryHandoff(handoffRevision, statRevision);
   }
   return statRevision;
-}
-
-export function creatorSystemSecurityOpenMessage(homeParentOrigin, topIsSelf) {
-  if (!homeParentOrigin || topIsSelf) {
-    return "Open Creator from Home to change Recovery settings.";
-  }
-  return "";
-}
-
-export function creatorSystemSecurityOpenPayload(homeToken, requestId) {
-  return {
-    type: "home:open-target",
-    target: "system",
-    query: { settings: "security" },
-    homeToken,
-    ...(typeof requestId === "string" && requestId ? { requestId } : {}),
-  };
-}
-
-const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
-const HOME_OPEN_TARGET_ACK_MS = 35_000;
-
-/** Post an open-target intent and resolve when Home acknowledges it. */
-export function awaitHomeOpenTargetAck({
-  homeParentOrigin = "",
-  homeToken = "",
-  target = "",
-  query = {},
-  topWindow = null,
-  selfWindow = null,
-  randomUUID = () => crypto.randomUUID(),
-  timeoutMs = HOME_OPEN_TARGET_ACK_MS,
-} = {}) {
-  if (!homeParentOrigin || !homeToken || !target || !topWindow || topWindow === selfWindow) {
-    return Promise.resolve(false);
-  }
-  const requestId = randomUUID();
-  return new Promise((resolve) => {
-    const hostWindow = topWindow;
-    const finish = (ok) => {
-      selfWindow?.clearTimeout?.(timer);
-      selfWindow?.removeEventListener?.("message", receive);
-      selfWindow?.removeEventListener?.("pagehide", cancel);
-      resolve(!!ok);
-    };
-    const receive = (event) => {
-      if (event.source !== hostWindow || event.origin !== homeParentOrigin) {
-        return;
-      }
-      if (event.data?.type !== HOME_OPEN_TARGET_RESULT_TYPE || event.data.requestId !== requestId) {
-        return;
-      }
-      finish(event.data.ok === true);
-    };
-    const cancel = () => finish(false);
-    const timer = selfWindow?.setTimeout?.(cancel, timeoutMs);
-    selfWindow?.addEventListener?.("message", receive);
-    selfWindow?.addEventListener?.("pagehide", cancel);
-    const payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
-    try {
-      hostWindow.postMessage(
-        { type: "home:open-target", target, query: payloadQuery, homeToken, requestId },
-        homeParentOrigin,
-      );
-    } catch {
-      cancel();
-    }
-  });
 }
 
 /** Shareable listing link once a mint is sealed (prefers published listing_uri). */
@@ -602,25 +457,16 @@ export function defaultPoolConnectIntent() {
 export function decimalIntegerToHexQuantity(value) {
   const text = String(value ?? "").trim();
   if (!POSITIVE_DECIMAL_INTEGER_RE.test(text)) {
-    throw new Error("Enter a positive whole number.");
+    throw new Error(say.english("creator.enter_a_positive_whole_number"));
   }
   const parsed = BigInt(text);
   if (parsed <= 0n || parsed > MAX_UINT256) {
-    throw new Error("Enter a whole number from 1 to 2^256-1.");
+    throw new Error(say.english("creator.enter_a_whole_number_from_1_to_2_256_1"));
   }
   return `0x${parsed.toString(16)}`;
 }
 
-/**
- * Reads the server's "this request settled nothing" marker off a publish
- * answer's `content_security`.
- *
- * The server sets `settled_before_this_request` only when the mint was already
- * terminal on arrival: no effect raised, no transaction sent, just the listing
- * re-published from the existing record. Returns null for a fresh mint — and
- * for every server that predates the marker, which is why absence has to mean
- * "fresh" rather than "unknown".
- */
+// Notes: docs/CREATOR_PAGE.md, "settledFrom".
 export function settledFrom(contentSecurity) {
   if (!contentSecurity || contentSecurity.settled_before_this_request !== true) {
     return null;
@@ -649,25 +495,23 @@ export function humanSize(bytes) {
     return `${value} B`;
   }
   if (value < 1024 * 1024) {
-    return `${(value / 1024).toFixed(1)} KB`;
+    return say("creator.value_kb", { value: (value / 1024).toFixed(1) });
   }
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return say("creator.value_mb", { value: (value / (1024 * 1024)).toFixed(1) });
 }
 
-/**
- * Resolve the canonical MIME type for a chosen file. Trusts the extension
- * map for types browsers report unreliably (often "" or octet-stream);
- * otherwise falls back to the browser-reported type, then octet-stream.
- * Ported from dkms's resolveMime/EXT_MIME.
- */
-export function resolveMime(file) {
-  const name = String(file?.name || "");
-  const dot = name.lastIndexOf(".");
-  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-  if (EXT_MIME[ext]) {
-    return EXT_MIME[ext];
-  }
-  return file?.type || "application/octet-stream";
+const endingOf = (file) => /\.([^.]*)$/.exec(file?.name || "")?.[1].toLowerCase();
+
+/** The media type of a chosen file: by its ending, or else what the browser says. */
+export function mediaTypeOfFile(file) {
+  return MEDIA_TYPE_OF.get(endingOf(file)) || file?.type || "application/octet-stream";
+}
+
+/** "media" for what Player plays, else "object". Home goes by the name alone, and a browser often does not know the type. */
+export function protectionOfFile(file) {
+  const ending = endingOf(file);
+  if (RUNTIME_PROTECTABLE_EXTENSIONS.has(ending)) return MEDIA_EXTENSIONS.has(ending) ? "media" : "object";
+  return classifyProtection(mediaTypeOfFile(file));
 }
 
 /**
@@ -686,14 +530,36 @@ export function fileTypeRefusal(fileName) {
   return RUNTIME_PROTECTABLE_EXTENSIONS.has(ext) ? "" : UNSUPPORTED_TYPE_MESSAGE;
 }
 
-/**
- * Sums royalty-row percentages and checks whether they total exactly 100%
- * (the default rows already do: 95% creator + 5% protocol). `overLimit`
- * distinguishes "still under 100%" from "already over" so the UI can block
- * an edit that would push the total past 100 with a clear reason, rather
- * than silently clamping it. Cosmetic today: no field in this runtime's
- * publish request carries a royalty split, so this never leaves the browser.
- */
+// What the reseller gets of a resale, in tenths of a percent, as the contract
+// reads it: 90 in the field is 900 there, and nothing is rounded. The rest goes
+// to the royalty holders of the item, as its contract shares it. The contract
+// takes no more than 950 (docs/CREATOR_PAGE.md says how it was asked).
+// An empty field means the default, and the sentence beside it names what goes.
+const RESELLER_CUT_DEFAULT = 900;
+const RESELLER_CUT_MAX = 950;
+
+export function resellerCutFits(cut) {
+  return Number.isInteger(cut) && cut >= 0 && cut <= RESELLER_CUT_MAX;
+}
+
+// What stands in the field, exactly or not at all: nobody gets a rounded share.
+export function resellerCutOf(text) {
+  if (text === "") return RESELLER_CUT_DEFAULT;
+  return /^\d+(\.\d)?$/.test(text) ? Math.round(Number(text) * 10) : NaN;
+}
+
+// An earlier version took up to 100%, and such a mint can only fail. Whoever can
+// starts over; else Resume still finds out what became of it.
+const shareIsTooLarge = (entry) => entry.resume === "recorded_terms"
+  && entry.terms?.access_method === "buy_and_resell" && Number(entry.terms.reseller_cut) > RESELLER_CUT_MAX;
+
+export function resaleSharesText(cut) {
+  if (!resellerCutFits(cut)) return say("creator.enter_a_share_from_0_to_95_with_one_decimal");
+  const locale = elastosWords.locale() || elastosWords.language();
+  return say("creator.of_each_resale_reseller_goes_to_the_person_who", { reseller: (cut / 10).toLocaleString(locale) });
+}
+
+// Notes: docs/CREATOR_PAGE.md, "summarizeRoyaltyRows".
 export function summarizeRoyaltyRows(rows) {
   const sum = (rows || []).reduce((total, row) => total + (Number(row?.royalty) || 0), 0);
   const ok = Math.abs(sum - ROYALTY_TOTAL_TARGET_PERCENT) < 0.01;
@@ -707,7 +573,7 @@ export function royaltySplitValidation(rows) {
   const protocolRows = entries.filter((row) => row?.protocol === true);
   const untouched =
     creatorRows.length === 1 &&
-    creatorRows[0]?.address === "You" &&
+    creatorRows[0]?.address === say("creator.you") &&
     Number(creatorRows[0]?.royalty) === DEFAULT_CREATOR_ROYALTY_PERCENT &&
     protocolRows.length === 1 &&
     protocolRows[0]?.address === "Elacity" &&
@@ -716,7 +582,7 @@ export function royaltySplitValidation(rows) {
     return { ok: true, royalties: null, message: "" };
   }
   if (!creatorRows.length) {
-    return { ok: false, royalties: null, message: "Add at least one royalty payee." };
+    return { ok: false, royalties: null, message: say("creator.add_at_least_one_royalty_payee") };
   }
   const royalties = [];
   for (let index = 0; index < creatorRows.length; index += 1) {
@@ -728,7 +594,7 @@ export function royaltySplitValidation(rows) {
       return {
         ok: false,
         royalties: null,
-        message: `Payee ${index + 1} needs a valid 0x address.`,
+        message: say("creator.payee_index_needs_a_valid_0x_address", { index: index + 1 }),
       };
     }
     const units = percent * 10;
@@ -736,7 +602,7 @@ export function royaltySplitValidation(rows) {
       return {
         ok: false,
         royalties: null,
-        message: `Payee ${index + 1} needs a percentage in 0.1% steps.`,
+        message: say("creator.payee_index_needs_a_percentage_in_0_1_steps", { index: index + 1 }),
       };
     }
     royalties.push({ address, units });
@@ -746,25 +612,17 @@ export function royaltySplitValidation(rows) {
     return {
       ok: false,
       royalties: null,
-      message: `Creator and collaborator split is ${total} of ${CREATOR_ROYALTY_UNITS} units.`,
+      message: say("creator.creator_and_collaborator_split_is_total_of", { total, creator_royalty_units: CREATOR_ROYALTY_UNITS }),
     };
   }
   return { ok: true, royalties, message: "" };
 }
 
-/**
- * Scales a human-entered decimal amount (e.g. "0.001") into the integer
- * base-units string for the given currency, using exact string/BigInt
- * arithmetic — never Number/parseFloat, which loses precision well before
- * 18 decimal places. Splits on ".", pads (or rejects) the fractional part
- * against the currency's decimal count, and returns a plain digit string
- * ready for decimalIntegerToHexQuantity. Throws with a clear message on
- * invalid input, zero, too many fractional digits, or an unknown currency.
- */
+// Notes: docs/CREATOR_PAGE.md, "scalePriceToBaseUnits".
 export function scalePriceToBaseUnits(amount, currency) {
   const decimals = CURRENCY_DECIMALS[currency];
   if (decimals === undefined) {
-    throw new Error(`Unknown currency: ${currency}`);
+    throw new Error(say.english("creator.unknown_currency_currency", { currency }));
   }
   return scaleAmountToBaseUnits(amount, decimals, currency);
 }
@@ -778,23 +636,23 @@ export function scalePriceToBaseUnits(amount, currency) {
  * where a symbol lookup would refuse it or -- worse -- fall back to a
  * different scale.
  */
-export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
+export function scaleAmountToBaseUnits(amount, decimals, label = say("creator.this_token")) {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
-    throw new Error("Unknown price scale.");
+    throw new Error(say.english("creator.unknown_price_scale"));
   }
   const currency = label;
   const text = String(amount ?? "").trim();
   if (!/^[0-9]+(\.[0-9]+)?$/.test(text)) {
-    throw new Error("Enter a positive amount, e.g. 0.001.");
+    throw new Error(say.english("creator.enter_a_positive_amount_e_g_0_001"));
   }
   const [wholePart, fractionalPart = ""] = text.split(".");
   if (fractionalPart.length > decimals) {
-    throw new Error(`${currency} supports at most ${decimals} decimal place${decimals === 1 ? "" : "s"}.`);
+    throw new Error(say.english("creator.currency_supports_at_most_decimals_decimal", { decimals, currency }));
   }
   const combinedDigits = `${wholePart}${fractionalPart.padEnd(decimals, "0")}`;
   const scaled = combinedDigits.replace(/^0+/, "") || "0";
   if (scaled === "0") {
-    throw new Error("Enter an amount greater than zero.");
+    throw new Error(say.english("creator.enter_an_amount_greater_than_zero"));
   }
   return scaled;
 }
@@ -819,16 +677,7 @@ export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms)
   return String(terms.payToken || "").toLowerCase() === String(token.address || "").toLowerCase();
 }
 
-/**
- * Builds the exact request body `publishOnce` sends to
- * `/api/provider/object/publish`. This is the one place the publish payload
- * is assembled, kept deliberately narrow and pure so a test can assert its
- * key set never grows: today's server (`LibraryPublishProtectionRequest::
- * RuntimeCustody`) accepts only `copies` and `price`, and rejects unknown
- * fields outright — so if a future edit reads title/description/thumbnail/
- * category/reseller-cut/royalties/checkbox state into this object, publishing
- * breaks immediately and loudly instead of silently leaking form state.
- */
+// Notes: docs/CREATOR_PAGE.md, "buildPublishBody".
 export function buildPublishBody({
   uri,
   ifRevision,
@@ -897,20 +746,7 @@ export function buildResumeBody({ uri, ifRevision }) {
   };
 }
 
-/**
- * Maps the server's journal-derived publish progress onto this page's stage
- * list.
- *
- * The server names the phases it owns; this page's list also carries
- * "analyze", which is the client's own upload and which no server record
- * describes. Keeping the two vocabularies separate and mapping between them
- * is deliberate: the alternative is the page inventing server-side stage names
- * and drifting from the journal the moment either side changes.
- *
- * Unknown ids are ignored rather than guessed at, so a server that grows a
- * phase this page does not render degrades to showing one stage fewer instead
- * of throwing.
- */
+// Notes: docs/CREATOR_PAGE.md, "stagesFromProgress".
 export function stagesFromProgress(progress) {
   const stages = progress && Array.isArray(progress.stages) ? progress.stages : [];
   const byServerId = {
@@ -939,17 +775,7 @@ export function stagesFromProgress(progress) {
   return mapped;
 }
 
-/**
- * Reads the server's typed refusal of a mint already on record.
- *
- * Terms on a mint whose transaction was sent or mined, or that is listed,
- * cannot move, and such an attempt is never started over. This page reads
- * what to offer out of `can_resume` (and `can_start_over`, which the server
- * answers false for every such refusal) instead of out of the sentence.
- *
- * Returns null when the envelope carries no such refusal, including from a
- * server that predates the typed answer.
- */
+// Notes: docs/CREATOR_PAGE.md, "creatorMintFrom".
 export function creatorMintFrom(envelope) {
   const blocked = envelope && envelope.creator_mint;
   if (!blocked || typeof blocked !== "object") {
@@ -1039,35 +865,18 @@ export function recoveryActionsFor(error) {
 export function custodyMintReadinessText(redundancy) {
   if (redundancy?.acknowledged !== 2 || redundancy.total !== 3 ||
       redundancy.state !== "reduced" || redundancy.observed_at !== "mint") return "";
-  const atMint = "2 of 3 custody Homes confirmed their shares and copies at mint.";
+  const atMint = say("creator.2_of_3_custody_homes_confirmed_their_shares");
   switch (redundancy.catch_up) {
-    case "delivered": return atMint + " The third Home confirmed delivery of its share and copy.";
-    case "pending": return atMint + " Delivery to the third Home is pending.";
-    case "recovery_reported": return atMint + " One custody Home reports an expired delivery. Contact the pool operator.";
-    case "recovery_required": return atMint + " Contact the pool operator to recover the outstanding delivery.";
-    case "unknown": return atMint + " The latest delivery status is unavailable.";
+    case "delivered": return say("creator.at_mint_the_third_home_confirmed_delivery_of", { atMint });
+    case "pending": return say("creator.at_mint_delivery_to_the_third_home_is_pending", { atMint });
+    case "recovery_reported": return say("creator.at_mint_one_custody_home_reports_an_expired", { atMint });
+    case "recovery_required": return say("creator.at_mint_contact_the_pool_operator_to_recover", { atMint });
+    case "unknown": return say("creator.at_mint_the_latest_delivery_status_is", { atMint });
     default: return atMint;
   }
 }
 
-/**
- * Reads the server's typed waiting state off an error envelope.
- *
- * A runtime-custody publish that has not settled Wallet/Chain approval is a
- * non-terminal waiting state, not a failure. This used to be detected by
- * testing the message against /pending/i — control flow decided by matching an
- * English word in a sentence written for a person, which no test pinned and
- * which any rewording would have broken silently.
- *
- * `awaitsPerson` is the part that matters: only an external wallet with an
- * outstanding approval needs the creator to do anything. A managed approval and
- * a chain wait both resolve on their own, and telling someone to go and approve
- * something they already approved is how the old shared message misled.
- *
- * Returns null when the envelope carries no waiting state, which includes every
- * server that predates the typed answer — so absence means "not pending"
- * rather than "unknown".
- */
+// Notes: docs/CREATOR_PAGE.md, "effectPendingFrom".
 export function effectPendingFrom(envelope) {
   const pending = envelope && envelope.effect_pending;
   if (!pending || typeof pending !== "object") {
@@ -1090,7 +899,7 @@ export function effectPendingFrom(envelope) {
 }
 
 export const FEE_REPLACEMENT_GENERIC_COPY =
-  "Runtime could not verify this replacement. Check the hash and try again.";
+  say("creator.runtime_could_not_verify_this_replacement");
 
 /** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
 export function feeReplacementStatusCopy(body) {
@@ -1112,54 +921,26 @@ export function feeReplacementStatusCopy(body) {
  */
 export function finalityWaitText(pending, nowMs) {
   const readyAt = pending && pending.readyAt;
-  let when = "usually about 15 min";
+  let when = say("creator.usually_about_15_min");
   if (readyAt) {
     const leftMs = readyAt * 1000 - nowMs;
     when =
       leftMs <= 0
-        ? "any moment now"
+        ? say("creator.any_moment_now")
         : leftMs < 60_000
-          ? "under a minute left"
-          : `about ${Math.round(leftMs / 60_000)} min left`;
+          ? say("creator.under_a_minute_left")
+          : say("creator.about_round_min_left", { round: Math.round(leftMs / 60_000) });
   }
-  return `Confirmed on chain. The network is finalizing it (${when}); the listing completes on its own and you can leave this page.`;
+  return say("creator.confirmed_on_chain_the_network_is_finalizing", { when });
 }
 
-/**
- * Which wait a pending answer is in, and how long *that wait* has lasted.
- *
- * The budget for a wait has to be measured from the moment that wait began, not
- * from the moment the whole publish began. Getting this wrong had a precise and
- * awful consequence: a metadata pin that took longer than the approval budget
- * spent the entire budget before the wallet request even existed, so the first
- * pending answer arrived already over budget, polling never started once, and
- * the creator was told to go and approve a transaction that had in fact already
- * settled on chain.
- *
- * The two waits are different in kind — one needs the person, one needs the
- * network — so crossing from one to the other starts a fresh clock rather than
- * inheriting the time spent waiting for something else.
- */
+// Notes: docs/CREATOR_PAGE.md, "pendingPhase".
 export function pendingPhase(previous, pending, nowMs) {
   const reason = pending?.awaitsPerson ? "person"
     : pending?.reason === "handoff_listing" ? "handoff_listing"
     : pending?.finality ? "finality" : "chain";
   const startedAt = previous && previous.reason === reason ? previous.startedAt : nowMs;
   return { reason, startedAt, waitedMs: Math.max(0, nowMs - startedAt) };
-}
-
-/**
- * Query parameters for opening Library directly to a published `.ddrm` capsule's
- * parent folder (e.g. `Pictures`) and highlighting that object.
- */
-export function libraryOpenQueryForObjectUri(objectUri) {
-  const trimmed = String(objectUri || "").trim();
-  if (!trimmed.startsWith("localhost://")) return null;
-  const rest = trimmed.slice("localhost://".length);
-  const slash = rest.lastIndexOf("/");
-  if (slash <= 0 || slash === rest.length - 1) return null;
-  const uri = `localhost://${rest.slice(0, slash)}`;
-  return { uri, objectUri: trimmed };
 }
 
 /**
@@ -1172,36 +953,24 @@ export function pendingBudgetMs(phase) {
   return phase && phase.reason === "finality" ? PENDING_FINALITY_BUDGET_MS : PENDING_CHAIN_BUDGET_MS;
 }
 
-/**
- * The breakdown behind a failure, as rows rather than prose.
- *
- * What a creator needs first is one sentence they can act on; what they need
- * when that is not enough — or when they are reporting it to someone else — is
- * everything the server actually said. Those are different audiences for the
- * same failure, so the sentence stays in the status line and this goes behind a
- * disclosure.
- *
- * Every row is drawn from a typed field. Nothing here is parsed out of a
- * message, so a reworded sentence cannot change what is shown, and a field the
- * server did not send is simply absent rather than rendered empty.
- */
+// Notes: docs/CREATOR_PAGE.md, "CHANNEL_BLOCKER_HINTS".
 // What a creator does when the host had nobody to ask the channel list about.
 // The host answers with a stable reason code, and this page says the one step
 // that fixes it: approving the list fixes none of them, so the page offers
 // Check again instead of the approval.
 const CHANNEL_BLOCKER_HINTS = {
   mint_source_unavailable:
-    "This Home's Base connection isn't ready. Restart Home, then choose Check again.",
+    say("creator.this_homes_base_connection_isnt_ready_restart"),
   no_transaction_default_for_chain_namespace:
-    "Create an EVM account in Wallet, or set one as the default, then choose Check again.",
+    say("creator.create_an_evm_account_in_wallet_or_set_one_as"),
   default_account_not_in_wallet_for_chain_namespace:
-    "Your default account is no longer in Wallet. Set another EVM account as the default, then choose Check again.",
+    say("creator.your_default_account_is_no_longer_in_wallet"),
   ambiguous_transaction_default:
-    "Set one EVM account as the default in Wallet, then choose Check again.",
+    say("creator.set_one_evm_account_as_the_default_in_wallet"),
   default_account_signing_unavailable:
-    "Your default account's wallet isn't connected. Link it in Wallet, or set a built-in account as the default, then choose Check again.",
+    say("creator.your_default_accounts_wallet_isnt_connected"),
   default_account_address_invalid:
-    "Your default account can't be used on Base. Set an EVM account as the default in Wallet, then choose Check again.",
+    say("creator.your_default_account_cant_be_used_on_base_set"),
 };
 
 /**
@@ -1228,7 +997,7 @@ export function poolRowHidden(pools) {
 export function channelBlockerHint(reason) {
   return Object.hasOwn(CHANNEL_BLOCKER_HINTS, reason)
     ? CHANNEL_BLOCKER_HINTS[reason]
-    : "Channel list unavailable — type the address instead.";
+    : say("creator.channel_list_unavailable_type_the_address");
 }
 
 // The server's names for mint terms, as a creator reads them.
@@ -1236,22 +1005,22 @@ const TERM_NAMES = {
   account: "account",
   copies: "copies",
   price: "price",
-  royalties: "royalty split",
-  access_method: "access method",
-  reseller_cut: "resale cut",
+  royalties: say("creator.royalty_split"),
+  access_method: say("creator.access_method"),
+  reseller_cut: say("creator.the_resellers_share_2"),
   channel: "channel",
   pay_token: "currency",
 };
 
 // The server's `public_metadata` refusal codes, as a creator reads them.
 const PUBLIC_METADATA_FAILURES = {
-  disabled: "public metadata sharing is off",
-  not_ready: "your public IPFS node is not ready",
-  export_failed: "the metadata could not be read from your Home",
-  invalid_car: "the metadata package was not valid",
-  import_failed: "your public IPFS node could not store the metadata",
-  pin_failed: "your public IPFS node could not keep the metadata",
-  announce_failed: "your public IPFS node could not announce the metadata",
+  disabled: say("creator.public_metadata_sharing_is_off"),
+  not_ready: say("creator.your_public_ipfs_node_is_not_ready"),
+  export_failed: say("creator.the_metadata_could_not_be_read_from_your_home"),
+  invalid_car: say("creator.the_metadata_package_was_not_valid"),
+  import_failed: say("creator.your_public_ipfs_node_could_not_store_the"),
+  pin_failed: say("creator.your_public_ipfs_node_could_not_keep_the"),
+  announce_failed: say("creator.your_public_ipfs_node_could_not_announce_the"),
 };
 
 export function failureDetailRows(error) {
@@ -1261,28 +1030,28 @@ export function failureDetailRows(error) {
     if (text) rows.push({ label, value: text });
   };
 
-  push("Reported", error?.message);
+  push(say("creator.reported"), error?.message);
   // The stable message is the same across many causes; the detail is the
   // sentence written for this one. Showing both is only noise when they agree.
   if (error?.detail && String(error.detail) !== String(error?.message || "")) {
-    push("Cause", error.detail);
+    push(say("creator.cause"), error.detail);
   }
 
   const stages = stagesFromProgress(error?.progress);
   if (stages.length) {
     const naming = {
-      encrypt: "Encrypt and protect access",
-      publish: "Store on your Home",
-      public_metadata: "Publish metadata on IPFS",
-      assemble: "Assemble listing",
+      encrypt: say("creator.encrypt_and_protect_access"),
+      publish: say("creator.store_on_your_home"),
+      public_metadata: say("creator.publish_metadata_on_ipfs"),
+      assemble: say("creator.assemble_listing"),
     };
-    const reading = { pending: "not started", active: "in progress", done: "done", err: "failed" };
+    const reading = { pending: say("creator.not_started"), active: say("creator.in_progress"), done: "done", err: "failed" };
     push(
-      "Progress",
+      say("creator.progress"),
       stages
         .map((stage) => {
-          const label = Object.hasOwn(naming, stage.name) ? naming[stage.name] : "Publishing step";
-          const status = Object.hasOwn(reading, stage.state) ? reading[stage.state] : "not complete";
+          const label = Object.hasOwn(naming, stage.name) ? naming[stage.name] : say("creator.publishing_step");
+          const status = Object.hasOwn(reading, stage.state) ? reading[stage.state] : say("creator.not_complete");
           return `${label}: ${status}`;
         })
         .join(", "),
@@ -1293,41 +1062,40 @@ export function failureDetailRows(error) {
   if (publicMetadata) {
     const reading = Object.hasOwn(PUBLIC_METADATA_FAILURES, publicMetadata.code)
       ? PUBLIC_METADATA_FAILURES[publicMetadata.code]
-      : "the metadata could not be published";
-    push("Public metadata", `${reading}. No approval was raised, so you can try again`);
+      : say("creator.the_metadata_could_not_be_published");
+    push(say("creator.public_metadata"), `${reading}. No approval was raised, so you can try again`);
   }
 
   const poolNodeRefused = error?.poolNodeRefused;
   if (poolNodeRefused?.action === "host_storage") {
     const why =
       poolNodeRefused.code === "storage_full"
-        ? "its host storage is full"
+        ? say("creator.its_host_storage_is_full")
         : poolNodeRefused.code === "storage_max_unset"
-          ? "its host has no storage maximum set"
-          : "its storage needs attention";
+          ? say("creator.its_host_has_no_storage_maximum_set")
+          : say("creator.its_storage_needs_attention");
     push(
-      "Custody Home",
-      `a custody Home in this item's hosting pool refused the key share: ${why}. ` +
-        "Ask that custody Home to free storage or raise its storage maximum, then try again",
+      say("creator.custody_home"),
+      say("creator.a_custody_home_in_this_items_hosting_pool", { why }),
     );
-    push("Hosting pool", poolNodeRefused.poolDid);
+    push(say("creator.hosting_pool"), poolNodeRefused.poolDid);
   }
 
   const mint = error?.creatorMint;
   if (mint) {
     const states = {
-      recorded_only: "terms recorded, nothing sent to the chain",
-      approval_outstanding: "waiting for a wallet approval already raised",
-      already_minted: "already minted and listed",
+      recorded_only: say("creator.terms_recorded_nothing_sent_to_the_chain"),
+      approval_outstanding: say("creator.waiting_for_a_wallet_approval_already_raised"),
+      already_minted: say("creator.already_minted_and_listed"),
     };
-    push("Existing attempt", Object.hasOwn(states, mint.state) ? states[mint.state] : "recorded on this Home");
-    push("Its listing id", mint.mintId);
+    push(say("creator.existing_attempt"), Object.hasOwn(states, mint.state) ? states[mint.state] : say("creator.recorded_on_this_home"));
+    push(say("creator.its_listing_id"), mint.mintId);
     if (mint.recordedCopies || mint.recordedPrice) {
-      push("Its recorded terms", `${mint.recordedCopies} copies at ${mint.recordedPrice}`);
+      push(say("creator.its_recorded_terms"), say("creator.recorded_copies_copies_at_recorded_price", { recordedCopies: mint.recordedCopies, recordedPrice: mint.recordedPrice }));
     }
     if (mint.differingTerms && mint.differingTerms.length) {
       push(
-        "Differs in",
+        say("creator.differs_in"),
         mint.differingTerms
           .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : "terms"))
           .join(", "),
@@ -1338,61 +1106,63 @@ export function failureDetailRows(error) {
   const pending = error?.pending;
   if (pending) {
     push(
-      "Waiting for",
+      say("creator.waiting_for"),
       pending.reason === "handoff_listing"
-        ? "custody Homes to retain the listing for recovery"
+        ? say("creator.custody_homes_to_retain_the_listing_for")
         : pending.finality
-        ? "the network to finalize the confirmed transaction"
+        ? say("creator.the_network_to_finalize_the_confirmed")
         : pending.reason === "chain_settlement"
-        ? "the network to confirm the transaction"
-        : `a wallet approval${pending.connectorId ? ` in ${pending.connectorId}` : ""}`,
+        ? say("creator.the_network_to_confirm_the_transaction")
+        : (pending.connectorId ? say("creator.a_wallet_approval_in_connector_id", { connectorId: pending.connectorId }) : say("creator.a_wallet_approval")),
     );
   }
 
   if (error?.walletDrift) {
-    push("Wallet", "the mint is bound to an account your wallet no longer defaults to");
+    push(say("creator.wallet"), say("creator.the_mint_is_bound_to_an_account_your_wallet"));
   }
   if (error?.walletDefault) {
-    push("Wallet", "no usable default account for this chain");
+    push(say("creator.wallet"), say("creator.no_usable_default_account_for_this_chain"));
   }
   const conflict = error?.attemptConflict;
   if (conflict) {
     const reasons = {
-      source_changed: "this file is not the one it started from",
-      authority_changed: "it started under another account or setup",
-      dispatch_uncertain: "a request it sent has an unknown outcome",
-      custody_saved: "this attempt is saved while custody Homes finish. Choose Resume when they are ready",
-      transaction_reverted: "the chain finalized the failed transaction",
-      transaction_cannot_land: "its wallet nonce was already used",
-      approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
-      listing_unreadable: "its listing could not be read, so it is kept as it is",
-      media_preparation_failed: "its media preparation failed",
+      source_changed: say("creator.this_file_is_not_the_one_it_started_from"),
+      authority_changed: say("creator.it_started_under_another_account_or_setup"),
+      dispatch_uncertain: say("creator.a_request_it_sent_has_an_unknown_outcome"),
+      approval_handoff_expired: say("creator.a_request_it_sent_has_an_unknown_outcome"),
+      custody_saved: say("creator.this_attempt_is_saved_while_custody_homes"),
+      transaction_reverted: say("creator.the_chain_finalized_the_failed_transaction"),
+      transaction_cannot_land: say("creator.its_wallet_nonce_was_already_used"),
+      approval_open: say("creator.its_approval_is_still_open_decline_it_in"),
+      listing_unreadable: say("creator.its_listing_could_not_be_read_so_it_is_kept"),
+      media_preparation_failed: say("creator.its_media_preparation_failed"),
     };
     // Why an approval could not be confirmed closed changes what helps.
     const causes = {
-      wallet_unreachable: "Wallet could not be reached to confirm its approval. Resume it to continue",
-      not_on_record: "its approval is not on record here. Resume it to continue",
+      wallet_unreachable: say("creator.wallet_could_not_be_reached_to_confirm_its"),
+      not_on_record: say("creator.its_approval_is_not_on_record_here_resume_it"),
     };
     let why = Object.hasOwn(reasons, conflict.reason)
       ? reasons[conflict.reason]
-      : "a previous protection attempt exists for this file";
+      : say("creator.a_previous_protection_attempt_exists_for_this");
     if (conflict.reason === "approval_open" && Object.hasOwn(causes, conflict.cause)) {
       why = causes[conflict.cause];
     }
     if (conflict.reason === "approval_in_connector") {
-      why = `its approval went to ${conflict.connector || "an external wallet"}, which may have signed it. Resume it to finish`;
+      why = say("creator.its_approval_went_to_connector_which_may_have", { connector: conflict.connector || say("creator.an_external_wallet") });
     }
     const summary = conflict.reason === "custody_saved"
       ? (conflict.canStartOver
-        ? `${why}, or Start over to protect it again`
+        ? say("creator.why_or_start_over_to_protect_it_again", { why })
         : why)
       : (conflict.canStartOver
-        ? `cannot continue: ${why}. Start over to protect it again`
-        : `cannot continue: ${why}`);
-    push("Earlier attempt", summary);
+        ? say("creator.cannot_continue_why_start_over_to_protect_it", { why })
+        : say("creator.cannot_continue_why", { why }));
+    push(say("creator.earlier_attempt"), summary);
   }
-  if (error?.approvalClosed) {
-    push("Approval", "closed without completing, so this attempt can never settle");
+  // One that may have been sent can still settle: its message says what to do.
+  if (error?.approvalClosed && error.approvalClosed.reason !== "maybe_sent") {
+    push(say("creator.approval"), say("creator.closed_without_completing_so_this_attempt_can"));
   }
 
   return rows;
@@ -1404,7 +1174,7 @@ export async function discardProtectionAndRetry(uri, request, retry) {
   const receipt = await request("discard_protection", { uri });
   if (receipt?.schema !== "elastos.library.protection-discarded/v1" ||
       receipt.uri !== uri || typeof receipt.discarded !== "boolean") {
-    throw new Error("Runtime did not confirm that the earlier attempt was set aside. Try again.");
+    throw new Error(say.english("creator.runtime_did_not_confirm_that_the_earlier"));
   }
   await retry();
 }
@@ -1412,17 +1182,17 @@ export async function discardProtectionAndRetry(uri, request, retry) {
 // Where an unfinished mint stopped, in the names this page's own progress
 // list uses, so "stopped at" points at a row the creator can see.
 const UNFINISHED_STAGE_LABELS = {
-  escrow_incomplete: "Encrypt and protect access",
-  publish_incomplete: "Store on your Home",
-  approval_pending: "Wallet approval",
-  approval_in_connector: "Wallet approval",
-  approval_handoff_expired: "Wallet request expired",
-  transaction_sent: "Chain confirmation",
-  transaction_unconfirmed: "Chain confirmation",
-  transaction_mined: "Assemble listing",
-  transaction_reverted: "Transaction failed",
-  transaction_cannot_land: "Transaction cannot land",
-  listing_not_assembled: "Assemble listing",
+  escrow_incomplete: say("creator.encrypt_and_protect_access"),
+  publish_incomplete: say("creator.store_on_your_home"),
+  approval_pending: say("creator.wallet_approval"),
+  approval_in_connector: say("creator.wallet_approval"),
+  approval_handoff_expired: say("creator.wallet_request_expired"),
+  transaction_sent: say("creator.chain_confirmation"),
+  transaction_unconfirmed: say("creator.chain_confirmation"),
+  transaction_mined: say("creator.assemble_listing"),
+  transaction_reverted: say("creator.transaction_failed"),
+  transaction_cannot_land: say("creator.transaction_cannot_land"),
+  listing_not_assembled: say("creator.assemble_listing"),
 };
 
 /**
@@ -1467,7 +1237,7 @@ function formatBaseUnits(value, decimals) {
  */
 export function formatRecordedTerms(terms, payTokens) {
   if (!terms || typeof terms !== "object") return "";
-  if (terms.access_method === "free") return "Free";
+  if (terms.access_method === "free") return say("creator.free");
   try {
     const copies = BigInt(terms.copies);
     const copiesText = `${copies} ${copies === 1n ? "copy" : "copies"}`;
@@ -1478,8 +1248,8 @@ export function formatRecordedTerms(terms, payTokens) {
       : tokens[0];
     const price = token && Number.isInteger(token.decimals)
       ? `${formatBaseUnits(terms.price, token.decimals)} ${token.symbol}`
-      : `${BigInt(terms.price)} base units`;
-    return `${copiesText} at ${price}`;
+      : say("creator.big_int_base_units", { bigInt: BigInt(terms.price) });
+    return say("creator.copies_text_at_price", { copiesText, price });
   } catch {
     return "";
   }
@@ -1526,19 +1296,15 @@ export function unfinishedDialogModel(answer, payTokens) {
   const mints = unfinishedMintsFrom(answer);
   if (!mints.length) return null;
   return {
-    heading: mints.length === 1
-      ? "A protection did not finish"
-      : `${mints.length} protections did not finish`,
+    heading: say("creator.count_protections_did_not_finish", { count: mints.length }),
     items: mints.map((entry) => ({
       entry,
-      line: `For ${entry.name}, protection stopped at ${
-        Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage)
-          ? UNFINISHED_STAGE_LABELS[entry.stage]
-          : "an unfinished step"
-      }.${entry.stage === "escrow_incomplete" ? " This attempt is saved. Choose Resume to continue." : ""}`,
-      termsText: entry.resume === "recorded_terms"
+      line: (Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage) ? (entry.stage === "escrow_incomplete" ? say("creator.for_name_protection_stopped_at_unfinished", { name: entry.name, unfinished_stage_labels: UNFINISHED_STAGE_LABELS[entry.stage] }) : say("creator.for_name_protection_stopped_at_unfinished_2", { name: entry.name, unfinished_stage_labels: UNFINISHED_STAGE_LABELS[entry.stage] })) : (entry.stage === "escrow_incomplete" ? say("creator.for_name_protection_stopped_at_an_unfinished", { name: entry.name }) : say("creator.for_name_protection_stopped_at_an_unfinished_2", { name: entry.name }))),
+      termsText: shareIsTooLarge(entry)
+        ? (entry.canStartOver ? say("creator.the_resellers_share_is_too_large_start_over") : say("creator.the_resellers_share_is_too_large_resume"))
+        : entry.resume === "recorded_terms"
         ? formatRecordedTerms(entry.terms, payTokens)
-        : "Its terms were not recorded yet, so you will enter them again.",
+        : say("creator.its_terms_were_not_recorded_yet_so_you_will"),
       canStartOver: entry.canStartOver,
     })),
   };
@@ -1573,11 +1339,12 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
     if (
       item.entry.stage !== "transaction_reverted"
       && item.entry.stage !== "transaction_cannot_land"
+      && !(item.canStartOver && shareIsTooLarge(item.entry))
     ) {
       const resume = doc.createElement("button");
       resume.className = "btn";
       resume.type = "button";
-      resume.textContent = "Resume";
+      resume.textContent = say("creator.resume");
       resume.addEventListener("click", () => onResume(item.entry));
       actions.append(resume);
     }
@@ -1585,7 +1352,7 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
       const startOver = doc.createElement("button");
       startOver.className = "btn btn-secondary";
       startOver.type = "button";
-      startOver.textContent = "Start over";
+      startOver.textContent = say("creator.start_over");
       startOver.addEventListener("click", () => onStartOver(item.entry));
       actions.append(startOver);
     }
@@ -1596,18 +1363,7 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
   return root;
 }
 
-// ---------------------------------------------------------------------------
-// Public metadata on IPFS: the consent gate (META-PUBLIC Task 6, A4/A5).
-//
-// On a Home that offers sharing, a new listing's public metadata is published
-// on this Home's public IPFS node, so the Creator lists new files only while
-// the Home admin has agreed to that in Inbox and the node is ready. The
-// server owns the consent, the node and the withdrawal; this page only reads
-// `GET /api/apps/creator/public-ipfs` and shows the one screen that status
-// calls for. A Home that does not offer sharing (`gate_open: false`) opens the
-// Creator as on develop. Unfinished mints are offered on every path: the gate
-// decides what the form shows, never whether a stopped mint can be recovered.
-// ---------------------------------------------------------------------------
+// Notes: docs/CREATOR_PAGE.md, "textOf".
 
 function textOf(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -1615,13 +1371,13 @@ function textOf(value) {
 
 // Typed `store.unavailable_reason` codes from GET /api/apps/creator/public-ipfs.
 export const PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT = {
-  waiting_for_peers: "Waiting for a network peer before minting can use public IPFS.",
-  swarm_port_in_use: "The configured public IPFS swarm port is in use on this machine.",
-  repo_locked: "The public IPFS repo is locked by another process on this machine.",
-  store_stopping: "The public IPFS node is still stopping from an earlier run.",
-  store_down: "The public IPFS node is not running.",
-  status_pending: "The public IPFS node status is still being read.",
-  store_start_failed: "The public IPFS node did not start.",
+  waiting_for_peers: say("creator.waiting_for_a_network_peer_before_minting_can"),
+  swarm_port_in_use: say("creator.the_configured_public_ipfs_swarm_port_is_in"),
+  repo_locked: say("creator.the_public_ipfs_repo_is_locked_by_another"),
+  store_stopping: say("creator.the_public_ipfs_node_is_still_stopping_from"),
+  store_down: say("creator.the_public_ipfs_node_is_not_running"),
+  status_pending: say("creator.the_public_ipfs_node_status_is_still_being"),
+  store_start_failed: say("creator.the_public_ipfs_node_did_not_start"),
 };
 
 /** User detail for a `store` block from the Creator status API. */
@@ -1657,7 +1413,7 @@ export function publicIpfsPortNotice(status) {
     : {};
   if (store.preferred_port_busy !== true || !store.swarm_port) return "";
   const preferred = store.preferred_swarm_port || 4001;
-  return `Public IPFS is listening on fallback port ${store.swarm_port} because preferred port ${preferred} was in use. External fetch requires port ${store.swarm_port} or NAT traversal/relay.`;
+  return say("creator.public_ipfs_is_listening_on_fallback_port", { swarm_port: store.swarm_port, preferred });
 }
 
 /**
@@ -1675,7 +1431,7 @@ export function publicMetadataFailure(envelope) {
 
 function abortReason(signal) {
   if (signal.reason instanceof Error) return signal.reason;
-  const error = new Error("The wait was cancelled.");
+  const error = new Error(say.english("creator.the_wait_was_cancelled"));
   error.name = "AbortError";
   return error;
 }
@@ -1699,14 +1455,7 @@ function delay(ms, signal) {
   });
 }
 
-/**
- * Polls the status until its gate is `target`: "ready" once consent is given in
- * Inbox or at boot, "consent" after a Stop. Answers `{gate, status}`, or
- * `{gate: "timeout", status}` with the last status read when the budget ends.
- * A failed read is skipped, so a Home that is briefly unreachable is waited
- * out the same way a slow store is. `onStatus(status, gate)` sees every read.
- * An abort rejects with an `AbortError` and stops reading at once.
- */
+// Notes: docs/CREATOR_PAGE.md, "waitForPublicIpfsGate".
 export async function waitForPublicIpfsGate(
   readStatus,
   target,
@@ -1735,22 +1484,15 @@ export async function waitForPublicIpfsGate(
 }
 
 const PUBLIC_IPFS_TEXT = {
-  consent: "Turn on metadata sharing in Inbox to mint. Your unfinished mints stay available.",
-  starting: "Starting your public IPFS node…",
-  stopping: "Stopping…",
-  notReady: "Your public IPFS node isn't ready yet.",
-  adminRequired: "Ask the Home admin to enable public metadata sharing.",
-  stillStopping: "your public IPFS node has not stopped yet",
+  consent: say("creator.turn_on_metadata_sharing_in_inbox_to_mint"),
+  starting: say("creator.starting_your_public_ipfs_node"),
+  stopping: say("creator.stopping"),
+  notReady: say("creator.your_public_ipfs_node_isnt_ready_yet"),
+  adminRequired: say("creator.ask_the_home_admin_to_enable_public_metadata"),
+  stillStopping: say("creator.your_public_ipfs_node_has_not_stopped_yet"),
 };
 
-/**
- * The gate's journeys over injected ports, so each one is tested without a
- * page. `show(view)` receives `{gate, text, actions, detail?}`, where
- * `actions` names the buttons the screen offers ("open_inbox", "retry").
- * `openCreator(status)` runs on every arrival at "ready" or "off";
- * `openInbox()` asks Home to open Inbox, where consent and Stop live. Every
- * action returns a promise that settles when its wait does.
- */
+// Notes: docs/CREATOR_PAGE.md, "createPublicIpfsGateFlow".
 export function createPublicIpfsGateFlow({
   readStatus,
   show,
@@ -1788,7 +1530,7 @@ export function createPublicIpfsGateFlow({
   // Read-only: Try again lives in Inbox.
   function showStillStopping(current) {
     const reason = textOf(current?.stop_pending).replace(/[.\s]+$/, "") || PUBLIC_IPFS_TEXT.stillStopping;
-    view("stopping", `Still stopping: ${reason}. Your Home keeps trying.`);
+    view("stopping", say("creator.still_stopping_reason_your_home_keeps_trying", { reason }));
   }
 
   function showNotReady() {
@@ -1922,46 +1664,19 @@ export function createPublicIpfsGateFlow({
   };
 }
 
-// ---------------------------------------------------------------------------
-// DOM flow — skipped under `node --test` (no `document`/`window` there).
-// ---------------------------------------------------------------------------
-
-// A browser can keep a failed look at a module, so each next one has an address
-// of its own. While the window is open, the next look is a minute away at most.
-async function homeNavigationClient() {
-  for (let tries = 0; ; tries += 1) {
-    try { return await import(`/apps/home/home-navigation-client.js${tries ? `?try=${tries}` : ""}`); }
-    catch (error) {
-      console.warn("Home cannot renew this window's access yet", error);
-      await new Promise((again) => setTimeout(again, Math.min(1000 * 2 ** tries, 60_000)));
-    }
-  }
+// `tab`: this page has a browser tab of its own (docs/CREATOR_PAGE.md). It has
+// its item from Home, and names its opening where it had its launch.
+function bootCreatorApp(tab = null) {
+  const app = createCreatorApp(document, tab);
+  app.boot();
+  return app;
 }
 
-/**
- * Lets Home renew this frame's launch authority before it expires (#532).
- * Home serves its navigation client at an absolute path, so it is loaded in
- * the browser only, and this module stays importable under `node --test`.
- */
-function connectHomeNavigation(options) {
-  return homeNavigationClient()
-    .then(({ createHomeNavigationClient }) => createHomeNavigationClient(options))
-    .catch((error) => {
-      console.warn("Home cannot renew this window's access", error);
-      return null;
-    });
-}
-
-function bootCreatorApp() {
-  const query = new URLSearchParams(window.location.search);
-  let homeToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
-  const homeParentOrigin = query.get("home_origin") || "";
-  // Every request below reads the current token, which Home renews.
-  connectHomeNavigation({ homeToken, homeOrigin: homeParentOrigin, target: "creator",
-    onHomeToken(token) {
-      homeToken = token;
-    },
-  });
+// Construct the form separately so its file handlers can run without starting Home.
+export function createCreatorApp(document, tab) {
+  const query = new URLSearchParams(tab?.start);
+  const homeToken = tab ? tab.opening
+    : new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
 
   const els = {
     lockedShell: document.querySelector("#locked-shell"),
@@ -2012,6 +1727,7 @@ function bootCreatorApp() {
     channelApprove: document.querySelector("#channel-approve"),
     resellField: document.querySelector("#resell-field"),
     resellerCut: document.querySelector("#reseller-cut"),
+    resellerCutHint: document.querySelector("#reseller-cut-hint"),
 
     royaltyField: document.querySelector("#royalty-field"),
     royaltyRows: document.querySelector("#royalty-rows"),
@@ -2088,7 +1804,6 @@ function bootCreatorApp() {
   let listed = false;
   let recoveryBundleNudgeDismissed = false;
   let lastListingShareLink = "";
-  let homeChromeReady = false;
   let activeStageName = "";
   // The object this run is protecting, so a recovery action targets the same
   // one the failure was about.
@@ -2109,7 +1824,46 @@ function bootCreatorApp() {
   // The public metadata consent gate; set by boot once there is a token.
   let publicIpfs = null;
 
-  boot();
+  /** What the person entered goes with the tab, so they are asked first. A file
+      that is being listed goes on in Home and is offered again. */
+  function hasDraft() {
+    return !listed && Boolean(submitting || selectedFile || resumeTarget
+      || [els.title, els.desc, els.priceInput, els.copiesInput].some((field) => field.value.trim()));
+  }
+
+  function leaves() {
+    if (!hasDraft()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const dialog = document.createElement("dialog");
+      dialog.className = "card leave-question";
+      const words = document.createElement("p");
+      words.textContent = say("creator.leave_what_you_entered_is_not_kept");
+      const answer = (label, className, yes) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = className;
+        button.textContent = label;
+        button.addEventListener("click", () => {
+          dialog.remove();
+          resolve(yes);
+        });
+        return button;
+      };
+      const stay = answer(say("creator.stay"), "btn btn-primary", false);
+      dialog.append(words, stay, answer(say("creator.leave"), "btn btn-secondary", true));
+      dialog.addEventListener("cancel", (event) => { event.preventDefault(); stay.click(); });
+      document.body.append(dialog);
+      dialog.showModal();
+    });
+  }
+
+  /** Home shows it beside this tab, where the result stays. */
+  function revealInHome(target, more = {}) {
+    if (!tab) return;
+    const failed = () => setStatus(say("creator.home_could_not_show_it"), "err");
+    void tab.client.ask("home:reveal", { to: { target, ...more } })
+      .then(({ ok, cancelled }) => { if (!ok && !cancelled) failed(); }, failed);
+  }
 
   function boot() {
     if (!homeToken) {
@@ -2120,7 +1874,6 @@ function bootCreatorApp() {
     bindEvents();
     syncMethodUI();
     seedDefaultRoyaltyRows();
-    announceHomeChrome();
     // The gate decides whether a new file can be listed. It offers the
     // unfinished mints on every path, ready or not, so Resume and Check again
     // stay available while the Home is starting, stopping or waiting for
@@ -2139,7 +1892,6 @@ function bootCreatorApp() {
     applyLibraryHandoff(libraryHandoffFromSearchParams(query));
     void refreshRecoveryConfigured();
     window.addEventListener("focus", () => void refreshRecoveryConfigured());
-    window.addEventListener("message", handleCreatorShellNavigate);
   }
 
   async function refreshRecoveryConfigured() {
@@ -2162,66 +1914,20 @@ function bootCreatorApp() {
     refreshRecoveryBundleNudge();
   }
 
-  function requestHomePasskeyStepUp(operation, request) {
-    return new Promise((resolve, reject) => {
-      if (!homeToken || !homeParentOrigin || !window.top || window.top === window) {
-        reject(new Error("Open Creator from Home to confirm this action."));
-        return;
-      }
-      const requestId = window.crypto?.randomUUID?.()
-        || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      const finish = (error, token) => {
-        window.removeEventListener("message", receive);
-        window.clearTimeout(timer);
-        if (error) reject(error);
-        else resolve(token);
-      };
-      const receive = (event) => {
-        if (event.origin !== homeParentOrigin || event.source !== window.top) return;
-        const result = event.data;
-        if (
-          result?.type !== "elastos.home.passkey-step-up.result/v1" ||
-          result.requestId !== requestId
-        ) return;
-        const stepUpToken = typeof result.stepUpToken === "string" ? result.stepUpToken.trim() : "";
-        const expectedKeys = stepUpToken
-          ? ["requestId", "stepUpToken", "type"]
-          : ["error", "requestId", "type"];
-        const actualKeys = result && typeof result === "object" && !Array.isArray(result)
-          ? Object.keys(result).sort()
-          : [];
-        if (
-          actualKeys.length !== expectedKeys.length ||
-          !actualKeys.every((key, index) => key === expectedKeys[index])
-        ) {
-          finish(new Error("Passkey confirmation returned an invalid result."));
-          return;
-        }
-        finish(
-          stepUpToken ? null : new Error(result.error || "Passkey confirmation was refused."),
-          stepUpToken,
-        );
-      };
-      window.addEventListener("message", receive);
-      const timer = window.setTimeout(
-        () => finish(new Error("Passkey confirmation timed out.")),
-        120000,
-      );
-      window.top.postMessage({
-        type: "elastos.home.passkey-step-up.request/v1",
-        homeToken,
-        operation,
-        request,
-        requestId,
-      }, homeParentOrigin);
-    });
+  async function requestHomePasskeyStepUp(operation, request) {
+    if (!tab) throw new Error(say.english("creator.open_creator_from_home_to_confirm_this_action"));
+    const { ok, result } = await tab.client.ask("home:passkey", { step: operation, request });
+    if (!ok || typeof result?.step_up_token !== "string") {
+      throw new Error(say.english("creator.passkey_confirmation_was_refused"));
+    }
+    return result.step_up_token;
   }
 
   async function connectDefaultHostingPool() {
     if (submitting || els.poolConnectButton?.disabled) return;
     const request = defaultPoolConnectIntent();
     els.poolConnectButton.disabled = true;
-    setStatus("Confirm the default hosting pool with your passkey...");
+    setStatus(say("creator.confirm_the_default_hosting_pool_with_your"));
     try {
       const stepUpToken = await requestHomePasskeyStepUp(DEFAULT_POOL_CONNECT_OPERATION, request);
       const response = await fetch(DEFAULT_POOL_CONNECT_API, {
@@ -2235,16 +1941,16 @@ function bootCreatorApp() {
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || body.configured !== true) {
-        throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
+        throw new Error(body.detail || body.error || say.english("creator.the_default_hosting_pool_could_not_be"));
       }
       confirmedPoolMessage = body.connected === true
-        ? "Default hosting pool connected."
-        : "This Home already uses the default hosting pool.";
+        ? say("creator.default_hosting_pool_connected")
+        : say("creator.this_home_already_uses_the_default_hosting");
       els.poolReadiness.classList.add("hidden");
       els.poolRefresh.classList.remove("hidden");
       await refreshConnectedPool();
     } catch (error) {
-      setStatus(String(error?.message || "The default hosting pool could not be connected."), "err");
+      setStatus(String(error?.message || say("creator.the_default_hosting_pool_could_not_be")), "err");
     } finally {
       if (els.poolConnectButton) els.poolConnectButton.disabled = false;
       refreshSubmitEnabled();
@@ -2254,30 +1960,20 @@ function bootCreatorApp() {
   async function refreshConnectedPool() {
     if (!confirmedPoolMessage || els.poolRefreshButton.disabled) return;
     els.poolRefreshButton.disabled = true;
-    setStatus("Refreshing hosting pools...");
+    setStatus(say("creator.refreshing_hosting_pools"));
     try {
       await loadChannels();
       if (confirmedPoolMessage) {
-        setStatus(confirmedPoolMessage + " The pool is not in Creator’s list yet.");
+        setStatus(say("creator.confirmed_pool_message_the_pool_is_not_in", { confirmedPoolMessage }));
       }
     } catch {
       if (confirmedPoolMessage) {
-        renderChannels("Channel list unavailable. Type the address instead.", "Unavailable");
-        setStatus(confirmedPoolMessage + " Creator couldn’t refresh the hosting pool list.", "err");
+        renderChannels(say("creator.channel_list_unavailable_type_the_address_2"), say("creator.unavailable"));
+        setStatus(say("creator.confirmed_pool_message_creator_couldnt", { confirmedPoolMessage }), "err");
       }
     } finally {
       els.poolRefreshButton.disabled = false;
     }
-  }
-
-  function handleCreatorShellNavigate(event) {
-    if (event.origin !== "null" || event.source !== window.parent) return;
-    const data = event.data;
-    if (data?.type !== "elastos.creator.navigate/v1") return;
-    const keys = data && typeof data === "object" ? Object.keys(data).sort() : [];
-    if (data.homeToken !== homeToken || keys.join(",") !== "homeToken,query,type") return;
-    const entry = libraryHandoffFromQueryObject(data.query);
-    if (entry) applyLibraryHandoff(entry);
   }
 
   function refreshRecoveryBundleNudge() {
@@ -2285,7 +1981,7 @@ function bootCreatorApp() {
       return;
     }
     const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
-    els.recoveryBundleNudgeHeading.textContent = coverageNotice?.eyebrow || "Before your first mint";
+    els.recoveryBundleNudgeHeading.textContent = coverageNotice?.eyebrow || say("creator.before_your_first_mint");
     els.recoveryBundleNudgeText.textContent = coverageNotice?.text || firstMintRecoveryText;
     const show =
       !recoveryBundleNudgeDismissed &&
@@ -2298,25 +1994,10 @@ function bootCreatorApp() {
   }
 
   async function openRecoverySettingsFromHome() {
-    const refusal = creatorSystemSecurityOpenMessage(homeParentOrigin, window.top === window);
-    if (refusal) {
-      setStatus(refusal, "err");
-      return;
-    }
-    setStatus("Opening Recovery settings...", "ok");
-    const opened = await awaitHomeOpenTargetAck({
-      homeParentOrigin,
-      homeToken,
-      target: "system",
-      query: { settings: "security" },
-      topWindow: window.top,
-      selfWindow: window,
-    });
-    if (!opened) {
-      setStatus("Could not open Recovery settings. Open System from Home.", "err");
-      return;
-    }
-    setStatus("Recovery settings are open in System.", "ok");
+    if (!tab) return setStatus(say("creator.open_creator_from_home_to_change_recovery"), "err");
+    const { ok } = await tab.client.ask("home:recovery").catch(() => ({ ok: null }));
+    if (ok) setStatus(say("creator.recovery_settings_are_open_in_system"), "ok");
+    else if (ok === null) setStatus(say("creator.home_did_not_answer_try_again"), "err");
   }
 
   function applyLibraryHandoff(entry) {
@@ -2335,7 +2016,8 @@ function bootCreatorApp() {
     libraryHandoffRevision = String(entry.revision || "").trim();
     prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
     libraryHandoffActive = true;
-    setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
+    // A kind that cannot be listed has been said already.
+    if (!fileTypeRefusal(entry.name)) setStatus(say("creator.opened_from_library_enter_listing_terms_then"));
   }
 
   // -- Public metadata on IPFS ------------------------------------------
@@ -2356,7 +2038,7 @@ function bootCreatorApp() {
       readText(body?.detail)
       || readText(body?.message)
       || readText(body?.error)
-      || `Public metadata sharing did not answer (${status}).`
+      || say("creator.public_metadata_sharing_did_not_answer_status", { status })
     );
   }
 
@@ -2384,8 +2066,8 @@ function bootCreatorApp() {
 
   function publicIpfsGateButton(action) {
     const [label, className, run] = {
-      open_inbox: ["Open Inbox", "btn btn-primary", () => publicIpfs.openInbox()],
-      retry: ["Retry", "btn", () => publicIpfs.retry()],
+      open_inbox: [say("creator.open_inbox"), "btn btn-primary", () => publicIpfs.openInbox()],
+      retry: [say("creator.retry"), "btn", () => publicIpfs.retry()],
     }[action];
     const button = document.createElement("button");
     button.type = "button";
@@ -2399,8 +2081,7 @@ function bootCreatorApp() {
 
   // Consent and Stop live in Inbox: Home opens it for the Creator.
   function openInboxFromHome() {
-    if (!homeParentOrigin || window.top === window) return;
-    window.top.postMessage({ type: "home:open-target", target: "inbox", homeToken }, homeParentOrigin);
+    revealInHome("inbox");
   }
 
   function readText(value) {
@@ -2463,14 +2144,14 @@ function bootCreatorApp() {
     try {
       await discardProtectionAndRetry(entry.uri, providerApi, async () => {});
     } catch (error) {
-      setStatus(String(error?.message || "The earlier attempt could not be set aside."), "err");
+      setStatus(String(error?.message || say("creator.the_earlier_attempt_could_not_be_set_aside")), "err");
       return;
     }
-    showResumeTarget(entry, "Already in your Library · enter its terms, then choose Protect and list");
+    showResumeTarget(entry, say("creator.already_in_your_library_enter_its_terms_then"));
     prefillTerms(entry.terms);
     const refusal = fileTypeRefusal(entry.name);
-    if (refusal) setStatus(`The earlier attempt was set aside. ${refusal}`, "err");
-    else setStatus("The earlier attempt was set aside. Review the terms, then choose Protect and list.");
+    if (refusal) setStatus(say("creator.the_earlier_attempt_was_set_aside_refusal", { refusal }), "err");
+    else setStatus(say("creator.the_earlier_attempt_was_set_aside_review_the"));
     refreshSubmitEnabled();
   }
 
@@ -2510,22 +2191,29 @@ function bootCreatorApp() {
     lastTargetUri = entry.uri;
     listed = false;
     clearFailureDetails();
-    const kind = classifyProtection(resolveMime({ name: entry.name, type: "" }));
-    els.dropTitle.textContent = entry.name;
-    els.dropMetaText.textContent = meta;
+    const kind = protectionOfFile(entry);
+    showFileCard(entry, meta, kind);
+  }
+
+  function showFileCard(file, meta, kind) {
+    const refusal = fileTypeRefusal(file.name);
+    const viewer = kind === "media" ? say("creator.plays_in_elacity_player_2") : say("creator.opens_in_elacity_reader_2");
+    els.dropTitle.textContent = file.name;
+    els.dropMetaText.textContent = refusal ? meta : `${meta} ${viewer}`;
     els.dropBadge.textContent = kind;
     els.dropBadge.classList.remove("hidden");
     const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
     if (transcodeStage) transcodeStage.classList.toggle("hidden", kind !== "media");
     resetStages();
     els.successPanel.classList.add("hidden");
+    return refusal;
   }
 
   // Resume: re-run the recorded mint at its recorded terms. Nothing is typed
   // and nothing is uploaded; the server continues from where it stopped.
   async function resumeRecorded(entry) {
     if (submitting) return;
-    showResumeTarget(entry, "Already in your Library · resuming at its recorded terms");
+    showResumeTarget(entry, say("creator.already_in_your_library_resuming_at_its"));
     retryLast = () => resumeRecorded(entry);
     setStage("analyze", "done");
     try {
@@ -2541,18 +2229,10 @@ function bootCreatorApp() {
   // kept, so Protect and list picks it up without another upload.
   function prepareEnterTerms(entry) {
     if (submitting) return;
-    showResumeTarget(entry, "Already in your Library · enter its terms, then choose Protect and list");
+    showResumeTarget(entry, say("creator.already_in_your_library_enter_its_terms_then"));
     const refusal = fileTypeRefusal(entry.name);
     setStatus(refusal, refusal ? "err" : "");
     refreshSubmitEnabled();
-  }
-
-  function announceHomeChrome() {
-    if (homeChromeReady || !homeParentOrigin || window.top === window) {
-      return;
-    }
-    window.top.postMessage({ type: "home:app-ready", homeToken }, homeParentOrigin);
-    homeChromeReady = true;
   }
 
   function bindEvents() {
@@ -2658,20 +2338,20 @@ function bootCreatorApp() {
       if (els.channelApprove.dataset.recheck === "true") {
         loadChannels().catch(() => {
           renderChannels(
-            "Channel list unavailable — type the address instead.",
-            "Unavailable",
+            say("creator.channel_list_unavailable_type_the_address"),
+            say("creator.unavailable"),
           );
         });
         return;
       }
       offerChannelRecheck();
       els.channelHint.textContent =
-        "Approve “Creator requests your channel list” in your Inbox, then choose Check again.";
+        say("creator.approve_creator_requests_your_channel_list_in");
     });
     channelsReady = loadChannels().catch(() => {
       // Never fatal: a directory that cannot be read costs the list, not the
       // ability to publish.
-      renderChannels("Channel list unavailable — type the address instead.");
+      renderChannels(say("creator.channel_list_unavailable_type_the_address"));
     });
     els.unfinishedClose?.addEventListener("click", closeUnfinished);
     els.submitButton.addEventListener("click", () => {
@@ -2708,7 +2388,7 @@ function bootCreatorApp() {
     }
     const copied = await copyTextToClipboard(lastListingShareLink);
     if (copied) {
-      setStatus("Listing link copied.", "ok");
+      setStatus(say("creator.listing_link_copied"), "ok");
       return;
     }
     if (els.listingUriText) {
@@ -2718,13 +2398,13 @@ function bootCreatorApp() {
         const selection = window.getSelection?.();
         selection?.removeAllRanges();
         selection?.addRange(range);
-        setStatus("Press Ctrl+C or Cmd+C to copy the selected link.", "ok");
+        setStatus(say("creator.press_ctrl_c_or_cmd_c_to_copy_the_selected"), "ok");
         return;
       } catch {
         // Fall through.
       }
     }
-    setStatus("Select and copy the listing link from the success panel.", "err");
+    setStatus(say("creator.select_and_copy_the_listing_link_from_the"), "err");
   }
 
   function onFile(file) {
@@ -2739,40 +2419,21 @@ function bootCreatorApp() {
     finalityPending = false;
     clearFailureDetails();
     listed = false;
-    const mime = resolveMime(file);
-    const kind = classifyProtection(mime);
-    const refusal = fileTypeRefusal(file.name);
-    const opensIn = kind === "media" ? " · plays in Elacity Player" : " · opens in Elacity Reader";
-    els.dropTitle.textContent = file.name;
-    els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime}${refusal ? "" : opensIn}`;
-    els.dropBadge.textContent = kind;
-    els.dropBadge.classList.remove("hidden");
+    const mime = mediaTypeOfFile(file);
+    const kind = protectionOfFile(file);
+    const refusal = showFileCard(file, `${humanSize(file.size)} · ${mime}`, kind);
     const isMedia = kind === "media";
     els.previewSettings.classList.toggle("hidden", !isMedia);
     els.previewEnabled.checked = isMedia;
     els.previewControls.classList.toggle("hidden", !isMedia);
-    // "Transcode & fragment" only applies to media; see the progress-stage
-    // mapping notes by setStage/resetStages for what this tracker can and
-    // cannot actually observe.
-    const transcodeStage = els.progressSteps.querySelector('li[data-stage="transcode"]');
-    if (transcodeStage) transcodeStage.classList.toggle("hidden", !isMedia);
-    resetStages();
     setStatus(refusal, refusal ? "err" : "");
-    els.successPanel.classList.add("hidden");
     refreshSubmitEnabled();
   }
 
-  // The listing a marketplace displays, read from the form.
-  //
-  // The cover is the only field that is bytes rather than a statement, so it is
-  // the only one that has to be read asynchronously; everything else is a
-  // value already on the page. Royalties are deliberately absent — see the
-  // royalty hint: the rows describe all 1000 units (95 to the creator, 5 to
-  // the protocol) while the publish contract takes the creator's 950 alone, so
-  // sending them as entered would describe a payout the chain will not make.
+  // Notes: docs/CREATOR_PAGE.md, "collectListing".
   async function collectListing() {
     const listing = {
-      title: els.title.value.trim() || "Protected content",
+      title: els.title.value.trim() || say("creator.protected_content"),
       description: els.desc.value.trim(),
       category: els.category.value.trim(),
       tags: [],
@@ -2801,22 +2462,7 @@ function bootCreatorApp() {
     return listing;
   }
 
-  /**
-   * The creator's own royalty split, as ERC-1155 ROYALTY_SHARE units.
-   *
-   * The rows show all 1000 units — 950 the creator's, 50 the protocol's, which
-   * the contracts mint themselves — so the protocol row is excluded and what
-   * remains must come to the creator's 950. One unit is 0.1%, so a row's
-   * percent times ten is its units, and no other conversion happens anywhere.
-   *
-   * The protocol row is excluded and fixed, and the total is capped at 100%,
-   * so whenever the rows do add up the rest come to exactly 950.
-   *
-   * Returns null, meaning "say nothing and let the chain default apply", when
-   * the rows are still the seeded default: "You" is a label rather than an
-   * address, and the chain default already pays the creator's whole share to
-   * the creator. Only a split naming real addresses is worth sending.
-   */
+  // Notes: docs/CREATOR_PAGE.md, "collectRoyaltyUnits".
   function collectRoyaltyUnits() {
     const validation = royaltySplitValidation(collectRoyaltyRows());
     if (!validation.ok) {
@@ -2843,8 +2489,8 @@ function bootCreatorApp() {
     if (!file.size || file.size > COVER_MAX_BYTES) {
       els.thumbInput.value = "";
       els.thumbDropMeta.textContent = file.size
-        ? `This picture has ${humanSize(file.size)}. A cover can have up to 2 MB.`
-        : "This picture is empty.";
+        ? say("creator.this_picture_has_count_a_cover_can_have_up_to", { count: humanSize(file.size) })
+        : say("creator.this_picture_is_empty");
       return;
     }
     customThumbnail = file;
@@ -2856,7 +2502,7 @@ function bootCreatorApp() {
   function clearCustomThumbnail() {
     customThumbnail = null;
     els.thumbInput.value = "";
-    els.thumbDropMeta.textContent = "click or drop";
+    els.thumbDropMeta.textContent = say("creator.click_or_drop");
     els.thumbPreviewWrap.classList.add("hidden");
     els.thumbDrop.classList.remove("hidden");
   }
@@ -2880,23 +2526,14 @@ function bootCreatorApp() {
     // cosmetic: a free asset has no operative, so nobody buys it and access
     // comes from the channel instead.
     els.methodHint.textContent = {
-      free: "Free mints no sale and no access token — the channel decides who can open it.",
-      buy_once: "One sale per copy. Resale is not offered.",
-      buy_and_resell: "Sold, then resellable, with the resale royalty below.",
+      free: say("creator.free_mints_no_sale_and_no_access_token_the"),
+      buy_once: say("creator.one_sale_per_copy_resale_is_not_offered"),
+      buy_and_resell: say("creator.sold_then_resellable_below_you_choose_how_each"),
     }[accessMethod] || "";
     refreshSubmitEnabled();
   }
 
-  // -- Royalty split (see #royalty-field's hint and collectRoyaltyUnits) --
-  //
-  // Seeded with the chain's real default distribution (95% creator / 5%
-  // protocol — see DEFAULT_CREATOR_ROYALTY_PERCENT above) so "+ Add payee"
-  // starts from a running total that already means something, instead of an
-  // empty, confusing control. The total may never exceed 100%: an edit that
-  // would push it over is reverted (enforceRoyaltyCap), with a visible reason
-  // rather than a silent clamp. There is no wallet integration to resolve the
-  // creator's own address client-side, so that row is honestly labeled "You"
-  // rather than carrying an invented 0x address.
+  // Notes: docs/CREATOR_PAGE.md, "addRoyaltyRow".
 
   function addRoyaltyRow(address, percent, isProtocol = false) {
     const row = document.createElement("div");
@@ -2909,7 +2546,7 @@ function bootCreatorApp() {
     const addr = document.createElement("input");
     addr.type = "text";
     addr.className = "ry-addr";
-    addr.placeholder = "0x… payee address";
+    addr.placeholder = say("creator.0x_payee_address");
     addr.value = address || "";
     const pct = document.createElement("input");
     pct.type = "number";
@@ -2925,10 +2562,13 @@ function bootCreatorApp() {
     del.type = "button";
     del.className = "ry-del";
     del.textContent = "×";
-    del.title = "Remove payee";
-    del.addEventListener("click", () => {
+    del.title = say("creator.remove_payee");
+    del.setAttribute("aria-label", say("creator.remove_payee"));
+    del.addEventListener("click", (event) => {
       row.remove();
       refreshRoyaltyTotal();
+      // Pressed with the keyboard: it goes on at the button that adds one.
+      if (event.detail === 0) document.getElementById("royalty-add")?.focus();
     });
     if (isProtocol) {
       // The contracts mint this share from CentralStorage.protocolShares()
@@ -2938,7 +2578,7 @@ function bootCreatorApp() {
       addr.readOnly = true;
       pct.readOnly = true;
       del.disabled = true;
-      del.title = "The protocol share is set by the contract";
+      del.title = say("creator.the_protocol_share_is_set_by_the_contract");
       row.append(addr, pct, del);
     } else {
       addr.addEventListener("input", refreshRoyaltyTotal);
@@ -2952,7 +2592,7 @@ function bootCreatorApp() {
 
   function seedDefaultRoyaltyRows() {
     els.royaltyRows.innerHTML = "";
-    addRoyaltyRow("You", DEFAULT_CREATOR_ROYALTY_PERCENT);
+    addRoyaltyRow(say("creator.you"), DEFAULT_CREATOR_ROYALTY_PERCENT);
     addRoyaltyRow("Elacity", DEFAULT_PROTOCOL_ROYALTY_PERCENT, true);
   }
 
@@ -2981,7 +2621,7 @@ function bootCreatorApp() {
     }
     pctInput.value = pctInput.dataset.lastValue || "0";
     refreshRoyaltyTotal();
-    els.royaltyTotal.textContent = "That amount would push the total over 100% — change reverted.";
+    els.royaltyTotal.textContent = say("creator.that_amount_would_push_the_total_over_100");
     els.royaltyTotal.className = "royalty-total bad";
   }
 
@@ -3002,13 +2642,13 @@ function bootCreatorApp() {
       text = validation.message;
       variant = "bad";
     } else if (overLimit) {
-      text = `Total royalty is ${sum.toFixed(1)}% — must not exceed 100%.`;
+      text = say("creator.total_royalty_is_sum_must_not_exceed_100", { sum: sum.toFixed(1) });
       variant = "bad";
     } else if (ok) {
-      text = "Total royalty is 100% ✓";
+      text = say("creator.total_royalty_is_100");
       variant = "ok";
     } else {
-      text = `Total royalty is ${sum.toFixed(1)}% of 100%.`;
+      text = say("creator.total_royalty_is_sum_of_100", { sum: sum.toFixed(1) });
     }
     els.royaltyTotal.textContent = text;
     els.royaltyTotal.className = `royalty-total ${variant}`.trim();
@@ -3016,13 +2656,6 @@ function bootCreatorApp() {
   }
 
   // -- Submission gate -------------------------------------------------------
-
-  // The resale royalty in deci-percent, the unit the operative factory decodes
-  // (90% is 900), so nothing converts between the number shown and the number
-  // encoded. An empty field means the default rather than nothing: a creator
-  // who cleared it has not thereby chosen to earn zero on every resale.
-  const RESELLER_CUT_DEFAULT = 900;
-  const RESELLER_CUT_MAX = 1000;
 
   // Asks the host which channels this creator may publish into, and what a
   // sale may be priced in.
@@ -3036,7 +2669,7 @@ function bootCreatorApp() {
       // capability comes from the token, never from the route.
       headers: { accept: "application/json", "x-elastos-home-token": homeToken },
     });
-    if (!response.ok) throw new Error("Channel list unavailable.");
+    if (!response.ok) throw new Error(say.english("creator.channel_list_unavailable"));
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
     const previousToken = selectedPayToken();
@@ -3045,29 +2678,29 @@ function bootCreatorApp() {
     renderPools(mintPoolChoices(answer.pools));
     if (typeof answer.reason === "string" && answer.reason) {
       offerChannelRecheck();
-      renderChannels(channelBlockerHint(answer.reason), "Not available yet");
+      renderChannels(channelBlockerHint(answer.reason), say("creator.not_available_yet"));
       return;
     }
     if (answer.needsApproval) {
       els.channelApprove.classList.remove("hidden");
       renderChannels(
-        "Allow the channel list to see the channels you can publish into, or type an address.",
-        "Not available yet",
+        say("creator.allow_the_channel_list_to_see_the_channels"),
+        say("creator.not_available_yet"),
       );
       return;
     }
     if (answer.unavailable) {
       renderChannels(
-        "Channel list unavailable — type the address instead.",
-        "Unavailable",
+        say("creator.channel_list_unavailable_type_the_address"),
+        say("creator.unavailable"),
       );
       return;
     }
     els.channelApprove.classList.add("hidden");
     renderChannels(
       answer.stale
-        ? "Showing the last channel list this Home saw."
-        : "Where this publishes.",
+        ? say("creator.showing_the_last_channel_list_this_home_saw")
+        : say("creator.where_this_publishes"),
     );
   }
 
@@ -3075,20 +2708,20 @@ function bootCreatorApp() {
   // elsewhere, so a creator never reloads the page to see whether it worked.
   function offerChannelRecheck() {
     els.channelApprove.classList.remove("hidden");
-    els.channelApprove.textContent = "Check again";
+    els.channelApprove.textContent = say("creator.check_again");
     els.channelApprove.dataset.recheck = "true";
   }
 
   // `emptyLabel` is what the closed select reads when there is nothing to
   // offer. It matters: "No channels found" is a different statement from "the
   // list is not switched on", and only one of them is the creator's problem.
-  function renderChannels(hint, emptyLabel = "No channels found") {
+  function renderChannels(hint, emptyLabel = say("creator.no_channels_found")) {
     const chosen = els.channel.value;
     els.channel.replaceChildren();
     const placeholder = document.createElement("option");
     placeholder.value = "";
     placeholder.textContent = offeredChannels.length
-      ? "Choose a channel…"
+      ? say("creator.choose_a_channel")
       : emptyLabel;
     els.channel.append(placeholder);
     for (const channel of offeredChannels) {
@@ -3104,7 +2737,7 @@ function bootCreatorApp() {
     }
     const manual = document.createElement("option");
     manual.value = MANUAL_CHANNEL_VALUE;
-    manual.textContent = "Type an address…";
+    manual.textContent = say("creator.type_an_address");
     els.channel.append(manual);
     // Keep a selection the creator already made across a refresh.
     if (chosen) {
@@ -3131,7 +2764,7 @@ function bootCreatorApp() {
       els.currency.replaceChildren();
       const none = document.createElement("option");
       none.value = "";
-      none.textContent = "Unavailable";
+      none.textContent = say("creator.unavailable");
       els.currency.append(none);
       refreshSubmitEnabled();
       return;
@@ -3214,21 +2847,17 @@ function bootCreatorApp() {
   }
 
   function resellerCutDeciPercent() {
-    const entered = parseFloat(els.resellerCut && els.resellerCut.value);
-    if (!Number.isFinite(entered)) {
-      return RESELLER_CUT_DEFAULT;
-    }
-    return Math.round(entered * 10);
+    // A browser gives "" for letters in a number field, too.
+    return els.resellerCut.validity?.badInput ? NaN : resellerCutOf(els.resellerCut.value);
   }
 
-  // A cut larger than the whole sale is not a share, and the server refuses
-  // it. Caught here so the creator sees the field rather than a failed mint.
+  // The contract refuses a larger share. Caught here so the creator sees the
+  // field rather than a failed mint.
   function validResellerCut() {
     if (accessMethod !== "buy_and_resell") {
       return true;
     }
-    const cut = resellerCutDeciPercent();
-    return cut >= 0 && cut <= RESELLER_CUT_MAX;
+    return resellerCutFits(resellerCutDeciPercent());
   }
 
   function validCopiesAndPrice() {
@@ -3265,6 +2894,7 @@ function bootCreatorApp() {
   }
 
   function refreshSubmitEnabled() {
+    els.resellerCutHint.textContent = resaleSharesText(resellerCutDeciPercent());
     const source = selectedFile || resumeTarget;
     els.submitButton.disabled = protectSubmitDisabled({
       submitting,
@@ -3279,28 +2909,15 @@ function bootCreatorApp() {
     });
   }
 
-  // -- Progress tracker -------------------------------------------------------
-  //
-  // One tracker, sequenced by content kind (see onFile's transcode toggle):
-  //   media:     Analyze source -> Transcode & fragment -> Encrypt & escrow
-  //              -> Store on your Home -> Assemble listing
-  //   non-media: the same minus Transcode & fragment
-  //
-  // The upload is driven from here ("analyze"). Everything after it happens
-  // inside one blocking request, so the rest is driven by what the server
-  // says rather than by what this page can see: while the publish is in
-  // flight `publish_progress` is polled on the side and reports escrow,
-  // publish and listing straight from the mint journal; the response then
-  // confirms all three at once.
-  //
-  // "transcode" still has no stage of its own on the server and does not need
-  // one -- any progress at all implies fragmenting finished (see
-  // applyServerProgress).
+  // Notes: docs/CREATOR_PAGE.md, "setStage".
 
   function setStage(name, state) {
     if (state === "active") activeStageName = name;
     const li = els.progressSteps.querySelector(`li[data-stage="${name}"]`);
-    if (li) li.className = state || "";
+    if (!li) return;
+    // Keep the card's visibility choice when progress changes or resets.
+    li.classList.remove("active", "done", "err");
+    if (state) li.classList.add(state);
   }
 
   // Paint what the server's journal says, rather than what this page guessed.
@@ -3318,12 +2935,7 @@ function bootCreatorApp() {
     }
     if (note) { note.textContent = readiness; note.hidden = !readiness; }
     if (!mapped.length) return;
-    // "Transcode & fragment" has no stage of its own on the server, and it does
-    // not need one: a mint record exists only once protection produced an
-    // encrypted content identity, so the arrival of any progress at all is
-    // itself the proof that fragmenting finished. That is why this row no
-    // longer carries a "(not tracked)" note -- it is tracked, by implication
-    // rather than by a field. Non-media never shows the row.
+    // Notes: docs/CREATOR_PAGE.md, "setStage, 2".
     setStage("transcode", "done");
     for (const stage of mapped) {
       if (stage.state === "pending") continue;
@@ -3340,7 +2952,7 @@ function bootCreatorApp() {
   }
 
   function setStatus(text, kind) {
-    els.statusText.textContent = text || "";
+    els.statusText.textContent = say.again(text || "");
     els.statusText.className = `status${kind ? ` ${kind}` : ""}`;
   }
 
@@ -3355,20 +2967,20 @@ function bootCreatorApp() {
       return;
     }
     if (!poolsReady || offeredPools.length === 0) {
-      setStatus("Connect a hosting pool before uploading this file.", "err");
+      setStatus(say("creator.connect_a_hosting_pool_before_uploading_this"), "err");
       return;
     }
     const terms = validCopiesAndPrice();
     if (!terms) return;
     // An empty field takes the name that stands in it. Spaces are no name.
     if (els.title.value && !els.title.value.trim()) {
-      setStatus("Give this listing a title.", "err");
+      setStatus(say("creator.give_this_listing_a_title"), "err");
       els.title.focus();
       return;
     }
     if (isPaidMethod()
       && !displayedCurrencyMatchesTerms(offeredPayTokens, els.currency ? els.currency.value : "", terms)) {
-      setStatus("Displayed currency does not match the selected payment token.", "err");
+      setStatus(say("creator.displayed_currency_does_not_match_the"), "err");
       return;
     }
     finalityPending = true;
@@ -3382,25 +2994,25 @@ function bootCreatorApp() {
     try {
       terms.listing = await collectListing();
       // "Analyze source" covers everything up to and including the upload:
-      // this client did inspect the file (resolveMime/classifyProtection)
+      // this client did inspect the file (mediaTypeOfFile/protectionOfFile)
       // and transport it to Library storage.
       setStage("analyze", "active");
       if (selectedFile) {
         const roots = await providerApi("roots", {});
         const homeRoot = (roots.roots || []).find((root) => root.id === "home");
         if (!homeRoot) {
-          throw new Error("Could not find your Library folder.");
+          throw new Error(say.english("creator.could_not_find_your_library_folder"));
         }
         targetUri = targetUriFor(homeRoot.uri, selectedFile.name);
         // Held so a recovery action can name the same object without
         // recomputing it from a file input the creator may have changed since.
         lastTargetUri = targetUri;
-        const mime = resolveMime(selectedFile);
+        const mime = mediaTypeOfFile(selectedFile);
         const plan = uploadPlan(selectedFile.size);
         setStatus(
           plan.mode === "single"
-            ? `Uploading ${selectedFile.name}...`
-            : `Uploading ${selectedFile.name} in parts...`,
+            ? say("creator.uploading_name", { name: selectedFile.name })
+            : say("creator.uploading_name_in_parts", { name: selectedFile.name }),
         );
         await uploadObject({ uri: targetUri, file: selectedFile, mime });
       } else {
@@ -3436,20 +3048,9 @@ function bootCreatorApp() {
     setStatus("");
     clearFailureDetails();
     try {
-      // "Encrypt & escrow" starts active because at this instant it is: the
-      // request has just been sent and escrow is the first thing the server
-      // does. What it must not do is STAY active for the whole round trip.
-      // Encryption and escrow take milliseconds; storing and verifying
-      // the ciphertext take the rest, and a creator watching this page was
-      // being told the wrong one was slow.
-      //
-      // The server has always known better -- it records custody as
-      // provisioned before the publish begins -- but the publish is one
-      // blocking request, so the page has to ask on the side. `publish_progress`
-      // reads the mint journal and reports the same three stages the response
-      // would, while the response is still outstanding.
+      // Notes: docs/CREATOR_PAGE.md, "setStage, 3".
       setStage("encrypt", "active");
-      setStatus("Protecting and listing...");
+      setStatus(say("creator.protecting_and_listing"));
       progressPoll = window.setInterval(() => {
         // Never allowed to disturb the publish: a failed poll means this tick
         // says nothing, not that the publish is in trouble. The next tick, or
@@ -3481,20 +3082,7 @@ function bootCreatorApp() {
     }
   }
 
-  // Resume a pending publish on its own instead of asking for another click.
-  //
-  // A publish that comes back pending is not finished and not failed: the
-  // wallet approval or the chain evidence is still outstanding. The Creator
-  // used to stop here and tell the creator to click "Protect and list" again,
-  // which is work the page can do itself — and which read as a dead end,
-  // because the same message appeared whether the creator had something to do
-  // or not.
-  //
-  // So: poll the same publish. Say whose turn it is, from the server's typed
-  // answer rather than from the prose. Stop at a bound rather than forever,
-  // and when the bound is reached say plainly that the listing will finish on
-  // its own and can be picked up by protecting the same file again — which is
-  // true, because the mint keeps its identity across retries.
+  // Notes: docs/CREATOR_PAGE.md, "publishUntilSettled".
   async function publishUntilSettled(targetUri, terms) {
     let phase = null;
     let attempt = terms;
@@ -3533,19 +3121,19 @@ function bootCreatorApp() {
     const seconds = Math.round(waitedMs / 1000);
     const elapsed = seconds >= 5 ? ` (${seconds}s)` : "";
     if (pending.awaitsPerson) {
-      const where = pending.connectorId || "your wallet";
-      return `Waiting for you to approve this transaction in ${where}${elapsed}...`;
+      const where = pending.connectorId || say("creator.your_wallet");
+      return say("creator.waiting_for_you_to_approve_this_transaction", { where, elapsed });
     }
     if (pending.reason === "handoff_listing") {
-      return `Custody Homes are retaining the listing for recovery${elapsed}...`;
+      return say("creator.custody_homes_are_retaining_the_listing_for", { elapsed });
     }
     if (pending.finality) {
       return finalityWaitText(pending, Date.now());
     }
     if (pending.reason === "chain_settlement") {
-      return `Approved. Waiting for the network to confirm the transaction${elapsed}...`;
+      return say("creator.approved_waiting_for_the_network_to_confirm", { elapsed });
     }
-    return `Completing the wallet approval${elapsed}...`;
+    return say("creator.completing_the_wallet_approval_elapsed", { elapsed });
   }
 
   function sleep(ms) {
@@ -3593,7 +3181,7 @@ function bootCreatorApp() {
         }),
     );
     if (response.status === "error") {
-      const message = response.message || "Protecting this file failed.";
+      const message = response.message || say("creator.protecting_this_file_failed");
       const error = new Error(message);
       // The actionable sentence the server puts beneath the stable one. Set
       // before any branch below returns, so every failure carries it.
@@ -3655,15 +3243,7 @@ function bootCreatorApp() {
     return response.data || {};
   }
 
-  // `settledBefore` means the server raised no effect and sent no transaction:
-  // the mint was already terminal when this request arrived, and all that
-  // happened was the listing being re-published from the existing record.
-  //
-  // Saying "Listed for sale" for that is what made a replay read as fresh
-  // work. The listing IS live either way, so this is not an error -- but the
-  // creator has to be able to tell the two apart, especially since a mint
-  // keeps the account it started with and that account may no longer be the
-  // one they would choose today.
+  // Notes: docs/CREATOR_PAGE.md, "showSuccess".
   function showSuccess(mintId, settled, shareLink = "", redundancy = null) {
     showFeeReplacement();
     listed = true;
@@ -3679,13 +3259,13 @@ function bootCreatorApp() {
       els.openMarketplaceButton.disabled = !lastListingShareLink;
     }
     if (settled && settled.before) {
-      setStatus("Already listed.", "ok");
-      els.successTitle.textContent = "Already listed.";
+      setStatus(say("creator.already_listed"), "ok");
+      els.successTitle.textContent = say("creator.already_listed");
       els.successDetail.textContent = settledDetail(settled);
       els.successDetail.hidden = false;
     } else {
-      setStatus("Listed for sale.", "ok");
-      els.successTitle.textContent = "Listed for sale.";
+      setStatus(say("creator.listed_for_sale"), "ok");
+      els.successTitle.textContent = say("creator.listed_for_sale");
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;
     }
@@ -3708,7 +3288,7 @@ function bootCreatorApp() {
         custodyMintReadinessText({ ...redundancy, catch_up: "unknown" });
       els.checkCustody.disabled = false;
     };
-    els.mintIdText.textContent = mintId ? `Listing ${mintId}` : "";
+    els.mintIdText.textContent = mintId ? say("creator.listing_mint_id", { mintId }) : "";
     if (els.listingUriText) {
       els.listingUriText.textContent = lastListingShareLink;
       els.listingUriText.hidden = !lastListingShareLink;
@@ -3722,19 +3302,19 @@ function bootCreatorApp() {
   function settledDetail(settled) {
     const when = Number(settled.at);
     const on = Number.isFinite(when) && when > 0
-      ? ` on ${new Date(when * 1000).toLocaleString()}`
+      ? ` ${say("creator.on_value", { value: new Date(when * 1000).toLocaleString(elastosWords.locale()) })}`
       : "";
     const tx = settled.transactionHash
-      ? ` Transaction ${settled.transactionHash}.`
+      ? ` ${say("creator.transaction_transaction_hash", { transactionHash: settled.transactionHash })}`
       : "";
     // A settled mint is never refused over a changed transaction default --
     // the chain effect is done -- so naming the account it minted on is the
     // only way a creator who has switched wallets since can see that this
     // listing is not on the account they would pick today.
     const seller = settled.sellerAddress
-      ? ` It was minted on ${settled.sellerAddress}.`
+      ? ` ${say("creator.it_was_minted_on_seller_address", { sellerAddress: settled.sellerAddress })}`
       : "";
-    return `This file was already minted${on}, so nothing new was sent to the chain.${seller}${tx}`;
+    return say("creator.this_file_was_already_minted_on_so_nothing", { on, seller, tx });
   }
 
 
@@ -3752,27 +3332,27 @@ function bootCreatorApp() {
     // already settled on chain. Say what is actually known -- what it was
     // waiting for, and that checking paused -- and offer to look again.
     const paused = Boolean(error && error.pollingPaused);
-    const where = pending && pending.connectorId ? pending.connectorId : "your wallet";
+    const where = pending && pending.connectorId ? pending.connectorId : say("creator.your_wallet");
     const was =
       pending && pending.awaitsPerson
-        ? `an approval in ${where}`
+        ? say("creator.an_approval_in_where", { where })
         : pending?.reason === "handoff_listing"
-          ? "custody Homes to retain the listing for recovery"
+          ? say("creator.custody_homes_to_retain_the_listing_for")
         : pending && pending.finality
-          ? "the network to finalize the confirmed transaction"
-          : "the network to confirm the transaction";
+          ? say("creator.the_network_to_finalize_the_confirmed")
+          : say("creator.the_network_to_confirm_the_transaction");
     if (paused) {
       setStatus(
-        `Checking paused. The last thing this was waiting for was ${was}; it may have finished since. Check again to pick up the same listing.`,
+        say("creator.checking_paused_the_last_thing_this_was", { was }),
       );
     } else if (pending && pending.awaitsPerson) {
-      setStatus(`Waiting for ${was}. The listing continues on its own once you approve it.`);
+      setStatus(say("creator.waiting_for_was_the_listing_continues_on_its", { was }));
     } else if (pending?.reason === "handoff_listing") {
-      setStatus("Custody Homes are retaining the listing for recovery. Runtime will check again.");
+      setStatus(say("creator.custody_homes_are_retaining_the_listing_for_2"));
     } else if (pending && pending.finality) {
       setStatus(finalityWaitText(pending, Date.now()));
     } else {
-      setStatus("The transaction is approved and the network has not confirmed it yet.");
+      setStatus(say("creator.the_transaction_is_approved_and_the_network"));
     }
     clearFailureDetails();
     renderFailureDetails(error);
@@ -3799,11 +3379,11 @@ function bootCreatorApp() {
       const status = form.querySelector("[role=status]");
       const replacementHash = form.elements.replacement_hash.value.trim();
       if (!/^0x[0-9a-fA-F]{64}$/.test(replacementHash)) {
-        status.textContent = "Enter a transaction hash with 0x followed by 64 hexadecimal characters.";
+        status.textContent = say("creator.enter_a_transaction_hash_with_0x_followed_by");
         return;
       }
       button.disabled = true;
-      status.textContent = "Checking the replacement transaction…";
+      status.textContent = say("creator.checking_the_replacement_transaction");
       try {
         const response = await fetch("/api/apps/protected-content/fee-replacement", {
           method: "POST",
@@ -3824,7 +3404,7 @@ function bootCreatorApp() {
         return;
       }
       if (feeReplacement !== pending || lastTargetUri !== uri) return;
-      status.textContent = "Replacement verified. Checking the listing…";
+      status.textContent = say("creator.replacement_verified_checking_the_listing");
       // The active publish already checks this effect. A paused one uses the
       // same retry that Check again uses.
       if (!submitting && retryLast) {
@@ -3842,7 +3422,7 @@ function bootCreatorApp() {
   // up: the mint keeps its identity across retries, so this raises no second
   // effect and signs nothing new. That is what makes offering it safe, and it
   // is what the old message asked the creator to do by hand.
-  function renderResumeAction(label = "Check again") {
+  function renderResumeAction(label = say("creator.check_again")) {
     const retry = retryLast;
     if (!retry) return;
     const resume = document.createElement("button");
@@ -3864,17 +3444,7 @@ function bootCreatorApp() {
     els.recoveryActions.classList.remove("hidden");
   }
 
-  /**
-   * Blame the stage that actually failed.
-   *
-   * This page drives one stage active -- "encrypt" -- for the whole
-   * protect-and-list round trip, because from here that is a single request.
-   * So `activeStageName` is only ever a guess, and for a listing failure it is
-   * a wrong one: it painted "Encrypt & escrow" red for a mint whose escrow had
-   * settled perfectly. When the server sends its progress with the refusal,
-   * that guess is replaced by the journal's own account, and the failed stage
-   * is the first one the server does not call done.
-   */
+  // Notes: docs/CREATOR_PAGE.md, "failedStageFrom".
   function failedStageFrom(progress) {
     const mapped = stagesFromProgress(progress);
     if (!mapped.length) return activeStageName;
@@ -3915,7 +3485,7 @@ function bootCreatorApp() {
     // Nothing was raised for approval, so asking for the same publish again
     // is the way on.
     if (actions.includes("retry")) {
-      renderResumeAction(error?.attemptConflict?.canResume ? "Resume" : undefined);
+      renderResumeAction(error?.attemptConflict?.canResume ? say("creator.resume") : undefined);
       return;
     }
     // The earlier attempt is the one that holds this file now, so the way on
@@ -3926,7 +3496,7 @@ function bootCreatorApp() {
       const resume = document.createElement("button");
       resume.className = "btn";
       resume.type = "button";
-      resume.textContent = "Resume the earlier attempt";
+      resume.textContent = say("creator.resume_the_earlier_attempt");
       resume.addEventListener("click", () => {
         void resumeRecorded({ uri: targetUri, name });
       });
@@ -3941,7 +3511,7 @@ function bootCreatorApp() {
     const discard = document.createElement("button");
     discard.className = "btn";
     discard.type = "button";
-    discard.textContent = "Start over";
+    discard.textContent = say("creator.start_over");
     discard.addEventListener("click", () => {
       void discardAndRetry(discard, targetUri, sourceFile);
     });
@@ -3949,7 +3519,7 @@ function bootCreatorApp() {
       const warning = document.createElement("p");
       warning.className = "hint";
       warning.textContent =
-        "Check Wallet first. If you already confirmed the transaction, starting over can mint the file twice.";
+        say("creator.check_wallet_first_if_you_already_confirmed");
       els.recoveryActions.append(warning);
     }
     els.recoveryActions.append(discard);
@@ -3959,14 +3529,20 @@ function bootCreatorApp() {
   async function discardAndRetry(button, targetUri, sourceFile) {
     if (submitting || button.disabled || selectedFile !== sourceFile || lastTargetUri !== targetUri) return;
     if (!validCopiesAndPrice()) {
-      setStatus("Enter valid copies and a price before starting over.", "err");
+      setStatus(say("creator.enter_valid_copies_and_a_price_before"), "err");
+      return;
+    }
+    // Once the earlier attempt is set aside, a refusal comes too late.
+    const split = royaltySplitValidation(collectRoyaltyRows());
+    if (!validResellerCut() || (isPaidMethod() && !split.ok)) {
+      setStatus(validResellerCut() ? split.message : resaleSharesText(resellerCutDeciPercent()), "err");
       return;
     }
     submitting = true;
     button.disabled = true;
     refreshSubmitEnabled();
     try {
-      setStatus("Setting the earlier attempt aside...");
+      setStatus(say("creator.setting_the_earlier_attempt_aside"));
       await discardProtectionAndRetry(targetUri, providerApi, async () => {
         clearFailureDetails();
         resetStages();
@@ -4000,7 +3576,7 @@ function bootCreatorApp() {
     const failed = failedStageFrom(error?.progress);
     if (failed) setStage(failed, "err");
     const actionable = creatorPublicErrorMessage(error?.detail || error?.message, error);
-    setStatus(String(actionable || "Protecting this file failed."), "err");
+    setStatus(String(actionable || say("creator.protecting_this_file_failed")), "err");
     clearFailureDetails();
     renderFailureDetails(error);
     renderRecoveryActions(error);
@@ -4018,8 +3594,8 @@ function bootCreatorApp() {
     lastListingShareLink = "";
     finalityPending = false;
     els.fileInput.value = "";
-    els.dropTitle.textContent = "Choose a file";
-    els.dropMetaText.textContent = "Supported file types · click or drop";
+    els.dropTitle.textContent = say("creator.choose_a_file");
+    els.dropMetaText.textContent = say("creator.supported_file_types_click_or_drop");
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");
     els.drop.classList.remove("over");
@@ -4075,23 +3651,12 @@ function bootCreatorApp() {
   }
 
   function openLibrary() {
-    if (homeParentOrigin && window.top && window.top !== window) {
-      const query = libraryOpenQueryForObjectUri(lastPublishedObjectUri || lastTargetUri);
-      window.top.postMessage(
-        { type: "home:open-target", target: "library", ...(query ? { query } : {}), homeToken },
-        homeParentOrigin,
-      );
-    }
+    const uri = lastPublishedObjectUri || lastTargetUri;
+    revealInHome("library", uri ? { uri } : {});
   }
 
   function openMarketplace() {
-    if (!lastListingShareLink || !homeParentOrigin || !window.top || window.top === window) return;
-    window.top.postMessage({
-      type: "home:open-target",
-      target: "marketplace",
-      query: { listing_uri: lastListingShareLink },
-      homeToken,
-    }, homeParentOrigin);
+    if (lastListingShareLink) revealInHome("marketplace", { listing_uri: lastListingShareLink });
   }
 
   // -- Library upload transport, copied verbatim (see file header) --------
@@ -4107,7 +3672,7 @@ function bootCreatorApp() {
     });
     const envelope = await response.json().catch(() => ({}));
     if (!response.ok && envelope.status !== "error") {
-      throw new Error(envelope.message || envelope.error || `Creator request failed: ${response.status}`);
+      throw new Error(envelope.message || envelope.error || say.english("creator.creator_request_failed_status", { status: response.status }));
     }
     return envelope;
   }
@@ -4115,7 +3680,7 @@ function bootCreatorApp() {
   async function providerApi(op, payload) {
     const envelope = await providerApiEnvelope(op, payload);
     if (envelope.status === "error") {
-      throw new Error(envelope.message || "Runtime object provider failed.");
+      throw new Error(envelope.message || say.english("creator.runtime_object_provider_failed"));
     }
     return envelope.data || envelope;
   }
@@ -4135,7 +3700,7 @@ function bootCreatorApp() {
       xhr.open("PUT", url.pathname + url.search);
       xhr.setRequestHeader("x-elastos-home-token", homeToken);
       xhr.setRequestHeader("content-type", mime || file?.type || "application/octet-stream");
-      xhr.onerror = () => reject(new Error("Upload failed before Runtime accepted the object."));
+      xhr.onerror = () => reject(new Error(say.english("creator.upload_failed_before_runtime_accepted_the")));
       xhr.onload = () => {
         let envelope = {};
         try {
@@ -4148,7 +3713,7 @@ function bootCreatorApp() {
           return;
         }
         if (envelope.status === "error") {
-          reject(new Error(envelope.message || "Runtime object provider upload failed."));
+          reject(new Error(envelope.message || say.english("creator.runtime_object_provider_upload_failed")));
           return;
         }
         resolve(envelope.data || envelope);
@@ -4208,7 +3773,7 @@ function bootCreatorApp() {
       xhr.setRequestHeader("x-elastos-home-token", homeToken);
       xhr.setRequestHeader("x-elastos-upload-offset", String(offset));
       xhr.setRequestHeader("content-type", mime || "application/octet-stream");
-      xhr.onerror = () => reject(new Error("Upload chunk failed before Runtime accepted the object."));
+      xhr.onerror = () => reject(new Error(say.english("creator.upload_chunk_failed_before_runtime_accepted")));
       xhr.onload = () => {
         const envelope = parseEnvelope(xhr.responseText || "");
         if (xhr.status < 200 || xhr.status >= 300 || envelope.status === "error") {
@@ -4236,12 +3801,40 @@ function bootCreatorApp() {
   function uploadFailureMessage(xhr, envelope) {
     const body = String(envelope.message || envelope.error || xhr.responseText || "");
     if (xhr.status === 413 || /request entity too large|nginx/i.test(body)) {
-      return "This file is too large for the current upload service.";
+      return say("creator.this_file_is_too_large_for_the_current_upload");
     }
-    return body || `Upload failed: ${xhr.status}`;
+    return body || say("creator.upload_failed_status", { status: xhr.status });
   }
+
+  return { boot, onFile, showResumeTarget, stop: () => publicIpfs?.cancel(), leaves, hasDraft };
+}
+
+async function bootInTab(opening) {
+  const { createTabClient } = await import("/apps/home/tab-client.js");
+  let app;
+  const client = createTabClient({ target: "creator", stop: () => app?.stop(), keeps: () => app.hasDraft() });
+  if (!await client.open((start) => { app = bootCreatorApp({ start, opening, client }); })) return;
+  const back = document.querySelector("#creator-back");
+  let asked = false;
+  let left = false;
+  window.addEventListener("beforeunload", (event) => {
+    if (!left && app.hasDraft()) event.preventDefault();
+  });
+  back.hidden = false;
+  back.addEventListener("click", async () => {
+    if (asked) return;
+    asked = true;
+    left = await app.leaves();
+    if (left) await client.done();
+    asked = false;
+  });
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {
-  bootCreatorApp();
+  const opening = window.top === window ? new URLSearchParams(window.location.hash.slice(1)).get("opening") : null;
+  if (opening === null) bootCreatorApp();
+  else bootInTab(opening).catch((error) => {
+    console.error("Creator could not start in its tab", error);
+    document.querySelector("#locked-shell").classList.remove("hidden");
+  });
 }

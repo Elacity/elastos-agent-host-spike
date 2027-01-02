@@ -1,0 +1,11 @@
+[package]
+name = "elastos-home-desk"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+publish = false
+description = "What Home's page and its desktop view say to each other, and the limits of both."
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

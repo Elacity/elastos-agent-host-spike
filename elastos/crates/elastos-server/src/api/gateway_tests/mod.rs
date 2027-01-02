@@ -253,12 +253,35 @@ async fn home_launch_refusal_before_token(
     serde_json::from_slice(&body).unwrap()
 }
 
+/// An app of Home whose files were changed is refused by its name, with what to
+/// do. A sign-in would not help, so the page must not ask for one.
 #[cfg(unix)]
 #[tokio::test]
-async fn home_launch_refuses_local_app_and_viewer_outside_the_signed_release() {
-    for (target, local) in [
-        (LIBRARY_CAPSULE_ID, LIBRARY_CAPSULE_ID),
-        ("gba-ucity", GBA_EMULATOR_CAPSULE_ID),
+async fn home_launch_names_an_app_whose_files_were_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path();
+    let state = test_state_without_source_mode(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &[LIBRARY_CAPSULE_ID]);
+    let manifest = data.join("capsules/library/capsule.json");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(manifest, bytes).unwrap();
+    let refusal =
+        home_launch_refusal_before_token(state, LIBRARY_CAPSULE_ID, StatusCode::FORBIDDEN).await;
+    assert_eq!(refusal["code"], "capsule_admission_refused");
+    assert_eq!(
+        refusal["message"],
+        "A part of Home was changed or is damaged: library. Close Home, then start it again. Home puts this part back by itself."
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_gives_a_web_page_no_right() {
+    for (target, local, status) in [
+        // It is not in the signed release either, and that comes first.
+        ("wallet", "wallet", StatusCode::FORBIDDEN),
+        ("gba-ucity", GBA_EMULATOR_CAPSULE_ID, StatusCode::CONFLICT),
     ] {
         let home = tempfile::tempdir().unwrap();
         let data = home.path();
@@ -273,15 +296,26 @@ async fn home_launch_refuses_local_app_and_viewer_outside_the_signed_release() {
         assert!(!crate::setup::capsule_component_has_release_identity(
             data, local
         ));
-        let refusal = home_launch_refusal_before_token(state, target, StatusCode::FORBIDDEN).await;
+        // An earlier version left both as pages.
+        let path = data.join("capsules").join(local).join("capsule.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let page = manifest.as_object_mut().unwrap();
+        for key in ["runtime_abi", "execution", "wit_interfaces"] {
+            page.remove(key);
+        }
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let refusal = home_launch_refusal_before_token(state, target, status).await;
+        if status == StatusCode::CONFLICT {
+            assert_eq!(refusal["code"], "app_is_a_web_page");
+            continue;
+        }
         assert_eq!(refusal["code"], "capsule_admission_refused");
+        let error = refusal["error"].as_str().unwrap();
         assert!(
-            refusal["error"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("{local} is not in the signed release")),
+            error.contains(&format!("{local} is not in the signed release")),
             "{refusal}"
         );
+        assert_eq!(refusal["message"], Value::Null, "nothing was changed");
     }
 }
 
@@ -395,8 +429,32 @@ async fn a_launch_looks_at_its_own_app_only_and_sees_every_change_to_it() {
     let first = readings(dir.path());
     assert!(home_launch_targets(dir.path()).len() >= 31);
     assert_eq!(readings(dir.path()) - first, 2);
-    // A page in a window needs no app Runtime, so nothing was checked for it.
-    assert!(crate::binaries::early_admission_test_steps::of(dir.path()).is_empty());
+}
+
+/// Each launch reads the whole package of its app once, and not less.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_checks_the_signed_package_once_and_the_next_one_checks_it_again() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path();
+    let state = test_state_without_source_mode(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(data, &[LIBRARY_CAPSULE_ID]);
+    let app = gateway_router(state);
+    let token = granted_home_app_token(data);
+    let checks = || crate::setup::browser_admission_judgments_under(data);
+    for _ in 0..2 {
+        let before = checks();
+        let (status, launched) = launch_from_home(&app, &token, LIBRARY_CAPSULE_ID).await;
+        assert_eq!(status, StatusCode::OK, "{launched}");
+        assert_eq!(checks() - before, 1);
+    }
+    let manifest = data.join("capsules/library/capsule.json");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(manifest, bytes).unwrap();
+    let (status, refused) = launch_from_home(&app, &token, LIBRARY_CAPSULE_ID).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["code"], "capsule_admission_refused");
 }
 
 /// A local component frame is not in the signed release. Its launch passes on
@@ -626,7 +684,8 @@ const GBA_EMULATOR_CAPSULE_ID: &str = "gba-emulator";
 fn test_browser_request(host: &'static str, origin: &'static str) -> axum::http::request::Builder {
     let request = Request::builder()
         .header(HOST, host)
-        .header("origin", origin);
+        .header("origin", origin)
+        .header("x-elastos-home-desktop", HOME_DESK_SHELL_ID);
     if origin == "null" {
         request
     } else {
@@ -646,6 +705,30 @@ fn owner_cli_home_launch_grant(data_dir: &std::path::Path, owner: &TestPasskeyAu
     )
     .unwrap();
     issue_home_cli_launch_grant_for_context(data_dir, &context).unwrap()
+}
+
+/// The owner's yes to this one command about Home's keys.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+fn owner_key_command_grant(
+    data_dir: &std::path::Path,
+    owner: &TestPasskeyAuthority,
+    command: KeyCommand,
+) -> String {
+    let context = home_launch_token_context_from_parts(
+        data_dir,
+        &owner.principal_id,
+        &owner.session_id,
+        Some(&owner.proof_binding_id),
+        &owner.grant_id,
+    )
+    .unwrap();
+    issue_home_projection_launch_token_with_context(
+        data_dir,
+        &command.resource(data_dir).unwrap(),
+        gateway_home_token::KEY_COMMAND_ACTOR,
+        &context,
+    )
+    .unwrap()
 }
 
 fn agent_home_token(data_dir: &std::path::Path) -> String {
@@ -713,22 +796,6 @@ fn home_entries_of_kind(notifications: &Value, kind: &str) -> Vec<Value> {
         .collect()
 }
 
-fn test_launch_token_from_route(route: &str) -> String {
-    let route = url::Url::parse("http://localhost")
-        .unwrap()
-        .join(route)
-        .expect("canonical capsule launch route");
-    url::form_urlencoded::parse(
-        route
-            .fragment()
-            .expect("launch authority must be in the URL fragment")
-            .as_bytes(),
-    )
-    .find(|(key, _)| key == "home_token")
-    .map(|(_, value)| value.into_owned())
-    .expect("launch route home token")
-}
-
 // These fixtures exercise effects after the owner has granted internet. Default
 // state and the #559 journey tests start without consent and use the real Inbox.
 fn granted_browser_internet(data: &std::path::Path) -> Arc<BrowserInternetService> {
@@ -744,6 +811,24 @@ fn granted_browser_internet(data: &std::path::Path) -> Arc<BrowserInternetServic
 
 pub(in crate::api) fn test_state(cache_dir: &std::path::Path) -> GatewayState {
     gateway_state_from_seed(cache_dir, true)
+}
+
+/// The same Home on a node of its own that reaches no other one: it can look
+/// for published apps, and there are none.
+#[cfg(unix)]
+pub(in crate::api) async fn with_a_node(
+    state: GatewayState,
+) -> (GatewayState, crate::carrier::CarrierNode) {
+    let home = state.data_dir.clone();
+    let (key, did) = elastos_identity::load_or_create_did(&home).unwrap();
+    let node = crate::carrier::start_isolated_carrier_node_with_registry(&key, &did, home, None);
+    let node = node.await.unwrap();
+    let carrier_endpoint = Some(node.endpoint.clone());
+    let state = GatewayState {
+        carrier_endpoint,
+        ..state
+    };
+    (state, node)
 }
 
 /// Publisher-trust proves a refused approval writes no config. That caller
@@ -811,7 +896,8 @@ impl Provider for LocalStoreFixture {
                 "data": base64::engine::general_purpose::STANDARD.encode(bytes),
             }}),
             None => {
-                json!({"status": "error", "code": "not_found", "message": "not in local store"})
+                json!({"status": "error", "code": "not_found",
+                    "message": "block was not found locally (offline)"})
             }
         })
     }
@@ -850,7 +936,7 @@ impl Provider for HolderFixture {
 /// Makes the gateway at `dir` a node that serves publisher content (a seed):
 /// only a seed answers the raw CID routes to callers without a session.
 fn serve_as_seed(dir: &std::path::Path) {
-    std::fs::create_dir_all(elastos_common::localhost::publisher_artifacts_path(dir)).unwrap();
+    crate::carrier::tests::serve_as_seed(dir);
 }
 
 /// Gateway state over the real Content provider, a local store holding
@@ -1091,7 +1177,7 @@ async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> Ga
     seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: false }))
         .await
         .unwrap();
     registry
@@ -1242,7 +1328,7 @@ async fn library_test_state_with_content(
     let registry = Arc::new(ProviderRegistry::new());
     if with_content {
         registry
-            .register_sub_provider("content", Arc::new(MockContentProvider))
+            .register_sub_provider("content", Arc::new(MockContentProvider { counted: false }))
             .await
             .unwrap();
     }
@@ -1295,7 +1381,7 @@ async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_source_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
-        .register_sub_provider("content", Arc::new(MockContentProvider))
+        .register_sub_provider("content", Arc::new(MockContentProvider { counted: false }))
         .await
         .unwrap();
     GatewayState {
@@ -1390,6 +1476,10 @@ fn install_browser_host_programs(data: &std::path::Path) {
     std::fs::create_dir_all(data.join("bin")).unwrap();
     std::fs::create_dir_all(data.join("config")).unwrap();
     for name in programs {
+        if components["external"][name]["platforms"][platform.as_str()]["extract_path"].is_string()
+        {
+            continue; // The test unpacked this one with files beside its program.
+        }
         let place = format!("bin/{name}");
         if !data.join(&place).exists() {
             crate::test_support::write_from_child(&data.join(&place), name.as_bytes(), 0o755);
@@ -1538,6 +1628,22 @@ async fn browser_engine_reconciliation_test_state(
     BrowserCloseCallRecorder,
     BrowserReconciliationCallRecorder,
 ) {
+    let exit = MockAttachedExitProvider {
+        relay_ipc_path: None,
+        stream_id: mock_attached_stream_id(cache_dir),
+    };
+    browser_engine_reconciliation_test_state_with_exit(cache_dir, failure, Arc::new(exit)).await
+}
+
+async fn browser_engine_reconciliation_test_state_with_exit(
+    cache_dir: &std::path::Path,
+    failure: MockDispatchedBrowserLaunchFailure,
+    exit: Arc<dyn Provider>,
+) -> (
+    GatewayState,
+    BrowserCloseCallRecorder,
+    BrowserReconciliationCallRecorder,
+) {
     seed_source_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
@@ -1545,16 +1651,7 @@ async fn browser_engine_reconciliation_test_state(
         .register_sub_provider("net", Arc::new(MockNetProvider))
         .await
         .unwrap();
-    registry
-        .register_sub_provider(
-            "exit",
-            Arc::new(MockAttachedExitProvider {
-                relay_ipc_path: None,
-                stream_id: mock_attached_stream_id(cache_dir),
-            }),
-        )
-        .await
-        .unwrap();
+    registry.register_sub_provider("exit", exit).await.unwrap();
     let close_calls = BrowserCloseCallRecorder::new();
     let reconciliation_calls = BrowserReconciliationCallRecorder::new();
     registry
@@ -1945,12 +2042,7 @@ async fn wallet_test_state_with_observer(
     #[cfg(unix)]
     crate::setup::release_closure_tests::sign_installed_route_capsules(
         cache_dir,
-        &[
-            SYSTEM_CAPSULE_ID,
-            "wallet",
-            "wallet-metamask",
-            "wallet-unisat",
-        ],
+        &[SYSTEM_CAPSULE_ID, "wallet"],
     );
     fixture
 }
@@ -2073,7 +2165,12 @@ mod agent_routes;
 #[cfg(all(unix, feature = "prototype-agents"))]
 mod agent_same_id;
 mod app_pass;
+mod app_pass_sale;
+#[cfg(unix)]
+mod app_services;
 mod assistant_workspace_v2;
+#[cfg(unix)]
+mod browser_app;
 mod browser_profile;
 mod browser_reconciliation;
 mod buy_offer;
@@ -2090,6 +2187,7 @@ mod custody;
 mod documents;
 mod esp;
 mod fee_replacement_route;
+mod file_viewer;
 #[cfg(unix)]
 mod found_app_installs;
 mod frontdoor;
@@ -2100,18 +2198,32 @@ mod gba;
 mod guest_leaves;
 mod home_agent;
 mod home_authority_inventory;
+#[cfg(unix)]
+mod home_away;
+mod home_desk;
 mod home_held_authority;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod home_key_store;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod home_lock;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
+mod home_opens_itself;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
 mod home_passphrase;
 pub(in crate::api) mod home_system;
+#[cfg(unix)]
+mod home_tab;
 mod home_view;
+mod identity_key;
 mod inbox_audit_rows;
+#[cfg(unix)]
+mod inbox_service;
 mod inspect;
 mod launch_open;
 mod launch_reads;
 mod library;
+#[cfg(unix)]
+mod library_service;
 mod listing_object;
 mod market_directory;
 mod marketplace;
@@ -2120,6 +2232,11 @@ mod model;
 mod model_installed_fixture;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod one_sign_in;
+#[cfg(unix)]
+mod outside_services;
+mod owned_copies;
+#[cfg(unix)]
+mod person_move;
 #[cfg(unix)]
 pub(crate) mod provider_install;
 #[cfg(unix)]
@@ -2137,6 +2254,7 @@ mod remote_engine;
 mod remote_model;
 #[cfg(unix)]
 pub(in crate::api) mod resident_launch;
+mod rights;
 mod room;
 mod s5_fences;
 #[cfg(test)]
@@ -2144,6 +2262,7 @@ pub(crate) mod seams;
 mod site_publication;
 #[cfg(unix)]
 mod sm_auth_ends;
+mod webspace_offers;
 // AUDIT-REPRO J2 (red tests, no fix).
 mod audit_j2_catalog;
 mod stab_s2_member_share_link_import;

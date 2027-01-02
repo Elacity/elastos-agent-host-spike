@@ -75,6 +75,45 @@ class RootHelperTests(unittest.TestCase):
                 tty.assert_called_once_with('/dev/tty', encoding='utf-8')
                 self.assertIn('Continue? [y/N]', output.getvalue())
 
+    def test_the_home_user_reads_what_root_leaves_whatever_the_umask(self):
+        # sudo adds the umask of whoever asked. Some keep all they make to themselves, and
+        # an earlier try left the folder so.
+        self.addCleanup(os.umask, os.umask(0o077))
+        payload = b"import os; made = os.umask(0); os.umask(made); print(oct(made))\n"
+        expected = hashlib.sha256(payload).hexdigest()
+        walk, verified_copy, real_open = ROOT.trusted_directory, ROOT.verified_copy, os.open
+        for action in ('install', 'setup'):
+            for earlier in (False, True):
+                with (self.subTest(action=action, earlier=earlier),
+                      tempfile.TemporaryDirectory() as temporary):
+                    root = Path(temporary)
+                    if earlier:
+                        (root / 'usr/local/lib/elastos').mkdir(parents=True, mode=0o700)
+                        for above in ('usr', 'usr/local', 'usr/local/lib'):
+                            (root / above).chmod(0o755)
+                    def fixture_open(path, *args, **kwargs):
+                        return real_open(temporary if path == '/' else path, *args, **kwargs)
+                    os.umask(0o077)
+                    # The walk and the copy run unchanged, with the fixture account as root.
+                    with (patch.object(ROOT.os, 'geteuid', return_value=0),
+                          patch.object(ROOT.os, 'open', side_effect=fixture_open),
+                          patch.object(ROOT, 'trusted_directory',
+                                       side_effect=lambda path, _: walk(path, os.getuid())),
+                          patch.object(ROOT, 'verified_copy', side_effect=lambda *given:
+                                       verified_copy(*given[:-1], os.getuid())),
+                          patch.object(sys, 'argv',
+                                       ['bootstrap', expected, 'fixture', temporary, action]),
+                          patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(payload))),
+                          patch('builtins.open', return_value=io.StringIO()),
+                          patch.object(sys, 'stdout', io.StringIO()) as output):
+                        ROOT.main()
+                    for made in ('usr', 'usr/local', 'usr/local/lib', 'usr/local/lib/elastos'):
+                        self.assertEqual((root / made).stat().st_mode & 0o777, 0o755, made)
+                    helper = root / ROOT.ROOT_HELPER.strip('/')
+                    self.assertEqual(helper.stat().st_mode & 0o777, 0o644)
+                    # The setup itself makes more, and starts with the same umask.
+                    self.assertEqual(output.getvalue(), '0o22\n' if action == 'setup' else '')
+
     def test_copy_accepts_only_admitted_bytes_and_replaces_stale_root_copy(self):
         for existing in (None, b'stale root helper'):
             with self.subTest(existing=existing), tempfile.TemporaryDirectory() as temporary:

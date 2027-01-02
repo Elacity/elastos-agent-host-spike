@@ -31,18 +31,31 @@ export function applyPhoneViewport(phone, doc = document) {
 // Height of the soft keyboard (or any other visual-viewport occlusion) in CSS
 // px. The layout viewport keeps its height while the visual viewport shrinks
 // and may scroll; the difference is what covers the bottom of the page. A
-// pinch-zoomed viewport also shrinks without anything covering the page, so
-// while zoomed there is no inset to report.
+// pinch-zoomed viewport shows fewer px of the page without anything covering it,
+// so there its height counts as often as the page is enlarged. Where the person
+// looks meanwhile moves nothing. A browser may round the height, and may count
+// innerHeight as zoomed too; the root element keeps the height of the page.
 export function keyboardInset(view = window) {
   const visual = view.visualViewport;
   if (!visual || !Number.isFinite(visual.height) || !Number.isFinite(view.innerHeight)) {
     return 0;
   }
   if (Number.isFinite(visual.scale) && visual.scale > 1.01) {
-    return 0;
+    const whole = Math.max(view.innerHeight, view.document?.documentElement?.clientHeight || 0);
+    const covered = Math.round(whole - visual.height * visual.scale);
+    return covered > visual.scale ? covered : 0;
   }
   const offsetTop = Number.isFinite(visual.offsetTop) ? visual.offsetTop : 0;
   return Math.max(0, Math.round(view.innerHeight - visual.height - offsetTop));
+}
+
+/** Brings the field that a person writes in into sight, after its place has become
+    lower. What Home draws in a tree of its own, such as This Home or the screen of
+    an app, has its field inside that tree: the page itself knows only the tree. */
+export function showField(page) {
+  let field = page?.activeElement;
+  while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+  if (field && field !== page.body) field.scrollIntoView?.({ block: "nearest" });
 }
 
 // Posts the inset whenever it changes, and again when the shell frame loads
@@ -50,16 +63,16 @@ export function keyboardInset(view = window) {
 // take it, so the next change or load retries. Returns an unbind.
 export function bindKeyboardInsetRelay({ post, frame = null, view = window }) {
   let delivered = null;
-  // The app panel lies on this page, not in the shell's frame, so it reads the
-  // same height here, and keeps the field that is being typed in in sight.
+  // What Home itself has on this page, such as the app panel, reads the same height
+  // here and keeps its field in sight. The desktop does that for its own places once
+  // they have become lower (gui/desk/mount.js).
   const page = view.document;
   let applied = null;
   const apply = (inset) => {
     if (inset === applied || !page?.documentElement?.style) return;
     applied = inset;
     page.documentElement.style.setProperty("--home-keyboard-inset", `${inset}px`);
-    const field = page.activeElement;
-    if (inset > 0 && field?.closest?.("#home-v2-frame")) field.scrollIntoView({ block: "nearest" });
+    if (inset > 0 && !page.activeElement?.closest?.("#home-desktop")) showField(page);
   };
   const relay = () => {
     const inset = keyboardInset(view);

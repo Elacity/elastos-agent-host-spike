@@ -9,7 +9,9 @@
   },
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
-  "bus_contract": "elastos:bus@2.0.0",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5"
+  },
   "execution": "component",
   "author": "elastos",
   "entrypoint": "helper.component.wasm",
@@ -22,12 +24,79 @@
       "methods": [
         {
           "id": "task.plan",
-          "description": "Hand the owner a plan that reads the task, asks the owner's model and writes one draft",
+          "description": "Give the owner a plan for a draft. If approved, the chosen model can receive the task and charge for use. The plan deletes nothing.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
           "resource": "localhost://inspect/submit_agent_plan",
-          "operation": "submit_agent_plan"
+          "operation": "submit_agent_plan",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {"scheme": {"type": "string"}, "operation": {"type": "string"}, "request": {"type": "object"}},
+                  "required": ["scheme", "operation", "request"],
+                  "additionalProperties": false
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "examples": [
+                  [
+                    {
+                      "scheme": "localhost",
+                      "operation": "read",
+                      "request": {"path": "localhost://UsersAI/self/Documents/task.txt"}
+                    },
+                    {
+                      "scheme": "model",
+                      "operation": "ask",
+                      "request": {"question": "Write a draft", "from_steps": [1]}
+                    },
+                    {
+                      "scheme": "localhost",
+                      "operation": "write",
+                      "request": {
+                        "path": "localhost://UsersAI/self/Documents/draft-abcdefgh.md",
+                        "content": {"from_step": 2}
+                      }
+                    }
+                  ]
+                ],
+                "description": "Read task.txt, ask the chosen model and write a new draft, in order."
+              }
+            },
+            "required": ["steps"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "schema": {"type": "string"},
+              "status": {"type": "string"},
+              "plan_id": {"type": "string"},
+              "request_ids": {"type": "array", "items": {"type": "string"}},
+              "steps": {"type": "array", "items": {"type": "object"}},
+              "id": {"type": "string"},
+              "principal_id": {"type": "string"},
+              "requester_id": {"type": "string"},
+              "created_at": {"type": "integer", "minimum": 0}
+            },
+            "required": [
+              "schema",
+              "status",
+              "plan_id",
+              "request_ids",
+              "steps",
+              "id",
+              "principal_id",
+              "requester_id",
+              "created_at"
+            ],
+            "additionalProperties": false
+          }
         }
       ]
     }
@@ -57,6 +126,5 @@
     "memory_mb": 16,
     "gpu": false,
     "model_tokens": 100000000
-  },
-  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28"
+  }
 }

@@ -33,6 +33,7 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use elastos_common::test_process::TestCommand as _;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
@@ -267,7 +268,7 @@ int main(int count, char **words) {
             .arg(format!("-DREPORT={:?}", self.kubo_report()))
             .args(["-pthread", "-o"])
             .args([&program, &source])
-            .status()
+            .test_status()
             .unwrap();
         assert!(built.success());
         fs::read(&program).unwrap()
@@ -456,6 +457,15 @@ int main(int count, char **words) {
             let path = self.data.join(format!("libexec/{name}/bin/{name}"));
             write(&path, &program, 0o755);
             std::os::unix::fs::symlink(&path, self.data.join("bin").join(name)).unwrap();
+            // Beside the program: one more file, and the package's list of both.
+            let root = self.data.join(format!("libexec/{name}"));
+            write(&root.join("lib/part"), name.as_bytes(), 0o644);
+            let list = serde_json::to_vec(&json!({"files": [
+                {"path": format!("bin/{name}"), "sha256": hex_sha(&program), "size": program.len()},
+                {"path": "lib/part", "sha256": hex_sha(name.as_bytes()), "size": name.len()},
+            ]}))
+            .unwrap();
+            write(&root.join("_elastos_object.json"), &list, 0o644);
             let archive = format!("the archive {name} came in").into_bytes();
             rows.push((
                 name,
@@ -463,6 +473,7 @@ int main(int count, char **words) {
                     "install_path": format!("libexec/{name}"), "extract_path": name,
                     "binary_path": format!("bin/{name}"), "size": archive.len(),
                     "checksum": format!("sha256:{}", hex_sha(&archive)), "cid": raw_cid(&archive),
+                    "files_checksum": format!("sha256:{}", hex_sha(&list)),
                     "executable_checksum": format!("sha256:{}", hex_sha(&program))}),
             ));
         }
@@ -744,7 +755,7 @@ fn with_change(path: &Path, change: impl FnOnce(&Path), check: impl FnOnce()) {
         let status = Command::new("cp")
             .arg("-Rp")
             .args([path, &kept])
-            .status()
+            .test_status()
             .unwrap();
         assert!(status.success());
     } else if path.exists() {
@@ -754,7 +765,10 @@ fn with_change(path: &Path, change: impl FnOnce(&Path), check: impl FnOnce()) {
     let shelf = tempfile::tempdir().unwrap();
     let aside = shelf.path().join("kept");
     if kept.exists() {
-        let status = Command::new("mv").args([&kept, &aside]).status().unwrap();
+        let status = Command::new("mv")
+            .args([&kept, &aside])
+            .test_status()
+            .unwrap();
         assert!(status.success());
     }
     change(path);
@@ -767,7 +781,7 @@ fn with_change(path: &Path, change: impl FnOnce(&Path), check: impl FnOnce()) {
     if aside.exists() {
         let status = Command::new("mv")
             .args([&aside, &path.to_path_buf()])
-            .status()
+            .test_status()
             .unwrap();
         assert!(status.success());
     }
@@ -804,7 +818,7 @@ fn a_component_is_refused_on_every_install_and_start_route() {
     let copied = Command::new("cp")
         .arg("-Rp")
         .args([&folder, &source])
-        .status()
+        .test_status()
         .unwrap();
     assert!(copied.success());
     let cid = home.cids["member"].clone();
@@ -1433,6 +1447,18 @@ fn the_browser_adapter_starts_only_with_the_host_programs_of_the_release() {
                 "{name} is missing or differs from its signed release digest"
             ))
         });
+    }
+    // What came with a program is part of it. The refusal names both.
+    for name in ["node", "python3", "turnserver", "debugfs"] {
+        let said = format!("{name} is missing or differs from its signed release digest: lib/");
+        let beside = home.data.join(format!("libexec/{name}/lib/part"));
+        with_change(&beside, flip, || {
+            refuses(&format!("{said}part was changed"))
+        });
+        let more = beside.with_file_name("more");
+        write(&more, b"", 0o644);
+        refuses(&format!("{said}more was added"));
+        fs::remove_file(more).unwrap();
     }
     // The same bytes at another path: only the link is wrong.
     let planted = home.root().join("planted-node");

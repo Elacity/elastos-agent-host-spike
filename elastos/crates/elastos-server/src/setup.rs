@@ -31,6 +31,12 @@ pub(crate) use browser_config::repair_browser_host_components_for_open;
 pub(crate) use browser_config::upgrade_local_exit_paths_for_platform;
 pub use browser_config::{
     browser_available, runtime_socket_path, upgrade_local_exit_paths, upgrade_vm_control_paths,
+    ToolsRead as BrowserToolsRead,
+};
+pub(crate) use browser_config::{
+    names_own_engine as names_own_browser_engine,
+    own_engine_selected as own_browser_engine_selected, BrowserToolRefused,
+    START_HOME_AGAIN as BROWSER_NEEDS_A_START,
 };
 #[cfg(unix)]
 pub(crate) use catalogue_release_cache::catalogue_release_signers;
@@ -43,10 +49,16 @@ mod browser_linux;
 #[cfg(windows)]
 #[path = "setup/browser_linux_windows.rs"]
 mod browser_linux;
+#[cfg(unix)]
+mod browser_tools;
+#[cfg(all(test, unix))]
+pub(crate) use browser_config::tests::unpack_tool as unpack_browser_tool;
 #[cfg(all(test, unix))]
 pub(crate) use browser_linux::KVM_MESSAGE as BROWSER_KVM_MESSAGE;
 #[cfg(all(test, unix))]
 pub(crate) use browser_linux::SETUP_MESSAGE as BROWSER_SETUP_MESSAGE;
+#[cfg(all(test, unix))]
+pub(crate) use browser_tools::times_read as browser_file_times_read;
 #[cfg(unix)]
 mod browser_vm_image;
 #[cfg(windows)]
@@ -75,17 +87,19 @@ pub(crate) use browser_vm_image::start_background_verification as start_browser_
 pub(crate) use browser_vm_image::verified_launch_image;
 
 /// Every Browser host program a local Engine starts is this Home's signed
-/// release copy. Returns the Engine selection that was checked.
+/// release copy. Returns the Engine selection that was checked. What `read` holds
+/// already is not read again.
 pub fn admit_browser_host_programs(
     data: &Path,
     platform: &str,
+    read: &BrowserToolsRead,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     #[cfg(unix)]
-    return browser_config::admit_host_programs(data, platform);
+    return browser_config::admit_host_programs(data, platform, read);
     #[cfg(not(unix))]
     {
-        let _ = (data, platform);
-        anyhow::bail!("Browser host programs are unavailable on this platform")
+        let _ = (data, platform, read);
+        anyhow::bail!(say!("cli.browser_host_programs_are_unavailable_on_this"))
     }
 }
 
@@ -93,10 +107,13 @@ pub fn admit_browser_host_programs(
 /// makes the host programs run. The Engine keeps the selection it was started
 /// with, so a selection that is gone or empty by now refuses it: there is
 /// nothing left to hold it to.
-pub(crate) async fn admit_browser_host_use(data: &Path) -> anyhow::Result<()> {
-    let data = data.to_path_buf();
+pub(crate) async fn admit_browser_host_use(
+    data: &Path,
+    read: &BrowserToolsRead,
+) -> anyhow::Result<()> {
+    let (data, read) = (data.to_path_buf(), read.clone());
     let admitted = tokio::task::spawn_blocking(move || {
-        let selection = admit_browser_host_programs(&data, &detect_platform())?;
+        let selection = admit_browser_host_programs(&data, &detect_platform(), &read)?;
         let named = selection
             .as_ref()
             .and_then(|selection| selection["adapters"].as_array())
@@ -122,7 +139,23 @@ pub(crate) mod local_model_engine_receipt;
 #[cfg(windows)]
 #[path = "setup/local_model_engine_receipt_windows.rs"]
 pub(crate) mod local_model_engine_receipt;
+#[cfg(unix)]
+mod one_check;
+mod replacement;
+#[cfg(all(test, unix))]
+pub(crate) use replacement::copy_dir_recursive;
+pub(crate) use replacement::{atomic_copy_dir, remove_tree};
+use replacement::{
+    refuse_reserved_install_targets, remove_replacement_leftovers, REPLACEMENT_SUFFIX,
+};
+#[cfg(unix)]
+use replacement::{
+    remove_path, replace_directory, replacement_leftovers, stage_local_model_engine,
+};
+#[cfg(unix)]
+pub(crate) use replacement::{remove_replacement_leftover, replacement_scratch};
 mod progress;
+use progress::components_summary;
 #[cfg(all(test, unix))]
 pub(crate) mod release_closure_tests;
 mod release_lists;
@@ -471,7 +504,7 @@ pub async fn run_with_data_dir(
     media_tools_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     if media_tools_dir.is_some() && !prerequisites_only {
-        anyhow::bail!("--media-tools-dir requires --prerequisites-only");
+        anyhow::bail!(say!("cli.media_tools_dir_requires_prerequisites_only"));
     }
     let _writer = if list {
         None
@@ -490,10 +523,10 @@ pub async fn run_with_data_dir(
     };
     let platform = detect_platform();
     // First, so a slow or blocked connection below never starts in silence.
-    eprintln!(
-        "ElastOS v{} — setup for {}",
-        env!("ELASTOS_VERSION"),
-        platform
+    tell_error!(
+        "cli.elastos_v_env_setup_for_platform",
+        env = env!("ELASTOS_VERSION"),
+        platform = platform
     );
     let signed_setup = if list {
         None
@@ -513,6 +546,10 @@ pub async fn run_with_data_dir(
         return Ok(());
     }
     remove_replacement_leftovers(&data_dir, &manifest, &platform)?;
+    #[cfg(unix)]
+    if let Some(source) = installed_release_source(&data_dir)? {
+        remove_cut_update(&data_dir, Path::new(&source.install_path));
+    }
 
     let selected_profile = profile.as_deref().or({
         if with.is_empty() {
@@ -523,11 +560,15 @@ pub async fn run_with_data_dir(
     });
 
     if selected_profile == Some(DEFAULT_SETUP_PROFILE) {
-        println!("Installing Home.");
+        tell!("cli.installing_home");
         println!();
     }
 
     let mut components = resolve_components(&manifest, selected_profile, &with, &without)?;
+    if signed_setup.is_some() && selected_profile.is_some() {
+        let beside = stale_beside_profile(&manifest, &data_dir, &platform, &components);
+        components.extend(beside.into_iter().filter(|name| !without.contains(name)));
+    }
     skip_unsupported_local_engine(&mut components, || verify_arm64_model_host(&platform))?;
 
     if components.iter().any(|name| name == browser_vm_image::NAME) {
@@ -546,8 +587,8 @@ pub async fn run_with_data_dir(
     }
 
     if components.is_empty() {
-        println!("No components selected.");
-        println!("Use --with <component> to add components, or --list to see available profiles/components.");
+        tell!("cli.no_components_selected");
+        tell!("cli.use_with_to_add_components_or_list_to_see");
         return Ok(());
     }
 
@@ -575,7 +616,7 @@ pub async fn run_with_data_dir(
     )
     .await?;
     if prerequisites_only {
-        println!("Selected component prerequisites are ready.");
+        tell!("cli.selected_component_prerequisites_are_ready");
         return Ok(());
     }
 
@@ -669,7 +710,7 @@ pub async fn run_with_data_dir(
             let note = platform_info
                 .note
                 .as_deref()
-                .unwrap_or("Source build required");
+                .unwrap_or(say!("cli.source_build_required"));
             line.note(&format!("skipped: {note}"));
             skipped_count += 1;
             continue;
@@ -690,7 +731,7 @@ pub async fn run_with_data_dir(
                 let note = platform_info
                     .note
                     .as_deref()
-                    .unwrap_or("Local source file not found");
+                    .unwrap_or(say!("cli.local_source_file_not_found"));
                 line.note(&format!(
                     "skipped: {} (expected: {})",
                     note,
@@ -788,40 +829,19 @@ pub async fn run_with_data_dir(
 
     println!();
     if !stamped.is_empty() {
-        println!(
-            "Stamped installed manifest checksums: {}",
-            stamped.join(", ")
+        tell!(
+            "cli.stamped_installed_manifest_checksums_stamped",
+            stamped = stamped.join(", ")
         );
     }
-    println!(
-        "Done. {} installed, {} skipped in {}.",
-        installed_count,
-        skipped_count,
-        progress::format_elapsed(setup_started.elapsed())
+    tell!(
+        "cli.done_installed_count_installed_skipped_count",
+        installed_count = installed_count,
+        skipped_count = skipped_count,
+        elapsed = progress::format_elapsed(setup_started.elapsed())
     );
 
     Ok(())
-}
-
-/// The setup summary line names every byte setup downloads, Browser's included.
-fn components_summary(
-    selected: usize,
-    to_install: usize,
-    component_bytes: u64,
-    browser_bytes: u64,
-) -> String {
-    let size = match (component_bytes, browser_bytes) {
-        (0, 0) => String::new(),
-        (bytes, 0) => format!(" ({})", progress::format_size(bytes)),
-        (0, browser) => format!(" ({} for Browser)", progress::format_size(browser)),
-        (bytes, browser) => format!(
-            " ({} to download: {} for Home, {} for Browser)",
-            progress::format_size(bytes.saturating_add(browser)),
-            progress::format_size(bytes),
-            progress::format_size(browser)
-        ),
-    };
-    format!("Components: {selected} selected, {to_install} to install{size}")
 }
 
 /// True when the component loop in `run` skips this component before any
@@ -934,17 +954,13 @@ fn signed_components(
     Ok((descriptor, cid, size as usize))
 }
 
-/// install.sh replaces the program of a Home, and setup then fetches the
-/// components of the same release: between the two, Home cannot start. So a
-/// Home with the components of another release keeps its program until the
-/// source has handed the new ones over once. A Home that has them already, or
-/// none yet, does not wait for the source.
+/// Keep the verified list for setup before install.sh stops the old Home.
+/// Leave its active components.json in place until setup admits the release.
 pub async fn ask_source_before_replacing(
     data_dir: &Path,
     sources: &Path,
     release: &Path,
 ) -> anyhow::Result<()> {
-    use sha2::Digest as _;
     let Ok(installed) = fs::read(data_dir.join("components.json")) else {
         return Ok(());
     };
@@ -952,11 +968,9 @@ pub async fn ask_source_before_replacing(
     let beside = release.parent().unwrap_or(data_dir);
     let release: serde_json::Value = serde_json::from_slice(&fs::read(release)?)?;
     let (descriptor, cid, size) = signed_components(&release)?;
-    let is_signed = |bytes: &[u8]| {
-        let hash = hex::encode(sha2::Sha256::digest(bytes));
-        crate::installed_release::admit_descriptor(descriptor, &hash, bytes.len() as u64)
-    };
-    if is_signed(&installed).is_ok() || release_lists::kept(beside, descriptor, size) {
+    if release_lists::admit(descriptor, &installed).is_ok()
+        || release_lists::kept(beside, descriptor, size)
+    {
         return Ok(());
     }
     let sources: crate::sources::TrustedSourcesConfig =
@@ -964,19 +978,22 @@ pub async fn ask_source_before_replacing(
     let source = sources
         .default_source()
         .ok_or_else(missing_trusted_source_error)?;
-    println!("Asking the release source for the other parts of Home...");
+    tell!("cli.asking_the_release_source_for_the_other_parts");
     let asked = async {
         let client = setup_transport::CarrierClient::connect_trusted_source(source, 15).await?;
         let components = client.fetch_content_bounded(cid, size).await;
         client.close().await;
-        is_signed(&components?)
+        release_lists::keep(data_dir, source, descriptor, &components?)
     };
     asked.await.map_err(|error| {
         tracing::debug!("release source: {error:#}");
         anyhow::Error::msg(if crate::carrier::is_trusted_source_unreachable(&error) {
-            "The release source did not hand over the other parts of Home, so this installation was not changed. Some hotels, schools and offices block UDP port 4433, which ElastOS needs: use another connection, such as a phone hotspot, then run the installer again.".into()
+            say!("cli.the_release_source_did_not_hand_over_the").into()
         } else {
-            format!("Home could not take its other parts from the release source, so this installation was not changed. Run the installer again in a few minutes. If it says the same then, ask the people you got it from for their newest install command. The reason: {error}")
+            format!(
+                say!("cli.home_could_not_take_its_other_parts_from_the"),
+                error = error
+            )
         })
     })
 }
@@ -1097,17 +1114,22 @@ fn explicit_components_manifest_path() -> Option<PathBuf> {
 fn load_manifest_from_path(path: &Path) -> anyhow::Result<ComponentsManifest> {
     let content = fs::read_to_string(path).map_err(|e| {
         anyhow::anyhow!(
-            "Failed to read components.json at {}: {}",
-            path.display(),
-            e
+            say!("cli.failed_to_read_components_json_at_path_value"),
+            path = path.display(),
+            value = e
         )
     })?;
     parse_manifest_at(path, &content)
 }
 
 fn parse_manifest_at(path: &Path, content: &str) -> anyhow::Result<ComponentsManifest> {
-    serde_json::from_str(content)
-        .map_err(|e| anyhow::anyhow!("Invalid components.json at {}: {}", path.display(), e))
+    serde_json::from_str(content).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_components_json_at_path_value"),
+            path = path.display(),
+            value = e
+        )
+    })
 }
 
 fn data_dir() -> anyhow::Result<PathBuf> {
@@ -1142,16 +1164,7 @@ fn source_checkout_manifest_path(exe_path: &Path) -> Option<PathBuf> {
 }
 
 fn missing_manifest_message() -> String {
-    "components.json not found. Searched:\n  \
-     $ELASTOS_COMPONENTS_MANIFEST when set\n  \
-     ~/.local/share/elastos/components.json\n  \
-     <exe-dir>/components.json\n  \
-     <source-checkout>/components.json\n\n\
-     Source-built binaries are not self-contained installs.\n\
-     Use the published installer, run the binary from the repo checkout,\n\
-     set ELASTOS_COMPONENTS_MANIFEST to a generated manifest,\n\
-     or place components.json next to the binary or in ~/.local/share/elastos/."
-        .to_string()
+    say!("cli.components_json_not_found_searched_elastos").to_string()
 }
 
 /// The owner's explicit opt-in: `dev_mode = true` (a TOML bool) in a regular,
@@ -1183,12 +1196,7 @@ pub(crate) fn source_home_dev_mode(data_dir: &Path) -> bool {
 }
 
 pub(crate) fn missing_trusted_source_error() -> anyhow::Error {
-    anyhow::anyhow!(
-        "No trusted source configured.\n\
-         `elastos setup` installs the parts of Home from a trusted source.\n\
-         For a published install, run the stamped installer first.\n\
-         For a source checkout, set `dev_mode = true` in config.toml, or create your own trusted source or add one with `elastos source add ...`."
-    )
+    anyhow::anyhow!(say!("cli.no_trusted_source_configured_elastos_setup_2"))
 }
 
 /// The trusted source of this Home's installed signed release; `None` for a Home
@@ -1384,12 +1392,13 @@ fn verify_installed_component_bytes(
         );
     }
     if !file_matches_checksum(path, &entry.checksum)? {
-        anyhow::bail!(
+        let said = format!(
             "installed component '{}' at {} failed checksum verification against {}",
             name,
             path.display(),
             entry.manifest_path.display()
         );
+        return Err(crate::changed_part::Differs(said.into()).into());
     }
     Ok(())
 }
@@ -1498,8 +1507,12 @@ fn prepare_installed_component(
     manifest: &[u8],
 ) -> anyhow::Result<verified_executable::VerifiedExecutable> {
     let (path, checksum) = installed_component_pin(data_dir, name, path, manifest)?;
-    verified_executable::VerifiedExecutable::prepare(&path, &checksum)
-        .context("Installed component binary verification failed")
+    verified_executable::VerifiedExecutable::prepare(&path, &checksum).with_context(|| {
+        format!(
+            say!("cli.installed_component_name_binary_verification"),
+            name = name
+        )
+    })
 }
 
 /// Resolve the release-owned path and digest without making an executable copy.
@@ -1511,15 +1524,15 @@ fn installed_component_pin(
     manifest: &[u8],
 ) -> anyhow::Result<(PathBuf, String)> {
     let entry = installed_component_entry(data_dir, name, path, Some(manifest))
-        .context("Installed component manifest verification failed")?;
+        .context(say!("cli.installed_component_manifest_verification"))?;
     let checksum = if entry.platform_info.extract_path.is_some() {
         // The archive receipt is separate from the executable's bytes. The
         // held descriptor below makes the only executable byte check at start.
         if name == "home-cli" && path == entry.install_root.join("capsules/home-cli/bin/home-cli") {
             verify_home_cli_receipts(&entry)
-                .context("Installed component binary verification failed")?;
+                .context(say!("cli.installed_component_binary_verification"))?;
         } else if name != "node" {
-            anyhow::bail!("Installed component binary verification failed: installed archive executable has no signed digest");
+            anyhow::bail!(say!("cli.installed_component_binary_verification_2"));
         }
         signed_executable_checksum(&entry.platform_info)
             .ok_or_else(|| anyhow::anyhow!("installed archive executable has no signed digest"))?
@@ -1533,7 +1546,7 @@ fn installed_component_pin(
             .platform_info
             .install_path
             .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Node install path is missing"))?;
+            .ok_or_else(|| anyhow::anyhow!(say!("cli.node_install_path_is_missing")))?;
         let binary = entry.platform_info.binary_path.as_deref().unwrap_or("");
         anyhow::ensure!(
             resolved
@@ -1542,7 +1555,7 @@ fn installed_component_pin(
                     .canonicalize()?
                     .join(relative)
                     .join(binary),
-            "Node executable differs from its signed install path"
+            say!("cli.node_executable_differs_from_its_signed")
         );
         resolved.as_path()
     } else {
@@ -1590,7 +1603,7 @@ pub(crate) fn check_chain_restart(
     use elastos_runtime::provider::RestartFailure::{Final, Retry};
     let (pin, member) = checked_native_snapshot(data, "chain-provider", path).map_err(|error| {
         let folder = error.downcast_ref::<BundleRefusal>();
-        let read = error.to_string() == CHANGED_EXECUTABLE
+        let read = error.to_string().ends_with(CHANGED_EXECUTABLE)
             || folder.is_some_and(|refusal| refusal.code() == "bundle_cid_mismatch");
         let reason = format!("chain restart admission refused: {error:#}");
         if read {
@@ -1630,7 +1643,8 @@ pub(crate) fn checked_host_tool(
             installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
         anyhow::ensure!(
             path.is_file(),
-            "{name} is not installed. Run: elastos setup --with {name}"
+            say!("cli.name_is_not_installed_run_elastos_setup_with"),
+            name = name
         );
         let runtime = fs::canonicalize(&source.install_path)?;
         let (release, manifest) = crate::installed_release::read_signed_release(
@@ -1681,7 +1695,10 @@ fn checked_native_snapshot(
 )> {
     let source = installed_release_source(data_dir)?.ok_or_else(|| {
         if name.ends_with("-provider") {
-            anyhow::anyhow!("No trusted source configured. {name} requires a signed release.")
+            anyhow::anyhow!(
+                say!("cli.no_trusted_source_configured_name_requires_a"),
+                name = name
+            )
         } else {
             missing_trusted_source_error()
         }
@@ -1690,7 +1707,10 @@ fn checked_native_snapshot(
     let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
-    anyhow::ensure!(file_matches_checksum(&path, &checksum)?, CHANGED_EXECUTABLE);
+    anyhow::ensure!(
+        file_matches_checksum(&path, &checksum)?,
+        "{name}: {CHANGED_EXECUTABLE}"
+    );
     let member = admit_installed_native_component(
         data_dir,
         name,
@@ -1715,12 +1735,12 @@ fn verify_installed_component_with_entry(
         let file = fs::symlink_metadata(path)?;
         anyhow::ensure!(
             file.file_type().is_file(),
-            "Home CLI executable is not a regular file"
+            say!("cli.home_cli_executable_is_not_a_regular_file")
         );
         let executable_checksum = verify_home_cli_receipts(entry)?;
         anyhow::ensure!(
             bare_sha256(&compute_sha256_checksum(path)?) == bare_sha256(executable_checksum),
-            "Home CLI executable differs from its signed release digest"
+            say!("cli.home_cli_executable_differs_from_its_signed")
         );
         return Ok(());
     }
@@ -1781,16 +1801,28 @@ fn signed_executable_checksum(info: &PlatformInfo) -> Option<&str> {
     info.extra.get("executable_checksum")?.as_str()
 }
 
+/// The signed digest of the list of files that this package carries.
+#[cfg(unix)]
+fn signed_files_checksum(info: &PlatformInfo) -> Option<&str> {
+    info.extra.get("files_checksum")?.as_str()
+}
+
+/// Whether setup writes this file into the folder of an unpacked package.
+#[cfg(unix)]
+fn is_archive_receipt(name: &str) -> bool {
+    [CACHED_CID_FILE, CACHED_ARTIFACT_SHA_FILE].contains(&name)
+}
+
 fn verify_home_cli_receipts(entry: &InstalledComponentEntry) -> anyhow::Result<&str> {
     let bundle = entry.install_root.join("capsules/home-cli");
     let executable_checksum = signed_executable_checksum(&entry.platform_info)
-        .ok_or_else(|| anyhow::anyhow!("Home CLI signed executable digest is missing"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.home_cli_signed_executable_digest_is_missing")))?;
     // Older installs predate the archive receipt. Its presence is checked,
     // while the signed executable digest admits the held bytes either way.
     match read_artifact_sha256_receipt(&bundle) {
         Ok(receipt) => anyhow::ensure!(
             receipt == bare_sha256(&entry.checksum),
-            "Home CLI archive receipt differs from its signed release digest"
+            say!("cli.home_cli_archive_receipt_differs_from_its")
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -1946,9 +1978,9 @@ async fn ensure_browser_vm_image_in_context_for_platform(
         match browser_vm_image::signed_image(info) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                return Err(BrowserVmImageInvalid::new(anyhow::anyhow!(
-                    "Browser local Engine requires a signed VM image entry"
-                ))
+                return Err(BrowserVmImageInvalid::new(anyhow::anyhow!(say!(
+                    "cli.browser_local_engine_requires_a_signed_vm"
+                )))
                 .into())
             }
             Err(error) => return Err(BrowserVmImageInvalid::new(error).into()),
@@ -2021,7 +2053,7 @@ fn admit_browser_vm_image_release(
 ) -> anyhow::Result<AdmittedComponents> {
     match admit_installed_components(data_dir, context) {
         Ok(Some(admitted)) => Ok(admitted),
-        Ok(None) => anyhow::bail!("Browser local Engine requires an installed signed release"),
+        Ok(None) => anyhow::bail!(say!("cli.browser_local_engine_requires_an_installed")),
         Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
             admit_pre_records_browser_image(data_dir, context)
         }
@@ -2105,7 +2137,7 @@ fn admit_pre_records_browser_image(
     context: FirstPartyCarrierContext,
 ) -> anyhow::Result<AdmittedComponents> {
     let source = installed_release_source(data_dir)?
-        .context("Browser local Engine requires an installed signed release")?;
+        .context(say!("cli.browser_local_engine_requires_an_installed"))?;
     let writer = match context {
         FirstPartyCarrierContext::Runtime => Some(
             crate::install_transaction::acquire_installed_writer(data_dir)?.ok_or_else(|| {
@@ -2156,16 +2188,28 @@ pub async fn prepare_installed_home_media(data_dir: &Path) -> anyhow::Result<()>
     if crate::protected_content_runtime::protected_content_enabled(data_dir)
         && home_profile_includes_media(&admitted.manifest)
     {
-        prepare_selected_component_prerequisites(
+        let platform = detect_platform();
+        let mut wait = std::time::Duration::from_millis(500);
+        while let Err(error) = prepare_selected_component_prerequisites(
             data_dir,
             &admitted.manifest,
-            &detect_platform(),
+            &platform,
             &[String::from("media-provider")],
             None,
             &admitted.admission,
             FirstPartyCarrierContext::Runtime,
         )
-        .await?;
+        .await
+        {
+            // A tool that did not answer yet is not a broken one. Nobody waits
+            // here, so Home asks again, each time after a longer rest.
+            if !crate::protected_content_runtime::media_tool_gave_no_answer(&error) {
+                return Err(error);
+            }
+            tracing::info!("{error}; asking again in {wait:?}");
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(std::time::Duration::from_secs(60));
+        }
     }
     Ok(())
 }
@@ -2309,13 +2353,8 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
             .await
             .map_err(capsule_admission_error)?;
         if name == "browser" {
-            browser_config::ensure_host_components(
-                data_dir,
-                &manifest,
-                &platform,
-                FirstPartyCarrierContext::Runtime,
-            )
-            .await?;
+            browser_config::ensure_host_components_for_window(data_dir, &manifest, &platform)
+                .await?;
         }
         return Ok(CapsuleComponentEnsure {
             name: name.to_string(),
@@ -2343,7 +2382,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         admitted
             .as_ref()
             .is_none_or(|admitted| admitted.bytes == manifest_bytes),
-        "installed components differ from the signed release; run the installer again"
+        say!("cli.installed_components_differ_from_the_signed")
     );
 
     let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)
@@ -2379,13 +2418,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         );
     }
     if name == "browser" {
-        browser_config::ensure_host_components(
-            data_dir,
-            &manifest,
-            &platform,
-            FirstPartyCarrierContext::Runtime,
-        )
-        .await?;
+        browser_config::ensure_host_components_for_window(data_dir, &manifest, &platform).await?;
     }
 
     Ok(CapsuleComponentEnsure {
@@ -2561,7 +2594,7 @@ pub(crate) fn verify_installed_release_capsule(
     #[cfg(not(unix))]
     {
         let _ = (data_dir, name, dir);
-        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+        anyhow::bail!(say!("cli.signed_capsule_launch_verification_is"))
     }
 }
 
@@ -2683,7 +2716,10 @@ fn component_install_state_for_name(
             .and_then(|info| browser_vm_image::verify_installed(data_dir, info, &detect_platform()))
         {
             Ok(()) => InstallState::Installed,
-            Err(err) => InstallState::Stale(format!("Browser image set requires repair: {err}")),
+            Err(err) => InstallState::Stale(format!(
+                say!("cli.browser_image_set_requires_repair_err"),
+                err = err
+            )),
         };
     }
     #[cfg(unix)]
@@ -2981,14 +3017,23 @@ fn write_cache_metadata(
 ) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let _ = platform;
-    if !dest.is_dir() {
+    #[cfg(unix)]
+    let staged = dest
+        .parent()
+        .zip(dest.file_name())
+        .filter(|_| name == "llama-server")
+        .map(|(parent, leaf)| replacement_scratch(parent, leaf))
+        .filter(|scratch| scratch.is_dir());
+    #[cfg(not(unix))]
+    let staged: Option<PathBuf> = None;
+    if !dest.is_dir() && staged.is_none() {
         return Ok(());
     }
     if name == "home-cli" {
         let executable = dest.join("bin/home-cli");
         anyhow::ensure!(
             executable.is_file(),
-            "Home CLI executable missing from signed archive"
+            say!("cli.home_cli_executable_missing_from_signed")
         );
         fs::write(
             dest.join(CACHED_EXECUTABLE_SHA_FILE),
@@ -3007,21 +3052,39 @@ fn write_cache_metadata(
         })?;
         let (version, checksum, binary) =
             local_model_engine_receipt_args(component, platform_info.unwrap())?;
+        let tree = staged.as_deref().unwrap_or(dest);
         if platform == "linux-arm64" && platform_info.unwrap().release_path.is_some() {
             let executable_checksum = signed_executable_checksum(platform_info.unwrap())
                 .ok_or_else(|| {
-                    anyhow::anyhow!("ARM64 model engine signed executable digest is missing")
+                    anyhow::anyhow!(say!("cli.arm64_model_engine_signed_executable_digest"))
                 })?;
             let checked = elastos_runtime::provider::CheckedExecutable::pinned(
-                &dest.join(binary),
+                &tree.join(binary),
                 executable_checksum,
             )
             .map_err(anyhow::Error::msg)?;
             #[cfg(not(target_os = "linux"))]
-            let checked = checked.with_home_data_dir(dest);
-            probe_arm64_model_engine(&checked)?;
+            let checked = checked.with_home_data_dir(tree);
+            probe_arm64_model_engine(&checked, arm64_model_probe_timeout(staged.is_some()))?;
         }
-        local_model_engine_receipt::write(dest, version, platform, checksum, binary)?;
+        if staged.is_none()
+            && dest.is_dir()
+            && local_model_engine_receipt::verify(dest, version, platform, checksum, binary).is_ok()
+        {
+            let install_path = resolve_install_path(component, platform_info)
+                .ok_or_else(|| anyhow::anyhow!("local model engine install path is unavailable"))?;
+            protect_local_model_engine_install_parents(dest, install_path)?;
+            return Ok(());
+        }
+        local_model_engine_receipt::write(tree, version, platform, checksum, binary)?;
+        if let Some(scratch) = staged.as_deref() {
+            sync_path(scratch)?;
+            replace_directory(scratch, dest)?;
+            if let Some(parent) = dest.parent() {
+                sync_path(parent)?;
+            }
+            remove_path(scratch)?;
+        }
         let install_path = resolve_install_path(component, platform_info)
             .ok_or_else(|| anyhow::anyhow!("local model engine install path is unavailable"))?;
         protect_local_model_engine_install_parents(dest, install_path)?;
@@ -3092,7 +3155,7 @@ impl std::fmt::Display for LocalModelExecutionUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::UnsupportedHost => "admitted model host profile is unavailable",
-            Self::SourceEngineRequired => "This source-checkout Home has no local AI engine. On Linux, first build the qualified Ubuntu 22.04 bundle and set ELASTOS_LLAMA_AMD64_BUNDLE or ELASTOS_LLAMA_ARM64_BUNDLE to its archive. Then rerun scripts/setup-source-home.sh with SETUP_SOURCE_HOME_INSTALL_LLAMA_SERVER=1 to install it. The script prints the exact build command when the archive is missing.",
+            Self::SourceEngineRequired => say!("cli.this_source_checkout_home_has_no_local_ai"),
             Self::CatalogUpdated => "catalog changed during preparation",
         })
     }
@@ -3114,12 +3177,43 @@ fn local_model_engine_acquisition_refusal(
 #[cfg(any(all(target_os = "linux", target_arch = "aarch64"), all(test, unix)))]
 fn require_arm64_model_cpu_features(hwcap: u64) -> anyhow::Result<()> {
     if !arm64_model_cpu_features_available(hwcap) {
-        return Err(anyhow::anyhow!(
-            "ARM64 llama-server requires dot product and FP16 CPU features"
-        )
-        .context(LocalModelExecutionUnavailable::UnsupportedHost));
+        return Err(
+            anyhow::anyhow!(say!("cli.arm64_llama_server_requires_dot_product_and"))
+                .context(LocalModelExecutionUnavailable::UnsupportedHost),
+        );
     }
     Ok(())
+}
+
+/// Parts that no profile names and that this Home has from another release. A model
+/// brings the local AI engine like this. An update in System renews them, so the
+/// install command does too: else such a part stays, and this release refuses it.
+fn stale_beside_profile(
+    manifest: &ComponentsManifest,
+    data_dir: &Path,
+    platform: &str,
+    selected: &[String],
+) -> Vec<String> {
+    let mut beside: Vec<_> = manifest
+        .external
+        .iter()
+        .filter(|(name, component)| {
+            let info = resolve_platform_info(component, platform);
+            *name != browser_vm_image::NAME
+                && !selected.contains(name)
+                && info
+                    .is_some_and(|info| matches!(info.strategy.as_deref(), None | Some("prebuilt")))
+                && matches!(
+                    effective_component_install_state_for_name(
+                        manifest, data_dir, name, component, info, platform,
+                    ),
+                    InstallState::Stale(_)
+                )
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    beside.sort();
+    beside
 }
 
 /// A host without the engine's CPU profile still gets a working Home: setup
@@ -3137,7 +3231,7 @@ fn skip_unsupported_local_engine(
             if error.downcast_ref::<LocalModelExecutionUnavailable>()
                 == Some(&LocalModelExecutionUnavailable::UnsupportedHost) =>
         {
-            println!("Local AI is not supported on this device; skipping llama-server.");
+            tell!("cli.local_ai_is_not_supported_on_this_device");
             components.retain(|name| name != "llama-server");
             Ok(())
         }
@@ -3158,9 +3252,21 @@ pub(crate) fn verify_arm64_model_host(platform: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+fn arm64_model_probe_timeout(staged: bool) -> std::time::Duration {
+    if staged {
+        crate::update::INSTALLED_BINARY_VERSION_TIMEOUT
+    } else {
+        std::time::Duration::from_secs(10)
+    }
+}
+
+#[cfg(unix)]
 fn probe_arm64_model_engine(
     checked: &elastos_runtime::provider::CheckedExecutable,
+    timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
+    #[cfg(test)]
+    checked_bytes_swap_tests::PROBE_LIMIT.set(Some(timeout));
     let prepared = checked.verify_at_spawn().map_err(anyhow::Error::msg)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -3174,8 +3280,8 @@ fn probe_arm64_model_engine(
             fs::File::open(file)?.read_exact(&mut header)?;
             anyhow::ensure!(
                 arm64_model_elf_compatible(&header),
-                "ARM64 model engine bundle contains an incompatible ELF: {}",
-                file.display()
+                say!("cli.arm64_model_engine_bundle_contains_an"),
+                file = file.display()
             );
             Ok(())
         };
@@ -3193,7 +3299,10 @@ fn probe_arm64_model_engine(
             check_elf(&entry.path())?;
             libraries += 1;
         }
-        anyhow::ensure!(libraries > 0, "ARM64 model engine libraries are missing");
+        anyhow::ensure!(
+            libraries > 0,
+            say!("cli.arm64_model_engine_libraries_are_missing")
+        );
         let engine = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("engine path has no parent"))?;
@@ -3217,27 +3326,32 @@ fn probe_arm64_model_engine(
         prepared.configure_command(&mut command);
         let mut child =
             crate::install_transaction::retry_text_file_busy(|| command.as_std_mut().spawn())
-                .map_err(|error| anyhow::anyhow!("ARM64 model engine cannot start: {error}"))?;
-        let deadline = Instant::now() + Duration::from_secs(10);
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        say!("cli.arm64_model_engine_cannot_start_error"),
+                        error = error
+                    )
+                })?;
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
                 anyhow::ensure!(
                     status.success(),
-                    "ARM64 model engine or host libraries are incompatible"
+                    say!("cli.arm64_model_engine_or_host_libraries_are")
                 );
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("ARM64 model engine compatibility probe timed out");
+                anyhow::bail!(say!("cli.arm64_model_engine_compatibility_probe_timed"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let _ = prepared;
+        let _ = (prepared, timeout);
         Ok(())
     }
 }
@@ -3781,7 +3895,11 @@ fn write_install_cid_ledger(
 /// keeps no record.
 pub(crate) fn record_install_cid(data_dir: &Path, walked: &Path, dir: &Path) {
     if let Err(err) = write_install_cid(data_dir, walked, dir) {
-        eprintln!("  No install CID record for {} ({err:#})", dir.display());
+        tell_error!(
+            "cli.no_install_cid_record_for_dir_err",
+            dir = dir.display(),
+            err = format_args!("{:#}", err)
+        );
         if let Ok(record) = install_cid_record(dir) {
             let _ = fs::remove_file(record);
         }
@@ -3900,7 +4018,7 @@ pub(crate) fn write_recorded_receipts(
     let executable = dest.join("bin/home-cli");
     anyhow::ensure!(
         executable.is_file(),
-        "Home CLI executable missing from signed archive"
+        say!("cli.home_cli_executable_missing_from_signed")
     );
     fs::write(
         dest.join(CACHED_EXECUTABLE_SHA_FILE),
@@ -4084,7 +4202,7 @@ fn file_matches_checksum(path: &Path, expected: &str) -> anyhow::Result<bool> {
     let mut buf = [0u8; 8192];
 
     if let Some(expected_sha256) = expected.strip_prefix("sha256:") {
-        let digest = crate::running_executable::sha256_of_all(&mut file)?;
+        let digest = crate::running_executable::sha256_of_file(&mut file)?;
         return Ok(digest == expected_sha256.to_lowercase());
     }
 
@@ -4101,8 +4219,8 @@ fn file_matches_checksum(path: &Path, expected: &str) -> anyhow::Result<bool> {
     }
 
     anyhow::bail!(
-        "unknown checksum format for {}: expected sha256:... or sha512:...",
-        path.display()
+        say!("cli.unknown_checksum_format_for_path_expected"),
+        path = path.display()
     );
 }
 
@@ -4197,7 +4315,7 @@ fn compute_sha256_checksum(path: &Path) -> anyhow::Result<String> {
     let mut file = fs::File::open(path)?;
     Ok(format!(
         "sha256:{}",
-        crate::running_executable::sha256_of_all(&mut file)?
+        crate::running_executable::sha256_of_file(&mut file)?
     ))
 }
 
@@ -4342,10 +4460,10 @@ pub fn choose_host_trust_for_data_dir(
         HostTrustChoice::WciOperated => crate::host_trust::HostTrustModeV1::WciOperated,
     };
     choose_host_trust_mode(data_dir, mode, max_storage_bytes)?;
-    println!(
-        "Host trust set to {}. It takes effect when this Home next starts.",
-        match choice {
-            HostTrustChoice::Everyday => "everyday",
+    tell!(
+        "cli.host_trust_set_to_choice_it_takes_effect_when",
+        choice = match choice {
+            HostTrustChoice::Everyday => told!("cli.everyday"),
             HostTrustChoice::WciOperated => "wci-operated",
         }
     );
@@ -4363,9 +4481,7 @@ pub(crate) fn choose_host_trust_mode(
     let max_storage_bytes = match mode {
         crate::host_trust::HostTrustModeV1::WciOperated => match max_storage_bytes {
             Some(max) if max > 0 => Some(max),
-            _ => anyhow::bail!(
-                "a WCI-operated host needs a storage maximum: add --max-storage-bytes <bytes>"
-            ),
+            _ => anyhow::bail!(say!("cli.a_wci_operated_host_needs_a_storage_maximum")),
         },
         crate::host_trust::HostTrustModeV1::Everyday => None,
     };
@@ -4405,7 +4521,7 @@ fn install_release_collaboration_network(
 
 fn report_release_network(outcome: crate::collaboration_release_network::ReleaseNetworkOutcome) {
     if let Some(line) = outcome.summary_line() {
-        println!("{line}");
+        println!("{}", crate::words::again(line));
     }
 }
 
@@ -4439,7 +4555,10 @@ pub(crate) fn install_signed_model_catalog(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
     }
-    println!("Installed signed model catalog: {}", dest.display());
+    tell!(
+        "cli.installed_signed_model_catalog_dest",
+        dest = dest.display()
+    );
     Ok(())
 }
 
@@ -4458,7 +4577,7 @@ pub(crate) fn install_signed_model_catalog(
     }
 }
 
-const MODEL_CATALOG_UNAVAILABLE: &str = "The signed model catalogue for this release could not be fetched from the release source. Nothing was changed. Check that this computer is online, then try again.";
+const MODEL_CATALOG_UNAVAILABLE: &str = say!("cli.the_signed_model_catalogue_for_this_release_2");
 
 /// Installed custody keeps the pinned signed snapshot; offer discovery checks expiry
 /// at the current time.
@@ -4523,7 +4642,8 @@ pub(crate) enum CatalogueRepair<'a> {
     Optional,
 }
 
-const MODEL_CATALOG_UNAVAILABLE_FOR_LOCAL_AI: &str = "The signed model catalogue for Local AI could not be fetched from the release source. Home starts without it. Check that this computer is online, then try again.";
+const MODEL_CATALOG_UNAVAILABLE_FOR_LOCAL_AI: &str =
+    say!("cli.the_signed_model_catalogue_for_local_ai_could_2");
 
 /// The pinned catalogue by CID, verified and written owner-only. The caller holds
 /// the installation writer.
@@ -4683,7 +4803,11 @@ pub(crate) struct AppsNotListed(String);
 #[cfg(unix)]
 impl std::fmt::Display for AppsNotListed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "These apps do not open, because Home could not write them into its list of installed apps: {}", self.0)
+        write!(
+            f,
+            say!("cli.these_apps_do_not_open_because_home_could_not"),
+            value = self.0
+        )
     }
 }
 
@@ -4737,9 +4861,9 @@ pub(crate) async fn repair_installed_support(
                 },
             };
             if restored {
-                println!(
-                    "  Restored the signed model catalogue for this release: {}",
-                    dest.display()
+                tell!(
+                    "cli.restored_the_signed_model_catalogue_for_this",
+                    dest = dest.display()
                 );
             }
         }
@@ -4759,9 +4883,9 @@ pub(crate) async fn repair_installed_support(
     ))
     .await?;
     if !repaired.is_empty() {
-        println!(
-            "  Repaired installed support from this release: {}",
-            repaired.join(", ")
+        tell!(
+            "cli.repaired_installed_support_from_this_release",
+            repaired = repaired.join(", ")
         );
     }
     #[cfg(unix)]
@@ -4812,7 +4936,7 @@ pub(crate) async fn stage_model_catalog(
 // ── List mode ───────────────────────────────────────────────────────
 
 fn list_components(manifest: &ComponentsManifest, data_dir: &Path, platform: &str) {
-    println!("Platform: {}", platform);
+    tell!("cli.platform_platform", platform = platform);
     println!();
     println!("Components:");
 
@@ -4888,10 +5012,12 @@ fn resolve_components(
             profile_name != "browser-host",
             "browser-host is installed automatically"
         );
-        let profile = manifest
-            .profiles
-            .get(&profile_name)
-            .ok_or_else(|| anyhow::anyhow!("Unknown profile: {}", profile_name))?;
+        let profile = manifest.profiles.get(&profile_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                say!("cli.unknown_profile_profile_name"),
+                profile_name = profile_name
+            )
+        })?;
         // Setup reads each selected name from `external`, whose keys passed
         // the release name rule, so a profile names only those keys.
         if let Some(name) = profile
@@ -4909,7 +5035,7 @@ fn resolve_components(
     // Add --with components
     for name in with {
         if !manifest.external.contains_key(name) {
-            anyhow::bail!("Unknown component: {}", name);
+            anyhow::bail!(say!("cli.unknown_component_name"), name = name);
         }
         if !components.contains(name) {
             components.push(name.clone());
@@ -4919,7 +5045,7 @@ fn resolve_components(
     // Remove --without components (validate names first)
     for name in without {
         if !manifest.external.contains_key(name) {
-            anyhow::bail!("Unknown component in --without: {}", name);
+            anyhow::bail!(say!("cli.unknown_component_in_without_name"), name = name);
         }
     }
     components.retain(|c| !without.contains(c));
@@ -4951,16 +5077,20 @@ async fn prepare_selected_component_prerequisites(
         }
         let name = "media-tools";
         let component = manifest.external.get(name).ok_or_else(|| {
-            anyhow::anyhow!("Home media-tools component is missing; run the installer again")
+            anyhow::anyhow!(say!("cli.home_media_tools_component_is_missing_run_the"))
         })?;
-        let info = resolve_platform_info(component, platform)
-            .ok_or_else(|| anyhow::anyhow!("Home media-tools are unavailable for {platform}"))?;
+        let info = resolve_platform_info(component, platform).ok_or_else(|| {
+            anyhow::anyhow!(
+                say!("cli.home_media_tools_are_unavailable_for_platform"),
+                platform = platform
+            )
+        })?;
         if resolve_install_path(component, Some(info)) != Some("tools/media-tools")
             || info.extract_path.as_deref() != Some("media-tools")
             || info.strategy.is_some()
             || info.release_path.as_deref().is_none_or(str::is_empty)
         {
-            anyhow::bail!("Home media-tools require a managed release archive");
+            anyhow::bail!(say!("cli.home_media_tools_require_a_managed_release"));
         }
         required_release_artifact_checksum(name, info)?;
         #[cfg(unix)]
@@ -4978,7 +5108,7 @@ async fn prepare_selected_component_prerequisites(
             component_install_state(data_dir, component, Some(info)),
             InstallState::Installed
         ) {
-            println!("Prerequisite for media-provider:");
+            tell!("cli.prerequisite_for_media_provider");
             println!();
             let line = progress::ComponentProgress::new(
                 progress::OutputMode::detect(),
@@ -5017,7 +5147,7 @@ async fn prepare_selected_component_prerequisites(
         };
         prepare_runtime_media_provider_prerequisite(data_dir, &managed_tools, trust)?;
     } else if supplied_tools.is_some() {
-        anyhow::bail!("--media-tools-dir requires media-provider selection");
+        anyhow::bail!(say!("cli.media_tools_dir_requires_media_provider"));
     }
     Ok(())
 }
@@ -5028,8 +5158,6 @@ fn signed_media_tool_digests(
     archive: &[u8],
     extract_path: &str,
 ) -> anyhow::Result<crate::protected_content_runtime::SignedMediaToolDigests> {
-    use sha2::Digest as _;
-
     const MAX_TOOL_BYTES: u64 = 512 << 20;
     let mut ffmpeg = None;
     let mut ffprobe = None;
@@ -5050,13 +5178,13 @@ fn signed_media_tool_digests(
             "signed media-tools archive has an unexpected {}",
             path.display()
         );
-        let mut hasher = sha2::Sha256::new();
+        let mut hasher = crate::running_executable::Sha256Stream::new();
         let copied = std::io::copy(&mut entry.take(MAX_TOOL_BYTES + 1), &mut hasher)?;
         anyhow::ensure!(
             copied <= MAX_TOOL_BYTES,
             "signed media-tools archive entry is too large"
         );
-        *slot = Some(<[u8; 32]>::from(hasher.finalize()));
+        *slot = Some(hasher.finish());
     }
     match (ffmpeg, ffprobe) {
         (Some(ffmpeg), Some(ffprobe)) => {
@@ -5151,9 +5279,9 @@ fn valid_release_artifact_checksum<'a>(
         Ok(checksum)
     } else {
         anyhow::bail!(
-            "Unknown checksum format for {}: {}. Expected sha256:... or sha512:...",
-            name,
-            checksum
+            say!("cli.unknown_checksum_format_for_name_checksum"),
+            name = name,
+            checksum = checksum
         );
     }
 }
@@ -5264,9 +5392,7 @@ fn storage_engine_advice(name: &str, error: anyhow::Error) -> anyhow::Error {
     if name != STORAGE_ENGINE {
         return error;
     }
-    error.context(
-        "The update could not get kubo, the program that keeps the files this Home stores and shares. Your files are still there. Check that this computer is online, then run `elastos update` again.",
-    )
+    error.context(say!("cli.the_update_could_not_get_kubo_the_program"))
 }
 
 /// The one decision every update path uses: on a Home installation, support the
@@ -5477,11 +5603,15 @@ fn signed_archive_requirements(
         .read_to_end(&mut bytes)
         .with_context(|| format!("{} signed release archive is unreadable", row.name()))?;
     verify_release_bytes(row.name(), &bytes, row.info())?;
-    let (temp, folder) = crate::release_closure::unpack(&bytes, row)?;
-    let manifest = fs::read(folder.join("capsule.json"))
-        .with_context(|| format!("{} signed archive has no capsule.json", row.name()))?;
-    drop(temp);
-    let value: serde_json::Value = serde_json::from_slice(&manifest)?;
+    let value: serde_json::Value = match crate::release_closure::SignedTree::of(&bytes, row) {
+        Some(signed) => serde_json::from_slice(&signed.manifest)?,
+        None => {
+            let (_temp, folder) = crate::release_closure::unpack(&bytes, row)?;
+            let manifest = fs::read(folder.join("capsule.json"))
+                .with_context(|| format!("{} signed archive has no capsule.json", row.name()))?;
+            serde_json::from_slice(&manifest)?
+        }
+    };
     match value.get("requires") {
         None => Ok(Vec::new()),
         Some(list) => list
@@ -5638,6 +5768,15 @@ fn admit_planned_records(
     Ok(())
 }
 
+/// Whoever starts Home reads which part could not be fetched again. The storage
+/// program has words of its own.
+fn repair_not_fetched(name: &str, place: &Path, error: anyhow::Error) -> anyhow::Error {
+    if name == STORAGE_ENGINE {
+        return error;
+    }
+    error.context(crate::changed_part::ChangedPart::not_fetched(name, place))
+}
+
 async fn refresh_support(
     data_dir: &Path,
     old_manifest: &ComponentsManifest,
@@ -5658,6 +5797,15 @@ async fn refresh_support(
     )?;
     refuse_unwritable_plan(&plan, platform)?;
     admit_planned_records(&plan, platform, records)?;
+    // A repair puts the installed release's own parts back. An update brings
+    // other ones, and nothing of this Home is damaged when one does not arrive.
+    let repairing = std::ptr::eq(old_manifest, new_manifest);
+    let not_fetched = |name: &str, place: &Path, error: anyhow::Error| {
+        if !repairing {
+            return error;
+        }
+        repair_not_fetched(name, place, error)
+    };
     // On Unix the refresh judges the kept roots and staged capsule metadata
     // before the first write. A refusal leaves the data directory unchanged.
     #[cfg(unix)]
@@ -5706,7 +5854,8 @@ async fn refresh_support(
                 let row = records.next.row(name, info)?;
                 let arrived = download_component(data_dir, &row, &dest, carrier_context)
                     .await
-                    .map_err(|error| storage_engine_advice(name, error));
+                    .map_err(|error| storage_engine_advice(name, error))
+                    .map_err(|error| not_fetched(name, &dest, error));
                 match arrived {
                     // This Home did without the signed kubo until now, so
                     // everything but its storage still works.
@@ -5730,7 +5879,8 @@ async fn refresh_support(
                 &records.next,
                 carrier_context,
             )
-            .await?;
+            .await
+            .map_err(|error| not_fetched(name, &data_dir.join("capsules").join(name), error))?;
             refreshed.push(name.to_string());
         }
     }
@@ -5960,7 +6110,6 @@ fn copy_capsule_layer(
 
 /// How the names of an update's own folders in the data folder start. The release
 /// check `update-hop-compare.py` finds them by `.tmp`.
-#[cfg(unix)]
 const UPDATE_FOLDER: &str = ".tmp-update-";
 
 /// A folder in which an update unpacks. It goes with its owner. One that a stop
@@ -5972,24 +6121,61 @@ fn update_folder(data_dir: &Path) -> std::io::Result<tempfile::TempDir> {
         .tempdir_in(data_dir)
 }
 
+/// Whether an update unpacked in `folder`. 2.0.2 and 2.1 let the system name theirs:
+/// `.tmp` and six letters. They cannot delete one that holds the sealed AI engine, so
+/// each try that stopped at the engine left 440 MB. Nothing but parts of a release may
+/// lie in it, and the engine itself must be there: a folder of that shape with only
+/// `scripts` is somebody's own.
+fn is_update_folder(folder: &Path, name: &str) -> bool {
+    let unnamed = |rest: &str| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+    let part = |entry: std::io::Result<fs::DirEntry>| {
+        entry.is_ok_and(|entry| {
+            let name = entry.file_name();
+            crate::install_transaction::validate_support_path(Path::new(&name)).is_ok()
+        })
+    };
+    name.starts_with(UPDATE_FOLDER)
+        || name.strip_prefix(".tmp").is_some_and(unnamed)
+            && fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir())
+            && folder.join("libexec/llama.cpp").is_dir()
+            && fs::read_dir(folder).is_ok_and(|entries| {
+                let mut entries = entries.peekable();
+                entries.peek().is_some() && entries.all(part)
+            })
+}
+
+/// Whether `folder` holds parts of a release that an update or an installation has at
+/// hand: its copies to go forward and back, or what it left. They belong to nobody else
+/// and go with it, so whoever looks for things of this Home passes them.
+pub(crate) fn is_installer_folder(folder: &Path, name: &str) -> bool {
+    name.starts_with(".elastos.")
+        || name.ends_with(REPLACEMENT_SUFFIX)
+        || is_update_folder(folder, name)
+}
+
 /// Removes the folders and the copies of a new program that an update left when
 /// it was cut off. The caller holds the installation writer, so no update uses
 /// them. One that cannot be removed stops nothing.
 #[cfg(unix)]
-fn remove_cut_update(data_dir: &Path, binary: &Path) {
-    let parent = binary.parent().unwrap_or(data_dir);
-    for (folder, prefix) in [
-        (data_dir, UPDATE_FOLDER),
-        (parent, crate::update::CANDIDATE_CHECK),
-    ] {
+pub(crate) fn remove_cut_update(data_dir: &Path, binary: &Path) {
+    let remove_left = |folder: &Path, is_left: &dyn Fn(&Path, &str) -> bool| {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(prefix) {
+            if is_left(&entry.path(), &entry.file_name().to_string_lossy()) {
                 if let Err(error) = remove_path(&entry.path()) {
-                    eprintln!("Left in place: {} ({error})", entry.path().display());
+                    tell_error!(
+                        "cli.left_in_place_path_error",
+                        path = entry.path().display(),
+                        error = error
+                    );
                 }
             }
         }
-    }
+    };
+    remove_left(data_dir, &is_update_folder);
+    // An update tries the new program before it is the installation writer.
+    remove_left(binary.parent().unwrap_or(data_dir), &|path, name| {
+        name.starts_with(crate::update::CANDIDATE_CHECK) && !crate::update::is_tried_now(path)
+    });
 }
 
 /// Installed capsules plus the staged tree, on one volume so the links work.
@@ -6110,6 +6296,14 @@ async fn verify_kept_closures_before_refresh(
     let fetch = carrier_fetch_by_cid(data_dir, records.next.pins.clone(), context);
     for item in plan {
         let (name, component, info) = (item.name, item.component, item.info);
+        // As in `refresh_support`: a repair brings the installed release's own row.
+        let repairing = (item.old).is_some_and(|old| std::ptr::eq(old, component));
+        let not_fetched = |place: &str, error: anyhow::Error| {
+            if !repairing {
+                return error;
+            }
+            repair_not_fetched(name, &data_dir.join(place), error)
+        };
         // An item the in-place refresh skips is skipped here as well.
         if item.artifact {
             if info.strategy.as_deref() == Some("source-build") {
@@ -6132,7 +6326,8 @@ async fn verify_kept_closures_before_refresh(
                 let staged =
                     stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context)
                         .await
-                        .map_err(|error| storage_engine_advice(name, error));
+                        .map_err(|error| storage_engine_advice(name, error))
+                        .map_err(|error| not_fetched(install_path, error));
                 match staged {
                     Err(advice) if name == STORAGE_ENGINE && !home => {
                         eprintln!("  {advice:#}");
@@ -6156,7 +6351,9 @@ async fn verify_kept_closures_before_refresh(
         };
         let dest = stage.path().join(path);
         let row = records.next.row(name, info)?;
-        stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
+        stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context)
+            .await
+            .map_err(|error| not_fetched(path, error))?;
         write_platform_cache_metadata(info, &dest)?;
         write_archive_executable_receipt(component, platform, info, &dest)?;
         refuse_stale_capsule_metadata(name, component, &dest)?;
@@ -6481,7 +6678,11 @@ pub(crate) async fn stage_planned_update_support(
         } = asset;
         let name = row.name();
         let info = row.info();
-        println!("  Downloading {name} ({})…", relative.display());
+        tell!(
+            "cli.downloading_name_relative",
+            name = name,
+            relative = relative.display()
+        );
         let bytes = fetch_admitted_row(fetch, &row, &mut *owner)
             .await
             .map_err(|error| storage_engine_advice(name, error))?;
@@ -6564,7 +6765,7 @@ pub(crate) async fn stage_planned_update_support(
     }) {
         owner.progress(
             "verifying",
-            "Checking the update. Home restarts when the update is ready.",
+            say!("cli.checking_the_update_home_restarts_when_the"),
         )?;
     }
     if let Some((relative, source)) =
@@ -6655,7 +6856,7 @@ async fn fetch_admitted_row(
     let bytes = fetch(key).await?;
     owner.progress(
         "verifying",
-        "Checking the update. Home restarts when the update is ready.",
+        say!("cli.checking_the_update_home_restarts_when_the"),
     )?;
     verify_release_bytes(name, &bytes, asset)?;
     Ok(bytes)
@@ -6774,9 +6975,11 @@ pub(crate) async fn fetch_first_party_component_via_carrier(
     let bytes = match fetch().await {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!(
-                "  Download of {name} failed; retrying in {} s ({error:#})",
-                FIRST_PARTY_FETCH_RETRY_DELAY.as_secs_f32()
+            tell_error!(
+                "cli.download_of_name_failed_retrying_in_as_secs",
+                name = name,
+                as_secs_f32 = FIRST_PARTY_FETCH_RETRY_DELAY.as_secs_f32(),
+                error = format_args!("{:#}", error)
             );
             tokio::time::sleep(FIRST_PARTY_FETCH_RETRY_DELAY).await;
             fetch().await?
@@ -6944,8 +7147,15 @@ async fn download_component(
         .map(resolve_cid_display_url)
         .unwrap_or_else(|| format!("elastos://artifact/{}", release_path));
     if !progress::reporting() {
-        println!("  Resolving {} from {}...", name, elastos_url);
-        println!("  Asking the release source for {}...", elastos_url);
+        tell!(
+            "cli.resolving_name_from_elastos_url",
+            name = name,
+            elastos_url = elastos_url
+        );
+        tell!(
+            "cli.asking_the_release_source_for_elastos_url",
+            elastos_url = elastos_url
+        );
     }
     install_first_party_component_via_carrier(data_dir, row, dest, carrier_context)
         .await
@@ -6957,15 +7167,15 @@ async fn download_component(
                 return err;
             }
             anyhow::anyhow!(
-                "The release source did not hand over {} ({}): {}",
-                name,
-                elastos_url,
-                err
+                say!("cli.the_release_source_did_not_hand_over_name"),
+                name = name,
+                elastos_url = elastos_url,
+                err = err
             )
         })?;
     ensure_bundle_executable_link(data_dir, name, platform_info)?;
     if !progress::reporting() {
-        println!("  Installed: {}", dest.display());
+        tell!("cli.installed_dest", dest = dest.display());
     }
     Ok(())
 }
@@ -6980,8 +7190,10 @@ pub(crate) fn verify_release_bytes(
     if let Some(size) = platform_info.size {
         anyhow::ensure!(
             data.len() as u64 == size,
-            "Size mismatch for {name}! Expected: {size} bytes, Got: {} bytes",
-            data.len()
+            say!("cli.size_mismatch_for_name_expected_size_bytes"),
+            name = name,
+            size = size,
+            data = data.len()
         );
     }
     Ok(())
@@ -6997,33 +7209,34 @@ fn verify_checksum(name: &str, data: &[u8], platform_info: &PlatformInfo) -> any
         let actual = format!("sha512:{}", hex::encode(sha2::Sha512::digest(data)));
         if actual != *expected {
             anyhow::bail!(
-                "Checksum mismatch for {}! Expected: {}, Got: {}",
-                name,
-                expected,
-                actual
+                say!("cli.checksum_mismatch_for_name_expected_expected"),
+                name = name,
+                expected = expected,
+                actual = actual
             );
         }
         if !progress::reporting() {
-            println!("  Checksum verified (sha512)");
+            tell!("cli.checksum_verified_sha512");
         }
     } else if expected.starts_with("sha256:") {
-        let actual = format!("sha256:{}", hex::encode(sha2::Sha256::digest(data)));
+        let digest = crate::running_executable::sha256_of(data);
+        let actual = format!("sha256:{}", hex::encode(digest));
         if actual != *expected {
             anyhow::bail!(
-                "Checksum mismatch for {}! Expected: {}, Got: {}",
-                name,
-                expected,
-                actual
+                say!("cli.checksum_mismatch_for_name_expected_expected"),
+                name = name,
+                expected = expected,
+                actual = actual
             );
         }
         if !progress::reporting() {
-            println!("  Checksum verified (sha256)");
+            tell!("cli.checksum_verified_sha256");
         }
     } else {
         anyhow::bail!(
-            "Unknown checksum format for {}: {}. Expected sha256:... or sha512:...",
-            name,
-            expected
+            say!("cli.unknown_checksum_format_for_name_expected"),
+            name = name,
+            expected = expected
         );
     }
 
@@ -7428,7 +7641,7 @@ pub(crate) async fn verify_installed_launch_closure(
             return Ok(());
         }
         installed_release_signers(data_dir)?;
-        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+        anyhow::bail!(say!("cli.signed_capsule_launch_verification_is"))
     }
 }
 
@@ -7512,7 +7725,7 @@ pub(crate) fn admit_installed_native_component(
         if snapshot.is_none() && installed_release_source(data_dir)?.is_none() {
             return Ok(None);
         }
-        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+        anyhow::bail!(say!("cli.signed_capsule_launch_verification_is"))
     }
 }
 
@@ -7692,7 +7905,7 @@ impl BrowserCapsuleAdmission {
                                 == expected,
                         changed("asset changed while reading")
                     );
-                    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                    let digest = crate::running_executable::sha256_of(&bytes);
                     let admitted = self
                         .snapshot
                         .digests
@@ -7717,7 +7930,7 @@ impl BrowserCapsuleAdmission {
         #[cfg(not(unix))]
         {
             let _ = path;
-            anyhow::bail!("Browser capsule verification is unavailable on this platform")
+            anyhow::bail!(say!("cli.browser_capsule_verification_is_unavailable"))
         }
     }
 }
@@ -7814,7 +8027,7 @@ fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     anyhow::ensure!(file.metadata()?.is_file(), "content identity is not a file");
-    let digest = crate::running_executable::sha256_of_all(&mut file)?;
+    let digest = crate::running_executable::sha256_of_file(&mut file)?;
     let mut bytes = [0u8; 32];
     hex::decode_to_slice(digest, &mut bytes)?;
     Ok(bytes)
@@ -7860,6 +8073,8 @@ fn named_input(data: &Path, path: &Path, how: &str) -> String {
 #[cfg(unix)]
 #[derive(Default)]
 struct BrowserAdmissionSnapshot {
+    #[cfg(test)]
+    content_checks: std::sync::atomic::AtomicUsize,
     app: String,
     release: Option<(PathBuf, Option<catalogue_release_cache::ReleaseKey>)>,
     /// Signed bundle id for this admission. An empty id is a refusal.
@@ -7974,6 +8189,9 @@ impl BrowserAdmissionSnapshot {
     }
 
     fn inputs_match(&self) -> bool {
+        #[cfg(test)]
+        self.content_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.is_current() && self.changed_content().is_none() && self.is_current()
     }
 
@@ -8040,7 +8258,7 @@ impl BrowserAdmissionSnapshot {
             parent.push(part);
             let state = catalogue_release_cache::file_state(&parent).ok_or_else(|| {
                 crate::bundle_admission::BundleRefusal::Store(
-                    "Cannot verify the bundle revocation directory".into(),
+                    say!("cli.cannot_verify_the_bundle_revocation_directory").into(),
                 )
             })?;
             self.state_folders.push((parent.clone(), state));
@@ -8215,8 +8433,8 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 /// one that is refused waits for repair and is then checked again.
 /// During readiness, Home can serve the private copies. Keep the same read
 /// lock through the asset read even if publication finishes during admission.
-/// Cache only stable, successful admissions. A shard lock coalesces concurrent
-/// requests for one app without putting filesystem work on the async executor.
+/// Cache only stable, successful admissions. The work is off the async executor,
+/// and no lock is held during it.
 /// A hit checks metadata and content digests without repeating signed admission.
 /// The asset read also checks the bytes it will serve. A symlink release input is admitted
 /// and not cached. A stamp in the current one-second coarse tick is not cached:
@@ -8226,20 +8444,40 @@ pub(crate) async fn admit_browser_capsule_folder(
     data_dir: &Path,
     app: &str,
 ) -> anyhow::Result<BrowserCapsuleAdmission> {
+    admit_browser_capsule(data_dir, app, false).await
+}
+
+/// The same for a file of a page, whose own bytes are compared once more by `read_asset`. A page
+/// asks for dozens of files at once: all requests that wait when a check begins take its answer,
+/// and none takes that of a check that had begun before it asked (`one_check`).
+/// Whoever acts on the admission alone, as a viewer that saves, asks for a check of its own.
+pub(crate) async fn admit_browser_capsule_page(
+    data_dir: &Path,
+    app: &str,
+) -> anyhow::Result<BrowserCapsuleAdmission> {
+    admit_browser_capsule(data_dir, app, true).await
+}
+
+async fn admit_browser_capsule(
+    data_dir: &Path,
+    app: &str,
+    shares: bool,
+) -> anyhow::Result<BrowserCapsuleAdmission> {
     #[cfg(unix)]
     if crate::update_controller::signed_archive_repair_blocks_browser_admission(data_dir) {
-        if let Ok(admission) = admit_present_browser_capsule_folder(data_dir, app).await {
+        if let Ok(admission) = admit_present_browser_capsule_folder(data_dir, app, shares).await {
             return Ok(admission);
         }
         crate::update_controller::wait_until_signed_archive_repair_settles(data_dir).await;
     }
-    admit_present_browser_capsule_folder(data_dir, app).await
+    admit_present_browser_capsule_folder(data_dir, app, shares).await
 }
 
 /// One whole check of the app's files as they are now.
 async fn admit_present_browser_capsule_folder(
     data_dir: &Path,
     app: &str,
+    shares: bool,
 ) -> anyhow::Result<BrowserCapsuleAdmission> {
     #[cfg(unix)]
     {
@@ -8249,98 +8487,143 @@ async fn admit_present_browser_capsule_folder(
             Some(gate) => Some(gate.read_owned().await),
             None => None,
         };
-        let app = app.to_owned();
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let key = (data.clone(), app.clone());
-            let mut cache = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
-                .lock()
-                .map_err(|_| anyhow::anyhow!("browser admission cache unavailable"))?;
-            if let Some(snapshot) = cache.get(&key).filter(|snapshot| snapshot.inputs_match()) {
-                return Ok(BrowserCapsuleAdmission {
-                    data_dir: data,
-                    snapshot: Arc::clone(snapshot),
-                    cutover,
-                });
-            }
-            cache.remove(&key);
-            let mut snapshot = BrowserAdmissionSnapshot {
-                app: app.clone(),
-                ..Default::default()
-            };
-            for input in [
-                "config.toml",
-                "sources.json",
-                "installation",
-                "components.json",
-            ] {
-                snapshot.capture_input(&data, input)?;
-            }
-            let sources = crate::sources::load_catalogue_sources(&data)?;
-            if let Some(source) = installed_release_source_from(&data, sources)? {
-                let binary = fs::canonicalize(&source.install_path)?;
-                // None means a symlink or an unreadable input. The catalogue
-                // cache treats that as a full read, not a failure.
-                let release_key = catalogue_release_cache::inputs_key(&data, &binary, &source);
-                if release_key.is_none() {
-                    snapshot.uncacheable = true;
-                }
-                let (release, components) =
-                    crate::installed_release::read_catalogue_release(&data, &binary, &source)?;
-                let pins = launch_pins_from_release(&release, &components, &source.publisher_dids)?;
-                let row = pins.resolve(&app, false)?;
-                let record = pins.record(&row)?;
-                let bundle_cid = record.bundle_cid.clone();
-                let folder = data.join(
-                    row.info()
-                        .install_path
-                        .as_deref()
-                        .context("missing install path")?,
-                );
-                snapshot.release = Some((folder, release_key));
-                snapshot.closure(&data, &app, &pins)?;
-                runtime.block_on(judge_installed_closure(&data, &data, &row, &pins))?;
-                snapshot.bundle_cid = Some(bundle_cid);
-            } else if !source_home_dev_mode(&data) {
-                return Err(missing_trusted_source_error());
-            } else if let Some(dir) =
-                crate::api::capsule_inventory::installed_active_capsule_dir(&data, &app)
-            {
-                // A source Home has no release records. An explicit pin is still
-                // a store dependency, the same check Home uses before a launch.
-                if crate::api::capsule_inventory::load_capsule_manifest(&dir, &app)
-                    .is_some_and(|manifest| manifest.has_pinned_requirements())
-                {
-                    verify_acquired_capsule_closure(&data, &dir)?;
-                }
-            }
-            if let Some(cid) = snapshot.bundle_cid.as_deref() {
-                anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
-            }
-            if !snapshot.inputs_match() {
-                return Err(snapshot.inputs_changed(&data));
-            }
-            let snapshot = Arc::new(snapshot);
-            if snapshot.admits_cache_reuse() {
-                if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
-                    cache.clear();
-                }
-                cache.insert(key, Arc::clone(&snapshot));
-            }
-            Ok(BrowserCapsuleAdmission {
-                data_dir: data,
-                snapshot,
-                cutover,
-            })
+        static CHECKS: std::sync::LazyLock<
+            one_check::OneCheck<BrowserAdmissionKey, Arc<BrowserAdmissionSnapshot>>,
+        > = std::sync::LazyLock::new(Default::default);
+        // Whoever comes here holds the read lock above, also while it waits.
+        let key = (data.clone(), app.to_owned());
+        let snapshot = if shares {
+            CHECKS
+                .ask(&key, || check_browser_capsule_folder(key.clone()))
+                .await?
+        } else {
+            CHECKS
+                .alone(&key, || check_browser_capsule_folder(key.clone()))
+                .await?
+        };
+        Ok(BrowserCapsuleAdmission {
+            data_dir: data,
+            snapshot,
+            cutover,
         })
-        .await?
-        .inspect_err(report_inputs_changed)
     }
     #[cfg(not(unix))]
     {
-        let _ = (data_dir, app);
-        anyhow::bail!("Browser capsule verification is unavailable on this platform")
+        let _ = (data_dir, app, shares);
+        anyhow::bail!(say!("cli.browser_capsule_verification_is_unavailable"))
     }
+}
+
+/// Only this fixed message can be shown on a refused Home page.
+#[derive(Debug)]
+pub(crate) struct HomePageRepair;
+
+impl std::fmt::Display for HomePageRepair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(say!("server.the_files_for_this_page_have_changed"))
+    }
+}
+
+/// One whole check of an app's page files, from its first input to its last.
+#[cfg(unix)]
+async fn check_browser_capsule_folder(
+    key: BrowserAdmissionKey,
+) -> anyhow::Result<std::sync::Arc<BrowserAdmissionSnapshot>> {
+    use std::sync::Arc;
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let (data, app) = key.clone();
+        let shard = &BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)];
+        let cache = || {
+            shard
+                .lock()
+                .map_err(|_| anyhow::anyhow!("browser admission cache unavailable"))
+        };
+        // Another app's check in the same shard does not wait for this one.
+        let known = cache()?.get(&key).cloned();
+        if let Some(snapshot) = known {
+            if snapshot.inputs_match() {
+                return Ok(snapshot);
+            }
+            cache()?.remove(&key);
+        }
+        let mut snapshot = BrowserAdmissionSnapshot {
+            app: app.clone(),
+            ..Default::default()
+        };
+        for input in [
+            "config.toml",
+            "sources.json",
+            "installation",
+            "components.json",
+        ] {
+            snapshot.capture_input(&data, input)?;
+        }
+        let sources = crate::sources::load_catalogue_sources(&data)?;
+        if let Some(source) = installed_release_source_from(&data, sources)? {
+            let binary = fs::canonicalize(&source.install_path)?;
+            // None means a symlink or an unreadable input. The catalogue
+            // cache treats that as a full read, not a failure.
+            let release_key = catalogue_release_cache::inputs_key(&data, &binary, &source);
+            if release_key.is_none() {
+                snapshot.uncacheable = true;
+            }
+            let (release, components) =
+                crate::installed_release::read_catalogue_release(&data, &binary, &source)?;
+            let pins = launch_pins_from_release(&release, &components, &source.publisher_dids)?;
+            let row = pins.resolve(&app, false)?;
+            let record = pins.record(&row)?;
+            let bundle_cid = record.bundle_cid.clone();
+            let folder = data.join(
+                row.info()
+                    .install_path
+                    .as_deref()
+                    .context("missing install path")?,
+            );
+            snapshot.release = Some((folder, release_key));
+            snapshot.closure(&data, &app, &pins)?;
+            if let Err(error) = runtime.block_on(judge_installed_closure(&data, &data, &row, &pins))
+            {
+                if app == crate::api::gateway::HOME_CAPSULE_ID
+                    && folder_record_cid_differs(&data, &row, &pins)
+                    && crate::release_closure::kept_archive(&data, &row).is_some()
+                {
+                    return Err(error.context(HomePageRepair));
+                }
+                return Err(error);
+            }
+            snapshot.bundle_cid = Some(bundle_cid);
+        } else if !source_home_dev_mode(&data) {
+            return Err(missing_trusted_source_error());
+        } else if let Some(dir) =
+            crate::api::capsule_inventory::installed_active_capsule_dir(&data, &app)
+        {
+            // A source Home has no release records. An explicit pin is still
+            // a store dependency, the same check Home uses before a launch.
+            if crate::api::capsule_inventory::load_capsule_manifest(&dir, &app)
+                .is_some_and(|manifest| manifest.has_pinned_requirements())
+            {
+                verify_acquired_capsule_closure(&data, &dir)?;
+            }
+        }
+        if let Some(cid) = snapshot.bundle_cid.as_deref() {
+            anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
+        }
+        if !snapshot.inputs_match() {
+            return Err(snapshot.inputs_changed(&data));
+        }
+        let snapshot = Arc::new(snapshot);
+        if snapshot.admits_cache_reuse() {
+            let mut cache = cache()?;
+            if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
+                cache.clear();
+            }
+            cache.insert(key, Arc::clone(&snapshot));
+        }
+        Ok(snapshot)
+    })
+    .await?
+    .inspect_err(report_inputs_changed)
 }
 
 /// Open one installed capsule and judge its closure. Fetch is absent, so this
@@ -8658,6 +8941,11 @@ async fn extract_release_tarball(
         if host.is_some() {
             // The signed host row owns this archive and destination. Its
             // capsule.json is upstream payload, rather than a capsule closure.
+            // The engine stays beside the installed one until its receipt is
+            // written, so a cut still leaves a usable engine.
+            if row.name() == "llama-server" && row.info().binary_path.is_some() {
+                return stage_local_model_engine(&extracted, dest);
+            }
             return atomic_copy_dir(&extracted, dest);
         }
         // Receipts land in the staged tree before the swap, so the installed
@@ -8722,7 +9010,13 @@ async fn extract_release_tarball(
             )
             .await
             .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-            atomic_copy_dir(&extracted, dest)?;
+            if row.name() == "llama-server" && row.info().binary_path.is_some() {
+                stage_local_model_engine(&extracted, dest)?;
+            } else {
+                atomic_copy_dir(&extracted, dest)?;
+            }
+        } else if row.name() == "llama-server" && row.info().binary_path.is_some() {
+            stage_local_model_engine(&extracted, dest)?;
         } else if row.pins.is_none() && fetch.is_none() {
             publish_checked_dir(
                 data_dir,
@@ -8790,7 +9084,20 @@ fn ensure_bundle_executable_link(
     }
 
     let target = data_dir.join(install_path).join(binary_path);
-    let metadata = fs::symlink_metadata(&target).map_err(|err| {
+    let mut checked = target.clone();
+    if fs::symlink_metadata(&checked).is_err() {
+        #[cfg(unix)]
+        if name == "llama-server" {
+            let dest = data_dir.join(install_path);
+            if let (Some(parent), Some(leaf)) = (dest.parent(), dest.file_name()) {
+                let staged = replacement_scratch(parent, leaf).join(binary_path);
+                if staged.is_file() {
+                    checked = staged;
+                }
+            }
+        }
+    }
+    let metadata = fs::symlink_metadata(&checked).map_err(|err| {
         anyhow::anyhow!(
             "component '{name}' bundle executable is unavailable at {}: {err}",
             target.display()
@@ -8832,9 +9139,12 @@ fn ensure_bundle_executable_link(
 /// A scratch name beside `dest`, so the final rename stays on one filesystem.
 #[cfg(unix)]
 fn sibling_scratch(dest: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Destination has no parent: {}", dest.display()))?;
+    let parent = dest.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            say!("cli.destination_has_no_parent_dest"),
+            dest = dest.display()
+        )
+    })?;
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
         ".{}.tmp-{}",
@@ -8848,7 +9158,22 @@ fn sibling_scratch(dest: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
 
 #[cfg(unix)]
 pub(crate) fn sync_path(path: &Path) -> std::io::Result<()> {
-    fs::File::open(path)?.sync_all()
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(test)]
+    SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The paths that this test thread brought to the disk since it last asked. No test
+/// can cut the power, but a file under its first name was there before the rename.
+#[cfg(all(test, unix))]
+pub(crate) fn synced() -> Vec<PathBuf> {
+    SYNCED.take()
 }
 
 /// Flushes a staged tree, files before their directories, before it is published.
@@ -8945,320 +9270,6 @@ fn atomic_copy_file(_src: &Path, _dest: &Path) -> anyhow::Result<()> {
     Err(windows_unsupported(
         "setup file copy without owner-only staging",
     ))
-}
-
-const REPLACEMENT_SUFFIX: &str = ".elastos-replace";
-
-/// Beside an installed tree: its staged copy before the exchange, the previous tree
-/// after it. One fixed name per target, so any later writer finds what a crash left.
-#[cfg(unix)]
-pub(crate) fn replacement_scratch(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
-    let mut scratch = std::ffi::OsString::from(".");
-    scratch.push(name);
-    scratch.push(REPLACEMENT_SUFFIX);
-    parent.join(scratch)
-}
-
-/// Deletes a folder. Home seals the local AI engine: its folders have no write
-/// permission, and then nothing in them can be deleted. Such folders are opened first.
-pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(path) {
-        #[cfg(unix)]
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            open_sealed_folders(path)?;
-            fs::remove_dir_all(path)
-        }
-        removed => removed,
-    }
-}
-
-/// Gives the owner every right on `path` and the folders in it. Links are not followed.
-#[cfg(unix)]
-fn open_sealed_folders(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = fs::symlink_metadata(path)?.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777 | 0o700))?;
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            open_sealed_folders(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-/// Removes a leftover replacement only when it is a real directory owned by `owner`.
-/// Anything else under that name is left in place and reported; returns whether the
-/// name is free.
-#[cfg(unix)]
-pub(crate) fn remove_replacement_leftover(path: &Path, owner: u32) -> anyhow::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    local_model_engine_receipt::clear_tombstone(&local_model_engine_receipt::removal_tombstone(
-        path,
-    )?)?;
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
-        Ok(metadata) if metadata.is_dir() && metadata.uid() == owner => {
-            local_model_engine_receipt::remove_protected_tree(path)?;
-            Ok(true)
-        }
-        Ok(_) => {
-            eprintln!(
-                "Left in place: {} is not an interrupted replacement of this installation.",
-                path.display()
-            );
-            Ok(false)
-        }
-    }
-}
-
-/// Publishes a complete copy of `src` at `dest`. The previous tree stays in place
-/// until one atomic exchange, so an interruption leaves either tree, never neither.
-#[cfg(unix)]
-pub(crate) fn atomic_copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
-    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
-        anyhow::bail!("Destination has no parent: {}", dest.display());
-    };
-    fs::create_dir_all(parent)?;
-    let scratch = replacement_scratch(parent, name);
-    anyhow::ensure!(
-        remove_replacement_leftover(&scratch, unsafe { libc::geteuid() })?,
-        "cannot stage {}: its replacement name is taken",
-        dest.display()
-    );
-    let swapped = (|| {
-        copy_dir_recursive(src, &scratch)?;
-        sync_tree(&scratch)?;
-        sync_path(parent)?;
-        replace_directory(&scratch, dest)?;
-        sync_path(parent)?;
-        Ok::<_, anyhow::Error>(())
-    })();
-    // Before the exchange the scratch holds the staged copy, after it the previous tree.
-    let removed = remove_path(&scratch);
-    swapped.and(removed)
-}
-
-#[cfg(windows)]
-fn atomic_copy_dir(_src: &Path, _dest: &Path) -> anyhow::Result<()> {
-    Err(windows_unsupported("setup directory replacement ownership"))
-}
-
-/// Every installed path this manifest names on `platform`.
-fn manifest_install_targets<'a>(manifest: &'a ComponentsManifest, platform: &str) -> Vec<&'a str> {
-    let mut targets = Vec::new();
-    for component in manifest.external.values() {
-        targets.extend(resolve_install_path(
-            component,
-            resolve_platform_info(component, platform),
-        ));
-        targets.extend(component.capsule_metadata.as_ref().and_then(|metadata| {
-            resolve_component_capsule_metadata_install_path(
-                metadata,
-                resolve_component_capsule_metadata_platform_info(metadata, platform),
-            )
-        }));
-    }
-    targets
-}
-
-/// Replacement scratch names are reserved; no installed target may take one.
-fn refuse_reserved_install_targets(
-    manifest: &ComponentsManifest,
-    platform: &str,
-) -> anyhow::Result<()> {
-    for target in manifest_install_targets(manifest, platform) {
-        anyhow::ensure!(
-            !Path::new(target).components().any(|part| {
-                let name = part.as_os_str().to_string_lossy();
-                name.ends_with(REPLACEMENT_SUFFIX)
-                    || name.starts_with(local_model_engine_receipt::REMOVAL_PREFIX)
-            }),
-            "install path {target} uses a reserved replacement suffix or removal prefix"
-        );
-    }
-    Ok(())
-}
-
-/// Removes what an interrupted replacement left beside the installed trees this
-/// manifest names. Only owned real directories under the data root are visited
-/// or removed, and never a path the manifest names or one that holds such a path.
-/// The caller holds the installation writer.
-#[cfg(unix)]
-fn remove_replacement_leftovers(
-    data_dir: &Path,
-    manifest: &ComponentsManifest,
-    platform: &str,
-) -> anyhow::Result<()> {
-    let owner = unsafe { libc::geteuid() };
-    for leftover in replacement_leftovers(data_dir, manifest, platform)? {
-        remove_replacement_leftover(&leftover, owner)?;
-    }
-    Ok(())
-}
-
-/// What an interrupted replacement left beside the release's install targets.
-#[cfg(unix)]
-fn replacement_leftovers(
-    data_dir: &Path,
-    manifest: &ComponentsManifest,
-    platform: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
-    refuse_reserved_install_targets(manifest, platform)?;
-    let mut leftovers = Vec::new();
-    let targets = manifest_install_targets(manifest, platform);
-    let named: std::collections::BTreeSet<_> =
-        targets.iter().map(|target| data_dir.join(target)).collect();
-    let owner = unsafe { libc::geteuid() };
-    for relative in targets {
-        let relative = Path::new(relative);
-        let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
-            continue;
-        };
-        let mut directory = data_dir.to_path_buf();
-        let mut real = true;
-        for part in parent.components() {
-            let std::path::Component::Normal(part) = part else {
-                real = false;
-                break;
-            };
-            directory.push(part);
-            // Owned real directories only; a symlinked or foreign parent is left alone.
-            if !fs::symlink_metadata(&directory).is_ok_and(|meta| {
-                use std::os::unix::fs::MetadataExt;
-                meta.is_dir() && meta.uid() == owner
-            }) {
-                real = false;
-                break;
-            }
-        }
-        let leftover = replacement_scratch(&directory, name);
-        if !real || named.iter().any(|target| target.starts_with(&leftover)) {
-            continue;
-        }
-        match fs::symlink_metadata(&leftover) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => leftovers.push(leftover),
-        }
-    }
-    Ok(leftovers)
-}
-
-#[cfg(windows)]
-fn remove_replacement_leftovers(
-    _data_dir: &Path,
-    _manifest: &ComponentsManifest,
-    _platform: &str,
-) -> anyhow::Result<()> {
-    Err(windows_unsupported("setup replacement cleanup ownership"))
-}
-
-#[cfg(unix)]
-fn remove_path(path: &Path) -> anyhow::Result<()> {
-    local_model_engine_receipt::remove_protected_tree(path)
-}
-
-/// Moves `staged` to `dest` in one step: a rename when `dest` is absent, else an
-/// exchange that leaves the previous entry at `staged`.
-#[cfg(unix)]
-fn replace_directory(staged: &Path, dest: &Path) -> anyhow::Result<()> {
-    if fs::symlink_metadata(dest).is_err() {
-        fs::rename(staged, dest)?;
-        return Ok(());
-    }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let staged = std::ffi::CString::new(staged.as_os_str().as_bytes())?;
-        let dest = std::ffi::CString::new(dest.as_os_str().as_bytes())?;
-        // Both paths name owned entries on the same filesystem. An unsupported
-        // exchange fails with the previous installation still in place.
-        #[cfg(target_os = "macos")]
-        let result = unsafe {
-            libc::renameatx_np(
-                libc::AT_FDCWD,
-                staged.as_ptr(),
-                libc::AT_FDCWD,
-                dest.as_ptr(),
-                libc::RENAME_SWAP,
-            )
-        };
-        #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                staged.as_ptr(),
-                libc::AT_FDCWD,
-                dest.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("atomic replacement failed; previous files preserved");
-        }
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    anyhow::bail!("atomic replacement is unsupported on this host")
-}
-
-#[cfg(unix)]
-pub(crate) fn copy_dir_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o755);
-    }
-    builder.create(dest)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dest.join(entry.file_name());
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else if metadata.file_type().is_symlink() {
-            let link_target = fs::read_link(&path)?;
-            if link_target.is_absolute()
-                || link_target.components().any(|part| {
-                    matches!(
-                        part,
-                        std::path::Component::ParentDir
-                            | std::path::Component::RootDir
-                            | std::path::Component::Prefix(_)
-                    )
-                })
-            {
-                anyhow::bail!("bundle symlink target is unsafe");
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::symlink;
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                symlink(&link_target, &target)?;
-            }
-            #[cfg(not(unix))]
-            anyhow::bail!("bundle symlinks are unsupported on this platform");
-        } else if metadata.file_type().is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&path, &target)?;
-        } else {
-            anyhow::bail!("bundle contains a special file");
-        }
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -9386,6 +9397,50 @@ pub(crate) mod tests {
         let mode = fs::metadata(&outside).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o500);
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// An update of 2.0.2 that stopped at the engine left its folder, with the sealed
+    /// engine in it. A folder that somebody else put there stays.
+    #[test]
+    fn what_a_stopped_update_left_goes_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let folder = |name: &str, holds: &[&str]| {
+            let folder = data.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            for part in holds {
+                fs::create_dir_all(folder.join(part)).unwrap();
+                fs::write(folder.join(part).join("file"), b"part").unwrap();
+            }
+            folder
+        };
+        let engine = "libexec/llama.cpp/b1/host";
+        let old = folder(".tmpXN3Yla", &["bin", "capsules", engine]);
+        for sealed in [old.join(engine).join("file"), old.join(engine)] {
+            fs::set_permissions(sealed, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let own = folder(".tmp-update-abc", &[engine]);
+        let stay = [
+            folder(".tmpAb12Cd", &["bin", "Documents"]),
+            folder(".tmpempty1", &[]),
+            folder(".tmp-notes", &["bin"]),
+            folder(".tmpAb12Cde", &["bin"]),
+            folder(".tmpbackup", &["scripts"]),
+            folder("capsules", &["home"]),
+        ];
+        fs::write(data.join(".tmpbackup/scripts/mine"), b"personal").unwrap();
+        let outside = root.path().join("outside/bin");
+        fs::create_dir_all(&outside).unwrap();
+        let link = data.join(".tmpLinked");
+        std::os::unix::fs::symlink(outside.parent().unwrap(), &link).unwrap();
+
+        remove_cut_update(&data, &root.path().join("programs/elastos"));
+
+        assert!(!old.exists() && !own.exists());
+        for folder in stay.iter().chain([&outside, &link]) {
+            assert!(folder.exists(), "{}", folder.display());
+        }
     }
 
     #[test]
@@ -10696,7 +10751,8 @@ pub(crate) mod tests {
         let selected = resolve_components(&manifest, Some("home"), &[], &[]).unwrap();
         assert!(selected.iter().any(|name| name == "model-provider"));
         // Home lists only installed capsules; Home installs its apps.
-        for app in ["chat-room", "people", "inbox", "services"] {
+        assert!(!selected.iter().any(|name| name == "services"));
+        for app in ["chat-room", "people", "inbox", "system", "file-viewer"] {
             assert!(
                 selected.iter().any(|name| name == app),
                 "home must install {app}"
@@ -10722,12 +10778,7 @@ pub(crate) mod tests {
             let has_wallet_or_browser_surface = profile.components.iter().any(|component| {
                 matches!(
                     component.as_str(),
-                    "wallet"
-                        | "wallet-metamask"
-                        | "wallet-unisat"
-                        | "wallet-walletconnect"
-                        | "browser"
-                        | "inbox"
+                    "wallet" | "wallet-walletconnect" | "browser" | "inbox"
                 )
             });
             if has_wallet_or_browser_surface {
@@ -10739,10 +10790,11 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Protected content apps and providers ship in the managed Home profile
-        // for 2.1.0; Custody stays opt-in via --with, and media-tools stay a
-        // managed prerequisite of media-provider.
+        assert!(!selected.iter().any(|name| name == "gba-ucity"));
         let shipped = [
+            "media-viewer",
+            "gba-emulator",
+            "gba-nonogram",
             "elacity-player",
             "elacity-reader",
             "protected-content-protect-provider",
@@ -10963,17 +11015,18 @@ pub(crate) mod tests {
     fn assistant_capsule_is_packaged_with_a_capsule_owned_icon() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
         let manifest: serde_json::Value = serde_json::from_slice(
-            &fs::read(root.join("capsules/assistant/capsule.json")).unwrap(),
+            &fs::read(root.join("capsules/assistant/sealed/capsule.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(manifest["schema"], "elastos.capsule/v1");
         assert_eq!(manifest["name"], "assistant");
-        assert_eq!(manifest["icon"], "browser/icons");
-        assert_eq!(manifest["entrypoint"], "browser/index.html");
+        assert_eq!(manifest["icon"], "icons");
+        assert_eq!(manifest["execution"], "component");
+        assert_eq!(manifest["entrypoint"], "assistant.component.wasm");
 
         for file in ["icon-32.png", "icon-64.png", "icon-128.png", "icon-256.png"] {
             assert!(
-                root.join("capsules/assistant/browser/icons")
+                root.join("capsules/assistant/sealed/icons")
                     .join(file)
                     .is_file(),
                 "missing Assistant icon asset {file}"
@@ -11814,6 +11867,63 @@ pub(crate) mod tests {
             InstallState::Stale(_)
         ));
         fs::set_permissions(&bundle, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Setup publishes the new engine folder, then writes the receipt. A cut
+    /// between those two steps must leave a usable engine.
+    #[cfg(unix)]
+    #[test]
+    fn a_cut_engine_renewal_leaves_a_usable_engine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manifest, data, bundle) = unix_engine_identity_fixture(tmp.path());
+        let platform = detect_platform();
+        let component = &manifest.external["llama-server"];
+        let info = resolve_platform_info(component, &platform).unwrap();
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
+        local_model_engine_receipt::verify(
+            &bundle,
+            "fixture-v1",
+            &platform,
+            info.checksum.as_deref().unwrap(),
+            "llama-server",
+        )
+        .unwrap();
+
+        let replacement = tmp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(
+            replacement.join("llama-server"),
+            b"replacement llama-server\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            replacement.join("llama-server"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // Setup copies the new engine beside the installed one. The receipt is
+        // written only afterwards; a stop here is the cut.
+        stage_local_model_engine(&replacement, &bundle).unwrap();
+        let usable = local_model_engine_receipt::verify(
+            &bundle,
+            "fixture-v1",
+            &platform,
+            info.checksum.as_deref().unwrap(),
+            "llama-server",
+        )
+        .is_ok();
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
+        let renewed = fs::read(bundle.join("llama-server")).unwrap();
+        restore_engine_tree_for_cleanup(&data);
+        restore_engine_tree_for_cleanup(&replacement);
+        assert!(
+            usable,
+            "a cut after the engine folder was exchanged left no usable engine"
+        );
+        assert_eq!(renewed, b"replacement llama-server\n");
     }
 
     #[cfg(unix)]
@@ -13313,11 +13423,12 @@ pub(crate) mod tests {
         assert!(status().is_err(), "missing binary");
     }
 
-    /// Release 2.0.2 does not install Sharing. A Home that updates from it gets
-    /// the app, and one that added the old web version gets that replaced.
+    /// Release 2.0.2 does not install the New Desktop. A Home that updates from it
+    /// gets the app, and one that has an older one gets that replaced. What a person
+    /// shares comes with System: the Sharing app of an earlier version gets no update.
     #[test]
-    fn a_home_from_2_0_2_gets_the_sharing_app_with_the_update() {
-        let app = crate::api::gateway::SHARING_APP;
+    fn a_home_from_2_0_2_gets_an_app_that_is_new_and_sharing_in_system() {
+        let app = "home-desk";
         let release = |archive: &str, listed: bool| -> ComponentsManifest {
             let mut list: serde_json::Value =
                 serde_json::from_str(include_str!("../../../../components.json")).unwrap();
@@ -13330,13 +13441,14 @@ pub(crate) mod tests {
             serde_json::from_value(list).unwrap()
         };
         let (old, new) = (release("a", false), release("b", true));
-        let gets_it = |data_dir: &Path, new: &ComponentsManifest| {
+        let gets = |data_dir: &Path, new: &ComponentsManifest, app: &str| {
             let records = crate::capsule_record::UpdateRecords::default();
             let platform = detect_platform();
             let plan = plan_update_support(data_dir, &old, new, &platform, true, &records);
             let plan = plan.expect("support plan");
             plan.iter().any(|item| item.name == app && item.artifact)
         };
+        let gets_it = |data_dir: &Path, new: &ComponentsManifest| gets(data_dir, new, app);
         let home = tempfile::tempdir().unwrap();
         assert!(gets_it(home.path(), &new));
         assert!(!gets_it(home.path(), &release("b", false)));
@@ -13345,6 +13457,15 @@ pub(crate) mod tests {
         fs::write(page.join("capsule.json"), "{}").unwrap();
         fs::write(page.join("browser/index.html"), "the old page").unwrap();
         assert!(gets_it(home.path(), &new));
+        let sharing = crate::api::gateway::SHARING_APP;
+        let before = home.path().join("capsules").join(sharing);
+        fs::create_dir_all(&before).unwrap();
+        fs::write(before.join("capsule.json"), "{}").unwrap();
+        assert!(!gets(home.path(), &new, sharing));
+        assert!(new.profiles["home"]
+            .components
+            .iter()
+            .any(|name| name == "system"));
     }
 
     #[cfg(unix)]
@@ -15332,6 +15453,34 @@ pub(crate) mod tests {
         assert_eq!(serving.await.unwrap(), 2);
     }
 
+    /// A busy computer lets the tools answer late. Home does not call them broken and
+    /// leave its video and audio out until the next start: it asks them again.
+    #[tokio::test]
+    async fn a_home_asks_media_tools_again_that_did_not_answer_in_time() {
+        let root = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data = fs::canonicalize(root.path()).unwrap();
+        fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let components = br#"{"external":{},"profiles":{}}"#;
+        fs::write(data.join("components.json"), components).unwrap();
+        let (server, serving, _) = signed_engine_fixture(&data, "home-media").await;
+        fs::write(
+            data.join("config.toml"),
+            "protected_content = true\ncarrier_bind_addr = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        // ffmpeg answers late once. Then it answers, and ffprobe is late.
+        crate::protected_content_runtime::LATE_MEDIA_TOOLS.set(vec![true, false, true]);
+        prepare_installed_home_media(&data).await.unwrap();
+        assert!(crate::protected_content_runtime::LATE_MEDIA_TOOLS
+            .take()
+            .is_empty());
+        let config =
+            crate::protected_content_runtime::load_runtime_media_provider_bridge_config(&data);
+        assert!(config.unwrap().is_some());
+        server.close().await;
+        serving.await.unwrap();
+    }
+
     #[tokio::test]
     async fn on_demand_engine_refuses_unsigned_tampered_or_unbound_inputs_without_activation() {
         for (fault, expected, fetches) in [
@@ -15466,6 +15615,7 @@ pub(crate) mod tests {
             &stale,
             "darwin-arm64",
             FirstPartyCarrierContext::Runtime,
+            &Default::default(),
         )
         .await
         .unwrap_err();
@@ -15542,6 +15692,40 @@ pub(crate) mod tests {
         assert!(second.is_ok(), "{:#}", second.err().unwrap());
         server.close().await;
         assert_eq!(serving.await.unwrap(), 1);
+    }
+
+    /// Setup downloads the engine, then writes its receipt. The download looks
+    /// for the binary before that receipt, while the new tree is still beside
+    /// the install path.
+    #[tokio::test]
+    async fn a_first_engine_download_finds_the_staged_binary() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("components.json"),
+            br#"{"external":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        let (server, serving, bundle) = signed_engine_fixture(root.path(), "none").await;
+        let data = root.path().canonicalize().unwrap();
+        let _writer = crate::install_transaction::InstallationGuard::acquire(&data).unwrap();
+        let manifest: ComponentsManifest =
+            serde_json::from_slice(&fs::read(data.join("components.json")).unwrap()).unwrap();
+        let platform = detect_platform();
+        let info = resolve_platform_info(&manifest.external["llama-server"], &platform).unwrap();
+        let admitted = admit_installed_components(&data, FirstPartyCarrierContext::Setup)
+            .unwrap()
+            .unwrap();
+        let row = admitted.admission.row("llama-server", info).unwrap();
+        let downloaded =
+            download_component(&data, &row, &bundle, FirstPartyCarrierContext::Setup).await;
+        server.close().await;
+        let _ = serving.await;
+        downloaded.unwrap();
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
+        assert!(
+            bundle.join("llama-server").is_file(),
+            "the receipt step publishes the staged engine"
+        );
     }
 
     fn signed_setup_snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
@@ -17652,11 +17836,37 @@ pub(crate) mod tests {
 mod checked_bytes_swap_tests {
     use super::*;
 
+    thread_local! {
+        /// The time that the last probe of this test was given.
+        pub(super) static PROBE_LIMIT: std::cell::Cell<Option<std::time::Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     fn arm64_metadata_digest_check(executable_checksum: Option<&str>, expected: Option<&str>) {
+        let (_temp, dest, result) = arm64_metadata(false, executable_checksum);
+        if let Some(expected) = expected {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(!dest.join(".elastos-engine.json").exists());
+        } else {
+            result.unwrap();
+            assert!(dest.join(".elastos-engine.json").is_file());
+        }
+    }
+
+    /// Admits an engine that stands at its place, or one just unpacked beside it.
+    fn arm64_metadata(
+        staged: bool,
+        executable_checksum: Option<&str>,
+    ) -> (tempfile::TempDir, PathBuf, anyhow::Result<()>) {
         let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("libexec/llama.cpp/fixture/linux-arm64");
-        fs::create_dir_all(&dest).unwrap();
-        let executable = dest.join("llama-server");
+        let tree = match staged {
+            true => replacement_scratch(dest.parent().unwrap(), dest.file_name().unwrap()),
+            false => dest.clone(),
+        };
+        fs::create_dir_all(&tree).unwrap();
+        let executable = tree.join("llama-server");
         crate::test_support::write_from_child(&executable, b"#!/bin/sh\nexit 0\n", 0o700);
         let mut info = serde_json::json!({
             "release_path": "llama-fixture.tar.gz",
@@ -17679,19 +17889,12 @@ mod checked_bytes_swap_tests {
             write_cache_metadata(&manifest, Some(info), "linux-arm64", "llama-server", &dest);
         // Restore the sealed fixture directories so TempDir can remove them.
         use std::os::unix::fs::PermissionsExt;
-        for path in dest.join("provider-copies").ancestors() {
+        for path in tree.join("provider-copies").ancestors() {
             if path.starts_with(temp.path()) && path.is_dir() {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-        if let Some(expected) = expected {
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains(expected), "{error:#}");
-            assert!(!dest.join(".elastos-engine.json").exists());
-        } else {
-            result.unwrap();
-            assert!(dest.join(".elastos-engine.json").is_file());
-        }
+        (temp, dest, result)
     }
 
     #[test]
@@ -17718,6 +17921,19 @@ mod checked_bytes_swap_tests {
     }
 
     #[test]
+    fn an_engine_just_unpacked_gets_a_minute_and_one_in_place_ten_seconds() {
+        use sha2::Digest;
+        let checksum = format!("sha256:{:x}", sha2::Sha256::digest(b"#!/bin/sh\nexit 0\n"));
+        for (staged, seconds) in [(true, 60), (false, 10)] {
+            PROBE_LIMIT.set(None);
+            // On ARM Linux the probe itself then refuses this script.
+            let _ = arm64_metadata(staged, Some(&checksum));
+            let limit = PROBE_LIMIT.get().map(|limit| limit.as_secs());
+            assert_eq!(limit, Some(seconds), "just unpacked: {staged}");
+        }
+    }
+
+    #[test]
     fn swapped_program_refuses_before_spawn() {
         crate::test_support::assert_prepared_spawn(
             include_str!("setup.rs"),
@@ -17737,7 +17953,8 @@ mod checked_bytes_swap_tests {
             0o700,
         );
         std::fs::rename(replacement, &path).unwrap();
-        let error = probe_arm64_model_engine(&checked).unwrap_err();
+        let error =
+            probe_arm64_model_engine(&checked, std::time::Duration::from_secs(60)).unwrap_err();
         assert!(
             error
                 .to_string()

@@ -17,13 +17,14 @@ use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, Re
 pub(crate) struct UpdateFinishing;
 impl std::fmt::Display for UpdateFinishing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This permission goes on when the update finishes.")
+        f.write_str(say!("server.this_permission_goes_on_when_the_update"))
     }
 }
 impl std::error::Error for UpdateFinishing {}
 
 /// The current token in the place of `token`; the caller saves it and then calls `retire`. `None`
-/// means there is nothing to renew, and the caller's own check decides about the token it has.
+/// means there is nothing to renew, and the caller's own check decides about the token it has. An
+/// error leaves that token as it is: [`UpdateFinishing`], or nobody could sign the new one now.
 pub(crate) async fn renew(
     data_dir: &Path,
     manager: &CapabilityManager,
@@ -31,20 +32,21 @@ pub(crate) async fn renew(
     holder: &str,
     action: Action,
     resource: &ResourceId,
-) -> Result<Option<CapabilityToken>, UpdateFinishing> {
+) -> anyhow::Result<Option<CapabilityToken>> {
     if !is_renewable(manager, token, holder, action, resource).await {
         return Ok(None);
     }
     if waits_for_update(data_dir, token) {
-        return Err(UpdateFinishing);
+        return Err(UpdateFinishing.into());
     }
-    Ok(Some(manager.grant(
+    let renewed = manager.issue(
         holder,
         resource.clone(),
         action,
         token.constraints().clone(),
         token.expiry().copied(),
-    )))
+    )?;
+    Ok(Some(renewed))
 }
 
 /// The version before the update reads version 1 only.
@@ -262,5 +264,73 @@ mod tests {
         assert!(renews(changed, &holder, Action::Execute).await.is_none());
         retire(&manager, &ahead).await;
         assert!(renews(ahead, &holder, Action::Execute).await.is_none());
+    }
+}
+
+/// Signs as the key keeper does, and a test can send it away.
+#[cfg(all(test, unix))]
+pub(crate) struct SignerThatLeaves {
+    pub(crate) key: ed25519_dalek::SigningKey,
+    pub(crate) away: std::sync::atomic::AtomicBool,
+    pub(crate) leaves_after_a_look: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(test, unix))]
+impl SignerThatLeaves {
+    /// A manager whose permissions this one signs.
+    pub(crate) fn manager(self: &std::sync::Arc<Self>) -> CapabilityManager {
+        let (key, signer) = (self.key.verifying_key(), std::sync::Arc::clone(self));
+        CapabilityManager::with_signer(
+            key,
+            signer,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    pub(crate) fn here(key: [u8; 32]) -> std::sync::Arc<Self> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&key);
+        std::sync::Arc::new(Self {
+            key,
+            away: Default::default(),
+            leaves_after_a_look: Default::default(),
+        })
+    }
+
+    pub(crate) fn leaves(&self, away: bool) {
+        self.away.store(away, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// It answers once more that it can sign, and is away when it has to.
+    pub(crate) fn leaves_after_a_look(&self) {
+        self.leaves(false);
+        let after = &self.leaves_after_a_look;
+        after.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn key(&self) -> std::io::Result<&ed25519_dalek::SigningKey> {
+        match self.away.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(std::io::Error::other("the key keeper is away")),
+            false => Ok(&self.key),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl elastos_runtime::capability::manager::TokenSigner for SignerThatLeaves {
+    fn sign_token(&self, token: &CapabilityToken) -> std::io::Result<[u8; 64]> {
+        let mut token = token.clone();
+        token.sign(self.key()?);
+        Ok(*token.signature())
+    }
+
+    fn public_key(&self) -> std::io::Result<[u8; 32]> {
+        let key = self.key()?.verifying_key().to_bytes();
+        let after = &self.leaves_after_a_look;
+        if after.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.leaves(true);
+        }
+        Ok(key)
     }
 }

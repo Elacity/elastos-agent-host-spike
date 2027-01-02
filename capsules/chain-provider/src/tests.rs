@@ -1881,6 +1881,31 @@ fn proxies_bitcoin_rest_balance_with_typed_method() {
 }
 
 #[test]
+fn bitcoin_balance_deducts_pending_payments_before_flooring_the_total() {
+    let address = "bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l";
+    for (spent, total) in [(32_000, 75_000), (110_000, 0)] {
+        let rpc_url = spawn_http_sequence_server(vec![(
+            "/address/bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l",
+            json!({
+                "chain_stats": { "funded_txo_sum": 120_000, "spent_txo_sum": 20_000 },
+                "mempool_stats": { "funded_txo_sum": 7_000, "spent_txo_sum": spent }
+            })
+            .to_string(),
+            "application/json",
+        )]);
+        let mut provider = provider_with_bitcoin_rest(rpc_url);
+        let data = ok_data(provider.handle(Request::Balance {
+            network: "btc-local".to_string(),
+            address: address.to_string(),
+            block: None,
+        }));
+        assert_eq!(data["balance_sats"], total);
+        assert_eq!(data["confirmed_sats"], 100_000);
+        assert_eq!(data["mempool_sats"], 7_000 - spent);
+    }
+}
+
+#[test]
 fn proxies_block_number_with_typed_evm_method() {
     let rpc_url = spawn_rpc_server("eth_blockNumber", json!("0x2a"));
     let mut provider = provider_with_rpc(rpc_url);
@@ -4411,6 +4436,10 @@ fn resolve_protected_content_creator_mint_carries_the_resale_cut_only_on_buy_and
         )
         .unwrap()
     );
+    let mut provider = provider_with_creator_mint_rpc("http://127.0.0.1:9".to_string());
+    // An earlier version sent the whole sale, and Resume asks about it.
+    let whole = ok_data(provider.handle(resell(2, Some(1000))));
+    assert_eq!(whole["reseller_cut"], 1000);
     for request in [
         // Resale without a cut, and a cut on a method that has no resale.
         resell(2, None),
@@ -7462,14 +7491,8 @@ fn resolve_protected_content_item_offers_pins_lagging_sources_to_the_lowest_fina
             operative_word.clone(),
         ),
         ("eth_call", sellers_call(older_hash), sellers_word.clone()),
-        ("eth_call", listing_call(older_hash), listing_word.clone()),
-        (
-            "eth_getBlockByNumber",
-            json!(["0x2a", false]),
-            finalized_block_json("0x2a", older_hash),
-        ),
-        ("eth_call", operative_call(older_hash), operative_word),
-        ("eth_call", sellers_call(older_hash), sellers_word),
+        // It stands at that block and has answered for it: nothing more is
+        // asked of it. Another request here finds no answer and fails.
         ("eth_call", listing_call(older_hash), listing_word),
     ];
     let mut provider = provider_with_rights_rpc_policies_and_purchase(
@@ -9837,4 +9860,32 @@ fn a_name_that_a_vpn_app_answers_for_says_so() {
             }
         }
     }
+}
+
+#[test]
+fn method_examples_chain() {
+    for op in [
+        "status",
+        "block_number",
+        "sync_health",
+        "balance",
+        "transaction",
+        "receipt",
+        "proof",
+        "node_lifecycle",
+    ] {
+        method_examples::check("chain-provider", op, |mut body| {
+            body["op"] = op.into();
+            serde_json::from_value::<Request>(body).is_ok()
+        });
+    }
+    let dir = TestDataDir::new();
+    let mut provider = provider_with_bitcoin_rpc_in(dir.path(), "http://127.0.0.1:8332".into());
+    let chains = ok_data(provider.handle(Request::Networks));
+    method_examples::check_output("chain-provider/networks", &[chains]);
+    let state = ok_data(provider.handle(Request::NodeLifecycle {
+        network: "btc-local".into(),
+        action: NodeLifecycleAction::Status,
+    }));
+    method_examples::check_output("chain-provider/node_lifecycle", &[state]);
 }

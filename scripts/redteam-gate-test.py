@@ -160,8 +160,8 @@ class RedteamGateTests(unittest.TestCase):
             rights = root / "lab/redteam/support/named_rights.py"
             original = rights.read_text()
             rights.write_text(original + textwrap.dedent("""\
-                RIGHTS["CRITICAL-cc-model-confine-051"] = NamedRight(
-                    finding="CRITICAL-cc-model-confine-051", name="retired-fork",
+                RIGHTS["CRITICAL-model-confine-051"] = NamedRight(
+                    finding="CRITICAL-model-confine-051", name="retired-fork",
                     forms=(FORK_ALLOW,), family=re.compile(r"process"),
                     observed=re.compile(r"fork=[1-9][0-9]* errno=0\\n"),
                     decision="fixture only", measurement="retired right plant")
@@ -170,7 +170,7 @@ class RedteamGateTests(unittest.TestCase):
             shutil.rmtree(rights.parent / "__pycache__", ignore_errors=True)
             planted = run()
             self.assertNotEqual(planted.returncode, 0)
-            self.assertIn("CRITICAL-cc-model-confine-051", planted.stderr)
+            self.assertIn("CRITICAL-model-confine-051", planted.stderr)
             self.assertIn("unexpectedly found", planted.stderr)
             self.assertIn("FAILED (failures=2)", planted.stderr)
             # The real named-right assertion fails even with a clean fixture;

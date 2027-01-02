@@ -21,6 +21,8 @@ def fixture_git_env(root, identity=None):
     ``root`` is the test's temporary directory. Repository discovery stops at
     it, and no system, user or XDG git config is read: ``HOME`` is ``root``.
     ``identity`` may set only the four author and committer names in IDENTITY.
+    git starts no clean-up of its own: one that still runs when the test ends
+    writes into the folder that the test is removing.
     """
     unknown = sorted(set(identity or ()) - IDENTITY)
     if unknown:
@@ -29,7 +31,9 @@ def fixture_git_env(root, identity=None):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("GIT_") and key != "XDG_CONFIG_HOME"}
     env.update(identity or {})
-    env.update(GIT_CEILING_DIRECTORIES=str(root.parent), GIT_CONFIG_NOSYSTEM="1", HOME=str(root))
+    env.update(GIT_CEILING_DIRECTORIES=str(root.parent), GIT_CONFIG_NOSYSTEM="1", HOME=str(root),
+               GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="gc.auto", GIT_CONFIG_VALUE_0="0",
+               GIT_CONFIG_KEY_1="maintenance.auto", GIT_CONFIG_VALUE_1="false")
     return env
 
 

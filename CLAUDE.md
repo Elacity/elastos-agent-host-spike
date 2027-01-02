@@ -1,15 +1,13 @@
 # Read this first
 
-This is a private copy of `Elacity/elastos-runtime` for one spike: the Agent Host.
+For Agent Host work, read `AGENTS.md` and `capsules/agent-host/README.md` in full.
+They list the project rules, the tests and the report format.
 
-Before any work, read `examples/agent-host/handoff/HANDOFF.md` in full. It has the rules, the roadmap, the checklist, the slice queue, the test commands, the report format, the list of principles and docs to read, and where the DeepSeek Harness reference is (`handoff/DEEPSEEK.md`).
-
-Hard rules, short form:
-
-- Never push to, open a PR on, comment on, or file an issue in any `Elacity/*` repo. That repo is public. Reading it is fine.
-- One slice per session. Own branch from `spike/agent-host`. Push it to this private repo, open a PR here with base `spike/agent-host`, do not merge. Then stop.
-- Author `SashaMIT <sash@ela.city>`, trailer `Co-authored-by: Claude <noreply@anthropic.com>`. Never rebase, amend, squash, or force-push.
-- No secrets and no large files in commits.
-- Every claim needs a falsifier: break it, show the test fail, revert.
-- DeepSeek Harness is a reference to learn from: clone it outside this repo, copy ideas, never code. `PRINCIPLES.md` wins over any DeepSeek pattern.
-- Simple English. Say what is next.
+- Work on one change per session in a separate branch from the project base.
+  Keep the work in the development repository. Submit it for review and leave
+  the merge to the maintainer.
+- Preserve commit history. Keep secrets and large files out of commits.
+- For each claim, introduce a fault, check that the test fails, then undo the fault.
+- Study reference implementations outside this repository. Use their ideas
+  without copying code. Follow `PRINCIPLES.md` when designs differ.
+- Use simple English and state the next step.

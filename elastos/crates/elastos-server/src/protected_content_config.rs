@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::crypto::DomainSigner;
 use anyhow::Context;
 use base64::Engine as _;
 use clap::Subcommand;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
+use elastos_identity::DidSigner;
 use elastos_protected_content_contracts::{
     CanonicalContract, CustodyApprovedSuitesV1, CustodyCommitteeAuthorizationStatementV1,
     CustodyEpochIssuerKeyV1, CustodyEpochStatementV1, CustodyNodeIdentityV1,
@@ -198,74 +200,70 @@ where
 
 #[derive(Debug, Subcommand)]
 pub enum ProtectedContentConfigCommand {
-    /// Create a new dedicated 32-byte protected-content policy authority key.
+    #[command(about = say!("server.create_a_new_dedicated_32_byte_protected"))]
     CreatePolicyAuthorityKey {
         #[arg(long)]
         key: PathBuf,
     },
-    /// Provision this host's custody provider state root and export its
-    /// custody node descriptor for the composition ceremony.
+    #[command(about = say!("server.provision_this_hosts_custody_provider_state"))]
     ProvisionCustodyNode {
         #[arg(long)]
         data_dir: PathBuf,
-        /// Runtime operation issuer this custody node will trust (0x + 64 lowercase hex).
+        #[arg(help = say!("server.runtime_operation_issuer_this_custody_node"))]
         #[arg(long)]
         trusted_runtime_issuer: String,
-        /// Name of the operator who runs this node. Other nodes may use the same label.
+        #[arg(help = say!("server.name_of_the_operator_who_runs_this_node_other"))]
         #[arg(long)]
         operator: String,
-        /// Label for this node's physical failure domain. Other nodes may use the same label.
+        #[arg(help = say!("server.label_for_this_nodes_physical_failure_domain"))]
         #[arg(long)]
         failure_domain: String,
-        /// Carrier peer DID route to this node; omit for the single local route.
+        #[arg(help = say!("server.carrier_peer_did_route_to_this_node_omit_for"))]
         #[arg(long)]
         transport_peer_did: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },
-    /// Export this custody node's card: the one line of text its operator
-    /// hands to the pool owner.
+    #[command(about = say!("server.export_this_custody_nodes_card_the_one_line"))]
     ExportNodeCard {
         #[arg(long)]
         descriptor: PathBuf,
-        /// Carrier connect ticket that reaches this node.
+        #[arg(help = say!("server.carrier_connect_ticket_that_reaches_this_node"))]
         #[arg(long)]
         ticket: String,
-        /// Provider targets this node hosts (comma-separated), e.g. custody,chain,ipfs.
+        #[arg(help = say!("server.provider_targets_this_node_hosts_comma"))]
         #[arg(long, value_delimiter = ',')]
         provides: Vec<String>,
-        /// kubo libp2p PeerID of this node; required with ipfs.
+        #[arg(help = say!("server.kubo_libp2p_peerid_of_this_node_required_with"))]
         #[arg(long)]
         ipfs_peer_id: Option<String>,
         #[arg(long)]
         output: PathBuf,
     },
-    /// Assemble and sign the owner-only 2-of-3 custody composition from three
-    /// custody node descriptors, installing it into the Runtime data dir.
+    #[command(about = say!("server.assemble_and_sign_the_owner_only_2_of_3"))]
     GenerateCustodyComposition {
         #[arg(long)]
         authority_key: PathBuf,
-        /// Custody node descriptor path; pass exactly three.
+        #[arg(help = say!("server.custody_node_descriptor_path_pass_exactly"))]
         #[arg(long = "node")]
         nodes: Vec<PathBuf>,
         #[arg(long)]
         data_dir: PathBuf,
-        /// Days the pool members stay active from now.
+        #[arg(help = say!("server.days_the_pool_members_stay_active_from_now"))]
         #[arg(long, default_value_t = 365)]
         valid_days: u16,
     },
-    /// Purely verify the installed custody composition through the Runtime loader.
+    #[command(about = say!("server.purely_verify_the_installed_custody"))]
     VerifyCustodyComposition {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Print the Runtime operation issuer custody nodes must trust for this data dir.
+    #[command(about = say!("server.print_the_runtime_operation_issuer_custody"))]
     ShowRuntimeIssuer {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Install the private multi-source Chain provider configuration for the
-    /// protected-content rights, mint, and market methods.
+    #[command(about = say!("server.install_the_private_multi_source_chain"))]
     GenerateChainConfig {
         #[arg(long)]
         data_dir: PathBuf,
@@ -279,16 +277,16 @@ pub enum ProtectedContentConfigCommand {
         native_symbol: String,
         #[arg(long, default_value_t = true)]
         mainnet: bool,
-        /// Primary JSON-RPC endpoint for transactions and reads.
+        #[arg(help = say!("server.primary_json_rpc_endpoint_for_transactions"))]
         #[arg(long)]
         rpc_url: String,
-        /// Independent evidence JSON-RPC endpoint (repeat 2..=5 times, distinct origins).
+        #[arg(help = say!("server.independent_evidence_json_rpc_endpoint_repeat"))]
         #[arg(long = "evidence-rpc-url")]
         evidence_rpc_urls: Vec<String>,
-        /// Rights gateway contract proven for this deployment.
+        #[arg(help = say!("server.rights_gateway_contract_proven_for_this"))]
         #[arg(long, default_value = PROVEN_BASE_AUTHORITY_GATEWAY)]
         rights_contract: String,
-        /// has_access_by_content_id selector proven for this deployment.
+        #[arg(help = say!("server.has_access_by_content_id_selector_proven_for"))]
         #[arg(long, default_value = PROVEN_HAS_ACCESS_SELECTOR)]
         rights_selector: String,
         #[arg(long, default_value = PROVEN_BASE_AUTHORITY_GATEWAY)]
@@ -673,6 +671,10 @@ pub(crate) struct InstalledCustodyComposition {
 }
 
 pub(crate) fn create_policy_authority_key(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(keeper) = crate::key_keeper::keeper_of_pool_key(path) {
+        return keeper.pool_key(true).map(drop);
+    }
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes)
         .context("OS randomness unavailable for protected-content policy authority key")?;
@@ -687,9 +689,8 @@ pub(crate) fn runtime_issuer_hex(data_dir: &Path) -> anyhow::Result<String> {
             device_key_path.display()
         );
     }
-    let device_key = elastos_identity::load_or_create_device_key(data_dir)?;
-    let issuer =
-        crate::protected_content_runtime::derive_protected_content_runtime_issuer(&device_key)?;
+    let did = elastos_identity::runtime_did(data_dir)?;
+    let issuer = crate::protected_content_runtime::runtime_operation_issuer(&did)?;
     Ok(format!("0x{}", hex::encode(issuer.as_bytes())))
 }
 
@@ -763,7 +764,7 @@ pub(crate) fn custody_node_descriptor_path(data_dir: &Path) -> PathBuf {
     protected_content_root(data_dir).join(CUSTODY_NODE_DESCRIPTOR_FILE)
 }
 
-/// Plan B T2.2 (user decision 2026-11-12 10:35): one node descriptor file per
+/// Plan B T2.2: one node descriptor file per
 /// root. The `inactive` root keeps its existing path; a `pools/<hex>` root
 /// keeps its file in its own folder, so stopping that root takes its file.
 pub(crate) fn try_custody_node_descriptor_path_for(
@@ -975,7 +976,7 @@ impl ChainProviderConfigSpec {
     }
 
     /// The validated configuration file body.
-    fn config_bytes(&self) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn config_bytes(&self) -> anyhow::Result<Vec<u8>> {
         validate_private_rpc_url(&self.rpc_url, "rpc url")?;
         validate_evidence_rpc_urls(&self.evidence_rpc_urls)?;
         let rights_contract = validated_contract_address(&self.rights_contract, "rights contract")?;
@@ -1065,14 +1066,13 @@ pub(crate) fn install_chain_provider_config(
     Ok(config_bytes)
 }
 
-/// Give a Home with protected content enabled the proven Base configuration
-/// when it has none, so Creator and the market work without an operator step.
+/// Give a Home with protected content or paid apps on the proven Base
+/// configuration when it has none, so they work without an operator step.
 ///
 /// An existing file, valid or not, is the operator's and is left alone, and a
-/// Home with protected content off gets nothing. Answers whether a file was
-/// installed.
+/// Home with both off gets nothing. Answers whether a file was installed.
 pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<bool> {
-    if !crate::protected_content_runtime::protected_content_enabled(data_dir) {
+    if !crate::paid_apps::wants_default_chain(data_dir) {
         return Ok(false);
     }
     let config_path = protected_content_root(data_dir).join("chain-provider.json");
@@ -1122,98 +1122,9 @@ fn custody_pool_auto_pin_candidate(
         .filter(|address| !address.is_empty())
 }
 
-const MAX_READ_ONLY_SERVED_POOLS_BYTES: usize = 1024 * 1024;
-const MAX_READ_ONLY_SERVED_CONSENT_BYTES: usize = 1024;
-const MAX_READ_ONLY_SERVED_POOL_BYTES: usize = 16 * 1024;
-const SERVED_POOLS_SCHEMA_V2: &str = "elastos.protected-content.custody-served-pools/v2";
-const SERVED_CONSENT_SCHEMA_V1: &str = "elastos.protected-content.custody-served-consent/v1";
-const SERVED_POOL_SCHEMA_V1: &str = "elastos.protected-content.custody-served-pool/v1";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadOnlyServedPoolsFileV2 {
-    schema: String,
-    entries: std::collections::BTreeMap<String, crate::custody_consent::ServedPoolEntryV2>,
-    #[serde(default)]
-    v1_needs_attention: Vec<String>,
-    #[serde(default, rename = "own_root_admin_profile_did")]
-    _own_root_admin_profile_did: Option<String>,
-    #[serde(default, rename = "replica_grant_owners")]
-    _replica_grant_owners: std::collections::BTreeSet<String>,
-}
-
-fn path_present_read_only(path: &Path, label: &str) -> anyhow::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(anyhow::Error::new(error).context(format!("{label} is unavailable"))),
-    }
-}
-
-fn legacy_served_pool_file_present(
-    data_dir: &Path,
-    file_name: &str,
-    schema: &str,
-    max_bytes: usize,
-    label: &str,
-) -> anyhow::Result<bool> {
-    let path = protected_content_root(data_dir).join(file_name);
-    if !path_present_read_only(&path, label)? {
-        return Ok(false);
-    }
-    let bytes = read_owner_only_file(&path, max_bytes, label)?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).with_context(|| format!("{label} is invalid"))?;
-    anyhow::ensure!(value["schema"] == schema, "{label} has an unknown schema");
-    Ok(true)
-}
-
-/// Whether this Home has served-pool state, without migrating legacy grants
-/// or changing any custody file. Read surfaces use this instead of
-/// `served_pools`, whose compatibility loader may finish a legacy migration.
-pub(crate) fn served_custody_pool_configured_read_only(data_dir: &Path) -> anyhow::Result<bool> {
-    let path = protected_content_root(data_dir).join(crate::custody_consent::SERVED_POOLS_FILE);
-    if path_present_read_only(&path, "custody served pools")? {
-        let bytes = read_owner_only_file(
-            &path,
-            MAX_READ_ONLY_SERVED_POOLS_BYTES,
-            "custody served pools",
-        )?;
-        let file: ReadOnlyServedPoolsFileV2 =
-            serde_json::from_slice(&bytes).context("custody served pools are invalid")?;
-        anyhow::ensure!(
-            file.schema == SERVED_POOLS_SCHEMA_V2,
-            "custody served pools have an unknown schema"
-        );
-        anyhow::ensure!(
-            file.entries.len() <= crate::custody_release_limits::CUSTODY_NODE_SETTINGS.max_pools,
-            "custody served pools exceed their entry limit"
-        );
-        for entry in file.entries.values() {
-            anyhow::ensure!(
-                crate::protected_content_runtime::custody_is_root_path(&entry.root_path)?,
-                "custody served pools contain an invalid root"
-            );
-        }
-        return Ok(!file.entries.is_empty() || !file.v1_needs_attention.is_empty());
-    }
-
-    let consent = legacy_served_pool_file_present(
-        data_dir,
-        "custody-served-consent.json",
-        SERVED_CONSENT_SCHEMA_V1,
-        MAX_READ_ONLY_SERVED_CONSENT_BYTES,
-        "custody served consent",
-    )?;
-    let pool = legacy_served_pool_file_present(
-        data_dir,
-        "custody-served-pool.json",
-        SERVED_POOL_SCHEMA_V1,
-        MAX_READ_ONLY_SERVED_POOL_BYTES,
-        "custody served pool",
-    )?;
-    Ok(consent || pool)
-}
+#[path = "protected_content_served_pools.rs"]
+mod served_pools;
+pub(crate) use served_pools::served_custody_pool_configured_read_only;
 
 pub(crate) fn custom_custody_pool_configured(data_dir: &Path) -> anyhow::Result<bool> {
     let installed = crate::custody_pool_setup::pool_installed(data_dir)?;
@@ -1327,7 +1238,17 @@ pub(crate) struct ValidatedCustodyNodeDescriptor {
     pub(crate) transport: RuntimeCustodyRouteTransportConfig,
 }
 
-pub(crate) fn read_policy_authority_key(path: &Path) -> anyhow::Result<SigningKey> {
+/// What signs with the key in this file. When the file is Home's own and a key
+/// keeper has it, the key itself does not come here.
+pub(crate) fn read_policy_authority_key(path: &Path) -> anyhow::Result<DidSigner> {
+    #[cfg(unix)]
+    if let Some(keeper) = crate::key_keeper::keeper_of_pool_key(path) {
+        return keeper.pool_key(false);
+    }
+    read_policy_authority_secret(path).map(Into::into)
+}
+
+pub(crate) fn read_policy_authority_secret(path: &Path) -> anyhow::Result<SigningKey> {
     let bytes = read_owner_only_file(path, 32, "protected-content policy authority key")?;
     let key: [u8; 32] = bytes.try_into().map_err(|_| {
         anyhow::anyhow!("protected-content policy authority key must contain exactly 32 bytes")
@@ -1339,8 +1260,7 @@ pub(crate) fn read_policy_authority_key(path: &Path) -> anyhow::Result<SigningKe
 /// descriptor (Plan B T3.3) without holding the secret.
 pub(crate) fn policy_authority_signature(path: &Path, message: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(read_policy_authority_key(path)?
-        .sign(message)
-        .to_bytes()
+        .sign_statement(message)?
         .to_vec())
 }
 
@@ -1473,7 +1393,7 @@ pub(crate) fn validated_custody_node_descriptor(
 }
 
 fn signed_custody_composition_config(
-    authority: &SigningKey,
+    authority: &impl DomainSigner,
     descriptors: Vec<ValidatedCustodyNodeDescriptor>,
     valid_days: u16,
 ) -> anyhow::Result<RuntimeCustodyCompositionConfigFile> {
@@ -1491,13 +1411,13 @@ fn signed_custody_composition_config(
 /// whatever the descriptors' order. Install uses the Runtime's threshold;
 /// any other is for measuring compositions only.
 pub(crate) fn signed_custody_composition_config_at(
-    authority: &SigningKey,
+    authority: &impl DomainSigner,
     descriptors: Vec<ValidatedCustodyNodeDescriptor>,
     valid_days: u16,
     threshold: ThresholdV1,
     now: u64,
 ) -> anyhow::Result<RuntimeCustodyCompositionConfigFile> {
-    let issuer = CustodyEpochIssuerKeyV1::new(authority.verifying_key().to_bytes())
+    let issuer = CustodyEpochIssuerKeyV1::new(authority.public_key())
         .map_err(|error| anyhow::anyhow!("policy authority key is invalid: {error:?}"))?;
     let suites = CustodyApprovedSuitesV1::new(
         CUSTODY_X_WING_AES256GCM_SUITE_ID_V1,
@@ -1526,10 +1446,9 @@ pub(crate) fn signed_custody_composition_config_at(
     let signed_epoch = SignedCustodyEpochV1::new(
         epoch_statement.clone(),
         authority
-            .sign(&epoch_statement.canonical_bytes().map_err(|error| {
+            .sign_statement(&epoch_statement.canonical_bytes().map_err(|error| {
                 anyhow::anyhow!("custody epoch statement cannot be encoded: {error:?}")
-            })?)
-            .to_bytes()
+            })?)?
             .to_vec(),
     )
     .map_err(|error| anyhow::anyhow!("signed custody epoch is invalid: {error:?}"))?;
@@ -1565,10 +1484,9 @@ pub(crate) fn signed_custody_composition_config_at(
     let signed_pool = SignedCustodyPoolV1::new(
         pool_statement.clone(),
         authority
-            .sign(&pool_statement.canonical_bytes().map_err(|error| {
+            .sign_statement(&pool_statement.canonical_bytes().map_err(|error| {
                 anyhow::anyhow!("custody pool statement cannot be encoded: {error:?}")
-            })?)
-            .to_bytes()
+            })?)?
             .to_vec(),
     )
     .map_err(|error| anyhow::anyhow!("signed custody pool is invalid: {error:?}"))?;
@@ -1588,10 +1506,9 @@ pub(crate) fn signed_custody_composition_config_at(
     let signed_authorization = SignedCustodyCommitteeAuthorizationV1::new(
         authorization_statement.clone(),
         authority
-            .sign(&authorization_statement.canonical_bytes().map_err(|error| {
+            .sign_statement(&authorization_statement.canonical_bytes().map_err(|error| {
                 anyhow::anyhow!("committee authorization cannot be encoded: {error:?}")
-            })?)
-            .to_bytes()
+            })?)?
             .to_vec(),
     )
     .map_err(|error| anyhow::anyhow!("signed committee authorization is invalid: {error:?}"))?;
@@ -1611,9 +1528,7 @@ pub(crate) fn signed_custody_composition_config_at(
 
     Ok(RuntimeCustodyCompositionConfigFile {
         schema: CUSTODY_COMPOSITION_SCHEMA_V1.to_string(),
-        expected_policy_authority_base64: encode_standard_base64(
-            &authority.verifying_key().to_bytes(),
-        ),
+        expected_policy_authority_base64: encode_standard_base64(&authority.public_key()),
         expected_committee_authorization_identity_base64: canonical_contract_base64(
             &signed_authorization
                 .authorization_identity()
@@ -1696,7 +1611,7 @@ fn canonical_contract_base64<T: CanonicalContract>(value: &T) -> anyhow::Result<
 /// The folder of the custody root `root_path`, with its parents made
 /// owner-only. The `pools` folder is made with the first root of any kind: it
 /// records that `inactive` was used, so `inactive` is never handed out again
-/// (Plan B T2.2, user decision 2026-11-12 10:35).
+/// (Plan B T2.2).
 fn provisioned_custody_root(data_dir: &Path, root_path: &str) -> anyhow::Result<PathBuf> {
     if !crate::protected_content_runtime::custody_is_root_path(root_path)? {
         anyhow::bail!("custody root path is not a root");
@@ -1843,7 +1758,9 @@ async fn provision_custody_node_with_installed_provider(
         data_dir,
         "custody-provider",
     )
-    .map_err(|_| anyhow::anyhow!("Installed component binary verification failed"))?
+    .map_err(|_| {
+        anyhow::anyhow!("Installed component binary verification failed: custody-provider")
+    })?
     else {
         anyhow::bail!("verified custody provider binary is unavailable");
     };
@@ -2668,7 +2585,7 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(
             unverified_error.to_string(),
-            "Installed component binary verification failed"
+            "Installed component binary verification failed: custody-provider"
         );
         assert!(!unverified_error
             .to_string()

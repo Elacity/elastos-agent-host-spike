@@ -7,8 +7,10 @@
   "role": "app",
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
-  "bus_contract": "elastos:bus@2.0.0",
-  "wit_world_sha256": "b4b374a595db6eaa8723aa6df8d5e9886620b46a07f599b94cf49053a75f2e28",
+  "wit_interfaces": {
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3",
+    "elastos:ui@0.2": "0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7"
+  },
   "execution": "component",
   "entrypoint": "bus-v2-conformance.component.wasm",
   "asks": [

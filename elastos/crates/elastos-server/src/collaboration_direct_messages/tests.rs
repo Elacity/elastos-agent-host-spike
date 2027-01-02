@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::crypto::domain_separated_sign;
+use elastos_runtime::signature::SigningKey;
 
 #[derive(Clone)]
 struct RecordedDirectCarrierCall {
@@ -120,6 +122,23 @@ fn resign_message(
     envelope.signature = signature;
     envelope.signer_did = signer_did;
     canonical_signed_collaboration_message_bytes(&envelope).unwrap()
+}
+
+pub(super) fn legacy_blank_message(
+    pair: &crate::collaboration_discovery_runtime::tests::DirectPeerPair,
+    now: u64,
+) -> Vec<u8> {
+    let bytes = test_message(
+        pair,
+        "m-1",
+        &pair.conversation_id,
+        &pair.profile_b.document().profile_did,
+        "before the update",
+        now,
+    );
+    resign_message(&bytes, &pair.key_a, |message| {
+        message.payload["text"] = " ".into();
+    })
 }
 
 fn protected_store_bytes(store: &DirectMessageStore) -> Option<Vec<u8>> {
@@ -861,9 +880,21 @@ async fn an_unchanged_message_store_is_not_checked_again() {
     };
 
     // As after a restart: every message, and every receipt with its message.
-    DirectMessageStore::checked_entries()
-        .unwrap()
-        .retain(|(path, _), _| *path != store.object_path().unwrap());
+    let state = store.load().unwrap().unwrap();
+    let network = store.network.profile().network_id.as_bytes();
+    let mut names = vec![store.store_name(Some(&serde_json::to_vec(&state).unwrap()), None)];
+    let mut kept = HashMap::new();
+    for entry in &state.messages {
+        let bytes = decode(&entry.envelope, "message").unwrap();
+        names.push(checked::name_of(&[b"message", network, &bytes]));
+        kept.insert(collaboration_message_envelope_sha256(&bytes), bytes);
+    }
+    for receipt in &state.receipts {
+        let bytes = decode(&receipt.envelope, "receipt").unwrap();
+        let message = &kept[&receipt.message_envelope_sha256];
+        names.push(checked::name_of(&[b"receipt", network, message, &bytes]));
+    }
+    checked::forget(&names);
     assert_eq!(checks(&read), 4 + 4 * 2);
     assert_eq!(checks(&read), 0);
 
@@ -906,10 +937,123 @@ async fn an_unchanged_message_store_is_not_checked_again() {
     assert!(store.records().is_err());
 }
 
+/// A folder that Home may not look into is not a Chat without messages.
+#[cfg(unix)]
+#[tokio::test]
+async fn messages_that_home_cannot_look_at_are_not_called_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let now = now_ts();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now)
+        .unwrap();
+    let store = context.message_store.as_ref();
+    assert!(store.records().unwrap().is_empty());
+    persist_terminal_outgoing(&pair, store, "kept", "text", now);
+    let folder = store.object_path().unwrap().parent().unwrap().to_owned();
+    let mode = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    let unseen = store.records();
+    mode(0o700);
+    assert!(unseen.is_err(), "{unseen:?}");
+    assert_eq!(store.records().unwrap().len(), 1);
+}
+
+/// The file got its new name, and its folder did not reach the disk. Nobody
+/// remembers that after a start. When the message comes again, its sender gets
+/// the receipt only once the folder is there too. The same holds for a message
+/// of one's own that is tried again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_that_may_not_last_gets_no_receipt() {
+    use elastos_common::durable_file::stop_after;
+    // Home stops at each step until one is too late to refuse the receipt.
+    let mut found = [0, 0];
+    for steps in 0.. {
+        assert!(steps < 64);
+        let temp = tempfile::tempdir().unwrap();
+        let pair =
+            crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+        let now = now_ts();
+        let direct = pair.service_b.direct_message_service();
+        let bob_did = pair.profile_b.document().profile_did.clone();
+        let bob = direct.context(&bob_did, now).unwrap().message_store;
+        let message = test_message(&pair, "again", &pair.conversation_id, &bob_did, "text", now);
+        let hash = collaboration_message_envelope_sha256(&message);
+        let source = fixture_source_endpoint(&message);
+        let receive = || direct.receive(&message, &source, now);
+        let mut answer = Ok(Vec::new());
+        let _ = stop_after(steps, || answer = receive());
+        if answer.is_ok() {
+            break;
+        }
+        if bob.records().unwrap().is_empty() {
+            continue;
+        }
+        let stored = bob.receipt(&hash).unwrap();
+        found[usize::from(stored.is_some())] += 1;
+        let mut again = Ok(Vec::new());
+        let _ = stop_after(0, || again = receive());
+        assert!(again.is_err(), "a receipt for what may not last: {steps}");
+        let given = receive().unwrap();
+        assert!(stored.is_none_or(|stored| stored == given));
+    }
+    // With the message alone in the file, and with its receipt too.
+    assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let now = now_ts();
+    let direct = pair.service_a.direct_message_service();
+    let alice = direct
+        .context(&pair.profile_a.document().profile_did, now)
+        .unwrap()
+        .message_store;
+    let bob_did = pair.profile_b.document().profile_did.clone();
+    persist_terminal_outgoing(&pair, &alice, "before", "text", now);
+
+    let claim = || {
+        let intent = DirectMessageIntent {
+            request_id: "own",
+            conversation_id: &pair.conversation_id,
+            recipient_profile_did: &bob_did,
+            text: "own words",
+        };
+        alice.claim_outgoing_intent(intent, false, now, |_| {
+            let conversation = &pair.conversation_id;
+            Ok(test_message(
+                &pair,
+                "own",
+                conversation,
+                &bob_did,
+                "own words",
+                now,
+            ))
+        })
+    };
+    // The message comes after the order to deliver it.
+    let mut steps = 0;
+    while alice.records().unwrap().len() < 2 {
+        let mut claimed = Ok(Vec::new());
+        let _ = stop_after(steps, || claimed = claim());
+        assert!(claimed.is_err(), "sent although it may not last: {steps}");
+        steps += 1;
+    }
+    let mut claimed = Ok(Vec::new());
+    let _ = stop_after(0, || claimed = claim());
+    assert!(claimed.is_err(), "found, and it may not last");
+    assert!(claim().is_ok());
+    assert_eq!(alice.records().unwrap().len(), 2);
+    assert!(alice.notes().unwrap().waits("own"));
+}
+
 /// Chat says how many direct messages Home keeps, with the limits Home uses.
 #[test]
 fn chat_says_how_much_home_keeps() {
-    let page = include_str!("../../../../../capsules/chat-room/browser/index.html");
+    let page =
+        include_str!("../../../../../scripts/fixtures/former-pages/chat-room/browser/index.html");
     let said = page
         .lines()
         .find(|line| line.contains("class=\"detail direct-keeps\""))
@@ -1576,6 +1720,108 @@ async fn bilateral_removal_delivers_the_signed_revocation_and_both_sides_stay_vi
 }
 
 #[tokio::test]
+async fn a_removed_contact_ends_delivery_of_an_unconfirmed_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    pair._node_b.endpoint.close().await;
+    let now = now_ts();
+    let a_did = pair.profile_a.document().profile_did.clone();
+    let b_did = pair.profile_b.document().profile_did.clone();
+    let direct_a = pair.service_a.direct_message_service();
+    assert_eq!(
+        direct_a
+            .send_text(
+                &a_did,
+                "before-remove",
+                &pair.conversation_id,
+                "still waiting",
+                now,
+            )
+            .await
+            .unwrap(),
+        DirectDeliveryStatus::Pending,
+    );
+    let live = direct_a
+        .message_summaries(
+            pair.store_a.as_ref(),
+            &pair.profile_a,
+            &pair.conversation_id,
+            now,
+        )
+        .unwrap();
+    assert_eq!(live[0].delivery_state, "pending");
+    pair.service_a
+        .remove_contact(&pair.store_a, &pair.profile_a, &b_did, now)
+        .await
+        .unwrap();
+    let ended = direct_a
+        .message_summaries(
+            pair.store_a.as_ref(),
+            &pair.profile_a,
+            &pair.conversation_id,
+            now,
+        )
+        .unwrap();
+    assert_eq!(ended[0].delivery_state, "expired");
+}
+
+/// A person's block holds for messages in both directions, and what was written
+/// before stays readable. When it ends, a message that waits arrives.
+#[tokio::test]
+async fn a_block_holds_messages_back_and_its_end_lets_them_through() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let now = now_ts();
+    let a_did = pair.profile_a.document().profile_did.clone();
+    let b_did = pair.profile_b.document().profile_did.clone();
+    let direct_b = pair.service_b.direct_message_service();
+    let message = |id: &str, text: &str, at: u64| {
+        test_message(&pair, id, &pair.conversation_id, &b_did, text, at)
+    };
+    let first = message("before-the-block", "hello", now);
+    direct_b
+        .receive(&first, &fixture_source_endpoint(&first), now)
+        .unwrap();
+    let read = || {
+        let read = direct_b.message_summaries(
+            pair.store_b.as_ref(),
+            &pair.profile_b,
+            &pair.conversation_id,
+            now,
+        );
+        read.unwrap().len()
+    };
+    let removed = || {
+        let all = direct_b.conversation_summaries(&pair.store_b).unwrap();
+        assert_eq!(all.len(), 1);
+        all[0].removed
+    };
+    assert_eq!((read(), removed()), (1, false));
+
+    pair.store_b
+        .block_person(&a_did, "Alice", None, now)
+        .unwrap();
+    let second = message("during-the-block", "hello?", now + 1);
+    assert!(direct_b
+        .receive(&second, &fixture_source_endpoint(&second), now + 1)
+        .is_err());
+    assert_eq!((read(), removed()), (1, true));
+    assert!(matches!(
+        direct_b
+            .send_text(&b_did, "no-answer", &pair.conversation_id, "no", now + 1)
+            .await,
+        Err(DirectApiError::ForbiddenConversation)
+    ));
+
+    pair.store_b.unblock_person(&a_did).unwrap();
+    direct_b
+        .receive(&second, &fixture_source_endpoint(&second), now + 2)
+        .unwrap();
+    assert_eq!((read(), removed()), (2, false));
+}
+
+#[tokio::test]
 async fn abandoned_message_reads_expired_never_pending_and_a_receipt_still_wins() {
     let temp = tempfile::tempdir().unwrap();
     let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
@@ -1822,14 +2068,14 @@ async fn explicit_retry_refuses_missing_expired_and_pruned_intents_without_prepa
         text: "original uncertain delivery",
     };
     assert_eq!(
-        store.claim_outgoing_intent(intent(), true, now, || panic!(
+        store.claim_outgoing_intent(intent(), true, now, |_| panic!(
             "missing Retry cannot create an intent"
         )),
         Err(DirectApiError::RetryUnavailable)
     );
     assert!(protected_store_bytes(&store).is_none());
     let original = store
-        .claim_outgoing_intent(intent(), false, now, || {
+        .claim_outgoing_intent(intent(), false, now, |_| {
             Ok(test_message(
                 &pair,
                 "explicit-only",
@@ -1840,6 +2086,8 @@ async fn explicit_retry_refuses_missing_expired_and_pruned_intents_without_prepa
             ))
         })
         .unwrap();
+    // A Home from before kept no order, so this one runs out.
+    store.note_arrived("explicit-only").unwrap();
     let restarted = DirectMessageStore::new(
         &store.data_root,
         &store.principal_id,
@@ -1851,14 +2099,14 @@ async fn explicit_retry_refuses_missing_expired_and_pruned_intents_without_prepa
     .unwrap();
     let before = protected_store_bytes(&store).unwrap();
     assert_eq!(
-        restarted.claim_outgoing_intent(intent(), true, now + 1, || panic!(
+        restarted.claim_outgoing_intent(intent(), true, now + 1, |_| panic!(
             "live Retry reuses original bytes"
         )),
         Ok(original.clone())
     );
     let expired = now + DIRECT_MESSAGE_TTL_SECS + MAX_COLLABORATION_CLOCK_SKEW_SECS + 1;
     assert_eq!(
-        restarted.claim_outgoing_intent(intent(), true, expired, || panic!(
+        restarted.claim_outgoing_intent(intent(), true, expired, |_| panic!(
             "expired Retry cannot extend its lifetime"
         )),
         Err(DirectApiError::RetryExpired)
@@ -1885,7 +2133,7 @@ async fn explicit_retry_refuses_missing_expired_and_pruned_intents_without_prepa
     assert_eq!(store.records().unwrap().len(), 1);
     assert_eq!(store.records().unwrap()[0].envelope_bytes, replacement);
     assert_eq!(
-        restarted.claim_outgoing_intent(intent(), true, expired, || panic!(
+        restarted.claim_outgoing_intent(intent(), true, expired, |_| panic!(
             "pruned Retry cannot mint a replacement"
         )),
         Err(DirectApiError::RetryUnavailable)
@@ -1923,7 +2171,7 @@ async fn explicit_fresh_send_keeps_old_uncertain_delivery_as_a_separate_record()
             },
             false,
             expired,
-            || {
+            |_| {
                 Ok(test_message(
                     &pair,
                     "explicit-fresh",
@@ -2449,7 +2697,7 @@ async fn concurrent_send_intents_claim_one_envelope_and_conflicts_leave_the_stor
                         },
                         false,
                         now,
-                        || {
+                        |_| {
                             prepared.fetch_add(1, Ordering::SeqCst);
                             Ok(test_message(
                                 &pair,
@@ -2495,7 +2743,7 @@ async fn concurrent_send_intents_claim_one_envelope_and_conflicts_leave_the_stor
                 },
                 false,
                 now + 1,
-                || panic!("a restarted retry must reuse the original signed envelope"),
+                |_| panic!("a restarted retry must reuse the original signed envelope"),
             )
             .unwrap(),
         results[0]
@@ -2527,7 +2775,7 @@ async fn concurrent_send_intents_claim_one_envelope_and_conflicts_leave_the_stor
                 },
                 false,
                 now + 1,
-                || panic!("a conflicting intent must be refused before signing"),
+                |_| panic!("a conflicting intent must be refused before signing"),
             ),
             Err(DirectApiError::IntentConflict)
         );
@@ -2552,7 +2800,7 @@ async fn concurrent_send_intents_claim_one_envelope_and_conflicts_leave_the_stor
                         },
                         false,
                         now,
-                        || {
+                        |_| {
                             Ok(test_message(
                                 pair,
                                 "conflicting-intent",
@@ -2590,6 +2838,61 @@ async fn concurrent_send_intents_claim_one_envelope_and_conflicts_leave_the_stor
             .find_map(|result| result.as_ref().ok())
             .unwrap()
     );
+}
+
+/// The number of messages that Home checked before does not slow the next one,
+/// and no message that differs from what was checked is taken for it.
+#[tokio::test]
+async fn a_message_is_checked_in_full_once_and_again_when_a_byte_of_it_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let now = now_ts();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now)
+        .unwrap();
+    let store = &context.message_store;
+    let recipient = pair.profile_b.document().profile_did.clone();
+    let send = |number: usize| {
+        let text = format!("text {number}");
+        let id = format!("once-{number}");
+        let message = test_message(&pair, &id, &pair.conversation_id, &recipient, &text, now);
+        assert!(store.persist_message(&message, false, now).unwrap());
+    };
+    (0..12).for_each(send);
+    let checks = checked::FULL_CHECKS.get();
+    send(12);
+    assert_eq!(store.records().unwrap().len(), 13);
+    assert!(!store.has_receipt("sha256:none").unwrap());
+    assert_eq!(checked::FULL_CHECKS.get(), checks + 1);
+
+    let write = |state: &DirectMessageState| {
+        write_protected_principal_root_object(
+            &store.data_root,
+            &store.principal_id,
+            &store.localhost_root,
+            &store.object_uri(),
+            &store.object_path().unwrap(),
+            &serde_json::to_vec(state).unwrap(),
+        )
+        .unwrap();
+    };
+    let state = store.load().unwrap().unwrap();
+    let mut changed = state.clone();
+    let envelope = decode(&changed.messages[3].envelope, "direct message").unwrap();
+    let envelope = String::from_utf8(envelope).unwrap();
+    assert_eq!(envelope.matches("text 3").count(), 1);
+    changed.messages[3].envelope = encode(envelope.replace("text 3", "text 9").as_bytes());
+    write(&changed);
+    assert!(store.records().is_err());
+    // Two known messages may still not be the same one.
+    let mut twice = state.clone();
+    twice.messages[4] = twice.messages[3].clone();
+    write(&twice);
+    let refusal = store.records().unwrap_err().to_string();
+    assert!(refusal.contains("conflicts with an existing"), "{refusal}");
+    write(&state);
+    assert_eq!(store.records().unwrap().len(), 13);
 }
 
 #[tokio::test]
@@ -2823,7 +3126,6 @@ async fn messages_of_one_second_stay_in_the_order_in_which_they_were_written() {
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let direct_a = pair.service_a.direct_message_service();
     let direct_b = pair.service_b.direct_message_service();
-    let now = now_ts();
     let mut written = Vec::new();
     for number in 0..6 {
         let (direct, profile) = match number % 2 {
@@ -2831,6 +3133,9 @@ async fn messages_of_one_second_stay_in_the_order_in_which_they_were_written() {
             _ => (&direct_b, &pair.profile_b),
         };
         let text = format!("line {number}");
+        // Each at its own moment, as a person writes: what arrives stands by the
+        // clock of the Home that takes it, and a slow computer needs seconds here.
+        let now = now_ts();
         let sent = direct
             .send_text(
                 &profile.document().profile_did,
@@ -2849,7 +3154,7 @@ async fn messages_of_one_second_stay_in_the_order_in_which_they_were_written() {
         (&direct_b, &pair.store_b, &pair.profile_b),
     ] {
         let shown: Vec<_> = direct
-            .message_summaries(store.as_ref(), profile, &pair.conversation_id, now)
+            .message_summaries(store.as_ref(), profile, &pair.conversation_id, now_ts())
             .unwrap()
             .into_iter()
             .map(|message| message.text)
@@ -3496,4 +3801,206 @@ fn the_last_message_of_a_list_is_one_short_line() {
     );
     let long = first_line_of(&"ä".repeat(500));
     assert_eq!(long, "ä".repeat(LAST_MESSAGE_CHARS));
+}
+
+/// A connection with a plug. Without it no call gets out.
+struct Plugged {
+    calls: crate::carrier::CarrierProviderInvoker,
+    out: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl elastos_runtime::provider::ProviderCarrierInvoker for Plugged {
+    async fn remember_peer_ticket(&self, peer: &str, ticket: &str) -> Result<(), ProviderError> {
+        self.calls.remember_peer_ticket(peer, ticket).await
+    }
+    async fn invoke_carrier_provider(
+        &self,
+        route: &ProviderCarrierRoute,
+        invocation: &ProviderInvocation,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        if self.out.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProviderError::Unavailable("the plug is out".into()));
+        }
+        self.calls
+            .invoke_carrier_provider(route, invocation, request)
+            .await
+    }
+}
+
+/// Chat and an app send over the first connection, and over the second one
+/// while the first is out. Bob has each message once, and Alice's Home knows
+/// which connection each one took. So does the end of their contact. Falsifiers:
+/// take the names away from the calls in `deliver`, `send_app_message` and
+/// `deliver_contact_revocation`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_and_apps_go_over_either_of_two_connections() {
+    use crate::carrier::{local_carrier_connect_ticket, CarrierProviderInvoker};
+    use crate::connection_lines::{self as lines, Became, Place, Rule, BUILT_IN, CHAT};
+    use elastos_runtime::provider::ProviderCarrierInvoker as _;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let registry = Arc::downgrade(&pair.registry_a);
+    let first = Arc::new(Plugged {
+        calls: CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+            pair._node_a.endpoint.clone(),
+            registry.clone(),
+        ),
+        out: false.into(),
+    });
+    let calls: Arc<dyn elastos_runtime::provider::ProviderCarrierInvoker> = first.clone();
+    let named = ("module-one".to_string(), calls);
+    let home = temp.path().join("a");
+    let open = lines::beside(&pair._node_a, &pair.key_a, &home, registry, named).unwrap();
+    let bobs_home = crate::crypto::encode_signing_key_did(&pair.key_b);
+    let address = local_carrier_connect_ticket(&pair._node_b.endpoint);
+    open.remember_peer_ticket(&bobs_home, &address)
+        .await
+        .unwrap();
+    open.choose_second(Some(BUILT_IN), || true).await.unwrap();
+    pair.registry_a.set_carrier_invoker(open.clone()).await;
+
+    let direct = pair.service_a.direct_message_service();
+    let (alice, bob) = (
+        pair.profile_a.document().profile_did.clone(),
+        pair.profile_b.document().profile_did.clone(),
+    );
+    let chat = async |id: &str| {
+        let sent = direct.send_text(&alice, id, &pair.conversation_id, id, now_ts());
+        assert_eq!(sent.await.unwrap(), DirectDeliveryStatus::ReceiptSettled);
+    };
+    let app = async |id: &str| {
+        let message = serde_json::json!({
+            "message_id": id, "to": bob, "body": id, "attachments": [],
+        });
+        let asker = app_inbox::Asker {
+            person: Some(pair.store_a.principal_id()),
+            app: "mail",
+            launch: "launch-1",
+            since: std::time::Instant::now(),
+        };
+        let call = app_inbox::AppCall::Send(serde_json::from_value(message).unwrap());
+        let sent = app_inbox::tests::let_in(&pair.registry_a, &asker, &call, || false).await;
+        // An app hears that it was sent, and nothing of a connection.
+        let answer = serde_json::json!({"status": "ok", "data": {"message_id": id}});
+        assert_eq!(sent["status"], answer["status"]);
+        assert_eq!(sent["data"], answer["data"]);
+        assert!(!sent.to_string().contains(BUILT_IN) && !sent.to_string().contains("module-one"));
+    };
+    let last = || {
+        let used = open.used_by(&alice).remove(0);
+        assert_eq!((used.became, &used.about.to), (Became::Arrived, &bob));
+        (used.about.app, used.connection, used.instead_of)
+    };
+    let one = |app: &str| (app.to_string(), Some("module-one".to_string()), None);
+    let helped = |app: &str| {
+        let (by, not_by) = (Some(BUILT_IN.to_string()), Some("module-one".to_string()));
+        (app.to_string(), by, not_by)
+    };
+    chat("chat-1").await;
+    assert_eq!(last(), one(CHAT));
+    app("mail-1").await;
+    assert_eq!(last(), one("mail"));
+    first.out.store(true, SeqCst);
+    chat("chat-2").await;
+    assert_eq!(last(), helped(CHAT));
+    app("mail-2").await;
+    assert_eq!(last().0, "mail");
+    first.out.store(false, SeqCst);
+    // A choice for one app leaves the others where they are.
+    let second = Some(Rule {
+        connection: BUILT_IN.into(),
+        only: true,
+    });
+    open.choose_rule(Place::App("mail".into()), second).unwrap();
+    app("mail-3").await;
+    let by_second = ("mail".to_string(), Some(BUILT_IN.to_string()), None);
+    assert_eq!(last(), by_second);
+    chat("chat-3").await;
+    assert_eq!(last(), one(CHAT));
+    assert_eq!(open.used_by(&alice).len(), 6);
+    assert!(open.used_by(&bob).is_empty());
+
+    let received = pair.service_b.direct_message_service();
+    let kept = received.context(&bob, now_ts()).unwrap();
+    let kept = kept.message_store.records().unwrap();
+    assert_eq!(kept.iter().filter(|record| record.incoming).count(), 3);
+    let asker = app_inbox::Asker {
+        person: Some(pair.store_b.principal_id()),
+        app: "mail",
+        launch: "launch-b",
+        since: std::time::Instant::now(),
+    };
+    let mut finished = serde_json::json!({});
+    for id in ["mail-1", "mail-2", "mail-3"] {
+        let call = serde_json::from_value(finished).unwrap();
+        let next = app_inbox::AppCall::NextEvent(call);
+        let event = app_inbox::tests::let_in(&pair.registry_b, &asker, &next, || false).await;
+        assert_eq!(event["data"]["message_id"], id);
+        finished = serde_json::json!({"finished": event["data"]["loan"]});
+    }
+
+    // Alice ends the contact while the first connection is out.
+    let now = now_ts();
+    pair.service_a
+        .remove_contact(&pair.store_a, &pair.profile_a, &bob, now)
+        .await
+        .unwrap();
+    let ended = pair.store_a.resendable_contact_revocations(8).unwrap();
+    first.out.store(true, SeqCst);
+    direct
+        .deliver_contact_revocation(&ended[0].envelope, &ended[0].recipient_endpoint_did, now)
+        .await
+        .unwrap();
+    assert!(pair.store_b.snapshot().unwrap().contacts().is_empty());
+    open.finish().await;
+}
+
+/// Chat asks for this list about once a second. It took two readings of every message that Home
+/// keeps, and each message was looked for in all receipts.
+#[tokio::test]
+async fn the_list_of_conversations_reads_the_messages_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let now = now_ts();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now)
+        .unwrap();
+    let store = context.message_store.as_ref();
+    persist_terminal_outgoing(&pair, store, "answered", "first", now);
+    let recipient = &pair.profile_b.document().profile_did;
+    let waiting = test_message(
+        &pair,
+        "waiting",
+        &pair.conversation_id,
+        recipient,
+        "last",
+        now,
+    );
+    store.persist_message(&waiting, false, now + 1).unwrap();
+
+    let path = store.object_path().unwrap();
+    let readings = || {
+        let reads = crate::auth::principal_object_io::reads(&store.data_root);
+        reads.iter().filter(|read| **read == path).count()
+    };
+    let before = readings();
+    let contacts = pair.store_a.as_ref();
+    let mut list = direct.conversation_summaries(contacts).unwrap();
+    let messages = direct
+        .messages_of_the_list(contacts, &pair.profile_a)
+        .unwrap();
+    let settled: Vec<bool> = messages
+        .iter()
+        .map(|kept| kept.record.receipt_settled)
+        .collect();
+    CollaborationDirectMessageService::sort_newest_first(&mut list, &messages);
+    CollaborationDirectMessageService::add_last_messages(&mut list, messages).unwrap();
+    assert_eq!(readings() - before, 1);
+    assert_eq!(settled, [true, false]);
+    assert_eq!(list[0].last.as_ref().unwrap().text, "last");
 }

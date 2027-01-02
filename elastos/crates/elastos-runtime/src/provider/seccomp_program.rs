@@ -115,6 +115,9 @@ pub(super) fn program(
         ) {
             code.extend(object_directory_fcntl(arch));
         }
+        if matches!(provider, RuntimeProviderId::Object) {
+            code.extend(object_futex_wake(arch));
+        }
         code.push(stmt(6, DENY));
     }
     code
@@ -518,6 +521,18 @@ pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<
         stmt(6, DENY),
         stmt(0x20, 0),
     ]);
+    // The engine's C++ library opens a folder to list it with `fdopendir`, which sets
+    // FD_CLOEXEC on that descriptor. Refused, the folder looks empty to the engine, and it
+    // finds no library for this processor. Every other `fcntl` meets the rules below.
+    code.extend([
+        jump(0x15, number("fcntl", arch).unwrap(), 0, 6),
+        stmt(0x20, 24),
+        jump(0x15, 2, 0, 3),
+        stmt(0x20, 32),
+        jump(0x15, 1, 0, 1),
+        stmt(6, ALLOW),
+        stmt(0x20, 0),
+    ]);
     code.extend(thread_argument_rules(arch));
     code
 }
@@ -581,9 +596,28 @@ fn object_directory_fcntl(arch: AuditArch) -> Vec<Instruction> {
     ]
 }
 
+/// Object seals a person's files with aws-lc, which sets itself up behind
+/// `pthread_once`. glibc wakes the waiters of that with `FUTEX_WAKE` even when
+/// there are none, and ends the program when the kernel refuses: a Home that was
+/// built from its source on Linux could write no file. musl, which the releases
+/// use, asks only when somebody waits. Object has one thread, so it never waits
+/// itself, and every other futex command stays refused.
+fn object_futex_wake(arch: AuditArch) -> Vec<Instruction> {
+    let nr = number("futex", arch).expect("object futex rule needs a number");
+    // FUTEX_WAKE = 1, with or without FUTEX_PRIVATE_FLAG = 128.
+    vec![
+        jump(0x15, nr, 0, 5),
+        stmt(0x20, 24),
+        stmt(0x54, !0x80),
+        jump(0x15, 1, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]
+}
+
 /// The model's measured argument rules, with syscall numbers filled in.
-/// Chain uses the clone3, clone, fcntl, futex, and prlimit64 blocks. Those
-/// blocks jump only inside themselves, so chain can place them in its order.
+/// Chain uses the fcntl, futex, and prlimit64 blocks, and those for threads.
+/// They jump only inside themselves, so chain can place them in its order.
 fn measured_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     let mut rules: Vec<Instruction> = MODEL_RULES
         .split_whitespace()
@@ -619,9 +653,9 @@ fn chain_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     let measured = measured_argument_rules(arch);
     let nr = |name: &str| number(name, arch).expect("chain rule needs an architecture number");
     let mut code = Vec::new();
-    // clone3 and clone, then fcntl, futex, and prlimit64. Same instructions as
-    // the model blocks. Chain's order is fcntl, futex, prlimit64.
-    code.extend_from_slice(&measured[0..9]);
+    // clone3 and clone for threads alone, then fcntl, futex, and prlimit64. Same
+    // instructions as the model blocks. Chain's order is fcntl, futex, prlimit64.
+    code.extend_from_slice(&thread_argument_rules(arch)[..7]);
     code.extend_from_slice(&measured[14..22]);
     code.extend_from_slice(&measured[33..42]);
     code.extend_from_slice(&measured[22..33]);
@@ -922,6 +956,12 @@ mod tests {
             for kind in [1, 1|0x800|0x80000] {
                 assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,kind,0,0,0,0], audit), ALLOW);
             }
+            // F_SETFD only to close on exec, and the other commands as for the provider.
+            for (command, value, answer) in [(2,1,ALLOW), (2,0,DENY), (2,3,DENY), (1,0,ALLOW), (3,0,ALLOW), (0,0,DENY), (8,1,DENY), (1033,1,DENY)] {
+                assert_eq!(interpret(&code, number("fcntl", arch).unwrap(), [7,command,value,0,0,0], audit), answer, "fcntl {command} {value}");
+            }
+            assert_eq!(interpret(&code, number("getcwd", arch).unwrap(), [0;6], audit), ALLOW);
+            assert_eq!(interpret(&code, number("prlimit64", arch).unwrap(), [1,0,0,0,0,0], audit), DENY);
             assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,2,0,0,0,0], audit), DENY);
             assert_eq!(interpret(&code, number("socket", arch).unwrap(), [1,1,1,0,0,0], audit), DENY);
             for name in ["sendto", "recvfrom"] {
@@ -986,7 +1026,7 @@ mod tests {
             (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "5f8f9213d3436ab25eb371b81315aae95c4c4c54e8e04cc1c95e46f6a205392a"),
             (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "1c4ea6701a61a3a7f4f2bac98d900d92be8959694ccc439f5b12b3ea24a24119"),
         ] {
-            assert_eq!(format!("{:x}", Sha256::digest(golden)), expected);
+            assert_eq!(hex::encode(Sha256::digest(golden)), expected);
         }
     }
 
@@ -1452,10 +1492,7 @@ mod tests {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
         for arch in ["x86_64", "aarch64"] {
             let head = std::fs::read_to_string(format!("{root}/capsules/wallet-provider/tests/model-seccomp-{arch}.golden")).unwrap();
-            let spec = format!("d0dd5693:capsules/wallet-provider/tests/model-seccomp-{arch}.golden");
-            let out = super::super::rights::git_show(&spec);
-            assert!(out.status.success(), "pin {spec} missing: {}", String::from_utf8_lossy(&out.stderr));
-            let pin = String::from_utf8(out.stdout).unwrap();
+            let pin = super::super::rights::pinned(&format!("model-seccomp-{arch}.golden"));
             assert_eq!(baseline_words(&head, POST_PIN), baseline_words(&pin, POST_PIN), "pin d0dd5693 model {arch} golden baseline");
         }
     }
@@ -1488,12 +1525,13 @@ mod tests {
     /// Did and wallet goldens arrived after the original lab pin.
     #[test]
     fn did_and_wallet_goldens_postdate_pin_d0dd5693() {
+        let tree = super::super::rights::pinned("wallet-tests-tree.txt");
+        let holds = |commit: &str, name: String| tree.lines().any(|line| line == format!("{commit} capsules/wallet-provider/tests/{name}"));
         for (provider, added) in [("did", "c2dc6ca08"), ("wallet", "51c503fe7")] {
             for arch in ["x86_64", "aarch64"] {
-                let spec = format!("d0dd5693:capsules/wallet-provider/tests/{provider}-seccomp-{arch}.golden");
-                assert!(!super::super::rights::git_show(&spec).status.success(), "{provider} golden is absent at pin d0dd5693; added at {added}");
+                assert!(!holds("d0dd5693", format!("{provider}-seccomp-{arch}.golden")), "{provider} golden is absent at pin d0dd5693; added at {added}");
             }
-            assert!(super::super::rights::git_show(&format!("{added}:capsules/wallet-provider/tests/{provider}-seccomp-x86_64.golden")).status.success(), "{provider} golden is the post-pin addition at {added}");
+            assert!(holds(added, format!("{provider}-seccomp-x86_64.golden")), "{provider} golden is the post-pin addition at {added}");
         }
     }
 
@@ -1504,7 +1542,7 @@ mod tests {
         let admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Chain);
         let cases: &[(&str, &str, [u64; 6], u32)] = &[
             ("thread clone", "clone", [0x3d_0f00, 0, 0, 0, 0, 0], super::ALLOW),
-            ("measured vfork", "clone", [0x4111, 0, 0, 0, 0, 0], super::ALLOW),
+            ("vfork", "clone", [0x4111, 0, 0, 0, 0, 0], super::DENY),
             ("plain fork", "clone", [0x11, 0, 0, 0, 0, 0], super::DENY),
             ("clone3", "clone3", [0, 0, 0, 0, 0, 0], 0x0005_0026),
             ("fcntl getfd", "fcntl", [3, 1, 0, 0, 0, 0], super::ALLOW),
@@ -1665,6 +1703,34 @@ mod tests {
                     .any(|row| row.split(':').next() == Some(name)),
                 "{name} is not a helper syscall number"
             );
+        }
+    }
+
+    /// Falsifiers: leave the rule out of `program`; let it take every command.
+    #[test]
+    fn object_may_wake_a_futex_and_nothing_else_with_it() {
+        let object = super::super::rights::admit_runtime_grant(RuntimeProviderId::Object);
+        let local = super::super::rights::admit_runtime_grant(RuntimeProviderId::Localhost);
+        for (arch, audit) in [
+            (AuditArch::X86_64, 0xc000_003e),
+            (AuditArch::Aarch64, 0xc000_00b7),
+        ] {
+            let nr = number("futex", arch).unwrap();
+            let object = program(RuntimeProviderId::Object, &object, arch);
+            let localhost = program(RuntimeProviderId::Localhost, &local, arch);
+            for (label, command, wanted) in [
+                ("wake", 1, super::ALLOW),
+                ("private wake", 129, super::ALLOW),
+                ("wait", 0, super::DENY),
+                ("private wait", 128, super::DENY),
+                ("requeue", 3, super::DENY),
+                ("lock", 6, super::DENY),
+                ("wake by another clock", 257, super::DENY),
+            ] {
+                let args = [0, command, 0x7fff_ffff, 0, 0, 0];
+                assert_eq!(interpret(&object, nr, args, audit), wanted, "{arch:?} {label}");
+                assert_eq!(interpret(&localhost, nr, args, audit), super::DENY, "{arch:?} {label}");
+            }
         }
     }
 

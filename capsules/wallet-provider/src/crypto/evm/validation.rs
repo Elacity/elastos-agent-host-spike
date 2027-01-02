@@ -236,7 +236,7 @@ pub(crate) fn validate_transaction_intent_chain(
     approved_chain_namespace: &str,
 ) -> Result<(), String> {
     let mismatch =
-        || "This transaction is for a different network than the one approved.".to_string();
+        || "This transaction is for a different chain than the one approved.".to_string();
     let approved_chain_id = eip155_chain_id(approved_chain_namespace).map_err(|_| mismatch())?;
     if payload_u64(payload, "chain_id")? != approved_chain_id {
         return Err(mismatch());

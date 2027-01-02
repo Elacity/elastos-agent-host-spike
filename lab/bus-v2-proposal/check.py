@@ -4,6 +4,8 @@ One parser. ``problems`` is the only function that decides a citation.
 """
 
 import bisect
+import functools
+import hashlib
 import re
 import subprocess
 import unicodedata
@@ -19,6 +21,15 @@ CITATION = re.compile(
 )
 
 DRAFT = Path("lab/bus-v2-proposal/CORE-CALLS-PROPOSAL.md")
+
+# The lines that the draft cites, as they were at its pinned commit. That
+# commit is not in every copy of the project, so the lines stand in the tree,
+# and the digest keeps them as they were. A draft that cites another line of
+# that commit adds it there, with a new digest.
+KEPT = Path(__file__).resolve().parent / "pinned-lines.txt"
+KEPT_SHA256 = "e6068419491b58afe6d146c0a9b992eacd424f6d50cac767b9b1e689974ac524"
+# What stands for a line that is not kept: no code, and not an empty line.
+NOT_KEPT = "(this line is not kept)"
 
 # A prose backtick span that looks like code is a claim: one of its lines must
 # hold a path:line citation. A plain identifier and a file name are not code.
@@ -354,6 +365,25 @@ DRAFT_INDENT = "    "
 BLOBS = {}
 
 
+@functools.lru_cache(maxsize=None)
+def kept_files():
+    """Return (commit, {path: text}) of the kept lines. Every line has its old number."""
+    data = KEPT.read_bytes()
+    if hashlib.sha256(data).hexdigest() != KEPT_SHA256:
+        raise ValueError("the kept lines are not the lines of the pinned commit")
+    first, _about, *rest = data.decode("utf-8").split("\n")[:-1]
+    files = {}
+    for line in rest:
+        if line.startswith("== "):
+            rel, count = line[3:].rsplit(" ", 1)
+            files[rel] = [NOT_KEPT] * int(count)
+        else:
+            number, text = line.split("\t", 1)
+            files[rel][int(number) - 1] = text
+    commit = first.rsplit(" ", 1)[1].rstrip(".")
+    return commit, {rel: "\n".join(lines) + "\n" for rel, lines in files.items()}
+
+
 def read_file(root, rel, sha):
     """Return the bytes of REL at commit SHA, or None when it has no such blob.
 
@@ -362,6 +392,9 @@ def read_file(root, rel, sha):
     """
     if sha is None:
         return None
+    commit, files = kept_files()
+    if sha == commit:
+        return files[rel].encode("utf-8") if rel in files else None
     key = (str(root), sha, rel)
     if key in BLOBS:
         return BLOBS[key]
@@ -439,7 +472,9 @@ def pin_sha(text):
 
 
 def commit_exists(root, sha):
-    """True when SHA names a commit object in the git repo at ``root``."""
+    """True when SHA names the commit of the kept lines, or one in the git repo at ``root``."""
+    if sha == kept_files()[0]:
+        return True
     try:
         result = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", sha + "^{commit}"],

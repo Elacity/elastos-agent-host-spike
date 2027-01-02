@@ -168,7 +168,7 @@ fn expected_core_builtins() -> Vec<String> {
         "[async-lower][stream-write-0]run",
     ] {
         pairs.extend([
-            "[export]elastos:bus/lifecycle@2.0.0".to_string(),
+            "[export]elastos:core/lifecycle@0.1.0".to_string(),
             name.to_string(),
         ]);
     }
@@ -206,7 +206,6 @@ fn admission_inventory() -> Vec<Vec<String>> {
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
-    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -218,13 +217,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         ));
     }
 
-    if builtins.iter().any(|&(builtin, function)| {
-        let expected = match (modular, builtin) {
-            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
-            _ => builtin,
-        };
-        expected == module && function == name
-    }) {
+    if builtins.contains(&(module, name)) {
         return Ok(());
     }
     if allowed.contains(&module) {
@@ -235,7 +228,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
     }
 
     Err(format!(
-        "component core module import \"{module}::{name}\" is not allowed; use elastos:bus component imports only"
+        "component core module import \"{module}::{name}\" is not allowed; use only the interfaces that the app names"
     ))
 }"#;
     assert_eq!(
@@ -243,58 +236,27 @@ fn admission_inventory() -> Vec<Vec<String>> {
         pinned_core_rules,
         "component core import allowance rules changed"
     );
-    // An app with pinned interfaces names its own start function under
-    // `elastos:core` instead of `elastos:bus`. No other name is translated.
-    assert_eq!(
-        core_rules
-            .lines()
-            .filter(|line| line.contains("=> \""))
-            .map(str::trim)
-            .collect::<Vec<_>>(),
-        [
-            r#"(true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0","#
-        ],
-        "elastos:core/lifecycle@0.1.0 is the only renamed core import"
-    );
-    // KIT-2 unit 1 adds the admission string `elastos:bus/modules@2.0.0`.
-    // Bus v2 admits 9 strings: eight world imports and `types`. Messaging is not among them:
-    // an app gets it only with its own pin.
-    // Bus v1 stays 5. Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
-    // With `modules` an app can load its own checked parts and nothing else:
+    // Bus v1, for apps of ElastOS 2.0.2, stays at 5. The packages that an app
+    // names hold these, and an app gets those of the packages it names. With
+    // `modules` it can load its own checked parts and nothing else:
     // `child_admission`, `modules_require_a_bundle` and
     // `modules_guest_runs_only_pinned_helper` in elastos-compute refuse any
     // other name, any other bytes, and an app that brought no signed parts.
-    // `inputs` and `instantiate` are the operations of `modules`. The closed
-    // inventory names them. This list names the interface.
+    // Core builtins stay at 21 pairs (42 strings). Forbidden markers stay 15.
     let expected = [
         expected_bus_imports(
             "1.0.0",
             &["types", "runtime", "identity", "capabilities", "providers"],
-        ),
-        expected_bus_imports(
-            "2.0.0",
-            &[
-                "types",
-                "runtime",
-                "identity",
-                "capabilities",
-                "providers",
-                "clock",
-                "random",
-                "ui",
-                "modules",
-            ],
         ),
         expected_core_builtins(),
         expected_core_markers(),
     ];
     let names = [
         "ALLOWED_BUS_IMPORTS",
-        "ALLOWED_BUS_V2_IMPORTS",
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 9, 42, 15];
+    let counts = [5, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -310,7 +272,86 @@ fn admission_inventory() -> Vec<Vec<String>> {
             .collect::<Vec<_>>(),
         "source and compiled Bus v1 admission lists differ"
     );
+    let packages = importable();
+    assert_eq!(
+        packages, IMPORTABLE,
+        "the interfaces an app can name changed"
+    );
+    actual.insert(1, packages);
     actual
+}
+
+/// Every interface that some package offers to an app. A new line here is a new
+/// way out of an app: it needs a reason of its own.
+const IMPORTABLE: [&str; 26] = [
+    "elastos:core/types@0.1.0",
+    "elastos:core/runtime@0.1.0",
+    "elastos:core/identity@0.1.0",
+    // A right that the owner gave, and the only way to ask for one.
+    "elastos:core/handles@0.1.0",
+    "elastos:core/providers@0.1.0",
+    "elastos:core/clock@0.1.0",
+    "elastos:core/random@0.1.0",
+    "elastos:ui/ui@0.2.0",
+    // The larger screen. Home draws it, holds its files and answers for its own
+    // services; none of them names a computer.
+    "elastos:ui/types@0.3.0",
+    "elastos:ui/elements@0.3.0",
+    "elastos:ui/screen@0.3.0",
+    "elastos:ui/texts@0.3.0",
+    "elastos:ui/pictures@0.3.0",
+    "elastos:ui/files@0.3.0",
+    "elastos:ui/tasks@0.3.0",
+    "elastos:ui/home@0.3.0",
+    "elastos:ui/desk@0.3.0",
+    "elastos:ui/media@0.3.0",
+    "elastos:modules/modules@0.1.0",
+    "elastos:messaging/types@0.1.0",
+    "elastos:messaging/inbox@0.1.0",
+    // Whom the owner chose. The app learns no ID and no way to them.
+    "elastos:messaging/people@0.1.0",
+    // The files that `core/providers` already reaches, each call with its types.
+    "elastos:webspace/files@0.1.0",
+    // To an app of a contact, by the person's name. Home finds the way there.
+    "elastos:carrier/call@0.1.0",
+    "elastos:access/proof@0.1.0",
+    // Only a view of Home may name its package. It draws the desktop.
+    "elastos:home-view/desk@0.1.0",
+];
+
+fn importable() -> Vec<String> {
+    importable_in(elastos_common::Form::Handles)
+}
+
+fn importable_in(form: elastos_common::Form) -> Vec<String> {
+    let mut names = Vec::new();
+    for package in elastos_common::PINNED_WIT_PACKAGES {
+        let (name, version) = package.package_name.split_once('@').unwrap();
+        for interface in package.imports_in(form) {
+            names.push(format!("{name}/{interface}@{version}"));
+        }
+    }
+    names
+}
+
+/// The earlier form of an app asks for its rights elsewhere and has no people.
+/// It gets nothing else that the agreed form has not.
+fn earlier_importable() -> Vec<String> {
+    let names = importable_in(elastos_common::Form::Earlier);
+    let agreed = importable();
+    let only = |here: &[String], there: &[String]| -> Vec<String> {
+        let missing = |name: &&String| !there.contains(name);
+        here.iter().filter(missing).cloned().collect()
+    };
+    assert_eq!(only(&names, &agreed), ["elastos:core/capabilities@0.1.0"]);
+    assert_eq!(
+        only(&agreed, &names),
+        [
+            "elastos:core/handles@0.1.0",
+            "elastos:messaging/people@0.1.0"
+        ]
+    );
+    names
 }
 
 #[test]
@@ -344,7 +385,7 @@ fn row_2_component_admission() {
         assert!(error.contains(&name), "{name}: {error}");
     }
     println!(
-        "admission lists=4; Bus v1={}, Bus v2={}, v2 core pairs={}, core markers={}",
+        "admission lists=4; Bus v1={}, packages={}, core pairs={}, core markers={}",
         lists[0].len(),
         lists[1].len(),
         lists[2].len() / 2,
@@ -388,12 +429,15 @@ fn world_tail<'a>(code: &'a str, world_name: &str) -> Result<&'a str, String> {
     Err("world missing".to_string())
 }
 
+/// The interface as an app gets it. A comment names nothing, also one that
+/// stands behind a declaration.
+fn without_comments(text: &str) -> String {
+    let code = |line: &str| line.split("//").next().unwrap().to_owned();
+    text.lines().map(code).collect::<Vec<_>>().join("\n")
+}
+
 fn check_wit(text: &str, world_name: &str, expected: &[&str]) -> Result<usize, String> {
-    let code = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let code = without_comments(text);
     let world = world_tail(&code, world_name)?;
     let body = world
         .split_once('{')
@@ -449,64 +493,51 @@ fn messaging_locator_names_are_refused() {
     check_wit_names("record receipt { person: string, message-id: string }").unwrap();
 }
 
+/// The names in each package, the comments left out.
+fn check_packages() -> usize {
+    for package in elastos_common::PINNED_WIT_PACKAGES {
+        let text = std::str::from_utf8(package.wit_bytes).unwrap();
+        let mut code = without_comments(text);
+        if package.pin_id == "elastos:ui@0.3" {
+            // A kind of field: the person writes a web address, and the app
+            // learns what they wrote. It gets no way there.
+            let kinds = "enum field-kind { line, lines, search, number, date, email, web-address }";
+            assert_eq!(code.matches(kinds).count(), 1);
+            code = code.replace(kinds, "");
+        }
+        let named = check_wit_names(&code);
+        named.unwrap_or_else(|why| panic!("{}: {why}", package.pin_id));
+    }
+    elastos_common::PINNED_WIT_PACKAGES.len()
+}
+
 #[test]
 fn row_3_wit_world() {
     let v1 = read("elastos/wit/elastos-bus-v1.wit");
-    let v2 = read("elastos/wit-bus-v2/elastos-bus-v2.wit");
     let v1_count = check_wit(
         &v1,
         "world product-capsule-v1",
         &["runtime", "identity", "capabilities", "providers"],
     )
     .unwrap();
-    // `product-capsule-v2` imports eight interfaces. Unit 1 adds `modules`
-    // after `ui`. `inputs` and `instantiate` are operations of that
-    // interface, named in the closed inventory. This list is the eight
-    // import names.
-    let v2_count = check_wit(
-        &v2,
-        "world product-capsule-v2",
+    // The world of core is what an app may count on. The other packages have
+    // none, and `bus_closed_list` names every function of all of them.
+    let core = read("elastos/wit/packages/core-0.1/package.wit");
+    let core_count = check_wit(
+        &core,
+        "world core",
         &[
             "runtime",
             "identity",
-            "capabilities",
+            "handles",
             "providers",
             "clock",
             "random",
-            "ui",
-            "modules",
         ],
     )
     .unwrap();
-    for root in ["elastos/wit-bus-v2", "examples/bus2-proof/wit"] {
-        let package = read(&format!("{root}/deps/elastos-messaging-0.1.0/package.wit"));
-        check_wit_names(&package).unwrap();
-    }
-    println!("world imports: Bus v1={v1_count}, Bus v2={v2_count}");
-}
-
-#[test]
-fn row_3_scratch_wit_when_supplied() {
-    if let Ok(path) = std::env::var("M3_TRIPWIRE_SCRATCH_WIT") {
-        // Same eight world imports as `row_3_wit_world`, including `modules`.
-        // `inputs` and `instantiate` are the operations of that interface,
-        // named in the closed inventory.
-        check_wit(
-            &fs::read_to_string(path).unwrap(),
-            "world product-capsule-v2",
-            &[
-                "runtime",
-                "identity",
-                "capabilities",
-                "providers",
-                "clock",
-                "random",
-                "ui",
-                "modules",
-            ],
-        )
-        .unwrap();
-    }
+    let packages = check_packages();
+    println!("world imports: Bus v1={v1_count}, core={core_count}; packages={packages}");
 }
 
 #[test]
@@ -589,6 +620,19 @@ fn row_4_guest_sdk_open_inventory() {
     );
 }
 
+/// The lines that link one interface each.
+fn arms_of(code: &str) -> Vec<&str> {
+    let lines = code.lines().map(str::trim);
+    lines
+        .filter(|line| line.starts_with("\"elastos:") && line.contains("=>"))
+        .collect()
+}
+
+fn names_of(arms: &[&str]) -> Vec<String> {
+    let name = |line: &&str| line.split('"').nth(1).unwrap().to_owned();
+    arms.iter().map(name).collect()
+}
+
 #[test]
 fn row_5_component_linker() {
     let root = repo().join("elastos/crates/elastos-compute/src");
@@ -640,41 +684,114 @@ fn row_5_component_linker() {
         }
     }
     // Every line that links an interface into an app, whole and in order: the
-    // proof a paid app asks Home for, the pinned interfaces, the two Bus worlds.
+    // proof a paid app asks Home for, the command set, the view of Home that draws
+    // the desktop, the parts of the larger screen, the packages, and Bus v1.
     let link = parts(&["add_to_", "linker"]);
     let (host, proof) = ("providers/component.rs", "providers/component/access.rs");
+    let commands = "providers/component/commands.rs";
+    let (view, larger) = (
+        "providers/component/desk.rs",
+        "providers/component/larger.rs",
+    );
+    // The agreed form of an app has the same interfaces, and people beside them.
+    let handles = "providers/component/handles.rs";
     assert_eq!(
         calls,
         [
             format!("{proof}: pub(super) fn {link}(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {{"),
             format!("{proof}: proof::{link}::<_, HasSelf<_>>(linker, |state| state)"),
-            format!("{host}: bus::$module::{link}_instance::<_, HasSelf<_>>("),
-            format!("{host}: elastos::ui::ui::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
-            format!("{host}: messaging::types::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
-            format!("{host}: messaging::inbox::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
+            format!("{commands}: $($name => Some($module::{link}::<_, HasSelf<_>>(linker, |s| s)),)*"),
+            format!("{view}: desk::{link}::<_, HasSelf<_>>(linker, |state| state)"),
+            format!("{handles}: bus::$module::{link}_instance::<_, HasSelf<_>>("),
+            format!("{handles}: handles::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: providers::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: small::ui::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: messaging::types::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: messaging::people::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: messaging::inbox::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: webspace::files::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{handles}: carrier::call::{link}::<_, HasSelf<_>>(&mut linker, |state| state)?"),
+            format!("{larger}: $module::{link}::<_, HasSelf<_>>($linker, |state| state)?;"),
+            format!("{host}: use access::{{{link} as link_access, ACCESS_PIN}};"),
+            format!("{host}: $package::$interface::{link}::<_, HasSelf<_>>(&mut linker, |s| s)?"),
             format!("{host}: ProductCapsuleV1::{link}::<_, HasSelf<_>>(linker, |state| state)"),
-            format!("{host}: v2::ProductCapsuleV2::{link}::<_, HasSelf<_>>(linker, |state| state)"),
-            format!("{host}: access::{link}(linker)"),
         ],
         "the interfaces linked into an app changed"
     );
-    // Only an app whose signed manifest names a paid item gets the proof, in
-    // this process and in a worker.
+    // The line of the command set stands for the interfaces that its macro
+    // names: all of the set and nothing else, and only with its pin.
+    let source = fs::read_to_string(root.join(commands)).unwrap();
+    let product = source.split("mod tests {").next().unwrap();
+    let (_, table) = product.split_once("    interfaces! {\n").unwrap();
+    let (table, _) = table.split_once("\n    }").unwrap();
+    let named: Vec<_> = table
+        .lines()
+        .map(|line| line.split('"').nth(1).unwrap())
+        .collect();
+    assert_eq!(named, elastos_common::command_set::INTERFACES);
     let source = fs::read_to_string(root.join(host)).unwrap();
+    assert!(source.contains(
+        "let commands = pinned(elastos_common::command_set::PIN);\n                    let linked = commands.then("
+    ));
+    assert!(source.contains(
+        "_ if pinned(super::larger::PIN) && super::larger::link(&mut linker, name)? => {}"
+    ));
+    // What reaches people is linked only with its pin, in both forms.
+    let agreed = fs::read_to_string(root.join(handles)).unwrap();
+    for (name, source, pin) in [
+        ("types", &source, "\"elastos:messaging@0.1\""),
+        ("inbox", &source, "\"elastos:messaging@0.1\""),
+        ("types", &agreed, "super::MESSAGING_PIN"),
+        ("people", &agreed, "super::MESSAGING_PIN"),
+        ("inbox", &agreed, "super::MESSAGING_PIN"),
+    ] {
+        let line = format!("\"elastos:messaging/{name}@0.1.0\" if pinned({pin}) => {{");
+        assert_eq!(source.matches(&line).count(), 1, "{line}");
+    }
+    assert_eq!(source.matches("desk::link(").count(), 1);
+    assert_eq!(source.matches("larger::link(").count(), 1);
+    // The packages' own line stands for these. Each asks for its package,
+    // except the types, which reach nothing.
+    let prepare = source.split("fn prepare(").nth(1).unwrap();
+    let prepare = prepare.split("PinnedPre::new(").next().unwrap();
+    // The larger screen has a table of its own. Files of the owner and questions
+    // to a contact's app came with handles, and only an app that has them gets there.
+    let own_table = |name: &str| name.starts_with("elastos:ui/") && name.ends_with("@0.3.0");
+    let came_later = ["elastos:webspace/files@0.1.0", "elastos:carrier/call@0.1.0"];
+    let mut offered = earlier_importable();
+    offered.retain(|name| !own_table(name) && !came_later.contains(&name.as_str()));
+    let arms = arms_of(prepare);
+    assert_eq!(names_of(&arms), offered, "linked or named, not both");
+    for arm in arms {
+        let asks = arm.contains(" if core_is_pinned =>") || arm.contains(" if pinned(");
+        assert_eq!(asks, !arm.contains("core/types"), "{arm}");
+    }
+    // Every app names core, so its interfaces do not ask in the agreed form.
+    let link_agreed = agreed
+        .split("Linker::<ComponentState>::new(")
+        .nth(1)
+        .unwrap();
+    let arms = arms_of(link_agreed);
+    let (mut named, mut offered) = (names_of(&arms), importable());
+    offered.retain(|name| !own_table(name));
+    named.sort();
+    offered.sort();
+    assert_eq!(named, offered, "linked or named, not both");
+    for arm in arms {
+        let asks = arm.contains(" if pinned(");
+        assert_eq!(asks, !arm.contains("\"elastos:core/"), "{arm}");
+    }
+    // Only an app whose signed manifest names a paid item gets the proof, in a
+    // worker too: `CapsuleManifest::validate` holds the package to the item.
     let worker = fs::read_to_string(root.join("providers/component/worker.rs")).unwrap();
-    let worker = worker.split("mod tests {").next().unwrap();
-    assert!(source.contains("if state.paid {\n            link_access(&mut linker)"));
-    assert!(worker
-        .contains("match state.paid {\n                true => super::link_access(&mut linker)"));
-    assert_eq!(source.matches("link_access(").count(), 2);
-    assert_eq!(worker.matches("link_access(").count(), 1);
+    assert!(worker.contains("&& (paid || id != super::ACCESS_PIN)"));
     assert!(
         wrappers.is_empty(),
         "host function wrappers changed: {wrappers:?}"
     );
     println!(
         "component host Rust files={}; linked WASI interfaces=0; linked host interfaces={}; host wrappers={}",
-        paths.len(), calls.len() - 2, wrappers.len()
+        paths.len(), importable().len(), wrappers.len()
     );
 }
 
@@ -692,30 +809,13 @@ fn row_6_owner_only_anchor() {
 fn summary() {
     let (scanned, naming) = manifest_inventory();
     let v1 = read("elastos/wit/elastos-bus-v1.wit");
-    let v2 = read("elastos/wit-bus-v2/elastos-bus-v2.wit");
     let lists = admission_inventory();
-    // Unit 1 adds `elastos:bus/modules@2.0.0` (Bus v2 admission count 9) and
-    // the world import `modules` (eight imports). `inputs` and `instantiate`
-    // stay named in the closed inventory.
     println!(
-        "tripwire summary: manifests scanned={scanned}, naming net/exit={}, lists={}, Bus v1 imports={}, Bus v2 imports={}",
+        "tripwire summary: manifests scanned={scanned}, naming net/exit={}, lists={}, Bus v1 imports={}, packages={}, their interfaces={}",
         naming.len(),
         lists.len(),
         check_wit(&v1, "world product-capsule-v1", &["runtime", "identity", "capabilities", "providers"]).unwrap(),
-        check_wit(
-            &v2,
-            "world product-capsule-v2",
-            &[
-                "runtime",
-                "identity",
-                "capabilities",
-                "providers",
-                "clock",
-                "random",
-                "ui",
-                "modules",
-            ],
-        )
-        .unwrap()
+        check_packages(),
+        importable().len(),
     );
 }

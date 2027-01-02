@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
-  <title>Custody · ElastOS</title>
+  <title data-say="custody.custody_elastos">Custody · ElastOS</title>
+  <script type="module" src="./words.js"></script>
   <script src="./elastos-theme.js"></script>
+  <script defer src="./elastos-keyboard.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
   <link rel="stylesheet" href="./style.css?v=custody-20261202a">
 </head>
@@ -13,53 +14,62 @@
   <section id="locked-shell" class="locked-shell hidden">
     <div class="locked-card">
       <p class="eyebrow">ElastOS</p>
-      <h1>Open from Home</h1>
-      <p>Open Custody from Home.</p>
+      <h1 data-say="custody.open_from_home">Open from Home</h1>
+      <p data-say="custody.open_custody_from_home">Open Custody from Home.</p>
     </div>
   </section>
 
-  <main id="custody-shell" class="cp-shell hidden" aria-label="Custody">
-    <aside class="cp-sidebar" aria-label="Custody navigation">
+  <div id="custody-tab-bar" class="cp-tab-bar" hidden>
+    <button id="custody-back" class="cp-btn" type="button" data-say="home.back">Back</button>
+    <button id="custody-refresh" class="cp-btn" type="button" data-say="custody.refresh">Refresh</button>
+  </div>
+  <dialog id="custody-leave" class="cp-leave" aria-labelledby="custody-leave-words">
+    <p id="custody-leave-words" data-say="custody.leave_the_cards_you_chose_are_not_kept">Leave Custody? The cards and addresses you entered here are not kept.</p>
+    <button id="custody-leave-no" class="cp-btn" type="button" autofocus data-say="custody.stay">Stay</button>
+    <button id="custody-leave-yes" class="cp-btn" type="button" data-say="custody.leave">Leave</button>
+  </dialog>
+  <main id="custody-shell" class="cp-shell hidden" aria-label="Custody" data-say-aria-label="custody.custody">
+    <aside class="cp-sidebar" aria-label="Custody navigation" data-say-aria-label="custody.custody_navigation">
       <div class="cp-sidebar-brand">
-        <span class="cp-brand-title">Custody</span>
+        <span class="cp-brand-title" data-say="custody.custody">Custody</span>
       </div>
-      <nav class="cp-sidebar-nav" aria-label="Custody sections">
+      <nav class="cp-sidebar-nav" aria-label="Custody sections" data-say-aria-label="custody.custody_sections">
         <button class="cp-nav" type="button" data-section-target="pools" aria-current="page">
-          <span>Pools</span>
+          <span data-say="custody.pools">Pools</span>
         </button>
         <button class="cp-nav" type="button" data-section-target="nodes">
-          <span>Hosting</span>
+          <span data-say="custody.hosting">Hosting</span>
           <span id="nodes-tab-badge" class="cp-nav-badge tnum hidden" aria-hidden="true"></span>
         </button>
       </nav>
       <div class="cp-sidebar-foot">
-        <span id="custody-summary-badge" class="cp-summary-badge" role="status" data-tone="pending">Loading</span>
+        <span id="custody-summary-badge" class="cp-summary-badge" role="status" data-tone="pending" data-say="custody.loading">Loading</span>
       </div>
     </aside>
 
     <section class="cp-main">
       <div class="cp-content">
         <div class="cp-content-inner">
-          <section id="pools" class="cp-section cp-stack" aria-label="Pools">
+          <section id="pools" class="cp-section cp-stack" aria-label="Pools" data-say-aria-label="custody.pools">
             <header class="cp-page-head">
               <div>
-                <h1 class="cp-page-title">Pools</h1>
-                <p class="cp-desc">Your hosting pool and hosting pools this Home uses.</p>
+                <h1 class="cp-page-title" data-say="custody.pools">Pools</h1>
+                <p class="cp-desc" data-say="custody.your_hosting_pool_and_hosting_pools_this_home">Your hosting pool and hosting pools this Home uses.</p>
               </div>
             </header>
             <div id="pools-body" class="cp-stack"></div>
           </section>
 
-          <section id="nodes" class="cp-section cp-stack" aria-label="Hosting" hidden>
+          <section id="nodes" class="cp-section cp-stack" aria-label="Hosting" hidden data-say-aria-label="custody.hosting">
             <header class="cp-page-head">
               <div>
-                <h1 class="cp-page-title">Hosting</h1>
-                <p class="cp-desc">Other people's hosting pools this Home serves as a custody Home.</p>
+                <h1 class="cp-page-title" data-say="custody.hosting">Hosting</h1>
+                <p class="cp-desc" data-say="custody.other_peoples_hosting_pools_this_home_serves">Other people's hosting pools this Home serves as a custody Home.</p>
               </div>
             </header>
             <div class="cp-note-bar" aria-labelledby="nodes-serving-title">
-              <p class="cp-desc" id="nodes-serving-title">This Home stores encrypted copies and key shares for the pools below. Approve requests in Inbox.</p>
-              <p class="cp-note-inline">To make this Home one of the custody Homes in its own hosting pool, use <b>Include this Home</b> in Pools.</p>
+              <p class="cp-desc" id="nodes-serving-title" data-say="custody.this_home_stores_encrypted_copies_and_key">This Home stores encrypted copies and key shares for the pools below. Approve requests in Inbox.</p>
+              <p class="cp-note-inline" data-say="custody.to_make_this_home_one_of_the_custody_homes_in custody.in_pools">To make this Home one of the custody Homes in its own hosting pool, use <b data-say="custody.include_this_home">Include this Home</b> in Pools.</p>
             </div>
             <div id="hosting-node" class="cp-stack"></div>
           </section>
@@ -69,6 +79,6 @@
   </main>
 
   <input id="card-file" class="hidden" type="file" accept=".node-card,text/plain" tabindex="-1" aria-hidden="true">
-  <script type="module" src="./main.js?v=custody-20261202a"></script>
+  <script type="module" src="./main.js?v=custody-tab-1"></script>
 </body>
 </html>

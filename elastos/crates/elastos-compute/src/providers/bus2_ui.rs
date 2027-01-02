@@ -245,7 +245,7 @@ impl Frame {
 }
 
 /// A guest holds at most this many grants. The oldest leaves. Leaving is not a revoke.
-const MAX_HELD_GRANTS: usize = 32;
+pub(super) const MAX_HELD_GRANTS: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrantBook {
@@ -258,12 +258,25 @@ pub struct GrantBook {
     /// Bumped when every held grant is revoked together. An in-flight request
     /// captured the previous value and will not record its token.
     epoch: u64,
-    /// The name the guest knows a shared file's grant by, and the grant. The
-    /// grant itself spells out the person's folder and the file's name, so
-    /// the guest never gets it. Kept after a revoke, which names it once more.
-    picked: Vec<(String, String)>,
+    /// Grants that the guest knows by a name of their own. The grant itself is
+    /// Home's token, and that of a shared file spells out the person's folder
+    /// and the file's name, so the guest never gets it. Kept after a revoke,
+    /// which names it once more.
+    names: Vec<Name>,
+    /// How many rights this run has been given by name.
+    named: u64,
     /// A shared file made room for another grant. See [`GrantBook::take_let_go`].
     let_go: bool,
+    /// How many grants beyond [`MAX_HELD_GRANTS`] this app may hold.
+    more: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Name {
+    name: String,
+    token: String,
+    /// A file that the person handed over.
+    picked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +290,9 @@ struct HeldGrant {
     image: Option<bool>,
     media: Option<MediaRead>,
     picked: bool,
+    /// The app opened this file with its right to read Library, and has it for
+    /// as long as it has that right.
+    by_library: bool,
     uses_left: Option<u32>,
     expires_at_ms: Option<u64>,
 }
@@ -318,6 +334,36 @@ impl GrantBook {
         self.hold_limited(id, resource, action, None, None)
     }
 
+    /// An app of the larger screen is handed many files at once.
+    pub fn hold_at_most(&mut self, grants: usize) {
+        self.more = grants.saturating_sub(MAX_HELD_GRANTS);
+    }
+
+    /// Whether the app holds a live approval of exactly this name and action.
+    /// A pattern over more names does not count: the person was not shown
+    /// this one.
+    pub fn holds_exactly(&self, name: &str, action: &str) -> bool {
+        let name = canonicalize_resource_uri(name);
+        self.grants.iter().any(|grant| {
+            canonicalize_resource_uri(&grant.resource) == name
+                && grant.actions.iter().any(|allowed| allowed == action)
+                && !self.blocks_read(&grant.id)
+        })
+    }
+
+    /// What to read this grant's one file by: a shared file is named by the
+    /// handle alone. `None` when it does not let the app read one file.
+    pub(super) fn one_file(&self, id: &str) -> Option<String> {
+        let grant = self.grants.iter().find(|grant| grant.id == id)?;
+        if self.blocks_read(id) || !grant.actions.iter().any(|action| action == "read") {
+            return None;
+        }
+        if grant.picked {
+            return Some(SELECTION.into());
+        }
+        (!grant.resource.contains('*')).then(|| grant.resource.clone())
+    }
+
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn testing_expire(&mut self, id: &str) {
         if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {
@@ -348,7 +394,7 @@ impl GrantBook {
             };
             return true;
         }
-        if self.grants.len() == MAX_HELD_GRANTS {
+        if self.grants.len() >= MAX_HELD_GRANTS + self.more {
             let old = self.grants.remove(0);
             self.let_go |= old.picked;
             if self.dropped.len() == elastos_frame_rules::MAX_REVOKED {
@@ -363,6 +409,7 @@ impl GrantBook {
             image: None,
             media: None,
             picked: false,
+            by_library: false,
             uses_left,
             expires_at_ms,
         });
@@ -375,10 +422,64 @@ impl GrantBook {
             if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == name) {
                 grant.picked = true;
             }
-            self.picked.push((name.to_string(), token.to_string()));
-            // Names of files that made room, long enough to tell the guest.
-            if self.picked.len() > 2 * MAX_HELD_GRANTS {
-                self.picked.remove(0);
+            self.call(name, token, true);
+        }
+    }
+
+    /// The same for a file that the app opened with its right to Library.
+    pub(super) fn hold_of_library(&mut self, name: &str, token: &str, resource: &str) {
+        self.hold_picked(name, token, resource);
+        if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == name) {
+            grant.by_library = true;
+        }
+    }
+
+    /// Whether the app may read Library now.
+    pub(super) fn reads_library(&self) -> bool {
+        self.holds_exactly(
+            &elastos_frame_rules::v3::Service::Library.resource(),
+            "read",
+        )
+    }
+
+    /// Holds a right that Home gave as `token`. The answer is what the guest
+    /// calls it; none when it may not have it any more. The same right asked
+    /// for again keeps its name.
+    pub(super) fn hold_named(
+        &mut self,
+        token: &str,
+        resource: &str,
+        action: &str,
+        uses_left: Option<u32>,
+        expires_at_ms: Option<u64>,
+    ) -> Option<String> {
+        let known = self.names.iter().find(|it| it.token == token && !it.picked);
+        let name = known.map_or_else(
+            || format!("right:{}", self.named + 1),
+            |known| known.name.clone(),
+        );
+        if !self.hold_limited(&name, resource, action, uses_left, expires_at_ms) {
+            return None;
+        }
+        if self.names.iter().all(|known| known.name != name) {
+            self.named += 1;
+            self.call(&name, token, false);
+        }
+        Some(name)
+    }
+
+    fn call(&mut self, name: &str, token: &str, picked: bool) {
+        self.names.push(Name {
+            name: name.to_string(),
+            token: token.to_string(),
+            picked,
+        });
+        // Names of grants that are over, long enough to tell the guest. A
+        // grant that is held keeps its name.
+        if self.names.len() > 2 * (MAX_HELD_GRANTS + self.more) {
+            let held = |it: &Name| self.grants.iter().any(|grant| grant.id == it.name);
+            if let Some(over) = self.names.iter().position(|it| !held(it)) {
+                self.names.remove(over);
             }
         }
     }
@@ -391,18 +492,19 @@ impl GrantBook {
 
     /// The Runtime's token for a grant the guest named.
     pub(super) fn token_of<'a>(&'a self, name: &'a str) -> &'a str {
-        let known = self.picked.iter().find(|(known, _)| known == name);
-        known.map_or(name, |(_, token)| token)
+        let known = self.names.iter().find(|known| known.name == name);
+        known.map_or(name, |known| known.token.as_str())
     }
 
-    /// The guest's name for a grant. Only a shared file has one of its own.
+    /// The guest's name for a grant. A guest of the earlier form knows only a
+    /// shared file by a name.
     pub(super) fn name_of<'a>(&'a self, token: &'a str) -> &'a str {
-        let known = self.picked.iter().find(|(_, known)| known == token);
-        known.map_or(token, |(name, _)| name)
+        let known = self.names.iter().find(|known| known.token == token);
+        known.map_or(token, |known| known.name.as_str())
     }
 
     pub(super) fn is_picked(&self, name: &str) -> bool {
-        self.picked.iter().any(|(known, _)| known == name)
+        self.names.iter().any(|it| it.picked && it.name == name)
     }
 
     /// Picker reads name the handle, not a caller-selected path.
@@ -416,6 +518,14 @@ impl GrantBook {
             Some(grant) => selection.then_some(grant.resource.as_str()),
             None => (!selection).then_some(resource),
         }
+    }
+
+    /// The object behind a file that the person handed over, while its grant
+    /// is good. For a call that Home answers about that object; the guest
+    /// keeps knowing the file by its grant alone.
+    pub(super) fn chosen(&self, name: &str) -> Option<&str> {
+        let held = self.grants.iter().find(|grant| grant.id == name)?;
+        (held.picked && self.refusal(name).is_none()).then_some(held.resource.as_str())
     }
 
     /// The bytes of a read this guest finished. An image is PNG, JPEG, or WebP.
@@ -456,6 +566,9 @@ impl GrantBook {
         let Some(held) = self.grants.iter().find(|grant| grant.id == id) else {
             return Some("missing");
         };
+        if held.by_library && !self.reads_library() {
+            return Some("missing");
+        }
         if held.uses_left == Some(0) {
             return Some("spent");
         }
@@ -502,7 +615,7 @@ impl GrantBook {
         self.grants.clear();
         self.revoked.clear();
         self.dropped.clear();
-        self.picked.clear();
+        self.names.clear();
         self.closed = true;
     }
 
@@ -521,6 +634,13 @@ impl GrantBook {
             .map(|held| held.id.clone())
     }
 
+    /// What the held grant `id` is for, while it can still back `action`.
+    pub(super) fn live_resource(&self, id: &str, action: &str) -> Option<&str> {
+        let held = self.grants.iter().find(|held| held.id == id)?;
+        let lets = held.actions.iter().any(|kept| kept == action);
+        (lets && !self.blocks_read(id)).then_some(&held.resource)
+    }
+
     /// A revoked, forgotten, or closed grant cannot back a read. An id that
     /// is not one of the grants this guest holds cannot either, including an
     /// id that has fallen out of the dropped ring.
@@ -529,8 +649,8 @@ impl GrantBook {
     }
 
     /// A live guest still uses this grant: it is held and unexpired.
-    /// Spending its last use does not end that. Revoke, eviction, expiry, or a
-    /// closed book does. A presented image and an open WindowRead use this.
+    /// Spending its last use does not end that. Revoke, eviction, expiry, a
+    /// closed book, or the end of the right that it rests on does. A presented image and an open WindowRead use this.
     pub fn holds_unexpired(&self, id: &str) -> bool {
         if self.closed {
             return false;
@@ -539,6 +659,7 @@ impl GrantBook {
             return false;
         };
         held.expires_at_ms.is_none_or(|exp| wall_ms() < exp)
+            && (!held.by_library || self.reads_library())
     }
 
     /// Whether the guest holds a live approval of exactly this name, in the
@@ -1443,310 +1564,8 @@ fn encode_item(item: &Item) -> Value {
     }
 }
 
-struct Caps {
-    blocks: usize,
-    spans: usize,
-    items: usize,
-    paragraphs: usize,
-    text: usize,
-    actions: HashSet<String>,
-    media: bool,
-}
-
-fn take(used: &mut usize, add: usize, max: usize) -> bool {
-    match used.checked_add(add) {
-        Some(next) if next <= max => {
-            *used = next;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn take_text(text: &str, caps: &mut Caps) -> bool {
-    elastos_frame_rules::control_refusal(text).is_none()
-        && text.len() <= MAX_TEXT_BYTES
-        && take(&mut caps.text, text.len(), MAX_DOCUMENT_BYTES)
-}
-
-/// The validated wire frame, including the revision needed for a later press.
-#[derive(Debug, PartialEq, Eq)]
-pub struct AcceptedFrame {
-    pub revision: u64,
-    pub nodes: Vec<Value>,
-}
-
-/// A Home answer. One bad node, or a count past the document caps, refuses the
-/// whole answer. Grant ids are not a field.
-pub fn accept_frame(bytes: &[u8], max: usize) -> Option<AcceptedFrame> {
-    if bytes.len() > max {
-        return None;
-    }
-    let value = serde_json::from_slice::<Value>(bytes).ok()?;
-    let object = value.as_object()?;
-    if object.len() != 2 {
-        return None;
-    }
-    let revision = object.get("revision")?.as_u64()?;
-    let nodes = object.get("nodes")?.as_array()?;
-    let mut caps = Caps {
-        blocks: 0,
-        spans: 0,
-        items: 0,
-        paragraphs: 0,
-        text: 0,
-        actions: HashSet::new(),
-        media: false,
-    };
-    let mut out = Vec::new();
-    for node in nodes {
-        out.push(clean_block(node, 1, &mut caps)?);
-    }
-    Some(AcceptedFrame {
-        revision,
-        nodes: out,
-    })
-}
-
-fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
-    if depth > MAX_DEPTH || !take(&mut caps.blocks, 1, MAX_BLOCKS) {
-        return None;
-    }
-    let object = value.as_object()?;
-    let kind = object.get("kind")?.as_str()?;
-    match kind {
-        "heading" if object.len() == 3 => {
-            let level = object.get("level")?.as_u64()?;
-            if !(1..=6).contains(&level) {
-                return None;
-            }
-            Some(json!({
-                "kind": "heading",
-                "level": level,
-                "spans": clean_spans(object.get("spans")?, caps)?,
-            }))
-        }
-        "paragraph" if object.len() == 2 => Some(json!({
-            "kind": "paragraph",
-            "spans": clean_spans(object.get("spans")?, caps)?,
-        })),
-        "code" if object.len() == 2 => {
-            let text = object.get("text")?.as_str()?;
-            take_text(text, caps).then_some(json!({ "kind": "code", "text": text }))
-        }
-        "quote" if object.len() == 2 => {
-            let paragraphs = object.get("paragraphs")?.as_array()?;
-            let mut clean = Vec::new();
-            for paragraph in paragraphs {
-                if !take(&mut caps.paragraphs, 1, MAX_QUOTE_PARAGRAPHS) {
-                    return None;
-                }
-                clean.push(clean_spans(paragraph, caps)?);
-            }
-            Some(json!({ "kind": "quote", "paragraphs": clean }))
-        }
-        "list" if object.len() == 3 => {
-            if !object.get("ordered")?.is_boolean() {
-                return None;
-            }
-            let items = object.get("items")?.as_array()?;
-            let mut clean = Vec::new();
-            for item in items {
-                clean.push(clean_item(item, depth, caps)?);
-            }
-            Some(json!({
-                "kind": "list",
-                "ordered": object.get("ordered")?.as_bool()?,
-                "items": clean,
-            }))
-        }
-        "button" | "composer" | "modal-confirm" | "toggle" | "select" | "file-picker-intent" => {
-            let (action, disabled) = clean_action(value, caps)?;
-            let mut clean = json!({ "kind": kind, "action": action, "disabled": disabled,
-                "spans": clean_spans(object.get("spans")?, caps)? });
-            match kind {
-                "modal-confirm" if object.len() == 5 => {
-                    clean["prompt"] = json!(clean_spans(object.get("prompt")?, caps)?);
-                }
-                "toggle" if object.len() == 5 => {
-                    clean["checked"] = json!(object.get("checked")?.as_bool()?);
-                }
-                "select" if object.len() == 6 => {
-                    let options = object.get("options")?.as_array()?;
-                    let selected = object.get("selected")?.as_str()?;
-                    if options.len() > MAX_OPTIONS {
-                        return None;
-                    }
-                    let ids = options
-                        .iter()
-                        .map(Value::as_str)
-                        .collect::<Option<Vec<_>>>()?;
-                    if !valid_options(ids.iter(), selected)
-                        || !ids.iter().all(|id| take_text(id, caps))
-                        || !take_text(selected, caps)
-                    {
-                        return None;
-                    }
-                    clean["options"] = json!(ids);
-                    clean["selected"] = json!(selected);
-                }
-                "button" | "composer" | "file-picker-intent" if object.len() == 4 => {}
-                _ => return None,
-            }
-            Some(clean)
-        }
-        "tabs" if object.len() == 2 => {
-            let tabs = object.get("tabs")?.as_array()?;
-            if tabs.is_empty() || !take(&mut caps.items, tabs.len(), MAX_ITEMS) {
-                return None;
-            }
-            let mut clean = Vec::new();
-            for tab in tabs {
-                let mut value = json!({ "spans": clean_spans(tab.get("spans")?, caps)?,
-                    "content": clean_spans(tab.get("content")?, caps)? });
-                match tab.as_object()?.len() {
-                    2 => {}
-                    4 => {
-                        let (action, disabled) = clean_action(tab, caps)?;
-                        value["action"] = json!(action);
-                        value["disabled"] = json!(disabled);
-                    }
-                    _ => return None,
-                }
-                clean.push(value);
-            }
-            Some(json!({ "kind": "tabs", "tabs": clean }))
-        }
-        "table" if depth == 1 && object.len() == 3 => {
-            let headers = object.get("headers")?.as_array()?;
-            let rows = object.get("rows")?.as_array()?;
-            table_size(headers.len(), rows.len()).ok()?;
-            for cells in std::iter::once(Some(headers)).chain(rows.iter().map(Value::as_array)) {
-                let cells = cells?;
-                (cells.len() == headers.len()).then_some(())?;
-                for cell in cells {
-                    take_text(cell.as_str()?, caps).then_some(())?;
-                }
-            }
-            Some(value.clone())
-        }
-        "card" if depth == 1 && object.len() == 3 => {
-            let title = object.get("title")?.as_str()?;
-            let body = object.get("body")?.as_str()?;
-            (take_text(title, caps) && take_text(body, caps)).then(|| value.clone())
-        }
-        "status_badge" if depth == 1 && object.len() == 3 => {
-            let label = object.get("label")?.as_str()?;
-            let state = object.get("state")?.as_str()?;
-            let named = !label.is_empty() && !state.is_empty();
-            (named && take_text(label, caps) && take_text(state, caps)).then(|| value.clone())
-        }
-        "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
-        "media-surface" if depth == 1 && object.len() == 5 => {
-            if std::mem::replace(&mut caps.media, true) {
-                return None;
-            }
-            let alt = object.get("alt")?.as_str()?;
-            if !take_text(alt, caps) {
-                return None;
-            }
-            match (
-                object.get("mime")?,
-                object.get("bytes")?,
-                object.get("size")?,
-            ) {
-                (Value::Null, Value::Null, Value::Null) => {}
-                (Value::String(mime), Value::String(encoded), size) => {
-                    if encoded.len() > MAX_MEDIA_BYTES / 3 * 4 {
-                        return None;
-                    }
-                    let bytes = decode_b64(encoded)?;
-                    let (width, height) = elastos_frame_rules::picture_size(&bytes)?;
-                    if media_type(&bytes)? != mime
-                        || !elastos_frame_rules::picture_measures_ok(&bytes)
-                        || *size != json!([width, height])
-                    {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-            Some(value.clone())
-        }
-        "image" if object.len() == 4 => {
-            if !object.get("empty")?.is_boolean() {
-                return None;
-            }
-            let resource = object.get("resource")?.as_str()?;
-            let alt = object.get("alt")?.as_str()?;
-            if !take_text(resource, caps) || !take_text(alt, caps) {
-                return None;
-            }
-            Some(json!({
-                "kind": "image",
-                "resource": resource,
-                "alt": alt,
-                "empty": object.get("empty")?.as_bool()?,
-            }))
-        }
-        _ => None,
-    }
-}
-
-fn clean_action<'a>(value: &'a Value, caps: &mut Caps) -> Option<(&'a str, bool)> {
-    let action = value.get("action")?.as_str()?;
-    let disabled = value.get("disabled")?.as_bool()?;
-    (elastos_frame_rules::action_refusal(action).is_none()
-        && caps.actions.insert(action.to_owned())
-        && caps.actions.len() <= MAX_BUTTONS
-        && take_text(action, caps))
-    .then_some((action, disabled))
-}
-
-fn clean_spans(value: &Value, caps: &mut Caps) -> Option<Vec<Value>> {
-    let spans = value.as_array()?;
-    let mut out = Vec::new();
-    for span in spans {
-        let object = span.as_object()?;
-        if object.len() != 2 || !take(&mut caps.spans, 1, MAX_SPANS) {
-            return None;
-        }
-        let style = object.get("style")?.as_str()?;
-        if !matches!(style, "plain" | "strong" | "emphasis" | "code") {
-            return None;
-        }
-        let text = object.get("text")?.as_str()?;
-        if !take_text(text, caps) {
-            return None;
-        }
-        out.push(json!({ "style": style, "text": text }));
-    }
-    Some(out)
-}
-
-fn clean_item(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
-    if !take(&mut caps.items, 1, MAX_ITEMS) {
-        return None;
-    }
-    let object = value.as_object()?;
-    if object.len() != 1 {
-        return None;
-    }
-    if let Some(spans) = object.get("spans") {
-        return Some(json!({ "spans": clean_spans(spans, caps)? }));
-    }
-    // `present_blocks` refuses a list item's blocks at the depth cap even
-    // when the list is empty, so the cleaned route refuses them too.
-    if depth == MAX_DEPTH {
-        return None;
-    }
-    let blocks = object.get("blocks")?.as_array()?;
-    let mut nested = Vec::new();
-    for block in blocks {
-        nested.push(clean_block(block, depth + 1, caps)?);
-    }
-    Some(json!({ "blocks": nested }))
-}
+mod accepted;
+pub use accepted::*;
 
 #[cfg(test)]
 mod tests {
@@ -1893,6 +1712,44 @@ mod tests {
             grant: grant.map(str::to_string),
             disabled: false,
         }
+    }
+
+    /// The guest gets a word of this run for a right, and Home's token stays in
+    /// Home. A right that is over keeps its name, so that nobody is told of a
+    /// token, and the same token is not held again.
+    #[test]
+    fn a_right_has_a_name_of_its_own_in_each_book() {
+        let mut book = GrantBook::default();
+        let other = GrantBook::default();
+        let hold = |book: &mut GrantBook, token: &str| {
+            book.hold_named(token, "localhost://Users/self/a", "read", None, None)
+        };
+        let name = hold(&mut book, "token-a").unwrap();
+        assert!(!name.contains("token"), "{name}");
+        assert_eq!(book.token_of(&name), "token-a");
+        assert_eq!(book.name_of("token-a"), name);
+        assert!(!book.blocks_read(&name));
+        assert!(!book.is_picked(&name));
+        // The token itself is no name, here or in another book.
+        assert!(book.blocks_read("token-a"));
+        assert!(other.blocks_read(&name));
+        assert_eq!(hold(&mut book, "token-a").as_deref(), Some(name.as_str()));
+        let second = hold(&mut book, "token-b").unwrap();
+        assert_ne!(second, name);
+
+        book.revoke(&name);
+        assert_eq!(book.name_of("token-a"), name);
+        assert!(book.blocks_read(&name));
+        assert_eq!(hold(&mut book, "token-a"), None);
+        // Many files that come and go push out no name of a right that is held.
+        for file in 0..200 {
+            let picked = format!("file-{file}");
+            book.hold_picked(&picked, &format!("token of {picked}"), "localhost://x");
+            book.revoke(&picked);
+        }
+        assert_eq!(book.token_of(&second), "token-b");
+        book.clear();
+        assert_eq!(hold(&mut book, "token-c"), None);
     }
 
     #[test]
@@ -2049,6 +1906,27 @@ mod tests {
         );
         book.revoke("g");
         assert!(present_blocks(vec![control("save", Some("g"))], &book, 9).is_err());
+    }
+
+    #[test]
+    fn a_grant_is_named_by_its_id_only_while_it_can_back_that_action() {
+        const CALL: &str = "elastos://voicecall:did:key:z6MkAnn";
+        let mut book = GrantBook::default();
+        book.hold("call", CALL, "message");
+        book.hold("read", CALL, "read");
+        book.hold_limited("old", CALL, "message", None, Some(1));
+        book.hold_limited("once", CALL, "message", Some(1), None);
+        assert_eq!(book.live_resource("call", "message"), Some(CALL));
+        assert_eq!(book.live_resource("once", "message"), Some(CALL));
+        book.spend("once");
+        for other in ["read", "old", "once", "never", ""] {
+            assert_eq!(book.live_resource(other, "message"), None, "{other}");
+        }
+        book.revoke("call");
+        assert_eq!(book.live_resource("call", "message"), None);
+        book.hold("again", CALL, "message");
+        book.clear();
+        assert_eq!(book.live_resource("again", "message"), None);
     }
 
     #[test]
@@ -2599,16 +2477,18 @@ mod tests {
     #[test]
     fn hostile_json_does_not_kill_the_process() {
         if std::env::var_os("RA3_HOSTILE_CHILD").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "providers::bus2_ui::tests::hostile_json_does_not_kill_the_process",
-                    "--test-threads=1",
-                    "--nocapture",
-                ])
-                .env("RA3_HOSTILE_CHILD", "1")
-                .output()
-                .unwrap();
+            let output = elastos_common::test_fixtures::output_within(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "providers::bus2_ui::tests::hostile_json_does_not_kill_the_process",
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .env("RA3_HOSTILE_CHILD", "1"),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{stdout}{stderr}");

@@ -97,12 +97,12 @@
     root.dataset.elAccentPickerMounted = "1";
     root.classList.add("el-accent-picker");
     root.innerHTML = `
-      <button type="button" class="el-accent-picker-swatch" aria-label="Open color picker" aria-expanded="false" aria-haspopup="dialog"></button>
-      <div class="el-accent-picker-pop" role="dialog" aria-label="Custom accent color" hidden>
-        <div class="el-accent-picker-sv" tabindex="0" aria-label="Saturation and brightness">
+      <button type="button" class="el-accent-picker-swatch" aria-label="${say("shared.open_color_picker")}" aria-expanded="false" aria-haspopup="dialog"></button>
+      <div class="el-accent-picker-pop" role="dialog" aria-label="${say("shared.custom_accent_color")}" hidden>
+        <div class="el-accent-picker-sv" tabindex="0" aria-label="${say("shared.saturation_and_brightness")}">
           <span class="el-accent-picker-sv-thumb" aria-hidden="true"></span>
         </div>
-        <input class="el-accent-picker-hue" type="range" min="0" max="360" step="1" aria-label="Hue" />
+        <input class="el-accent-picker-hue" type="range" min="0" max="360" step="1" aria-label="${say("shared.hue")}" />
       </div>
     `;
 

@@ -784,7 +784,7 @@ async fn creator_lists_this_homes_pool_and_the_pools_it_uses() {
 }
 
 // ---------------------------------------------------------------------------
-// The host storage maximum (Anders #388): one WCI-set total per host, across
+// The host storage maximum (#388): one WCI-set total per host, across
 // all its pools, whichever Home mints. No per-creator quota.
 // ---------------------------------------------------------------------------
 

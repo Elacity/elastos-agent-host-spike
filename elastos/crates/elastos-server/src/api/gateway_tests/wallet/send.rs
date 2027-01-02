@@ -877,9 +877,62 @@ async fn test_a_site_can_ask_for_the_same_payment_again() {
     assert!(sixth["reason"].as_str().unwrap().ends_with(said));
 }
 
+/// A site's payment left Home. Whatever Home still has to do or to learn about
+/// it, the same window asks for no second one, and another window's request says
+/// what is known. Only one that can never be made is not spoken of.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_site_payment_that_left_home_is_told_in_every_window() {
+    const SENT: &str = " It asked for the same before, and that one was sent.";
+    const UNKNOWN: &str =
+        " It asked for the same before, and nobody knows whether that one was sent.";
+    let home = SendHome::new().await;
+    let browser = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+    let first = home.site_payment(&browser).await;
+    let wallet = &home.wallet.provider;
+    wallet.complete_latest_transaction_approval().await;
+    let (status, text) = home.site_sends(&browser, &first).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sent = home.list().pop().unwrap();
+    assert_eq!(sent["state"], "complete");
+    for (state, says, asks_anew) in [
+        // The chain has it, and Wallet's record or the audit is not written yet.
+        ("completion_pending", SENT, false),
+        ("receipt_confirmed", SENT, false),
+        // It went out, and the chain has not said what became of it.
+        ("broadcast_in_flight", UNKNOWN, false),
+        ("indeterminate", UNKNOWN, false),
+        // Its number went to another payment.
+        ("never made", "", true),
+    ] {
+        let mut left = sent.clone();
+        let fields = left.as_object_mut().unwrap();
+        fields.insert("projection_completed".into(), json!(false));
+        fields.insert("completion_audit_completed".into(), json!(false));
+        if says != SENT {
+            fields.remove("receipt");
+        }
+        if asks_anew {
+            fields.insert("stale_nonce_retired".into(), json!(true));
+        }
+        let state = if asks_anew { "indeterminate" } else { state };
+        fields.insert("state".into(), json!(state));
+        home.put_list(vec![left]);
+        let window = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+        let other = home.site_payment(&window).await;
+        assert_ne!(other["request_id"], first["request_id"], "{state}");
+        assert_eq!(other["status"], "pending", "{state}: {other}");
+        let reason = format!("{}{says}", first["reason"].as_str().unwrap());
+        assert_eq!(other["reason"], reason, "{state}");
+        let again = home.site_payment(&browser).await;
+        let anew = again["request_id"] != first["request_id"];
+        assert_eq!(anew, asks_anew, "{state}");
+    }
+}
+
 /// Another wallet may have sent a site's payment, and neither Wallet nor Home's
 /// list holds the request any more. The page that asked gets no new request for
-/// it. Another window has one of its own.
+/// it. Another window has one of its own, and it says that nobody knows.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_a_site_payment_that_another_wallet_may_have_sent_is_not_asked_anew() {
@@ -887,9 +940,11 @@ async fn test_a_site_payment_that_another_wallet_may_have_sent_is_not_asked_anew
     let browser = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
     let approvals = &home.wallet.provider.approvals;
     for (got_it, status) in [(false, StatusCode::OK), (true, StatusCode::CONFLICT)] {
-        home.site_payment(&browser).await;
+        let first = home.site_payment(&browser).await;
         approvals.lock().await.clear();
-        let mut effect = home.list().pop().unwrap();
+        let mut listed = home.list().into_iter();
+        let effect = listed.find(|one| one["approval_request_id"] == first["request_id"]);
+        let mut effect = effect.unwrap();
         let over = crate::auth::now_ts() - 1;
         effect["approval_expires_at"] = json!(over);
         let copy = &mut effect["approval_snapshot"];
@@ -909,9 +964,65 @@ async fn test_a_site_payment_that_another_wallet_may_have_sent_is_not_asked_anew
             assert_eq!(text, "This payment may already have been sent. Check your wallet. To pay again, open this page in a new Browser window.");
             assert_eq!(approvals.lock().await.len(), before);
         }
+        let window = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+        let other = home.site_payment(&window).await;
+        assert_eq!(other["status"], "pending");
+        let known = if got_it {
+            " It asked for the same before, and nobody knows whether that one was sent."
+        } else {
+            ""
+        };
+        let says = format!("{}{known}", first["reason"].as_str().unwrap());
+        assert_eq!(other["reason"], says, "given to the other wallet: {got_it}");
     }
-    let window = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
-    assert_eq!(home.site_payment(&window).await["status"], "pending");
+}
+
+/// Home asked Wallet for a site's payment and stopped before it copied the
+/// answer, and Wallet holds the request no more. While there is time the page
+/// gets the same request. After that nobody knows, unless Wallet was never asked.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_site_payment_that_home_has_no_copy_of_may_have_been_sent() {
+    const UNKNOWN: &str =
+        " It asked for the same before, and nobody knows whether that one was sent.";
+    for (asked, over, status, says) in [
+        (true, false, StatusCode::OK, ""),
+        (true, true, StatusCode::CONFLICT, UNKNOWN),
+        (false, true, StatusCode::OK, ""),
+    ] {
+        let case = format!("Wallet was asked: {asked}, out of time: {over}");
+        let home = SendHome::new().await;
+        let browser = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+        let first = home.site_payment(&browser).await;
+        let approvals = &home.wallet.provider.approvals;
+        approvals.lock().await.clear();
+        let mut effect = home.list().pop().unwrap();
+        effect.as_object_mut().unwrap().remove("approval_snapshot");
+        effect["state"] = json!("prepared");
+        effect["requested_audit_completed"] = json!(asked);
+        if over {
+            effect["approval_expires_at"] = json!(crate::auth::now_ts() - 1);
+        }
+        home.put_list(vec![effect]);
+
+        let (again, text) = home.site_asks(&browser).await;
+        assert_eq!(again, status, "{case}: {text}");
+        if status == StatusCode::OK {
+            let again: Value = serde_json::from_str(&text).unwrap();
+            let again = &again["approval_request"];
+            let same = again["request_id"] == first["request_id"];
+            assert_eq!(same, !over, "{case}: {again}");
+            assert_eq!(again["reason"], first["reason"], "{case}");
+        } else {
+            assert_eq!(text, "This payment may already have been sent. Check your wallet. To pay again, open this page in a new Browser window.");
+            assert!(approvals.lock().await.is_empty(), "{case}");
+        }
+        let window = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+        let other = home.site_payment(&window).await;
+        assert_eq!(other["status"], "pending", "{case}");
+        let reason = format!("{}{says}", first["reason"].as_str().unwrap());
+        assert_eq!(other["reason"], reason, "{case}");
+    }
 }
 
 /// A chain that counts `0` payments of the address, or does not answer.
@@ -944,9 +1055,10 @@ impl Provider for CountedPayments {
 }
 
 /// A site's payment goes to MetaMask, and the site asks for it again. Wallet
-/// asks the person anew only when it is known that nothing was sent: MetaMask
-/// said no, Home never asked it, or its owner looked there and says so. In
-/// every other case the site gets the same request, so nobody pays twice.
+/// asks the person anew when it is known that nothing was sent: MetaMask said
+/// no, or Home never asked it. It also does when its owner looked there and says
+/// so, and then the new question says that nobody knows. In every other case the
+/// site gets the same request, so nobody pays twice.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_was_sent() {
@@ -967,6 +1079,11 @@ async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_wa
         (&["owner"], true, json!("owner_not_sent")),
         (
             &["expires", "chain has none", "owner"],
+            true,
+            json!("owner_not_sent"),
+        ),
+        (
+            &["expires", "chain has none", "owner in the app"],
             true,
             json!("owner_not_sent"),
         ),
@@ -1013,6 +1130,16 @@ async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_wa
             "connector_id": WALLET_METAMASK_CAPSULE_ID,
             "connector_token": launch(WALLET_METAMASK_CAPSULE_ID)});
         assert_eq!(step("check", connector.clone()).await["confirmed"], false);
+        // The sealed Wallet asks the same handlers through Home's service.
+        let wallet = launch(WALLET_CAPSULE_ID);
+        let sealed = async |operation: &str, params: Value| {
+            let launch =
+                require_carried_home_launch_token(home.dir.path(), &wallet, &[WALLET_CAPSULE_ID]);
+            let context = launch.unwrap().context;
+            gateway_wallet_service::answer(&home.state, &context, operation, params)
+                .await
+                .unwrap()
+        };
         let mut seen = json!({"wallet_token": launch(WALLET_CAPSULE_ID), "payload_hash": first["payload_hash"]});
         seen["review_id"] = step("review", seen.clone()).await["review_id"].clone();
         assert_eq!(step("check", connector.clone()).await["confirmed"], false);
@@ -1052,6 +1179,8 @@ async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_wa
                     assert_eq!(status, StatusCode::OK, "{text}");
                     let looked: Value = serde_json::from_str(&text).unwrap();
                     assert_eq!(looked["number_used"], says, "{ends:?}: {text}");
+                    let looked = sealed("check-activity", json!({"id": id})).await;
+                    assert_eq!(looked, json!({"number_used": says}), "{ends:?}");
                 }
                 "ordinary reject" => {
                     let path = format!("approvals/{id}/reject");
@@ -1072,6 +1201,10 @@ async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_wa
                     assert_eq!(status, StatusCode::OK, "{text}");
                     let summary: Value = serde_json::from_str(&text).unwrap();
                     assert_eq!(summary["receipt_status"], "not_sent");
+                }
+                "owner in the app" => {
+                    let said = sealed("reject", json!({"id": id, "not_sent": true})).await;
+                    assert_eq!(said, json!({"outcome": "not_sent"}));
                 }
                 "wallet says no" => {
                     step("complete", with(answer.clone(), json!({"declined": true}))).await;
@@ -1095,13 +1228,39 @@ async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_wa
         let asked = &row["review"]["transaction"];
         assert_eq!(asked["value"], "0x1", "Activity says how much: {row}");
         assert_eq!(asked["to"], home.to, "and to whom: {row}");
+        let told = sealed("requests", json!({})).await["requests"][0].clone();
+        let (open, sent) = (says.is_null(), ends.contains(&"hash"));
+        assert_eq!(
+            told["unanswered"] == true,
+            open && !sent,
+            "{ends:?}: {told}"
+        );
+        let paid = format!(
+            "0.000000000000000001 ELA on Elastos Smart Chain to {}",
+            home.to
+        );
+        // Also when its owner gave it up: the wallet can still have sent it.
+        let given_up = says == "owner_not_sent";
+        let paid = (open || sent || given_up).then_some(paid);
+        assert_eq!(told["paid"].as_str(), paid.as_deref(), "{ends:?}: {told}");
+        assert!(told["review"].is_null());
         assert_eq!(row["review_hash"], Value::Null, "nothing to approve: {row}");
+        // The person's word is no proof: MetaMask can still say that it sent it.
+        let by_owner = told["wallet_outcome"] == "owner_not_sent";
+        let known = if ends.contains(&"hash") {
+            " It asked for the same before, and that one was sent."
+        } else if free && !by_owner {
+            ""
+        } else {
+            " It asked for the same before, and nobody knows whether that one was sent."
+        };
+        let says = format!("{}{known}", first["reason"].as_str().unwrap());
         for _ in 0..2 {
             let again = home.site_payment(&browser).await;
             assert_eq!(again["request_id"] != first["request_id"], free, "{ends:?}");
             if free {
                 assert_eq!(again["status"], "pending", "{ends:?}");
-                assert_eq!(again["reason"], first["reason"], "it was not sent");
+                assert_eq!(again["reason"], says, "{ends:?}");
             }
         }
         let asked = home.wallet.provider.approvals.lock().await.len();
@@ -1110,15 +1269,24 @@ async fn test_a_payment_that_went_to_metamask_is_asked_anew_only_when_nothing_wa
         // what is known about the first one.
         let window = home.site_payment(&launch(BROWSER_CAPSULE_ID)).await;
         assert_ne!(window["request_id"], first["request_id"], "{ends:?}");
-        let known = if ends.contains(&"hash") {
-            " It asked for the same before, and that one was sent."
-        } else if free {
-            ""
-        } else {
-            " It asked for the same before, and nobody knows whether that one was sent."
-        };
-        let says = format!("{}{known}", first["reason"].as_str().unwrap());
         assert_eq!(window["reason"], says, "{ends:?}");
+        if by_owner && !ends.contains(&"hash") {
+            // Wallet let go of the first request. Home's own copy still says it:
+            // no new question here, and one with the same words elsewhere.
+            let mut effects = home.list();
+            let only = effects
+                .iter()
+                .position(|one| one["approval_request_id"] == id);
+            let mut only = effects.swap_remove(only.unwrap());
+            let approvals = std::mem::take(&mut *home.wallet.provider.approvals.lock().await);
+            only["approval_snapshot"] = approvals[0].clone();
+            home.put_list(vec![only]);
+            let (status, text) = home.site_asks(&browser).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{ends:?}: {text}");
+            assert!(home.wallet.provider.approvals.lock().await.is_empty());
+            let window = home.site_payment(&launch(BROWSER_CAPSULE_ID)).await;
+            assert_eq!(window["reason"], says, "{ends:?}");
+        }
     }
 }
 
@@ -1320,6 +1488,44 @@ async fn test_home_forgets_no_sent_payment_of_a_site() {
     assert_eq!(home.list().len(), 128);
 }
 
+/// Home stopped after it noted the signature of a site's payment, and the page never
+/// came back. When the list is full, that one makes room for Send.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_signed_payment_that_its_site_left_makes_room_for_send() {
+    let home = SendHome::new().await;
+    let browser = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+    let request = home.site_payment(&browser).await;
+    home.wallet
+        .provider
+        .complete_latest_transaction_approval()
+        .await;
+    let (status, text) = home.site_sends(&browser, &request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sent = home.list().pop().unwrap();
+    assert_eq!(sent["state"], "complete");
+    // Every other place is taken by a payment that the chain has not confirmed.
+    let mut waits = left_signed(&sent, true);
+    waits.as_object_mut().unwrap().remove("signed_transaction");
+    waits["state"] = json!("broadcast_in_flight");
+    home.fill_list(&waits);
+    let mut list = home.list();
+    list[0] = left_signed(&sent, true);
+    // Until its time is over, the page can come back, and nothing makes room.
+    list[0]["approval_expires_at"] = json!(crate::auth::now_ts() + 600);
+    home.put_list(list.clone());
+    let (status, text) = home.send("0.25").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(home.list(), list);
+    list[0]["approval_expires_at"] = json!(crate::auth::now_ts() - 1);
+    home.put_list(list);
+    let (status, text) = home.send("0.35").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let left = &sent["effect_id"];
+    assert!(!home.list().iter().any(|one| &one["effect_id"] == left));
+    assert_eq!(home.list().len(), 128);
+}
+
 /// Payments that can never be made, because their number went to other ones,
 /// leave the list like finished ones, so Send goes on. A purchase goes too, and
 /// may be asked anew: the payment that it made can never be mined.
@@ -1471,6 +1677,183 @@ async fn test_wallet_activity_asks_again_about_an_unconfirmed_payment() {
     let row = looked().await;
     assert_eq!(row["transaction_hash"], hash.as_str(), "{row}");
     assert_eq!(row["signed_transaction_hash"], Value::Null, "{row}");
+    assert_eq!(mock_chain_broadcast_count(&signed), 1);
+}
+
+/// Home stopped after Wallet signed and before Home noted that. Nothing went out, so
+/// Activity says so after one look, nothing sends it later, and the same payment can
+/// be made anew. A site's payment that is signed and waits for its page stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_wallet_activity_says_that_a_signed_payment_was_never_sent() {
+    activity_ends_a_payment_left_signed(false).await;
+}
+
+/// The same when Home had noted the signature, and not yet that it begins to send.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_wallet_activity_says_that_a_payment_noted_as_signed_was_never_sent() {
+    activity_ends_a_payment_left_signed(true).await;
+}
+
+/// The time of such a payment is over, and the list is full. A new payment gets the
+/// place of one that was never signed, and Activity still says what became of this one.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_full_list_keeps_a_signed_payment_until_activity_has_ended_it() {
+    let home = SendHome::new().await;
+    let (status, text) = home.send("0.5573").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sent = home.list().pop().unwrap();
+    let mut left = left_signed(&sent, false);
+    let over = json!(crate::auth::now_ts() - 1);
+    left["approval_expires_at"] = over.clone();
+    left["approval_snapshot"]["status"] = json!("pending");
+    // Home knows the request by all that it says, its end too.
+    left["approval_snapshot"]["expires_at"] = over.clone();
+    {
+        let mut records = home.wallet.provider.approvals.lock().await;
+        let record = records[0].as_object_mut().unwrap();
+        record.remove("validated_chain_outcome");
+        record.insert("expires_at".into(), over);
+    }
+    // It is the oldest one. Wallet does not hold the others any more.
+    home.fill_list(&left);
+    let id = &left["approval_request_id"];
+    let listed = || {
+        let mut list = home.list().into_iter();
+        list.any(|one| &one["approval_request_id"] == id)
+    };
+    let (status, text) = home.send("0.5574").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(home.list().len(), 128);
+    assert!(listed(), "nobody could say any more what became of it");
+    let (status, text) = home.post("activity/check", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!listed());
+    let (_, summary) = home.get("summary").await;
+    let rows = &summary["wallet_approvals"]["approval_requests"];
+    let mut rows = rows.as_array().unwrap().iter();
+    let row = rows.find(|row| &row["request_id"] == id).unwrap();
+    assert_eq!(row["wallet_outcome"], "not_sent", "{row}");
+}
+
+/// `sent` as Home's list had it before Home noted that it begins to send: with the
+/// signature, or (`noted` is false) before Home noted that either.
+#[cfg(unix)]
+fn left_signed(sent: &Value, noted: bool) -> Value {
+    let mut left = sent.clone();
+    let fields = left.as_object_mut().unwrap();
+    for field in ["receipt", "completion_error"] {
+        fields.remove(field);
+    }
+    if noted {
+        let signed = sent["signed_result"]["signed_transaction"].clone();
+        fields.insert("signed_transaction".into(), signed);
+    } else {
+        for field in ["wallet_binding", "wallet_transaction_hash", "signed_result"] {
+            fields.remove(field);
+        }
+    }
+    left["state"] = json!(if noted { "signed" } else { "approval_pending" });
+    left["projection_completed"] = json!(false);
+    left["completion_audit_completed"] = json!(false);
+    left
+}
+
+#[cfg(unix)]
+async fn activity_ends_a_payment_left_signed(noted: bool) {
+    let home = SendHome::new().await;
+    let wallet = &home.wallet.provider;
+    // The chain of the tests counts by payment, so each test has its own amount.
+    let amount = if noted { "0.5572" } else { "0.5571" };
+    let shown = home.review(amount).await;
+    let signed = mock_sign_eip155_transaction(&shown["review"]["transaction"]).unwrap();
+    reset_mock_chain_broadcast_count(&signed);
+    let body = home.signed(amount, &shown);
+    let (status, text) = home.post("send", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(mock_chain_broadcast_count(&signed), 1);
+    let sent = home.list().pop().unwrap();
+    // The list as it was when Wallet had signed.
+    let left = left_signed(&sent, noted);
+    home.put_list(vec![left.clone()]);
+    let own = |record: &mut Value| {
+        let record = record.as_object_mut().unwrap();
+        record.remove("validated_chain_outcome");
+    };
+    own(&mut wallet.approvals.lock().await[0]);
+    reset_mock_chain_broadcast_count(&signed);
+    let browser = app_token_for_authority(home.dir.path(), BROWSER_CAPSULE_ID, &home.authority);
+    let site = home.site_payment(&browser).await;
+    wallet.complete_latest_transaction_approval().await;
+    let of = async |id: &Value| {
+        let (_, summary) = home.get("summary").await;
+        let rows = summary["wallet_approvals"]["approval_requests"].clone();
+        let mut rows = rows.as_array().unwrap().clone().into_iter();
+        rows.find(|row| &row["request_id"] == id).unwrap()
+    };
+    let id = &left["approval_request_id"];
+    assert_eq!(of(id).await["wallet_outcome"], Value::Null);
+
+    // Wallet is not reached: nobody says that it is over.
+    *wallet.reject_behaviour.lock().await = MockRejectBehaviour::Refuse;
+    let look = async || {
+        let (status, text) = home.post("activity/check", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    };
+    look().await;
+    assert_eq!(of(id).await["wallet_outcome"], Value::Null);
+    assert_eq!(home.list().len(), 2);
+    *wallet.reject_behaviour.lock().await = MockRejectBehaviour::Decline;
+    look().await;
+    let row = of(id).await;
+    assert_eq!(row["wallet_outcome"], "not_sent", "{row}");
+    assert_eq!(row["transaction_hash"], Value::Null, "{row}");
+    let listed = home.list();
+    assert_eq!(listed.len(), 1, "the site's payment still waits");
+    assert_eq!(listed[0]["approval_request_id"], site["request_id"]);
+    assert_eq!(of(&site["request_id"]).await["wallet_outcome"], Value::Null);
+
+    // Home stopped once more before it left the list: the old Send sends nothing.
+    home.put_list(vec![left.clone()]);
+    let (status, text) = home.post("send", body).await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert_eq!(mock_chain_broadcast_count(&signed), 0);
+    look().await;
+    assert!(home.list().is_empty());
+    // The same payment made anew is another one, and goes out.
+    let (status, text) = home.send(amount).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(mock_chain_broadcast_count(&signed), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sealed_activity_finds_a_late_payment_without_sending_it_again() {
+    let home = SendHome::new().await;
+    let shown = home.review("0.5531").await;
+    let signed = mock_sign_eip155_transaction(&shown["review"]["transaction"]).unwrap();
+    let hash = signed_evm_transaction_hash_for_test(&signed);
+    reset_mock_chain_broadcast_count(&signed);
+    mark_mock_chain_broadcast_uncertain(&signed, false);
+    let (status, text) = home.post("send", home.signed("0.5531", &shown)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(home.activity(0).await["transaction_hash"], Value::Null);
+    hide_mock_chain_transaction(&hash, false);
+
+    // As Home opens an app: with the sign-in of the person, not of one page.
+    let opened = projection_launch_token_for_authority_context(
+        home.dir.path(),
+        WALLET_CAPSULE_ID,
+        &home.authority,
+    );
+    let launch = require_carried_home_launch_token(home.dir.path(), &opened, &[WALLET_CAPSULE_ID]);
+    let context = launch.unwrap().context;
+    let ask = |name| gateway_wallet_service::answer(&home.state, &context, name, json!({}));
+    ask("check-activity").await.unwrap();
+    let rows = ask("requests").await.unwrap();
+    assert_eq!(rows["requests"][0]["transaction_hash"], hash.as_str());
     assert_eq!(mock_chain_broadcast_count(&signed), 1);
 }
 

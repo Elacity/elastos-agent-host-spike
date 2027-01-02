@@ -197,9 +197,8 @@ test("client accepts the closed first-party write purposes", async () => {
     ["chat-room", "profile.id", "did:key:zProfile"],
     ["wallet", "wallet.address", "0x1234"],
     ["wallet", "wallet.recovery-key", '{"secret":"bounded"}'],
-    ["wallet-metamask", "wallet.address", "0x2345"],
-    ["wallet-unisat", "wallet.address", "bc1qexample"],
     ["wallet-walletconnect", "wallet.address", "0x3456"],
+    ["system", "connection.address", `direct-line:${"Aa0_-".repeat(80)}`],
     ["library", "resource.uri", "object:private/document-1"],
     ["library", "resource.identifier", "bafy-library-content"],
     ["assistant", "transcript.markdown", "# Assistant transcript\n\n## User\n\nHello"],
@@ -335,4 +334,14 @@ test("substituted lifecycle readiness cannot replace an active generation", asyn
   );
   await assert.rejects(write, /lifecycle changed/);
   assert.equal(f.client.canRequest(), true);
+});
+
+test("a second request before Home is ready is an answer, not a broken page", async () => {
+  const f = fixture("browser", { autoReady: false });
+  const first = f.client.writeText("first");
+  const second = f.client.writeText("second");
+  f.client.handleMessage(f.event(f.ready()));
+  await assert.rejects(second, /already active/);
+  f.client.handleMessage(f.event(f.result("request-1", "write", "browser.text")));
+  assert.equal(await first, true);
 });

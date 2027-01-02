@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 import { createPageQuestion } from "./browser-page-question.js";
+import { spoken } from "../../../scripts/words.mjs";
 
 function element() {
   const listeners = new Map();
@@ -80,7 +81,7 @@ test("an answer that is not delivered leaves the question open", async () => {
 });
 
 test("Browser takes the question from every state of the page, and from no other answer", () => {
-  const source = readFileSync(new URL("./browser.js", import.meta.url), "utf8");
+  const source = spoken(readFileSync(new URL("./browser.js", import.meta.url), "utf8"));
   const body = source.slice(source.indexOf("function syncViewFromResponse("), source.indexOf("\nfunction syncDisplayInputFromSession("));
   const shown = [], messages = [];
   const state = vm.createContext({ pageQuestion: { show: (question) => shown.push(question?.id ?? null) },

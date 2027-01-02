@@ -172,7 +172,8 @@ def main():
             (data / "components.json").write_text(json.dumps(manifest))
             (data / "components.json").chmod(0o600)
             (data / "config.toml").write_text('carrier_bind_addr = "127.0.0.1:' + str(port(socket.SOCK_DGRAM))
-                + '"\ngateway_public_publisher_bootstrap = true\ngateway_allowed_hosts = ["127.0.0.1"]\n')
+                + '"\ngateway_public_publisher_bootstrap = true\ngateway_allowed_hosts = ["127.0.0.1"]\n'
+                'same_computer_pipe = false\n')  # they stand for two computers
             (data / "config.toml").chmod(0o600)
             holder_fixture.sign_install(home, data, runtime, environment)
             command(home, [str(runtime), "node", "info", "--json"], role + "-identity")
@@ -205,6 +206,8 @@ def main():
         for part in ("ElastOS", "SystemServices", "Publisher", "artifacts"):
             seed = seed / part
             seed.mkdir(mode=0o700, exist_ok=True)
+        # What the Runtime knows a seed by: the installer that it hands out.
+        (seed.parent / "install.sh").write_text("#!/bin/sh\n")
         holder = processes.spawn([str(runtime), "gateway", "--addr", "127.0.0.1:" + str(gateway_port),
             "--cache-dir", str(home / "gateway-cache")], environment(home), home, "always-on-holder")
         ready(holder, f"http://127.0.0.1:{gateway_port}/healthz")

@@ -1,0 +1,10 @@
+[package]
+name = "elastos-photo"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Small pictures of photos, made without a line of outside picture code."
+
+[dependencies]
+flate2 = "1.0"

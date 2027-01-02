@@ -44,8 +44,8 @@ A Home logs this when it cannot reach the Community bootstrap Runtime at the
 address recorded in its network file. The release availability contract keeps
 connected Homes exchanging Community messages and catch-up. A Home that starts
 or restarts cannot join Community. Discovery and new contact requests stop.
-New Direct messages show **Sending**, retry for up to 24 hours, then show
-**Expired**. Each Home keeps the messages it already received.
+New Direct messages show one tick and wait until Home can reach the friend's
+Home again. Each Home keeps the messages it already received.
 
 See [Community availability](COLLABORATION_NETWORK_PROFILE.md#availability)
 for the node's role and the behavior while it is unreachable.
@@ -77,7 +77,7 @@ Prevention: pin the bootstrap Runtime's `carrier_bind_addr` before exporting
 its bootstrap receipt. See the tip in the
 [collaboration network profile](COLLABORATION_NETWORK_PROFILE.md).
 
-### `Configured Carrier listener could not start … Failed to bind requested Carrier address`
+### `Could not start the configured listener for peer connections … Failed to bind requested Carrier address`
 
 Another process holds that address, often a second Runtime on the same machine
 pinned to the same port. Give each Runtime its own port with
@@ -165,6 +165,79 @@ Runtime restarted. The outbox keeps retrying on later passes and stops
 resending a request once its advertisement expires. It does not make Discovery
 unavailable.
 
+## Speed and memory
+
+Every Home is held to the four limits in `elastos/perf-budgets.json`: the first
+opening of an app takes at most half a second, an app has at most 2 MiB, its
+helper needs at most 24 MiB, and Home at rest needs at most 250 MiB.
+`.github/workflows/performance.yml` measures them after every change and every
+night, on a Mac, on ARM and on Intel.
+
+### Measure a computer from this source
+
+The speed gate installs what a release ships in a clean Home and starts it as a
+person does, five rounds in a row:
+
+```bash
+V3_BUILD=shipped V3_START=home scripts/v3-installed-binary-acceptance.sh --perf
+```
+
+Before each round, the gate waits for the computer to become calm. It checks
+the largest installed size of each app and the slowest cold opening across
+all five rounds. For a cold opening it installs an app of its own, as a person
+does, because Home prepares the apps that a release brings.
+Each opening must finish within 500 ms. One slower opening
+on a calm computer gives `FAIL`. If only busy rounds exceed 500 ms, the gate
+reports `NO RESULT` for opening time. Measure again when the computer is calm.
+
+`V3_HOME_SERVER=1` in front of it gives Home no more than a small home server has: two
+processors at half their time and 2 GiB. It needs Linux and a systemd that runs
+for the user and may choose processors for it. A stock Ubuntu does not allow
+that last part; this does, after the next sign-in:
+
+```bash
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset memory pids\n' |
+  sudo tee /etc/systemd/system/user@.service.d/cpuset.conf
+sudo systemctl daemon-reload
+```
+
+### Measure a small ARM home server
+
+One file holds everything that the measurement needs. On the home server, in
+your home folder:
+
+```bash
+sh elastos-home-server-check.run
+```
+
+It needs Linux on a 64-bit ARM processor, Python 3.9 or later, 4 GB of free
+space for that time, and a home folder that no other account may change. It
+asks for no password, sends nothing, leaves a Home that is already there alone,
+and takes everything away again except one file:
+`elastos-home-server-result.json`. Send that file back. It holds numbers and
+the kind of computer, but no name of a person, a computer or a folder. When
+nothing could be measured, the file says why; send it back all the same.
+
+If Home already runs there, stop it first and start it again afterwards. When
+your connection to the home server breaks, the check goes on, and the file lies
+in the folder when you come back. Ctrl-C ends it and takes everything away.
+
+To make the file, on a Linux ARM64 machine that can build a release, from a
+commit without local changes:
+
+```bash
+python3 scripts/home-server-check.py pack target/home-server
+```
+
+The nightly run of `.github/workflows/performance.yml` makes it too, under the
+name `home-server-check`. Give `scripts/v3-acceptance/combine.py` each result
+with `--perf`. Use `--home-server-model` for the exact board model that the operator
+confirmed on the target machine. Set `--release` to the final publication
+folder with `release.json` and `artifacts/`. The check compares the measured
+Runtime with the published file for each platform. It uses `origin/main`
+unless you select another release reference with `--main`.
+
 ## Starting Home
 
 ### `Port 8090 is in use, perhaps by another Home on this computer`
@@ -181,3 +254,57 @@ A Home that has stopped does not keep its port:
   keeps the port in use until it runs its own code, normally some milliseconds.
   A new Home asks for its port six times before it shows this message. If you
   see it although no other Home runs, start Home again.
+
+## Speed and memory
+
+Every Home is held to the four limits in `elastos/perf-budgets.json`: an app
+opens within half a second, its helper and its package stay small, and Home
+without open apps needs at most 250 MiB. Home measures itself while people use
+it. System shows the readings under **This Device**, and `elastos speed` shows
+them with their parts.
+
+### `Home no longer holds one of its limits. elastos speed shows the parts`
+
+Home weighs itself every ten minutes and writes this line once when a limit is
+lost. Open an app or two, then run `elastos speed` on the same computer:
+
+- **Slowest cold start** shows the longest time for an app that Home compiled
+  during opening and the screen confirmed it displayed. A prepared app has
+  its program ready before you open it.
+- **Opening an app** shows the median for all displayed openings, including
+  prepared apps. The lines below the table name the longest parts.
+  `package` is the check of the app's files, `app-runtime` the check of Home's
+  own program and helpers, `open` the start of the app itself. All of them read
+  files, so a full or failing disk and a busy computer show here first.
+- **Home without open apps**: Home reads this only while no app runs, and shows
+  its last such reading while one does. An app can go on running after its window
+  is closed. When the line says that an app is running, restart Home and ask again
+  before you open one. When the limit is lost, restart Home. When it grows back
+  within a day, keep the output of `elastos speed --json` for the report.
+- **With version …** compares with the last version that Home remembers. A step
+  up right after an update belongs in the report too.
+
+`logs/speed.json` in Home's folder has one line a day for the last 90 days.
+
+### Measure a computer before it is given to somebody
+
+The speed gate installs what a release ships in a clean Home and holds it to the
+same limits, five rounds in a row:
+
+```bash
+V3_BUILD=shipped V3_START=home scripts/v3-installed-binary-acceptance.sh --perf
+```
+
+`V3_HOME_SERVER=1` in front of it gives Home no more than a small home server has: two
+processors at half their time and 2 GiB. It needs Linux and a systemd that runs
+for the user and may choose processors for it. A stock Ubuntu does not allow that
+last part; this does, after the next sign-in:
+
+```bash
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset memory pids\n' |
+  sudo tee /etc/systemd/system/user@.service.d/cpuset.conf
+sudo systemctl daemon-reload
+```
+
+`.github/workflows/performance.yml` runs all four machines every night.

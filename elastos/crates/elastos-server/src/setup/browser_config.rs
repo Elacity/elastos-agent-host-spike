@@ -8,6 +8,29 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 #[cfg(unix)]
+pub use super::browser_tools::ToolsRead;
+#[cfg(not(unix))]
+#[derive(Clone, Default)]
+pub struct ToolsRead;
+
+#[cfg(not(unix))]
+impl ToolsRead {
+    pub(crate) fn clear(&self) {}
+}
+
+/// What Home read when it last opened Browser's window. The first page in it is
+/// the same opening for the person, and [`ToolsRead::of_opening`] takes it.
+static READ_FOR_WINDOW: std::sync::Mutex<std::collections::BTreeMap<PathBuf, ToolsRead>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+impl ToolsRead {
+    pub(crate) fn of_opening(data: &Path) -> Self {
+        let mut window = (READ_FOR_WINDOW.lock()).unwrap_or_else(|held| held.into_inner());
+        window.remove(data).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
 const GENERATOR: &str = include_str!("../../../../../scripts/browser-source-home-config.mjs");
 /// Browser and WalletConnect share the short IPC names used by the source-home generator.
 pub fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
@@ -114,6 +137,7 @@ const RETIRED_SELECTION: &[u8] = b"{\"adapters\": []}\n";
 pub(crate) async fn repair_browser_host_components_for_open(
     data: &Path,
     platform: &str,
+    read: &ToolsRead,
 ) -> anyhow::Result<()> {
     if !local_vm_configured(data, platform)? {
         return Ok(());
@@ -129,8 +153,25 @@ pub(crate) async fn repair_browser_host_components_for_open(
         &manifest,
         platform,
         super::FirstPartyCarrierContext::Runtime,
+        read,
     )
     .await
+}
+
+/// Home opens Browser's window.
+pub(super) async fn ensure_host_components_for_window(
+    data: &Path,
+    manifest: &super::ComponentsManifest,
+    platform: &str,
+) -> anyhow::Result<()> {
+    let (read, runtime) = (
+        ToolsRead::default(),
+        super::FirstPartyCarrierContext::Runtime,
+    );
+    ensure_host_components(data, manifest, platform, runtime, &read).await?;
+    let mut window = (READ_FOR_WINDOW.lock()).unwrap_or_else(|held| held.into_inner());
+    window.insert(data.to_owned(), read);
+    Ok(())
 }
 
 /// Opening Browser admits its host support files from the installed signed release.
@@ -140,6 +181,7 @@ pub(super) async fn ensure_host_components(
     manifest: &super::ComponentsManifest,
     platform: &str,
     context: super::FirstPartyCarrierContext,
+    read: &ToolsRead,
 ) -> anyhow::Result<()> {
     refuse_unsafe_host_paths(manifest)?;
     ensure_viewer_ingress(data)?;
@@ -155,20 +197,28 @@ pub(super) async fn ensure_host_components(
     let Some(rows) = host_rows(manifest, platform)? else {
         return Ok(()); // Source Homes and older releases own their existing helpers.
     };
-    if rows.iter().any(|row| row.missing(data)) {
+    let to_fetch = rows_to_fetch(data, manifest, platform, read).await?;
+    if !to_fetch.is_empty() {
         // Downloads take their rows from the release admitted against its capsule
         // records; a Runtime caller holds the writer until they are written.
         let admitted = super::admit_installed_components(data, context)?;
-        let admitted_rows = match &admitted {
-            Some(admitted) => host_rows(&admitted.manifest, platform)?.unwrap_or_default(),
-            None => rows,
+        let (admitted_rows, to_fetch) = match &admitted {
+            Some(admitted) => (
+                host_rows(&admitted.manifest, platform)?.unwrap_or_default(),
+                rows_to_fetch(data, &admitted.manifest, platform, read).await?,
+            ),
+            None => (rows, to_fetch),
         };
         for row in &admitted_rows {
-            if row.missing(data) {
+            if let Some(finding) = to_fetch.get(row.name).copied() {
                 let admitted_row =
                     super::admitted_row(data, admitted.as_ref(), manifest, row.name, row.info)?;
                 let dest = data.join(row.relative);
-                super::download_component(data, &admitted_row, &dest, context).await?;
+                super::download_component(data, &admitted_row, &dest, context)
+                    .await
+                    .map_err(|error| {
+                        error.context(BrowserToolRefused::not_fetched(row.name, finding))
+                    })?;
                 // The receipts let the next open use these bytes without the writer.
                 super::write_platform_cache_metadata(admitted_row.info(), &dest)?;
             }
@@ -191,7 +241,7 @@ pub(super) async fn ensure_host_components(
                     .as_deref(),
             )?
             .is_some(),
-            "Browser helpers are ready. Close Home, run elastos setup, then start Home again."
+            say!("cli.browser_helpers_are_ready_close_home_run")
         );
         return Ok(());
     }
@@ -202,6 +252,193 @@ pub(super) async fn ensure_host_components(
             .external
             .contains_key(super::browser_vm_image::NAME),
     )
+}
+
+/// The helpers to fetch, and why. Finding out reads each of their files, so it
+/// does not hold up a thread that answers requests.
+async fn rows_to_fetch(
+    data: &Path,
+    manifest: &super::ComponentsManifest,
+    platform: &str,
+    read: &ToolsRead,
+) -> anyhow::Result<std::collections::BTreeMap<String, Finding>> {
+    let read = read.clone();
+    let (data, manifest, platform) = (data.to_owned(), manifest.clone(), platform.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let rows = host_rows(&manifest, &platform)?.unwrap_or_default();
+        Ok((rows.iter())
+            .filter_map(|row| Some((row.name.to_owned(), row.fault(&data, &read)?)))
+            .collect())
+    })
+    .await?
+}
+
+/// What Home found where one of Browser's tools should be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Finding {
+    Changed,
+    Missing,
+    /// A look that failed says nothing about the file.
+    Unread,
+    /// The note beside it names another package, as after an update that did not
+    /// finish. No file was read, so nothing says that one was changed.
+    NotReady,
+    /// The signed release does not say what belongs there.
+    Unsigned,
+}
+
+/// A tool that Browser's Engine starts on this computer, and that is not the one
+/// of the signed release. `Display` is for the log and [`Self::for_person`] for
+/// Browser's page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrowserToolRefused {
+    tool: String,
+    finding: Finding,
+    why: String,
+    next: Next,
+}
+
+/// What helps the person when a tool of Browser was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// The next opening of Browser fetches it.
+    OpenAgain,
+    /// Home has just tried to fetch it again.
+    Online,
+    /// Home fetches tools only for an Engine that it starts on this computer, and
+    /// the chosen one is another.
+    #[cfg(unix)]
+    OwnEngine,
+}
+
+impl BrowserToolRefused {
+    fn new(tool: &str, finding: Finding, why: impl Into<String>) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            finding,
+            why: why.into(),
+            next: Next::OpenAgain,
+        }
+    }
+
+    pub(super) fn differs(tool: &str, finding: Finding, why: impl std::fmt::Display) -> Self {
+        let why = format!("is missing or differs from its signed release digest: {why}");
+        Self::new(tool, finding, why)
+    }
+
+    fn not_fetched(tool: &str, finding: Finding) -> Self {
+        Self {
+            next: Next::Online,
+            ..Self::differs(tool, finding, "it could not be fetched again")
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changed_for_test(tool: &str, file: &str) -> Self {
+        Self::differs(tool, Finding::Changed, format!("{file} was changed"))
+    }
+
+    pub(crate) fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    /// A remote Engine supplies a component name. The calling Home chooses the label.
+    pub(crate) fn display_name(name: &str) -> Option<&str> {
+        Some(match name {
+            "browser-vm-linux-network" => say!("server.browser_linux_connection_helper"),
+            "node"
+            | "browser-vm-engine-supervisor"
+            | "browser-vm-engine-supervisor-module"
+            | "browser-vm-control-service"
+            | "browser-vm-control-service-module"
+            | "browser-vm-artifact-preflight"
+            | "browser-python"
+            | "browser-selkies-control-service"
+            | "browser-vz-engine-supervisor"
+            | "turnserver"
+            | "python3"
+            | "debugfs"
+            | "crosvm"
+            | "vhost-device-vsock" => name,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn for_person(&self) -> String {
+        let next = match self.next {
+            _ if self.finding == Finding::Unsigned => {
+                say!("server.update_home_then_open_browser_again")
+            }
+            Next::Online => say!("server.home_could_not_fetch_it_again_open_browser"),
+            Next::OpenAgain => say!("server.open_browser_again_and_home_fetches_this_part"),
+            #[cfg(unix)]
+            Next::OwnEngine if cfg!(target_os = "linux") => {
+                say!("server.home_does_not_fetch_it_for_this_engine_browser")
+            }
+            #[cfg(unix)]
+            Next::OwnEngine => say!("server.home_does_not_fetch_it_for_this_engine"),
+        };
+        let tool = Self::display_name(&self.tool).unwrap_or(&self.tool);
+        // As with a part of Home: the page says both in the person's language.
+        match self.finding {
+            Finding::Changed => format!(
+                say!("server.a_part_of_browser_was_changed"),
+                tool = tool,
+                next = next
+            ),
+            Finding::Missing => format!(
+                say!("server.a_part_of_browser_is_missing"),
+                tool = tool,
+                next = next
+            ),
+            Finding::Unread => format!(
+                say!("server.home_could_not_check_a_part_of_browser"),
+                tool = tool,
+                next = next
+            ),
+            Finding::NotReady => format!(
+                say!("server.a_part_of_browser_is_not_ready"),
+                tool = tool,
+                next = next
+            ),
+            Finding::Unsigned => format!(
+                say!("server.this_version_cannot_check_a_part_of_browser"),
+                tool = tool,
+                next = next
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for BrowserToolRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.tool, self.why)
+    }
+}
+
+impl std::error::Error for BrowserToolRefused {}
+
+/// Why Browser's Engine does not answer although every part of it is whole: it
+/// was refused, or did not start, when Home started, and it starts only then.
+pub(crate) const START_HOME_AGAIN: &str = say!("server.browser_did_not_start_together_with_home");
+
+/// Whether an opening that asks for `adapter_id` gets an Engine that this Home
+/// starts: it names none, the one of the release, or one of the Home's own list.
+pub(crate) fn names_own_engine(data: &Path, adapter_id: Option<&str>) -> bool {
+    let Some(id) = adapter_id.filter(|id| *id != "browser-vm-product") else {
+        return true;
+    };
+    let inline = std::env::var("ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG").ok();
+    let selection = read_engine_selection(data, inline.as_deref());
+    selection.ok().flatten().is_some_and(|selection| {
+        let adapters = selection["adapters"].as_array();
+        adapters.is_some_and(|adapters| adapters.iter().any(|adapter| adapter["id"] == id))
+    })
+}
+
+/// Whether this Home starts an Engine of its own.
+pub(crate) fn own_engine_selected(data: &Path, platform: &str) -> bool {
+    browser_available(platform) && local_vm_configured(data, platform).unwrap_or(false)
 }
 
 /// One Browser host helper row of a release.
@@ -215,10 +452,114 @@ struct HostRow<'a> {
 
 impl HostRow<'_> {
     fn missing(&self, data: &Path) -> bool {
-        !matches!(
-            super::component_install_state(data, self.component, Some(self.info)),
-            super::InstallState::Installed
-        ) || (self.info.extract_path.is_none() && !executable(&data.join(self.relative)))
+        self.fault(data, &ToolsRead::default()).is_some()
+    }
+
+    /// What is wrong with this helper, when fetching it again would put it right.
+    fn fault(&self, data: &Path, read: &ToolsRead) -> Option<Finding> {
+        let path = data.join(self.relative);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(Finding::Missing);
+            }
+            Err(_) => return Some(Finding::Unread),
+        };
+        let expected_kind = |meta: &fs::Metadata| {
+            if self.info.extract_path.is_some() {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }
+        };
+        if !expected_kind(&meta) {
+            return Some(Finding::Changed);
+        }
+        // Asked first: what cannot be read is not called changed.
+        match open_tool_path(&path, self.info.extract_path.is_some()) {
+            Ok(Some(opened)) if !expected_kind(&opened) => return Some(Finding::Changed),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(Finding::Missing);
+            }
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Some(Finding::Changed);
+            }
+            Err(_) => return Some(Finding::Unread),
+        }
+        let state = super::component_install_state(data, self.component, Some(self.info));
+        if self.info.extract_path.is_some() && matches!(state, super::InstallState::Stale(_)) {
+            return Some(Finding::NotReady);
+        }
+        let program = match (&self.info.extract_path, &self.info.binary_path) {
+            (None, _) => Some(path),
+            (Some(_), Some(binary)) => Some(path.join(binary)),
+            (Some(_), None) => None,
+        };
+        if !matches!(state, super::InstallState::Installed)
+            || program.is_some_and(|program| !executable(&program))
+        {
+            return Some(Finding::Changed);
+        }
+        self.unpacked_fault(data, read)
+    }
+
+    /// Without a signed list of the files the same package would be refused again.
+    #[cfg(unix)]
+    fn unpacked_fault(&self, data: &Path, read: &ToolsRead) -> Option<Finding> {
+        self.info.binary_path.as_deref()?;
+        let refused = self
+            .files_to_read(data)
+            .and_then(|files| super::browser_tools::compare(files, read))
+            .err()?;
+        (refused.finding != Finding::Unsigned).then_some(refused.finding)
+    }
+
+    #[cfg(not(unix))]
+    fn unpacked_fault(&self, _data: &Path, _read: &ToolsRead) -> Option<Finding> {
+        None
+    }
+
+    /// The files of an unpacked tool, after a look at their names.
+    #[cfg(unix)]
+    fn files_to_read(
+        &self,
+        data: &Path,
+    ) -> Result<Vec<super::browser_tools::ToRead>, BrowserToolRefused> {
+        let unsigned = |why: &str| BrowserToolRefused::new(self.name, Finding::Unsigned, why);
+        let (Some(binary), Some(checksum)) = (
+            self.info.binary_path.as_deref(),
+            super::signed_executable_checksum(self.info),
+        ) else {
+            return Err(unsigned("has no signed executable digest"));
+        };
+        let list = super::signed_files_checksum(self.info)
+            .ok_or_else(|| unsigned("has no signed list of its files"))?;
+        let root = data.join(self.relative);
+        super::browser_tools::files_of(self.name, &root, list, (binary, checksum))
+    }
+}
+
+/// Open a tool path without following links or blocking on special files.
+#[cfg(unix)]
+fn open_tool_path(path: &Path, _is_dir: bool) -> std::io::Result<Option<fs::Metadata>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    Ok(Some(file.metadata()?))
+}
+
+#[cfg(not(unix))]
+fn open_tool_path(path: &Path, is_dir: bool) -> std::io::Result<Option<fs::Metadata>> {
+    if is_dir {
+        fs::read_dir(path)?;
+        Ok(None)
+    } else {
+        let file = fs::File::open(path)?;
+        Ok(Some(file.metadata()?))
     }
 }
 
@@ -233,20 +574,26 @@ fn host_rows<'a>(
     };
     let mut rows = Vec::new();
     for name in &profile.components {
-        let component = manifest
-            .external
-            .get(name)
-            .ok_or_else(|| anyhow::anyhow!("Browser host component '{name}' is absent"))?;
+        let component = manifest.external.get(name).ok_or_else(|| {
+            anyhow::anyhow!(
+                say!("cli.browser_host_component_name_is_absent"),
+                name = name
+            )
+        })?;
         let Some(info) = super::resolve_platform_info(component, platform) else {
             continue;
         };
         super::valid_release_artifact_checksum(name, info.checksum.as_deref())?;
         anyhow::ensure!(
             matches!(info.strategy.as_deref(), None | Some("prebuilt")),
-            "Browser host component '{name}' requires a prepared release artifact"
+            say!("cli.browser_host_component_name_requires_a"),
+            name = name
         );
         let relative = super::resolve_install_path(component, Some(info)).ok_or_else(|| {
-            anyhow::anyhow!("Browser host component '{name}' has no install path")
+            anyhow::anyhow!(
+                say!("cli.browser_host_component_name_has_no_install"),
+                name = name
+            )
         })?;
         super::refuse_unsafe_install_path(name, relative)?;
         super::required_release_path(name, info)?;
@@ -271,6 +618,7 @@ fn host_rows<'a>(
 pub(super) fn admit_host_programs(
     data: &Path,
     platform: &str,
+    read: &ToolsRead,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let inline = std::env::var("ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG").ok();
     let Some(selection) = read_engine_selection(data, inline.as_deref())? else {
@@ -286,7 +634,18 @@ pub(super) fn admit_host_programs(
     let (_, components) =
         crate::installed_release::read_signed_release(data, &runtime, &source, false, true)?;
     let manifest = serde_json::from_slice(&components)?;
-    let checked = check_host_programs(data, &manifest, platform)?;
+    let checked = check_host_programs(data, &manifest, platform, read).map_err(|error| {
+        match error.downcast::<BrowserToolRefused>() {
+            // The same question as before a repair, see `ensure_host_components`.
+            Ok(mut refused) => {
+                if matches!(local_vm_selected(data, platform), Ok(false)) {
+                    refused.next = Next::OwnEngine;
+                }
+                refused.into()
+            }
+            Err(error) => error,
+        }
+    })?;
     require_checked_selection(data, platform, &selection, &checked)?;
     // The adapter and all it starts inherit Home's own environment.
     for (name, value) in std::env::vars_os() {
@@ -407,7 +766,10 @@ fn require_checked_setting(
         anyhow::ensure!(
             checked.iter().any(|row| row.0 == *component)
                 && is_place(data, value, &Path::new("bin").join(component)),
-            "Browser Engine setting {name} names {value}, which is not {component} of this Home's release"
+            say!("cli.browser_engine_setting_name_names_value_which"),
+            name = name,
+            value = value,
+            component = component
         );
         return Ok(());
     }
@@ -419,7 +781,8 @@ fn require_checked_setting(
     };
     anyhow::ensure!(
         allowed,
-        "Browser Engine setting {name} is not one this Home's release accepts"
+        say!("cli.browser_engine_setting_name_is_not_one_this"),
+        name = name
     );
     Ok(())
 }
@@ -440,22 +803,27 @@ fn require_checked_selection(
         anyhow::ensure!(
             checked.iter().any(|row| row.0 == name)
                 && is_place(data, program, &Path::new("bin").join(name)),
-            "Browser Engine program {program} is not this Home's installed supervisor"
+            say!("cli.browser_engine_program_program_is_not_this"),
+            program = program
         );
         anyhow::ensure!(
             supervisor["args"].is_null() || supervisor["args"] == serde_json::json!([]),
-            "Browser Engine program takes no arguments in this Home"
+            say!("cli.browser_engine_program_takes_no_arguments_in")
         );
         for (name, value) in supervisor["env"].as_object().into_iter().flatten() {
-            let value = value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Browser Engine setting {name} must be text"))?;
+            let value = value.as_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    say!("cli.browser_engine_setting_name_must_be_text"),
+                    name = name
+                )
+            })?;
             require_checked_setting(data, platform, name, value, checked)?;
         }
         for name in ENGINE_REQUIRED_SETTINGS {
             anyhow::ensure!(
                 supervisor["env"][name].is_string(),
-                "Browser Engine setting {name} is missing"
+                say!("cli.browser_engine_setting_name_is_missing"),
+                name = name
             );
         }
     }
@@ -463,40 +831,48 @@ fn require_checked_selection(
 }
 
 /// Every program a signed release lists for this Browser host is installed at
-/// its signed path with its signed bytes, and the link in `bin` through which
-/// the others start it leads there. Returns each with its component name.
+/// its signed path with its signed bytes, so is every file that came with it,
+/// and the link in `bin` through which the others start it leads there. Returns
+/// each program with its component name.
 #[cfg(unix)]
 fn check_host_programs<'a>(
     data: &Path,
     manifest: &'a super::ComponentsManifest,
     platform: &str,
+    read: &ToolsRead,
 ) -> anyhow::Result<Vec<(&'a str, PathBuf)>> {
     let rows = host_rows(manifest, platform)?
         .ok_or_else(|| anyhow::anyhow!("the signed release lists no Browser host programs"))?;
     let mut programs = Vec::with_capacity(rows.len());
+    let mut unpacked = Vec::new();
     for row in rows {
         let installed = Path::new(row.relative);
-        let (relative, checksum) = match (&row.info.extract_path, &row.info.binary_path) {
-            (Some(_), Some(binary)) => (
-                installed.join(binary),
-                super::signed_executable_checksum(row.info),
-            ),
-            (None, _) => (installed.to_path_buf(), row.info.checksum.as_deref()),
-            (Some(_), None) => (installed.to_path_buf(), None),
+        let refused = |finding, why: &str| BrowserToolRefused::new(row.name, finding, why);
+        let relative = if row.info.extract_path.is_some() {
+            unpacked.extend(row.files_to_read(data)?);
+            installed.join(row.info.binary_path.as_deref().unwrap_or_default())
+        } else {
+            let checksum = (row.info.checksum.as_deref())
+                .ok_or_else(|| refused(Finding::Unsigned, "has no signed executable digest"))?;
+            let differs = |finding, why| BrowserToolRefused::differs(row.name, finding, why);
+            let path = data.join(installed);
+            if fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(differs(Finding::Missing, "it is missing".into()).into());
+            }
+            if !super::file_matches_checksum(&path, checksum).map_err(|error| {
+                differs(Finding::Unread, format!("it could not be read ({error:#})"))
+            })? {
+                return Err(differs(Finding::Changed, "it was changed".into()).into());
+            }
+            installed.to_path_buf()
         };
         let path = data.join(&relative);
-        let checksum = checksum
-            .ok_or_else(|| anyhow::anyhow!("{} has no signed executable digest", row.name))?;
-        anyhow::ensure!(
-            path.is_file() && super::file_matches_checksum(&path, checksum)?,
-            "{} is missing or differs from its signed release digest",
-            row.name
-        );
-        anyhow::ensure!(
-            is_own_file(data, &relative),
-            "{} is reached through a link, which this Home's release does not have",
-            row.name
-        );
+        if !is_own_file(data, &relative) {
+            let why = "is reached through a link, which this Home's release does not have";
+            return Err(refused(Finding::Changed, why).into());
+        }
         // A helper the Engine starts must still be able to run. Matching bytes
         // are not enough once the file has lost its right to run.
         let names_program = row.info.binary_path.is_some()
@@ -507,11 +883,9 @@ fn check_host_programs<'a>(
             || (row.info.extract_path.is_none()
                 && relative.starts_with("bin")
                 && relative.extension().and_then(|ext| ext.to_str()) != Some("mjs"));
-        anyhow::ensure!(
-            !names_program || executable(&path),
-            "{} cannot run",
-            row.name
-        );
+        if names_program && !executable(&path) {
+            return Err(refused(Finding::Changed, "cannot run").into());
+        }
         let link = data.join("bin").join(row.name);
         anyhow::ensure!(
             row.info.binary_path.is_none()
@@ -521,6 +895,7 @@ fn check_host_programs<'a>(
         );
         programs.push((row.name, path));
     }
+    super::browser_tools::compare(unpacked, read)?;
     Ok(programs)
 }
 
@@ -587,6 +962,14 @@ pub fn browser_available(platform: &str) -> bool {
     matches!(platform, "darwin-arm64" | "linux-arm64")
 }
 
+fn native_host_probe_timeout(catalogue: bool) -> std::time::Duration {
+    if catalogue {
+        std::time::Duration::from_secs(2)
+    } else {
+        crate::update::INSTALLED_BINARY_VERSION_TIMEOUT
+    }
+}
+
 fn native_host_available(data: &Path, catalogue: bool) -> anyhow::Result<()> {
     let program = data.join("bin/browser-vz-engine-supervisor");
     let prepared = if catalogue {
@@ -594,7 +977,9 @@ fn native_host_available(data: &Path, catalogue: bool) -> anyhow::Result<()> {
     } else {
         super::verify_installed_component_start(data, "browser-vz-engine-supervisor", &program)?
     };
-    probe_native_host(&prepared, data, std::time::Duration::from_secs(2))
+    // Setup may have just unpacked this supervisor. The app list asks about
+    // an installed host on every refresh and keeps its short response limit.
+    probe_native_host(&prepared, data, native_host_probe_timeout(catalogue))
 }
 
 /// What a person must do before Browser can open here, said where they find
@@ -607,8 +992,7 @@ pub(crate) fn host_setup_message(data: &Path, platform: &str) -> Option<&'static
     })
 }
 
-const SELECTION_MESSAGE: &str =
-    "Browser is set to start a program that is not part of this Home's release. Close Home, run: elastos setup. Then start Home again.";
+const SELECTION_MESSAGE: &str = say!("cli.browser_is_set_to_start_a_program_that_is_not");
 
 /// Does a signed Home accept the selection it keeps? This compares names only,
 /// so Home can ask it for every list of apps. `admit_host_programs` compares
@@ -700,7 +1084,7 @@ fn host_probe_command(
     _prepared: &super::verified_executable::VerifiedExecutable,
     _data: &Path,
 ) -> anyhow::Result<std::process::Command> {
-    Err(super::windows_unsupported("Browser host check"))
+    Err(super::windows_unsupported(say!("cli.browser_host_check")))
 }
 
 fn probe_native_host(
@@ -710,6 +1094,8 @@ fn probe_native_host(
 ) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
+    #[cfg(test)]
+    tests::PROBE_LIMIT.set(Some(timeout));
     let mut command = host_probe_command(prepared, data)?;
     command
         .arg("--host-capabilities")
@@ -726,20 +1112,20 @@ fn probe_native_host(
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("Browser native host capability check did not complete");
+                anyhow::bail!(say!("cli.browser_native_host_capability_check_did_not"));
             }
         }
     }
     let output = child.wait_with_output()?;
     anyhow::ensure!(
         output.status.success(),
-        "Browser native host capability check failed"
+        say!("cli.browser_native_host_capability_check_failed")
     );
     let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     anyhow::ensure!(
         result["schema"] == "elastos.browser.vm-host-capabilities/v1"
             && result["available"] == true,
-        "Browser requires its admitted native Engine and access to the selected KVM transport"
+        say!("cli.browser_requires_its_admitted_native_engine")
     );
     Ok(())
 }
@@ -822,12 +1208,13 @@ fn require_kvm(path: &Path) -> anyhow::Result<()> {
         .open(path)
         .map_err(|error| {
             anyhow::anyhow!(
-                "Browser virtualization needs host access: {error}. Run elastos setup --browser"
+                say!("cli.browser_virtualization_needs_host_access"),
+                error = error
             )
         })?;
     anyhow::ensure!(
         file.metadata()?.file_type().is_char_device(),
-        "Browser virtualization requires a KVM character device"
+        say!("cli.browser_virtualization_requires_a_kvm")
     );
     // KVM_GET_API_VERSION requires a zero argument and returns the stable API version.
     let version = unsafe {
@@ -839,316 +1226,13 @@ fn require_kvm(path: &Path) -> anyhow::Result<()> {
     };
     anyhow::ensure!(
         version == 12,
-        "Browser virtualization requires an accessible KVM API (version 12)"
+        say!("cli.browser_virtualization_requires_an_accessible")
     );
     Ok(())
 }
 
-/// Browser preparation can be repaired later without withholding the Home.
-pub(super) async fn prepare_home(
-    data: &Path,
-    manifest: &super::ComponentsManifest,
-    platform: &str,
-    browser_selected: bool,
-) {
-    let result: anyhow::Result<()> = async {
-        if !browser_available(platform) {
-            return retire_host(data, manifest);
-        }
-        if platform.starts_with("linux-") && !local_vm_configured(data, platform)? {
-            return Ok(()); // The owner enables Browser with `elastos setup --browser`.
-        }
-        if browser_selected && manifest.profiles.contains_key("browser-host") {
-            println!("Preparing Browser Engine helpers...");
-            ensure_host_components(
-                data,
-                manifest,
-                platform,
-                super::FirstPartyCarrierContext::Setup,
-            )
-            .await?;
-            if local_vm_selected(data, platform)?
-                && manifest
-                    .external
-                    .contains_key(super::browser_vm_image::NAME)
-            {
-                #[cfg(target_os = "linux")]
-                if platform == "linux-arm64" {
-                    require_kvm(Path::new("/dev/kvm"))?;
-                    native_host_available(data, false)?;
-                }
-                println!("Preparing Browser Engine image...");
-                super::ensure_browser_vm_image_in_context(
-                    data,
-                    super::FirstPartyCarrierContext::Setup,
-                )
-                .await?;
-            }
-        }
-        configure(
-            data,
-            platform,
-            manifest
-                .external
-                .contains_key(super::browser_vm_image::NAME),
-        )
-    }
-    .await;
-    if let Err(error) = result {
-        println!("Browser preparation is incomplete: {error}. Home setup continues. Repair Browser with elastos setup, or select another approved Engine.");
-    }
-}
-
-/// Signed bytes [`prepare_home`] downloads for Browser in this state: missing
-/// host helpers and the Engine image. Keep in step with `prepare_home`. This
-/// is for the setup summary only; a selection or row it cannot read counts as
-/// nothing, and `prepare_home` reports that problem itself.
-pub(super) fn pending_download_bytes(
-    data: &Path,
-    manifest: &super::ComponentsManifest,
-    platform: &str,
-    browser_selected: bool,
-) -> u64 {
-    if !browser_available(platform)
-        || !browser_selected
-        || (platform.starts_with("linux-") && !local_vm_configured(data, platform).unwrap_or(false))
-    {
-        return 0;
-    }
-    let Ok(Some(rows)) = host_rows(manifest, platform) else {
-        return 0;
-    };
-    if !local_vm_selected(data, platform).unwrap_or(false) {
-        return 0;
-    }
-    let helpers = rows
-        .iter()
-        .filter(|row| row.missing(data))
-        .map(|row| row.info.size.unwrap_or_default())
-        .fold(0u64, u64::saturating_add);
-    let image = manifest
-        .external
-        .contains_key(super::browser_vm_image::NAME)
-        .then(|| super::browser_vm_image::component_info(manifest, platform).ok())
-        .flatten()
-        .filter(|info| !super::browser_vm_image::receipts_match(data, info))
-        .and_then(|info| info.size)
-        .unwrap_or_default();
-    helpers.saturating_add(image)
-}
-
-/// A host without Browser keeps no Engine selection and none of the
-/// release-owned Browser host files an earlier release installed, so neither
-/// Runtime nor the installer's Linux host step acts on them. Browser profiles
-/// under `Users/` belong to their owner and stay.
-#[cfg(unix)]
-fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
-    refuse_unsafe_host_paths(manifest)?;
-    let browser_installed = data.join("capsules/browser").is_dir();
-    let selection = data.join("config/browser-engine-adapter.json");
-    if browser_installed || selection.symlink_metadata().is_ok() {
-        fs::create_dir_all(data.join("config"))?;
-        super::atomic_write_file(&selection, RETIRED_SELECTION)?;
-    }
-    // Exact release paths, relative to the data directory.
-    let mut paths = vec![
-        PathBuf::from(super::browser_vm_image::INSTALL_PATH),
-        // Exact launcher and pool paths retained by older release manifests.
-        PathBuf::from("bin/browser-vm-local-crosvm-launcher"),
-        PathBuf::from("bin/browser-vm-local-crosvm-launcher.mjs"),
-        PathBuf::from("bin/browser-vm-prepare-rootfs-pool"),
-        PathBuf::from("scripts/browser-vm-prepare-rootfs-pool.mjs"),
-    ];
-    if let Some(profile) = manifest.profiles.get("browser-host") {
-        for name in &profile.components {
-            let shared = manifest
-                .profiles
-                .iter()
-                .any(|(other, value)| other != "browser-host" && value.components.contains(name));
-            let Some(component) = manifest.external.get(name).filter(|_| !shared) else {
-                continue;
-            };
-            // Every platform's path: an earlier release may have used another.
-            for info in component.platforms.values() {
-                if let Some(relative) = super::resolve_install_path(component, Some(info)) {
-                    paths.push(PathBuf::from(relative));
-                }
-                if info.binary_path.is_some() {
-                    paths.push(Path::new("bin").join(name));
-                }
-            }
-        }
-    }
-    let mut removed = false;
-    for relative in paths {
-        // Never through a linked folder; a link itself is removed, its target never followed.
-        let expected = if matches!(
-            relative.to_str(),
-            Some(
-                "bin/browser-vm-local-crosvm-launcher"
-                    | "bin/browser-vm-local-crosvm-launcher.mjs"
-                    | "bin/browser-vm-prepare-rootfs-pool"
-                    | "scripts/browser-vm-prepare-rootfs-pool.mjs"
-            )
-        ) {
-            match data.join(&relative).symlink_metadata() {
-                Ok(info) => Some(elastos_common::owned_removal::FileIdentity::of(&info)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            None
-        };
-        match elastos_common::owned_removal::remove_owned(data, &relative, expected) {
-            Ok(found) => removed |= found,
-            Err(elastos_common::owned_removal::RemovalError::LinkedParent(_)) => println!(
-                "Kept {}: a folder on its path is a link, so removing it could reach files outside the data directory.",
-                relative.display()
-            ),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if removed {
-        println!("Removed the Browser host files an earlier release installed.");
-    }
-    if browser_installed {
-        println!("Browser is not available on this computer yet.");
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn retire_host(_data: &Path, _manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
-    Err(super::windows_unsupported("Browser host retirement"))
-}
-
-// Keep this install-time list aligned with browser-source-home-config.mjs and docs/MAC.md.
-const DEBUGFS_OS_PATHS: &[&str] = &[
-    "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
-    "/usr/local/opt/e2fsprogs/sbin/debugfs",
-    "/usr/sbin/debugfs",
-    "/sbin/debugfs",
-];
-
-fn resolve_debugfs(data: &Path, os_paths: &[&str]) -> anyhow::Result<PathBuf> {
-    std::iter::once(data.join("bin/debugfs"))
-        .chain(os_paths.iter().map(PathBuf::from))
-        .find(|path| path.is_absolute() && executable(path))
-        .ok_or_else(|| anyhow::anyhow!("Browser setup needs debugfs. Install e2fsprogs (brew install e2fsprogs on macOS), then run setup again; or set ELASTOS_DEBUGFS_BIN to an absolute executable path in config/browser-engine-adapter.json."))
-}
-
-fn migrate_debugfs(
-    data: &Path,
-    existing: &mut serde_json::Value,
-    os_paths: &[&str],
-) -> anyhow::Result<()> {
-    let mut changed = false;
-    if let Some(adapters) = existing["adapters"].as_array_mut() {
-        let mut resolved = None;
-        for adapter in adapters {
-            if adapter["kind"] != "chromium_microvm"
-                || adapter["supervisor"]["program"].as_str()
-                    != data.join("bin/browser-vm-engine-supervisor").to_str()
-            {
-                continue;
-            }
-            let supervisor = &mut adapter["supervisor"];
-            let remote = supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"]
-                .as_str()
-                .and_then(|launcher| Path::new(launcher).file_name())
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("browser-vm-remote-vz-launcher"));
-            if remote {
-                continue;
-            }
-            // An earlier setup took the system's copy when it had no other.
-            let superseded = executable(&data.join("bin/debugfs"))
-                && supervisor["env"]["ELASTOS_DEBUGFS_BIN"]
-                    .as_str()
-                    .is_some_and(|path| os_paths.contains(&path));
-            if superseded || supervisor["env"]["ELASTOS_DEBUGFS_BIN"].is_null() {
-                if resolved.is_none() {
-                    resolved = Some(resolve_debugfs(data, os_paths)?);
-                }
-                if supervisor["env"].is_null() {
-                    supervisor["env"] = serde_json::json!({});
-                }
-                anyhow::ensure!(supervisor["env"].is_object(), "Browser supervisor env must be an object in config/browser-engine-adapter.json");
-                supervisor["env"]["ELASTOS_DEBUGFS_BIN"] = serde_json::json!(resolved);
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        save_selection(data, existing)?;
-    }
-    Ok(())
-}
-
-/// Give a selection of the release's own Engine the names it lacks, so that an
-/// older one goes on working in a signed Home. A name it has stays.
-#[cfg(unix)]
-fn name_release_programs(
-    data: &Path,
-    platform: &str,
-    existing: &mut serde_json::Value,
-) -> anyhow::Result<()> {
-    if super::installed_release_source(data)?.is_none() {
-        return Ok(());
-    }
-    let own = data.join("bin/browser-vm-engine-supervisor");
-    let mut changed = false;
-    for adapter in existing["adapters"].as_array_mut().into_iter().flatten() {
-        let supervisor = &mut adapter["supervisor"];
-        let launcher = &supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"];
-        let engine = data.join("bin/browser-vz-engine-supervisor");
-        if supervisor["program"].as_str() != own.to_str()
-            || !launcher.is_null() && launcher.as_str() != engine.to_str()
-        {
-            continue; // the owner's own Engine
-        }
-        for name in ENGINE_REQUIRED_SETTINGS {
-            let program = ENGINE_PROGRAM_SETTINGS.iter().find(|row| row.0 == *name);
-            let value = match (*name, program) {
-                (_, Some((_, component))) => data.join("bin").join(component),
-                ("ELASTOS_BROWSER_VM_PLATFORM", _) => PathBuf::from(platform),
-                _ => data.to_path_buf(),
-            };
-            let settings = &mut supervisor["env"];
-            if settings.is_null() {
-                *settings = serde_json::json!({});
-            }
-            if settings.is_object()
-                && settings[*name].is_null()
-                && (program.is_none() || executable(&value))
-            {
-                settings[*name] = serde_json::json!(value);
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        save_selection(data, existing)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn name_release_programs(
-    _data: &Path,
-    _platform: &str,
-    _existing: &mut serde_json::Value,
-) -> anyhow::Result<()> {
-    Ok(())
-}
-
-fn save_selection(data: &Path, selection: &serde_json::Value) -> anyhow::Result<()> {
-    let path = data.join("config/browser-engine-adapter.json");
-    super::atomic_write_file(&path, &serde_json::to_vec_pretty(selection)?)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
+mod preparation;
+pub(super) use preparation::*;
 
 pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> anyhow::Result<()> {
     if !data.join("capsules/browser").is_dir() {
@@ -1169,7 +1253,7 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
                 .iter()
                 .any(|adapter| adapter["kind"] != "chromium_microvm")
         }) {
-            println!("The selected Browser Engine is retired. Select the VM Engine or an approved remote Engine. Your Browser profile remains with its owner.");
+            tell!("cli.the_selected_browser_engine_is_retired_select");
         }
         replace_selection = inline.is_none()
             && platform == "linux-arm64"
@@ -1190,7 +1274,11 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
                 name_release_programs(data, platform, &mut existing)?;
             }
             if let Err(error) = kept_selection(data, platform) {
-                println!("Browser stays off: {error}. To use the Engine of this release, remove {} and run elastos setup again.", config.join("browser-engine-adapter.json").display());
+                tell!(
+                    "cli.browser_stays_off_error_to_use_the_engine_of",
+                    error = error,
+                    config = config.join("browser-engine-adapter.json").display()
+                );
             }
             return Ok(());
         }
@@ -1200,7 +1288,7 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
             &config.join("browser-engine-adapter.json"),
             RETIRED_SELECTION,
         )?;
-        println!("Browser is not available on this computer yet.");
+        tell!("cli.local_browser_engine_unavailable");
         return Ok(());
     }
     let mut required = vec![
@@ -1242,7 +1330,10 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
         missing.push("turnserver".into());
     }
     if !missing.is_empty() {
-        println!("Browser local Engine setup needs host helpers: {}. Use a release that supplies these helpers, then run elastos setup again, or select a remote Engine.", missing.join(", "));
+        tell!(
+            "cli.browser_local_engine_setup_needs_host_helpers",
+            missing = missing.join(", ")
+        );
         return Ok(());
     }
     generate_with_migration(
@@ -1268,7 +1359,7 @@ fn checked_node(
     _data: &Path,
     _node: &Path,
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
-    anyhow::bail!("Browser configuration requires a verified Node executable")
+    anyhow::bail!(say!("cli.browser_configuration_requires_a_verified"))
 }
 
 #[cfg(unix)]
@@ -1354,8 +1445,8 @@ fn generate_with_migration(
     written?;
     anyhow::ensure!(
         output.status.success(),
-        "Browser configuration failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        say!("cli.browser_configuration_failed_stderr"),
+        stderr = String::from_utf8_lossy(&output.stderr)
     );
     for name in CONFIG_FILES {
         let source = staged.path().join(name);
@@ -1371,7 +1462,7 @@ fn generate_with_migration(
             )?;
         }
     }
-    println!("Browser local Engine and Exit configuration is ready. Runtime owns the selected Browser profile and its verified image.");
+    tell!("cli.browser_local_engine_and_exit_configuration");
     Ok(())
 }
 
@@ -1391,11 +1482,31 @@ fn generate_with_migration(
 
 #[cfg(unix)]
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use elastos_common::test_process::TestCommand as _;
     use serde_json::Value;
     use sha2::Digest;
     use std::process::Command;
+
+    /// The check on its own, not as a part of one opening.
+    fn check_host_programs<'a>(
+        data: &Path,
+        manifest: &'a super::super::ComponentsManifest,
+        platform: &str,
+    ) -> anyhow::Result<Vec<(&'a str, PathBuf)>> {
+        super::check_host_programs(data, manifest, platform, &ToolsRead::default())
+    }
+
+    async fn ensure_host_components(
+        data: &Path,
+        manifest: &super::super::ComponentsManifest,
+        platform: &str,
+        context: super::super::FirstPartyCarrierContext,
+    ) -> anyhow::Result<()> {
+        let read = ToolsRead::default();
+        super::ensure_host_components(data, manifest, platform, context, &read).await
+    }
 
     #[test]
     fn debugfs_upgrade_persists_fixed_path_and_preserves_owner_selection() {
@@ -1651,13 +1762,8 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(GENERATOR.as_bytes())
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
+            let input = GENERATOR.as_bytes().to_vec();
+            let output = elastos_common::test_process::finish(&mut child, Some(input)).unwrap();
             assert!(output.status.success());
             let names: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             for (field, role) in [("adapter", "wc-adapter"), ("relay", "wc-relay")] {
@@ -1666,6 +1772,31 @@ mod tests {
                     runtime_socket_path(data, platform, role).to_str().unwrap()
                 );
             }
+        }
+    }
+
+    thread_local! {
+        /// The time that the last probe of this test was given.
+        pub(super) static PROBE_LIMIT: std::cell::Cell<Option<std::time::Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn setup_gives_a_new_supervisor_a_minute_and_the_app_list_two_seconds() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        fs::create_dir(data.join("bin")).unwrap();
+        crate::test_support::write_from_child(
+            &data.join("bin/browser-vz-engine-supervisor"),
+            b"#!/bin/sh\nexit 1\n",
+            0o700,
+        );
+        for (catalogue, seconds) in [(false, 60), (true, 2)] {
+            PROBE_LIMIT.set(None);
+            native_host_available(data, catalogue).unwrap_err();
+            let limit = PROBE_LIMIT.get().map(|limit| limit.as_secs());
+            assert_eq!(limit, Some(seconds), "app list: {catalogue}");
         }
     }
 
@@ -1747,7 +1878,7 @@ mod tests {
     fn fixture_node() -> PathBuf {
         let output = Command::new("node")
             .args(["-p", "process.execPath"])
-            .output()
+            .test_output()
             .unwrap();
         assert!(output.status.success());
         PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
@@ -1921,6 +2052,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path();
         let digest = |bytes: &[u8]| format!("sha256:{:x}", sha2::Sha256::digest(bytes));
+        let list = list_of(&[("bin/node", b"node")]);
         let manifest = |pin: Option<String>| -> super::super::ComponentsManifest {
             serde_json::from_value(serde_json::json!({
                 "schema": "elastos.components/v1", "capsules": {},
@@ -1937,7 +2069,7 @@ mod tests {
                         "release_path": "node.tar.gz", "install_path": "libexec/node",
                         "extract_path": "node", "binary_path": "bin/node",
                         "checksum": digest(b"archive"), "size": 7,
-                        "executable_checksum": pin}}}
+                        "files_checksum": digest(&list), "executable_checksum": pin}}}
                 }
             }))
             .unwrap()
@@ -1950,6 +2082,7 @@ mod tests {
         );
         fs::create_dir_all(module.parent().unwrap()).unwrap();
         fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(data.join("libexec/node/_elastos_object.json"), &list).unwrap();
         let install = || {
             fs::write(&supervisor, b"supervisor").unwrap();
             fs::write(&module, b"module").unwrap();
@@ -2058,6 +2191,341 @@ mod tests {
         assert!(require_checked_selection(data, "p", &bare, &checked).is_err());
     }
 
+    /// The list that a package carries of its own files.
+    fn list_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let files: Vec<_> = (files.iter())
+            .map(|(path, bytes)| {
+                let sha256 = format!("{:x}", sha2::Sha256::digest(bytes));
+                serde_json::json!({"path": path, "sha256": sha256, "size": bytes.len()})
+            })
+            .collect();
+        let schema = "elastos.content.object.manifest/v1";
+        serde_json::to_vec(&serde_json::json!({
+            "schema": schema, "kind": "capsule", "files": files
+        }))
+        .unwrap()
+    }
+
+    /// A tool as its package unpacks: its files, the package's own list of them
+    /// and the two receipts that an install leaves. Returns the release's row.
+    pub(crate) fn unpack_tool(
+        data: &Path,
+        name: &str,
+        files: &[(&str, &[u8])],
+    ) -> serde_json::Value {
+        let digest = |bytes: &[u8]| format!("{:x}", sha2::Sha256::digest(bytes));
+        let root = data.join("libexec").join(name);
+        for (path, bytes) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        let list = list_of(files);
+        fs::write(root.join("_elastos_object.json"), &list).unwrap();
+        let archive = format!("sha256:{}", digest(name.as_bytes()));
+        let row = serde_json::json!({
+            "release_path": format!("{name}.tar.gz"), "install_path": format!("libexec/{name}"),
+            "extract_path": name, "binary_path": files[0].0, "checksum": archive, "size": 7,
+            "executable_checksum": format!("sha256:{}", digest(files[0].1)),
+            "files_checksum": format!("sha256:{}", digest(&list))
+        });
+        fs::write(root.join(".elastos-cid"), "cid of the package\n").unwrap();
+        super::super::write_artifact_sha256_receipt(&root, &archive).unwrap();
+        let program = root.join(files[0].0);
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(data.join("bin")).unwrap();
+        std::os::unix::fs::symlink(program, data.join("bin").join(name)).unwrap();
+        row
+    }
+
+    const PYTHON: &[(&str, &[u8])] = &[
+        ("bin/python3.12", b"python"),
+        ("lib/libpython3.12.dylib", b"library"),
+        ("lib/python3.12/os.py", b"module"),
+    ];
+
+    fn python_release(row: serde_json::Value) -> super::super::ComponentsManifest {
+        serde_json::from_value(serde_json::json!({
+            "schema": "elastos.components/v1", "capsules": {},
+            "profiles": {"browser-host": {"components": ["python3"]}},
+            "external": {"python3": {"platforms": {"darwin-arm64": row}}}
+        }))
+        .unwrap()
+    }
+
+    /// Python's own code lies in the files beside `bin/python3.12`. Any change
+    /// there refuses Browser by the tool's name and the file's, and the next
+    /// setup or opening of Browser fetches the tool again.
+    #[test]
+    fn every_file_beside_a_browser_tool_is_compared_and_a_change_is_repaired() {
+        type Change = fn(&Path);
+        let changes: &[(&str, &str, Change)] = &[
+            ("changed, same size", "lib/libpython3.12.dylib", |root| {
+                fs::write(root.join("lib/libpython3.12.dylib"), b"LIBRARY").unwrap()
+            }),
+            ("longer", "lib/python3.12/os.py", |root| {
+                fs::write(root.join("lib/python3.12/os.py"), b"module and more").unwrap()
+            }),
+            ("gone", "lib/python3.12/os.py", |root| {
+                fs::remove_file(root.join("lib/python3.12/os.py")).unwrap()
+            }),
+            ("added", "lib/python3.12/sitecustomize.py", |root| {
+                fs::write(root.join("lib/python3.12/sitecustomize.py"), b"more").unwrap()
+            }),
+            ("added folder", "lib/python3.12/site", |root| {
+                fs::create_dir(root.join("lib/python3.12/site")).unwrap()
+            }),
+            ("a receipt's name below", "lib/.elastos-cid", |root| {
+                fs::write(root.join("lib/.elastos-cid"), b"more").unwrap()
+            }),
+            ("a link", "lib/python3.12/os.py", |root| {
+                fs::rename(root.join("lib/python3.12/os.py"), root.join("../kept.py")).unwrap();
+                std::os::unix::fs::symlink(
+                    root.join("../kept.py"),
+                    root.join("lib/python3.12/os.py"),
+                )
+                .unwrap()
+            }),
+            ("the list with it", "_elastos_object.json", |root| {
+                fs::write(root.join("lib/python3.12/os.py"), b"MODULE").unwrap();
+                let list = fs::read_to_string(root.join("_elastos_object.json")).unwrap();
+                let digest = |bytes: &[u8]| format!("{:x}", sha2::Sha256::digest(bytes));
+                let list = list.replace(&digest(b"module"), &digest(b"MODULE"));
+                fs::write(root.join("_elastos_object.json"), list).unwrap()
+            }),
+            ("no list", "_elastos_object.json", |root| {
+                fs::remove_file(root.join("_elastos_object.json")).unwrap()
+            }),
+        ];
+        for (what, file, change) in changes {
+            let temp = tempfile::tempdir().unwrap();
+            let data = &temp.path().canonicalize().unwrap();
+            let release = python_release(unpack_tool(data, "python3", PYTHON));
+            let to_fetch = || pending_download_bytes(data, &release, "darwin-arm64", true);
+            check_host_programs(data, &release, "darwin-arm64").unwrap();
+            assert_eq!(to_fetch(), 0, "{what}");
+            change(&data.join("libexec/python3"));
+            let refused = check_host_programs(data, &release, "darwin-arm64")
+                .expect_err(what)
+                .to_string();
+            assert!(
+                refused.starts_with("python3 is missing or differs from its signed release digest"),
+                "{what}: {refused}"
+            );
+            assert!(refused.contains(file), "{what}: {refused}");
+            assert_eq!(to_fetch(), 7, "{what}");
+        }
+    }
+
+    /// One opening reads a file once. It is read again when it is no longer the
+    /// file that was read, also when its size and its time of writing are the same.
+    #[test]
+    fn one_opening_reads_a_file_again_only_when_it_is_another_one() {
+        use super::super::browser_file_times_read as times_read;
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        let release = python_release(unpack_tool(data, "python3", PYTHON));
+        let part = data.join("libexec/python3/lib/libpython3.12.dylib");
+        let read = ToolsRead::default();
+        let look = || super::check_host_programs(data, &release, "darwin-arm64", &read);
+        let at_rest = || std::thread::sleep(std::time::Duration::from_millis(3100));
+        // A file written just now can change again without another time.
+        look().unwrap();
+        look().unwrap();
+        assert_eq!(times_read(&part), 2);
+        at_rest();
+        for _ in 0..4 {
+            look().unwrap();
+        }
+        assert_eq!(times_read(&part), 3);
+        // Another opening reads for itself.
+        check_host_programs(data, &release, "darwin-arm64").unwrap();
+        assert_eq!(times_read(&part), 4);
+
+        let written = fs::metadata(&part).unwrap().modified().unwrap();
+        let put_time_back = |path: &Path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(written).unwrap();
+        };
+        fs::write(&part, b"LIBRARY").unwrap();
+        put_time_back(&part);
+        let refused = look().unwrap_err().to_string();
+        assert!(
+            refused.contains("lib/libpython3.12.dylib was changed"),
+            "{refused}"
+        );
+        fs::write(&part, b"library").unwrap();
+        at_rest();
+        look().unwrap();
+        // Another file under the same name.
+        let other = data.join("other");
+        fs::write(&other, b"LIBRARY").unwrap();
+        put_time_back(&other);
+        fs::rename(&other, &part).unwrap();
+        let refused = look().unwrap_err().to_string();
+        assert!(
+            refused.contains("lib/libpython3.12.dylib was changed"),
+            "{refused}"
+        );
+        fs::write(&part, b"library").unwrap();
+        look().unwrap();
+        // A file more, or one less, is seen without reading.
+        let more = part.with_file_name("more");
+        fs::write(&more, b"").unwrap();
+        look().unwrap_err();
+        fs::remove_file(more).unwrap();
+        look().unwrap();
+        fs::remove_file(&part).unwrap();
+        look().unwrap_err();
+    }
+
+    /// Home reads the tools when it opens Browser's window. The first page in it
+    /// goes on from there, and the next one reads for itself.
+    #[tokio::test]
+    async fn browser_s_window_and_its_first_page_are_one_opening() {
+        use super::super::browser_file_times_read as times_read;
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        let release = python_release(unpack_tool(data, "python3", PYTHON));
+        fs::create_dir_all(data.join("config")).unwrap();
+        fs::write(
+            data.join("config/browser-engine-adapter.json"),
+            br#"{"adapters":[{"kind":"chromium_microvm"}]}"#,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        ensure_host_components_for_window(data, &release, "darwin-arm64")
+            .await
+            .unwrap();
+        for (home, times) in [
+            (data.join("other"), 2),
+            (data.clone(), 2),
+            (data.clone(), 3),
+        ] {
+            let read = ToolsRead::of_opening(&home);
+            super::check_host_programs(data, &release, "darwin-arm64", &read).unwrap();
+            let part = data.join("libexec/python3/lib/libpython3.12.dylib");
+            assert_eq!(times_read(&part), times);
+        }
+    }
+
+    /// An unreadable tool is reported as Unread rather than Changed, while a
+    /// symlink to an unreadable path or a FIFO at the tool path is reported as
+    /// Changed without following the link or blocking on open.
+    #[test]
+    fn host_row_fault_reports_unread_and_refuses_symlinks_and_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        let python = unpack_tool(data, "python3", PYTHON);
+        let turn_bytes = b"turnserver";
+        let turn_path = data.join("bin/turnserver");
+        fs::write(&turn_path, turn_bytes).unwrap();
+        fs::set_permissions(&turn_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let turn_digest = format!("sha256:{:x}", sha2::Sha256::digest(turn_bytes));
+        let release: super::super::ComponentsManifest = serde_json::from_value(serde_json::json!({
+            "schema": "elastos.components/v1", "capsules": {},
+            "profiles": {"browser-host": {"components": ["turnserver", "python3"]}},
+            "external": {
+                "turnserver": {"platforms": {"darwin-arm64": {
+                    "release_path": "turnserver", "install_path": "bin/turnserver",
+                    "checksum": turn_digest, "size": turn_bytes.len()
+                }}},
+                "python3": {"platforms": {"darwin-arm64": python}}
+            }
+        }))
+        .unwrap();
+        let rows = super::host_rows(&release, "darwin-arm64").unwrap().unwrap();
+        let row = |name: &str| *rows.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(row("turnserver").fault(data, &ToolsRead::default()), None);
+        assert_eq!(row("python3").fault(data, &ToolsRead::default()), None);
+
+        // Unreadable regular file and unreadable unpacked dir report Unread.
+        let python_dir = data.join("libexec/python3");
+        fs::set_permissions(&turn_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let turn_unread = row("turnserver").fault(data, &ToolsRead::default());
+        fs::set_permissions(&turn_path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(turn_unread, Some(Finding::Unread));
+
+        fs::set_permissions(&python_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let python_unread = row("python3").fault(data, &ToolsRead::default());
+        fs::set_permissions(&python_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(python_unread, Some(Finding::Unread));
+
+        // Symlink to an unreadable file or directory reports Changed, not Unread.
+        let secret_file = data.join("secret-file");
+        fs::write(&secret_file, b"secret").unwrap();
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_file(&turn_path).unwrap();
+        std::os::unix::fs::symlink(&secret_file, &turn_path).unwrap();
+        let turn_link = row("turnserver").fault(data, &ToolsRead::default());
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(turn_link, Some(Finding::Changed));
+
+        let secret_dir = data.join("secret-dir");
+        fs::create_dir(&secret_dir).unwrap();
+        fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_dir_all(&python_dir).unwrap();
+        std::os::unix::fs::symlink(&secret_dir, &python_dir).unwrap();
+        let python_link = row("python3").fault(data, &ToolsRead::default());
+        fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(python_link, Some(Finding::Changed));
+
+        // A FIFO at either path reports Changed without blocking on open().
+        let mkfifo = |path: &Path| {
+            let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: `c_path` is a NUL-terminated path in this test's temp directory.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        };
+        fs::remove_file(&turn_path).unwrap();
+        mkfifo(&turn_path);
+        fs::remove_file(&python_dir).unwrap();
+        mkfifo(&python_dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let data_owned = data.to_path_buf();
+        let release_owned = release.clone();
+        std::thread::spawn(move || {
+            let rows = super::host_rows(&release_owned, "darwin-arm64")
+                .unwrap()
+                .unwrap();
+            let turn = rows
+                .iter()
+                .find(|row| row.name == "turnserver")
+                .unwrap()
+                .fault(&data_owned, &ToolsRead::default());
+            let py = rows
+                .iter()
+                .find(|row| row.name == "python3")
+                .unwrap()
+                .fault(&data_owned, &ToolsRead::default());
+            let _ = tx.send((turn, py));
+        });
+        let (turn_fifo, py_fifo) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("HostRow::fault blocked on a FIFO");
+        assert_eq!(turn_fifo, Some(Finding::Changed));
+        assert_eq!(py_fifo, Some(Finding::Changed));
+    }
+
+    /// The release signs the list. Without it nothing says what belongs there,
+    /// and fetching the same package again would not help.
+    #[test]
+    fn a_browser_tool_without_a_signed_list_of_its_files_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        let mut row = unpack_tool(data, "python3", PYTHON);
+        row.as_object_mut().unwrap().remove("files_checksum");
+        let release = python_release(row);
+        let refused = check_host_programs(data, &release, "darwin-arm64").unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "python3 has no signed list of its files"
+        );
+        assert_eq!(
+            pending_download_bytes(data, &release, "darwin-arm64", true),
+            0
+        );
+    }
+
     /// A helper that lost its right to run is refused even when its bytes still
     /// match the signed digest.
     #[test]
@@ -2066,6 +2534,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path();
         let digest = |bytes: &[u8]| format!("sha256:{:x}", sha2::Sha256::digest(bytes));
+        let list = list_of(&[("bin/node", b"node")]);
         let release: super::super::ComponentsManifest = serde_json::from_value(serde_json::json!({
             "schema": "elastos.components/v1", "capsules": {},
             "profiles": {"browser-host": {"components":
@@ -2081,6 +2550,7 @@ mod tests {
                     "release_path": "node.tar.gz", "install_path": "libexec/node",
                     "extract_path": "node", "binary_path": "bin/node",
                     "checksum": digest(b"archive"), "size": 7,
+                    "files_checksum": digest(&list),
                     "executable_checksum": digest(b"node")}}}
             }
         }))
@@ -2090,6 +2560,7 @@ mod tests {
         let node = data.join("libexec/node/bin/node");
         fs::create_dir_all(module.parent().unwrap()).unwrap();
         fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(data.join("libexec/node/_elastos_object.json"), &list).unwrap();
         fs::write(&supervisor, b"supervisor").unwrap();
         fs::write(&module, b"module").unwrap();
         fs::write(&node, b"node").unwrap();
@@ -2142,7 +2613,7 @@ mod tests {
                 .env("PATH", &path)
                 .env("ELASTOS_BROWSER_VM_DATA_DIR", data)
                 .env("ELASTOS_BROWSER_VM_PLATFORM", "darwin-arm64")
-                .output()
+                .test_output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -2283,7 +2754,11 @@ mod tests {
                     Some(bytes) => fs::write(&file, bytes).unwrap(),
                     None => drop(fs::remove_file(&file)),
                 }
-                refused.push(super::super::admit_browser_host_use(data).await.is_err());
+                refused.push(
+                    super::super::admit_browser_host_use(data, &ToolsRead::default())
+                        .await
+                        .is_err(),
+                );
             }
             refused
         };
@@ -2372,24 +2847,33 @@ mod tests {
             } else {
                 format!("{name} release fixture").into_bytes()
             };
+            let pin = |bytes: &[u8]| {
+                serde_json::json!(format!("sha256:{:x}", sha2::Sha256::digest(bytes)))
+            };
             if info.binary_path.is_some() {
-                info.extra.insert(
-                    "executable_checksum".into(),
-                    serde_json::json!(format!("sha256:{:x}", sha2::Sha256::digest(&program))),
-                );
+                info.extra
+                    .insert("executable_checksum".into(), pin(&program));
             }
             let bytes = match (&info.extract_path, &info.binary_path) {
                 (Some(root), Some(binary)) => {
                     let encoder =
                         flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
                     let mut archive = tar::Builder::new(encoder);
-                    let mut header = tar::Header::new_gnu();
-                    header.set_size(program.len() as u64);
-                    header.set_mode(0o755);
-                    header.set_cksum();
-                    archive
-                        .append_data(&mut header, format!("{root}/{binary}"), program.as_slice())
-                        .unwrap();
+                    let list = list_of(&[(binary, &program), ("lib/part", b"signed part")]);
+                    info.extra.insert("files_checksum".into(), pin(&list));
+                    for (path, bytes, mode) in [
+                        (binary.as_str(), &program[..], 0o755),
+                        ("lib/part", b"signed part", 0o644),
+                        ("_elastos_object.json", &list, 0o644),
+                    ] {
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(bytes.len() as u64);
+                        header.set_mode(mode);
+                        header.set_cksum();
+                        archive
+                            .append_data(&mut header, format!("{root}/{path}"), bytes)
+                            .unwrap();
+                    }
                     archive.into_inner().unwrap().finish().unwrap()
                 }
                 _ => program,
@@ -2477,13 +2961,52 @@ mod tests {
             .await
             .unwrap();
         assert!(data.join("bin/turnserver").is_symlink());
+        // A changed file beside the program is put back by the next open, and by
+        // the next setup.
+        let part = data.join(turnserver).join("lib/part");
+        for context in [runtime, setup] {
+            fs::write(&part, b"other parts").unwrap();
+            check_host_programs(data, &manifest, platform).unwrap_err();
+            ensure_host_components(data, &manifest, platform, context)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&part).unwrap(), b"signed part");
+            check_host_programs(data, &manifest, platform).unwrap();
+        }
         server.close().await;
+        // Without the release source the person reads which part it is.
+        fs::write(&part, b"other parts").unwrap();
+        let error = ensure_host_components(data, &manifest, platform, runtime)
+            .await
+            .unwrap_err();
+        let refused = error.downcast_ref::<BrowserToolRefused>().unwrap();
+        assert_eq!(
+            refused.for_person(),
+            "A part of Browser was changed or is damaged: turnserver. Home could not fetch it again. Check that this computer is online and has free space, then open Browser again."
+        );
+        // The files are the signed ones and only the note of the package differs,
+        // as after an update that did not finish. Nothing shows a damage.
+        fs::write(&part, b"signed part").unwrap();
+        let receipt = data.join(turnserver).join(".elastos-artifact-sha256");
+        fs::write(&receipt, "another package").unwrap();
+        let error = ensure_host_components(data, &manifest, platform, runtime)
+            .await
+            .unwrap_err();
+        let refused = error.downcast_ref::<BrowserToolRefused>().unwrap();
+        assert_eq!(
+            refused.for_person(),
+            "A part of Browser is not ready: turnserver. Home could not fetch it again. Check that this computer is online and has free space, then open Browser again."
+        );
         // Each install fetched its helpers once; no later open or setup fetched
         // an installed helper again.
         let mut requested = serving.await.unwrap();
         let mut expected = artifacts
             .into_keys()
-            .chain([turnserver_cid])
+            .chain([
+                turnserver_cid.clone(),
+                turnserver_cid.clone(),
+                turnserver_cid,
+            ])
             .collect::<Vec<_>>();
         requested.sort();
         expected.sort();

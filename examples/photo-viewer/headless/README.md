@@ -37,7 +37,7 @@ bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-mac /tmp
 cp -R /tmp/ph5-headless-mac/signatures /tmp/ph5-signatures
 
 # every other machine: no key is made; the same four signatures are copied and checked against this run's CIDs
-bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-spark4 /tmp/ph5-core.wasm /tmp/ph5-signatures
+bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-linux-arm64 /tmp/ph5-core.wasm /tmp/ph5-signatures
 ```
 
 The fourth argument is a folder holding `core.sig.json`, `page.sig.json`, `set.sig.json` and `changed.sig.json`.
@@ -59,7 +59,7 @@ The throwaway data folder is `~/Library/Application Support/elastos` under the r
 Carrying the folder the first machine saved:
 
 ```bash
-bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-rog /tmp/ph5-core.wasm /tmp/ph5-signatures
+bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-linux-x86_64 /tmp/ph5-core.wasm /tmp/ph5-signatures
 ```
 
 The throwaway data folder is `~/.local/share/elastos` under the run's own HOME. The receipt's `host_triple` reads
@@ -70,7 +70,7 @@ The throwaway data folder is `~/.local/share/elastos` under the run's own HOME. 
 The same command on the aarch64 machine:
 
 ```bash
-bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-spark4 /tmp/ph5-core.wasm /tmp/ph5-signatures
+bash examples/photo-viewer/headless/run-headless.sh . /tmp/ph5-headless-linux-arm64 /tmp/ph5-core.wasm /tmp/ph5-signatures
 ```
 
 The receipt's `host_triple` reads `Linux aarch64`. The Runtime binary is that machine's own build, so its
@@ -148,7 +148,7 @@ nothing else from the signatures. The refusal is recorded by its name, never the
 ## compare-hashes.py
 
 ```bash
-python3 examples/photo-viewer/headless/compare-hashes.py mac/results.json spark4/results.json
+python3 examples/photo-viewer/headless/compare-hashes.py mac/results.json linux-arm64/results.json
 python3 examples/photo-viewer/headless/compare-hashes.py mac/results.json examples/capsule-kit/repro/recorded-hashes.txt
 ```
 

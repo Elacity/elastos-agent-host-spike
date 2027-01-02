@@ -3,7 +3,7 @@ use super::*;
 use axum::http::{header::HOST, Method};
 use std::collections::BTreeSet;
 
-const ASK_ON_THIS_COMPUTER: &str = "Ask for this on the computer that runs Home.";
+const ASK_ON_THIS_COMPUTER: &str = say!("server.ask_for_this_on_the_computer_that_runs_home");
 
 #[derive(Clone, Default)]
 pub(super) struct GatewayFrontDoor {
@@ -120,16 +120,12 @@ fn public_read(path: &str) -> bool {
 
 /// A terminal may register a bound mint request, or claim its one grant,
 /// before it holds a launch grant. `Origin: null` is a sandboxed frame.
-/// A missing Origin, as from a terminal, may register or claim. Any other
-/// Origin must name this gateway. The request and claim handlers apply this
-/// same rule, so a launch token cannot skip it. Begin, approve, cancel, and
-/// the waiting list stay behind the launch gate.
+/// Everything else that a browser says about where its request comes from must
+/// name this gateway. The request and claim handlers apply this same rule, so
+/// a launch token cannot skip it. Begin, approve, cancel, and the waiting list
+/// stay behind the launch gate.
 pub(super) fn cli_mint_request_origin_allowed(headers: &HeaderMap) -> bool {
-    match single_header(headers, "origin") {
-        None => !headers.contains_key("origin"),
-        Some("null") => false,
-        Some(_) => same_gateway_origin(headers),
-    }
+    gateway_home_token::from_terminal(headers) || same_gateway_origin(headers)
 }
 
 /// Calls that put a question on the owner's screen, or fetch its answer.
@@ -168,6 +164,7 @@ fn sign_in_route(path: &str, method: &Method) -> bool {
                     | "/api/auth/passkey/authenticate/cancel"
                     | "/api/auth/wallet/signin/begin"
                     | "/api/auth/wallet/signin/select"
+                    | "/api/auth/wallet/signin/phone"
                     | "/api/auth/wallet/signin/complete"
                     | "/api/auth/wallet/cancel"
                     | "/api/auth/owner-recovery/begin"
@@ -177,8 +174,82 @@ fn sign_in_route(path: &str, method: &Method) -> bool {
     )
 }
 
+/// What somebody without a Home may do who has the link to the room of this
+/// Home: ask to join, hear the answer, and with it take part in the room.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuestCall {
+    Ask,
+    TakePart,
+}
+
+fn guest_call(path: &str, method: &Method) -> Option<GuestCall> {
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    match (method.as_str(), parts.as_slice()) {
+        ("POST", ["api", "browser", "session", "request"]) => Some(GuestCall::Ask),
+        ("GET", ["api", "browser", "session", "request", id]) if !id.is_empty() => {
+            Some(GuestCall::Ask)
+        }
+        ("POST", ["api", "apps", "chat-room", "poll"])
+        | ("POST", ["api", "apps", "chat-room", "objects", "send"])
+        | ("POST", ["api", "apps", "chat-room", "session", "leave"])
+        | ("POST", ["api", "apps", "chat-room", "upload", "start"]) => Some(GuestCall::TakePart),
+        ("POST", ["api", "apps", "chat-room", "upload", id, "chunk" | "finish"])
+        | ("GET", ["api", "apps", "chat-room", "attachments", id])
+            if !id.is_empty() =>
+        {
+            Some(GuestCall::TakePart)
+        }
+        _ => None,
+    }
+}
+
+/// A web guest of the room. The door is closed until an admin of this Home
+/// opens it, and a Home with Community has no such room. The request comes from
+/// this gateway's own page and names no Home session. Beyond asking, it needs
+/// the session that Home gave the guest when somebody let them in, and a page that
+/// names one is heard as that one or not at all: it would speak as somebody else.
+async fn web_guest(state: &GatewayState, headers: &HeaderMap, call: GuestCall) -> bool {
+    if state.collaboration_chat_product_port.is_some()
+        || !same_gateway_origin(headers)
+        || headers.contains_key("x-elastos-home-token")
+        || headers.contains_key("authorization")
+    {
+        return false;
+    }
+    // The very session that the room will use for this request.
+    let session = gateway_room::room_session_token_from_headers(headers).ok();
+    let dir = state.data_dir.clone();
+    let admitted = tokio::task::spawn_blocking(move || {
+        crate::room_service::web_door_is_open(&dir)
+            && match (call, session) {
+                (GuestCall::Ask, _) => true,
+                (GuestCall::TakePart, Some(token)) => {
+                    crate::room_service::is_web_guest(&dir, &token)
+                }
+                (GuestCall::TakePart, None) => false,
+            }
+    });
+    admitted.await.unwrap_or(false)
+}
+
 fn browser_api_path(path: &str) -> bool {
     path == "/api/apps/browser" || path.starts_with("/api/apps/browser/")
+}
+
+/// Another Home asks this one about a paid app, when its owner made it a
+/// witness. It has no session here: the question carries its own signatures.
+/// A browser says where its request comes from, and no page may ask.
+fn asks_the_witness(data_dir: &FsPath, headers: &HeaderMap, path: &str, method: &Method) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return method == Method::POST
+        && path == elastos_common::access_witness::WITNESS_PATH
+        && gateway_home_token::from_terminal(headers)
+        && crate::paid_witness::enabled(data_dir);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (data_dir, headers, path, method);
+        false
+    }
 }
 
 fn runtime_operator_route(path: &str, method: &Method) -> bool {
@@ -244,6 +315,13 @@ pub(super) async fn gateway_admission(
                 .into_response();
         };
         request.headers_mut().insert("x-elastos-home-token", token);
+    }
+    // A tab of its own names its opening where a page has its launch. Only Home
+    // says that a request came from one.
+    let asks = request.uri().path().to_string();
+    let tab = gateway_home_tab::step_in(&state.data_dir, &asks, request.headers_mut());
+    if tab == gateway_home_tab::Stands::Ended && asks != gateway_home_tab::PATH {
+        return (StatusCode::FORBIDDEN, "Open this item again from Home").into_response();
     }
     let peer = request
         .extensions()
@@ -324,7 +402,13 @@ pub(super) async fn gateway_admission(
         return refused();
     }
     let read = method == Method::GET || method == Method::HEAD;
+    // The tab says how it goes. The handler knows it by its opening alone.
+    let of_a_tab = method == Method::POST
+        && path == gateway_home_tab::PATH
+        && origin == Some("null")
+        && tab != gateway_home_tab::Stands::No;
     if path.starts_with("/api/apps/home/")
+        && !of_a_tab
         // Launch routes admit Home-page or exported CLI grants below. The
         // wallet gate owns the other Home app routes.
         && !matches!(
@@ -354,9 +438,7 @@ pub(super) async fn gateway_admission(
         && origin == Some("null");
     let runtime_session = runtime_operator_route(path, method)
         && headers.contains_key("authorization")
-        && !headers.contains_key("origin")
-        && !headers.contains_key("referer")
-        && !headers.contains_key("sec-fetch-site");
+        && gateway_home_token::from_terminal(headers);
     if runtime_session {
         if single_header(headers, "authorization").is_none() {
             return refused();
@@ -376,8 +458,18 @@ pub(super) async fn gateway_admission(
     if asks_the_owner(path) && !from_this_computer(headers, peer) {
         return (StatusCode::FORBIDDEN, ASK_ON_THIS_COMPUTER).into_response();
     }
+    // Neither a launch nor a session makes a page a program of another Home.
+    if path == elastos_common::access_witness::WITNESS_PATH
+        && !gateway_home_token::from_terminal(headers)
+    {
+        return refused();
+    }
     let cli_mint_request =
         asks_the_owner(path) && method == Method::POST && cli_mint_request_origin_allowed(headers);
+    let guest = match guest_call(path, method) {
+        Some(call) => web_guest(&state, headers, call).await,
+        None => false,
+    };
     // The wallet attempt and WalletConnect transport routes skip this gate;
     // each checks its own admission, and the launch-token binding they reach
     // refuses an agent principal.
@@ -390,9 +482,22 @@ pub(super) async fn gateway_admission(
                 | "/api/auth/home/unlock"
                 | "/api/auth/home/wrap-keys"
                 | "/api/auth/home/change-passphrase"
+                | "/api/auth/home/key-store"
+                | "/api/auth/home/key-store/turn-on"
+                | "/api/auth/home/key-store/turn-off"
+                | "/api/auth/home/key-store/unlock"
+                | "/api/auth/home/open-by-itself"
+                | "/api/auth/home/stay-locked"
         );
     #[cfg(not(unix))]
     let home_keys = false;
+    // A terminal comes only to the door of the command that its owner approved.
+    #[cfg(unix)]
+    if home_keys && !gateway_home_key_command::opens_door(&state.data_dir, headers, path) {
+        return refused();
+    }
+    // An owner who signed in with a wallet can lock and unlock Home. All else
+    // here needs the passkey, before a try with a passphrase is counted.
     #[cfg(unix)]
     if home_keys
         && super::super::home_lock_gateway::owner_session(
@@ -405,12 +510,15 @@ pub(super) async fn gateway_admission(
         return refused();
     }
     if !public
+        && !of_a_tab
         && !home_keys
         && !sign_in
         && !wallet_attempt
         && !walletconnect_transport
         && !runtime_session
         && !cli_mint_request
+        && !guest
+        && !asks_the_witness(&state.data_dir, headers, path, method)
     {
         match gateway_home_token::require_gateway_launch_for(&state.data_dir, headers, path) {
             Ok(()) => {}
@@ -466,11 +574,20 @@ pub(super) async fn gateway_admission(
                 .map(|route| route.as_str()),
             path,
         );
+    // A tab whose opening is over hears that and nothing else, whatever Home does.
     #[cfg(unix)]
-    let needs_open_home = !page && !bootstrap && !opens && !open_while_locked(path, method);
+    let over = of_a_tab && tab == gateway_home_tab::Stands::Ended;
+    #[cfg(unix)]
+    let needs_open_home =
+        !page && !bootstrap && !opens && !over && !open_while_locked(path, method);
     #[cfg(unix)]
     if needs_open_home && is_locked(&state.data_dir).await {
-        return locked_response();
+        let mut locked = locked_response();
+        if of_a_tab {
+            // The browser keeps an answer without these from the tab, and what plays there would go on.
+            apply_capsule_cors_headers(locked.headers_mut(), &HeaderValue::from_static("null"));
+        }
+        return locked;
     }
     if (sign_in || home_keys) && method == Method::POST {
         let source = super::super::auth_gateway::signin_source(&state.data_dir, headers, peer);
@@ -510,12 +627,13 @@ pub(super) async fn gateway_admission(
 
 #[cfg(unix)]
 fn locked_response() -> Response {
-    let body = serde_json::json!({ "code": "home_locked", "error": "Unlock Home first." });
+    let body =
+        serde_json::json!({ "code": "home_locked", "error": say!("server.unlock_home_first") });
     (StatusCode::LOCKED, Json(body)).into_response()
 }
 
 #[cfg(unix)]
-async fn is_locked(dir: &FsPath) -> bool {
+pub(super) async fn is_locked(dir: &FsPath) -> bool {
     if crate::HomeKeyVault::is_unlocked(dir) {
         return false;
     }
@@ -567,7 +685,7 @@ async fn end_with_the_home(dir: &FsPath, read: bool, response: Response) -> Resp
         tokio::select! {
             biased;
             () = &mut locked => {
-                (!live).then(|| (Err(std::io::Error::other("Home locked")), None))
+                (!live).then(|| (Err(std::io::Error::other(say!("server.home_locked"))), None))
             }
             part = body.next() => match part? {
                 Ok(part) => Some((Ok(part), Some((body, locked)))),
@@ -637,13 +755,10 @@ pub(in crate::api) fn home_resident_owner_context(
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
     let context = gateway_home_token::require_home_page_or_cli_launch_context(data_dir, headers)?;
-    if headers.contains_key("origin")
-        || headers.contains_key("referer")
-        || headers.contains_key("sec-fetch-site")
-    {
-        gateway_home_cli_mint::home_admin_context(data_dir, headers)?;
-    } else {
+    if gateway_home_token::from_terminal(headers) {
         gateway_home_token::require_resident_owner(data_dir, &context)?;
+    } else {
+        gateway_home_cli_mint::home_admin_context(data_dir, headers)?;
     }
     Ok(context)
 }

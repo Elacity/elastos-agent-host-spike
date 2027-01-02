@@ -122,7 +122,7 @@ enum ChannelStatus { Active, Archived, Revoked }
 
 All struct fields use `#[serde(default)]` for backward-compatible deserialization. Legacy channels (where `latest_version == 0` but `latest_cid` is non-empty) are automatically backfilled to `latest_version = 1` with a synthetic history entry on load.
 
-Catalog writes use atomic tmp-then-rename to prevent corruption on crash or power loss, with a Windows backup path where rename semantics differ.
+A new catalog is on the disk before it gets the name of the old one, so a crash or a power loss leaves the old catalog or the new one.
 
 ### 3) Provenance attestation (`provenance.json`, Phase 2.5)
 

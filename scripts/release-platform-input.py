@@ -52,6 +52,10 @@ PLATFORMS = {
     "aarch64-linux": ("linux-arm64", "aarch64-unknown-linux-musl", 183),
     "aarch64-darwin": ("darwin-arm64", "aarch64-apple-darwin", 0x100000C),
 }
+# The second Runtime of a Linux platform, which can load a connection module.
+GLIBC_TARGETS = {"x86_64-linux": "x86_64-unknown-linux-gnu", "aarch64-linux": "aarch64-unknown-linux-gnu"}
+GLIBC_SCHEMA = "elastos.release-glibc-runtime/v1"
+GLIBC_RECEIPT = "glibc-runtime.json"
 spec = importlib.util.spec_from_file_location(
     "component_integrity", SCRIPT_ROOT / "components-release-integrity-check.py")
 integrity = importlib.util.module_from_spec(spec)
@@ -63,6 +67,29 @@ spec.loader.exec_module(signer)
 spec = importlib.util.spec_from_file_location("browser_host_release", SCRIPT_ROOT / "browser-host-release.py")
 browser_host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(browser_host)
+
+
+def glibc_gate():
+    """The ELF check of the second Linux Runtime, read only where a release has one."""
+    spec = importlib.util.spec_from_file_location("glibc_runtime", SCRIPT_ROOT / "verify-glibc-runtime.py")
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
+
+
+def runtime_names(platform):
+    """The artifacts of one platform that are Runtime itself, built anew for each version."""
+    return {f"elastos-{platform}"} | ({f"elastos-{platform}-glibc"} if platform in GLIBC_TARGETS else set())
+
+
+def check_glibc_runtime(path, platform):
+    if platform not in GLIBC_TARGETS:
+        raise ValueError(f"{path.name}: only Linux has a second Runtime")
+    check_binary(path, platform)
+    try:
+        glibc_gate().check(path.read_bytes(), platform)
+    except (ValueError, struct.error) as error:
+        raise ValueError(f"{path.name}: {error}") from error
 
 
 def run(*args, env=None):
@@ -533,6 +560,8 @@ def check_upstream_archive(path, recipe, receipt, platform):
                 raise ValueError("upstream capsule licence or provenance notice differs from its source pin")
             if captured is not None:
                 metadata[short] = json.loads(captured)
+            if short == "_elastos_object.json":
+                files_checksum = "sha256:" + value.hexdigest()
             headers[short] = (header, member.mode)
             if short != "_elastos_object.json":
                 records[short] = {"path": short, "sha256": value.hexdigest(), "size": member.size}
@@ -618,6 +647,9 @@ def check_upstream_archive(path, recipe, receipt, platform):
         raise ValueError("upstream capsule entrypoint is missing")
     if "binary_path" in recipe and receipt.get("executable_checksum") != "sha256:" + records[recipe["binary_path"]]["sha256"]:
         pin_errors.append("upstream executable digest differs from its actual bytes")
+    listed = files_checksum if "binary_path" in recipe and recipe["extract_path"] == root else None
+    if receipt.get("files_checksum") != listed:
+        pin_errors.append("upstream file list pin differs from its packaged bytes")
     if pin_errors:
         raise ValueError("; ".join(pin_errors))
     header, mode = headers[entrypoint]
@@ -668,7 +700,8 @@ def admit_upstream_inputs(root, platform, manifest, template):
             raise ValueError("upstream input recipe/source binding differs")
         component = manifest["external"][recipe["component"]]
         _, info = integrity.resolve_platform_info(component, setup)
-        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
+        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum",
+                  "files_checksum")
         if info != {key: receipt[key] for key in fields if key in receipt}:
             raise ValueError("upstream dependency descriptor differs from its build receipt")
         for key in ("extract_path", "install_path", "binary_path"):
@@ -714,6 +747,10 @@ def check_contents(root, platform, omissions):
     browser_scripts = (browser_host.script_sources(template, setup_platform, native_handoff)
                        if browser_role else {})
     referenced = {f"elastos-{platform}"}
+    glibc_name = f"elastos-{platform}-glibc"
+    if platform in GLIBC_TARGETS and (root / "artifacts" / glibc_name).exists():
+        check_glibc_runtime(regular_file(root / "artifacts", glibc_name), platform)
+        referenced.add(glibc_name)
     streamed = set()  # The Browser image streams to disk instead.
     for name, component in manifest["external"].items():
         contract = lambda value: {k: v for k, v in value.items() if k not in ("platforms", "capsule_metadata")}
@@ -844,6 +881,54 @@ def relay_build_identity(environment, root=None):
     return relay_identity(origin, [pin for pin in pins if pin])
 
 
+def tool_versions():
+    return {"rustc": run("rustc", "--version"), "cargo": run("cargo", "--version"),
+            "python": host_platform.python_version()}
+
+
+def record_glibc_runtime(args, env=None):
+    """Describe the second Runtime of one Linux platform beside its file."""
+    root = args.root.resolve()
+    name = f"elastos-{args.platform}-glibc"
+    if args.root.is_symlink() or not root.is_dir() or {path.name for path in root.iterdir()} != {name}:
+        raise ValueError(f"the folder must hold {name} and nothing else")
+    check_version(args.version)
+    program = regular_file(root, name)
+    check_glibc_runtime(program, args.platform)
+    receipt = {"schema": GLIBC_SCHEMA, "created_at": datetime.now(timezone.utc).isoformat(),
+               "source": source_identity(args.source_commit, args.source_tree, env=env),
+               "version": args.version, "platform": args.platform, "target": GLIBC_TARGETS[args.platform],
+               "linked_glibc": glibc_gate().BASELINE, "carrier_relay": relay_build_identity(os.environ),
+               "tools": tool_versions(), "file": file_record(program)}
+    (root / GLIBC_RECEIPT).write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    print(f"Recorded {name} from {args.source_commit}")
+
+
+def stage_glibc_runtime(args, env=None):
+    """Admit the second Runtime for the release input of the same source and version."""
+    name = f"elastos-{args.platform}-glibc"
+    folder = args.input.absolute()
+    if args.input.is_symlink() or not folder.is_dir() or {p.name for p in folder.iterdir()} != {name, GLIBC_RECEIPT}:
+        raise ValueError(f"the second Runtime needs exactly {name} and {GLIBC_RECEIPT}")
+    receipt = json.loads(regular_file(folder, GLIBC_RECEIPT).read_bytes())
+    tools = tool_versions()
+    expected = {"schema": GLIBC_SCHEMA, "source": source_identity(args.source_commit, args.source_tree, env=env),
+                "version": args.version, "platform": args.platform, "target": GLIBC_TARGETS[args.platform],
+                "linked_glibc": glibc_gate().BASELINE, "carrier_relay": relay_build_identity(os.environ)}
+    for key, value in expected.items():
+        if receipt.get(key) != value:
+            raise ValueError(f"the second Runtime differs from this release input: {key}")
+    if not isinstance(receipt.get("tools"), dict) or any(
+            receipt["tools"].get(tool) != tools[tool] for tool in ("rustc", "cargo")):
+        raise ValueError("the second Runtime differs from this release input: tools")
+    destination = args.root / "artifacts" / name
+    shutil.copyfile(regular_file(folder, name), destination)
+    destination.chmod(0o755)
+    if file_record(destination) != receipt.get("file"):
+        raise ValueError("the second Runtime differs from its receipt")
+    check_glibc_runtime(destination, args.platform)
+
+
 def record(args, env=None):
     root = args.root.resolve()
     if (args.root.is_symlink() or not root.is_dir()
@@ -887,8 +972,7 @@ def record(args, env=None):
                "source": source, "version": args.version, "platform": args.platform,
                "target": args.target, "omitted_platform_components": omissions,
                "carrier_relay": relay_build_identity(os.environ),
-               "tools": {"rustc": run("rustc", "--version"), "cargo": run("cargo", "--version"),
-                         "python": host_platform.python_version()},
+               "tools": tool_versions(),
                "build_command": ["scripts/prepare-release-platform.sh", "--version", args.version,
                                  "--output", "<output>"],
                "files": files,
@@ -896,6 +980,8 @@ def record(args, env=None):
     if reuse:
         receipt["support_origin"] = {"receipt_path": "support-input.json", "sha256": digest(origin)}
         receipt["build_command"] += ["--reuse-support", "<input>"]
+    if f"artifacts/elastos-{args.platform}-glibc" in files:
+        receipt["build_command"] += ["--glibc-runtime", "<input>"]
     receipt_path = root / "platform-input.json"
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     try:
@@ -947,9 +1033,10 @@ def verify_receipt_header(receipt):
     required = {"components.json", "components-template.json", f"artifacts/elastos-{platform}"}
     if not required <= set(files):
         raise ValueError("native receipt is missing required files")
-    runtime = files[f"artifacts/elastos-{platform}"]
-    if runtime["size"] < 64 or runtime["executable"] is not True:
-        raise ValueError(f"invalid native Runtime record: expected executable for {platform}")
+    for name in runtime_names(platform):
+        runtime = files.get(f"artifacts/{name}")
+        if runtime is not None and (runtime["size"] < 64 or runtime["executable"] is not True):
+            raise ValueError(f"invalid native Runtime record: expected executable for {platform}")
     omissions = receipt.get("omitted_platform_components")
     if (not isinstance(omissions, list) or any(not isinstance(name, str) for name in omissions)
             or len(set(omissions)) != len(omissions)):
@@ -965,15 +1052,15 @@ def verify_support_origin(root, original, platform, version, current_files=None)
         raise ValueError("support input platform differs")
     if original["version"] == version:
         raise ValueError("support reuse requires a different version")
-    runtime = f"artifacts/elastos-{platform}"
-    expected = {name: value for name, value in original["files"].items() if name != runtime}
+    runtimes = {f"artifacts/{name}" for name in runtime_names(platform)}
+    expected = {name: value for name, value in original["files"].items() if name not in runtimes}
     actual = {str(path.relative_to(root)): file_record(regular_file(root, str(path.relative_to(root))))
               for path in root.rglob("*") if (not path.is_dir() or path.is_symlink())
-              and str(path.relative_to(root)) not in {runtime, "platform-input.json", "support-input.json"}}
+              and str(path.relative_to(root)) not in runtimes | {"platform-input.json", "support-input.json"}}
     if actual != expected:
         raise ValueError("reused support files differ from original receipt")
     if current_files is not None and {name: value for name, value in current_files.items()
-                                    if name not in {runtime, "support-input.json"}} != expected:
+                                    if name not in runtimes | {"support-input.json"}} != expected:
         raise ValueError("reused support records differ from original receipt")
     return original
 
@@ -1070,8 +1157,8 @@ def copy_support(args):
             raise ValueError("support reuse requires a different version")
         if regular_file(original_root, "components-template.json").read_bytes() != (SOURCE_ROOT / "components.json").read_bytes():
             raise ValueError("support template differs from current source")
-        runtime = f"artifacts/elastos-{args.platform}"
-        records = {name: value for name, value in original["files"].items() if name != runtime}
+        runtimes = {f"artifacts/{name}" for name in runtime_names(args.platform)}
+        records = {name: value for name, value in original["files"].items() if name not in runtimes}
         receipt_record = file_record(receipt_path)
         if receipt_record["sha256"] != hashlib.sha256(receipt_bytes).hexdigest():
             raise ValueError("support receipt changed during admission")
@@ -1329,6 +1416,8 @@ def verify_staged_inputs(stage, allow_generated=False, preview_platform=None):
     for platform in record["platforms"]:
         setup = PLATFORMS[platform][0]
         check_binary(regular_file(stage / "artifacts", f"elastos-{platform}"), platform)
+        if f"elastos-{platform}-glibc" in record["files"]:
+            check_glibc_runtime(regular_file(stage / "artifacts", f"elastos-{platform}-glibc"), platform)
         errors = integrity.audit_manifest(manifest, [setup])
         errors += integrity.audit_release_artifacts(manifest, [setup], stage / "artifacts")
         if errors:
@@ -1462,6 +1551,12 @@ def signing_input(stage, cids_path, stamps_path, channel, output,
     platforms = {p: {kind: files[name] for kind, name in (
         ("binary", f"elastos-{p}"), ("components", f"components-{p}.json"))}
         for p in record["platforms"]}
+    for p, descriptor in platforms.items():
+        if f"elastos-{p}-glibc" in files:
+            # The file itself says on which systems it starts.
+            program = regular_file(stage / "artifacts", f"elastos-{p}-glibc").read_bytes()
+            descriptor["glibc"] = {"min_version": glibc_gate().oldest_system(program, p),
+                                   "binary": files[f"elastos-{p}-glibc"]}
     now = int(datetime.now(timezone.utc).timestamp())
     manifest = {"source": source, "version": record["version"], "channel": channel,
                 "files": files, "installer": {"blob_oid": blob_oid, "stamps": stamps},
@@ -1583,6 +1678,15 @@ def main():
     for name in ("version", "target", "source-commit", "source-tree"):
         create.add_argument("--" + name, required=True)
     create.add_argument("--platform", choices=PLATFORMS, required=True)
+    for name, help_text in (("record-glibc-runtime", "describe the second Runtime of one Linux platform"),
+                            ("stage-glibc-runtime", "admit it into the release input of the same source and version")):
+        second = commands.add_parser(name, help=help_text)
+        if name.startswith("stage"):
+            second.add_argument("--input", type=Path, required=True)
+        second.add_argument("--root", type=Path, required=True)
+        second.add_argument("--platform", choices=GLIBC_TARGETS, required=True)
+        for option in ("version", "source-commit", "source-tree"):
+            second.add_argument("--" + option, required=True)
     check = commands.add_parser("verify")
     check.add_argument("root", type=Path)
     wallet = commands.add_parser("walletconnect", help="refuse release artifacts without a WalletConnect project number")
@@ -1630,6 +1734,10 @@ def main():
             record(args)
         elif args.command == "copy-support":
             copy_support(args)
+        elif args.command == "record-glibc-runtime":
+            record_glibc_runtime(args)
+        elif args.command == "stage-glibc-runtime":
+            stage_glibc_runtime(args)
         elif args.command == "verify":
             print(json.dumps(verify(args.root), sort_keys=True))
         elif args.command == "walletconnect":

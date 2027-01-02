@@ -6,11 +6,27 @@ use std::{
     process::Command,
 };
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod calls;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) use calls::*;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -109,6 +125,9 @@ pub(super) struct Role {
     /// A helper that is an ordinary program, not a protocol provider.
     #[cfg(target_os = "linux")]
     pub program: bool,
+    /// A native provider with only its pipes, which may tighten itself.
+    #[cfg(target_os = "linux")]
+    pub tightens: bool,
 }
 
 #[derive(Debug)]
@@ -565,7 +584,10 @@ impl FencePlan {
                     },
                 );
             }
-            let mut command = self::platform::build(executable, home, &role)?;
+            #[cfg(target_os = "linux")]
+            let mut command = linux::build(executable, home, &role)?;
+            #[cfg(target_os = "macos")]
+            let mut command = macos::build(executable, home, &role)?;
             // The launching process's folder is outside the box: a program that
             // asks where it is, such as Node, would stop there. So would one
             // that starts in a folder it may not list.
@@ -592,7 +614,13 @@ impl FencePlan {
     fn role(&self) -> Result<Role, &'static str> {
         let mut role = Role::default();
         match self {
-            Self::StdioOnly | Self::WebSpace(_) => {}
+            Self::StdioOnly => {
+                #[cfg(target_os = "linux")]
+                {
+                    role.tightens = true;
+                }
+            }
+            Self::WebSpace(_) => {}
             Self::VmHost(_) => return Err(CONFINEMENT_REFUSAL),
             Self::Helper(plan) => {
                 let grants = &plan.grants;
@@ -1621,15 +1649,16 @@ const HOME_SECRETS: [&str; 5] = [
     "did",
 ];
 
-/// What else of a Home the Browser's machine has no use for: people's and agents'
-/// files, the stores, the keys, and the Homes in this one.
-const HOME_PRIVATE: &str = "Users UsersAI Local managed-runtimes publisher collaboration \
-    protected-content ElastOS/Documents ElastOS/SystemServices/Library \
-    ElastOS/SystemServices/WebSpaces ipfs-repo ipfs-in ipfs-out ipfs-public model-preparation \
-    signing_key ca.key tls.key";
+/// What else of a Home the Browser's machine has no use for: files of people, agents and
+/// apps, stores, keys, rights and Homes. Each new folder with any of these goes in here.
+const HOME_PRIVATE: &str = "Users UsersAI AppCapsules Local ElastOS managed-runtimes \
+    publisher shares collaboration protected-content enclaves backups recovery-kit-transfer \
+    other-services app-files app-pass-sales inspect-actions storage capability_store \
+    ipfs-repo ipfs-in ipfs-out ipfs-public model-preparation signing_key ca.key tls.key";
 
 /// Whether these are there tells Home something, so no start may make one of them.
-const HOME_MAKES: &str = "collaboration model-preparation signing_key ca.key tls.key";
+const HOME_MAKES: &str = "AppCapsules storage capability_store collaboration model-preparation \
+    signing_key ca.key tls.key";
 
 /// The Home that runs `home` as one of its own, if there is one.
 fn outer_home(home: &Path) -> Option<&Path> {
@@ -1697,6 +1726,7 @@ impl VmHostPlan {
             prepare_socket_dir(&dir)?;
         }
         let mut hidden = Vec::new();
+        let used = |place: &PathBuf| cfg!(target_os = "macos") || place.exists();
         for home in [Some(self.home.as_path()), outer_home(&self.home)]
             .into_iter()
             .flatten()
@@ -1704,13 +1734,12 @@ impl VmHostPlan {
             hidden.extend(HOME_SECRETS.map(|name| home.join(name)));
             for name in HOME_PRIVATE.split_ascii_whitespace() {
                 let place = home.join(name);
-                // Linux covers only what is there, so the start makes it. A Mac's rules
-                // name it all the same.
-                let made = !HOME_MAKES.split(' ').any(|own| own == name);
-                if cfg!(target_os = "macos") || made || place.exists() {
+                // Linux covers only what is there, so the start makes it. A Mac names it anyway.
+                if !HOME_MAKES.split_ascii_whitespace().any(|own| own == name) || used(&place) {
                     hidden.push(place);
                 }
             }
+            hidden.extend(crate::key_beside(home).filter(used));
         }
         // A Home that itself runs in such a folder keeps what it starts there.
         hidden.retain(|folder| !self.home.starts_with(folder));
@@ -1723,7 +1752,11 @@ impl VmHostPlan {
             }
             push_unique(&mut secrets, named);
         }
-        self::platform::build_vm_host(executable, &secrets, &self.home)
+        #[cfg(target_os = "linux")]
+        let command = linux::build_vm_host(executable, &secrets, &self.home);
+        #[cfg(target_os = "macos")]
+        let command = macos::build_vm_host(executable, &secrets, &self.home);
+        command
     }
 }
 
@@ -1804,115 +1837,6 @@ fn resolve_root_once(path: &Path) -> Result<PathBuf, &'static str> {
         }
     }
     Ok(real)
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn network_listens(network: Network) -> bool {
-    matches!(network, Network::Ipfs | Network::LoopbackBind)
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn network_is_tcp_only(network: Network) -> bool {
-    matches!(network, Network::Loopback | Network::LoopbackBind)
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn network_needs_address_check(network: Network) -> bool {
-    network_is_tcp_only(network)
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn helper_stdio_syscalls() -> &'static [&'static str] {
-    &["pipe", "pipe2", "dup", "dup2", "dup3"]
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn thread_event_syscalls() -> &'static [&'static str] {
-    &[
-        "clone",
-        "epoll_create1",
-        "epoll_ctl",
-        "epoll_wait",
-        "epoll_pwait",
-        "epoll_pwait2",
-        "eventfd2",
-        "sched_yield",
-        "timerfd_create",
-        "timerfd_settime",
-    ]
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn provider_runtime_syscalls() -> &'static [&'static str] {
-    &[
-        "fsync",
-        "fdatasync",
-        "flock",
-        "getdents64",
-        "fstatfs",
-        "statfs",
-        "clock_nanosleep",
-        "nanosleep",
-        // Linux goes on with a timed wait through this call after a stop.
-        "restart_syscall",
-    ]
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-))]
-pub(super) fn allowed_fcntl_commands() -> &'static [&'static str] {
-    // A second handle to a file that is already open opens nothing new.
-    &[
-        "F_GETFD",
-        "F_SETFD",
-        "F_GETFL",
-        "F_SETFL",
-        "F_GETLK",
-        "F_SETLK",
-        "F_SETLKW",
-        "F_DUPFD_CLOEXEC",
-    ]
 }
 
 fn accept_helper(path: &Path) -> Result<PathBuf, &'static str> {
@@ -2571,13 +2495,6 @@ pub(super) fn sockaddr_bytes_are_loopback(bytes: &[u8]) -> bool {
         && bytes[8..24] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use linux as platform;
-#[cfg(target_os = "macos")]
-use macos as platform;
 #[cfg(any(
     test,
     target_os = "macos",
@@ -2930,6 +2847,15 @@ mod tests {
             let mut list = Command::new("/bin/ls");
             targets(list.args(["-l", "/proc/self/fd"]).output().unwrap())
         };
+        // Sockets and checks that this process itself has open.
+        let targets_of_home = || {
+            let open = std::fs::read_dir("/proc/self/fd").unwrap();
+            open.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.to_string_lossy().contains(':'))
+                .count()
+        };
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        let before_all = (threads(), targets_of_home());
         let before = beside();
         let (home, _) = home_with_key();
         let site = home.0.join("site");
@@ -2965,6 +2891,14 @@ mod tests {
             running.wait().unwrap();
         }
         assert_eq!(found, before);
+        // With the box its check ends: Home has its handles and its thread back.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let left = || (held(), threads(), targets_of_home());
+        while left() != (0, before_all.0, before_all.1) {
+            let now = std::time::Instant::now();
+            assert!(now < limit, "left behind: {:?}, {before_all:?}", left());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// The storage helper opens its own socket on the number that handed the
@@ -3075,6 +3009,54 @@ int main(int count, char **names) {
         );
     }
 
+    /// A provider with only its pipes lowers its own limits and closes itself
+    /// in. It cannot raise them again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stdio_provider_closes_itself_in() {
+        let home = TestHome::new();
+        let source = home.0.join("tighten.c");
+        let text = r#"
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+static void say(const char *name, int done) { printf("%s %d\n", name, done); }
+int main(void) {
+    struct rlimit files, core;
+    say("read", getrlimit(RLIMIT_NOFILE, &files) | getrlimit(RLIMIT_CORE, &core));
+    say("pinned", files.rlim_cur == files.rlim_max && core.rlim_max <= 1);
+    struct rlimit more = {files.rlim_max + 1, files.rlim_max + 1};
+    say("raise", setrlimit(RLIMIT_NOFILE, &more));
+    struct rlimit none = {0, 0};
+    say("lower", setrlimit(RLIMIT_NOFILE, &none));
+    say("dumps", prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
+    struct sock_filter keep = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    struct sock_fprog program = {1, &keep};
+    say("filter", prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program));
+}
+"#;
+        std::fs::write(&source, text).unwrap();
+        let program = home.0.join("tighten");
+        let built = Command::new("cc")
+            .arg("-o")
+            .args([&program, &source])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let output = planned(FencePlan::StdioOnly, &program)
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "read 0\npinned 1\nraise -1\nlower 0\ndumps 0\nfilter 0\n",
+            "{output:?}"
+        );
+    }
+
     /// The machine sees neither people's files nor the Home around its own.
     #[test]
     fn the_vm_host_sees_no_personal_files_and_no_outer_home() {
@@ -3096,7 +3078,7 @@ int main(int count, char **names) {
         }
         assert_eq!(boxed(plan(), "cat", &[&public]).stdout, b"public");
         // "collaboration" says that this Home has joined Community, and it has not.
-        for own in HOME_MAKES.split(' ') {
+        for own in HOME_MAKES.split_ascii_whitespace() {
             assert!(!home.join(own).exists(), "{own}");
         }
     }
@@ -3112,9 +3094,23 @@ int main(int count, char **names) {
             "ca.key",
             "tls.key",
             "collaboration/history.json",
+            "AppCapsules/notes/list.txt",
+            "storage/app/list.txt",
+            "capability_store/revoked_tokens",
         ];
         let mut names = vec![
             "publisher/signing.key",
+            "shares/signing.key",
+            "enclaves/one/1",
+            "backups/principal-root-upgrade-1/root-000/note.txt",
+            "recovery-kit-transfer/kit.json",
+            "other-services/one/files/a",
+            "app-files/one",
+            "app-pass-sales/one.json",
+            "inspect-actions/one.json",
+            "ElastOS/System/device-launch-grant.json",
+            "ElastOS/System/Moves/arriving/one",
+            "ElastOS/SystemServices/WalletConnect/sessions/one.json",
             "UsersAI/agent/note.txt",
             "protected-content/work",
             "ElastOS/Documents/one/document.json",
@@ -3157,6 +3153,162 @@ int main(int count, char **names) {
         drop(words);
         let done = machine.wait_with_output().unwrap();
         assert_eq!(String::from_utf8_lossy(&done.stdout), "private", "{done:?}");
+    }
+
+    /// Browser's programs are checked against the signed release of this Home. An
+    /// earlier Home has it in a folder of `ElastOS`, and nothing else shows there.
+    #[test]
+    fn the_vm_host_sees_the_signed_release_of_an_earlier_home() {
+        let (home, _) = home_with_key();
+        let place = home.0.canonicalize().unwrap().join(crate::SIGNED_RELEASE.0);
+        std::fs::create_dir_all(place.join("artifacts")).unwrap();
+        let sold = place.with_file_name("Library");
+        std::fs::create_dir(&sold).unwrap();
+        for name in ["release.json", "release-head.json", "publish-state.json"] {
+            std::fs::write(place.join(name), name).unwrap();
+        }
+        std::fs::write(sold.join("index.json"), b"private").unwrap();
+        let plan = || FencePlan::vm_host(&home.0, Vec::new(), Vec::new()).unwrap();
+        for name in crate::SIGNED_RELEASE.1 {
+            let read = boxed(plan(), "cat", &[&place.join(name)]);
+            assert_eq!(read.stdout, name.as_bytes(), "{read:?}");
+        }
+        for hidden in [place.join("publish-state.json"), sold.join("index.json")] {
+            let read = boxed(plan(), "cat", &[&hidden]);
+            assert!(!read.status.success() && read.stdout.is_empty(), "{read:?}");
+        }
+        // Whoever reads the release looks at each folder on the way first.
+        let mut ways = place.ancestors().take(3);
+        assert!(ways.all(|way| boxed(plan(), "test", &["-d".as_ref(), way])
+            .status
+            .success()));
+        for folder in place.ancestors().take(3) {
+            let list = boxed(plan(), "ls", &[folder]);
+            let list = String::from_utf8_lossy(&list.stdout).into_owned();
+            let shown = [
+                "SystemServices",
+                "Publisher",
+                "release-head.json",
+                "release.json",
+            ];
+            assert!(list.lines().all(|name| shown.contains(&name)), "{list}");
+        }
+        // The machine can put no other one there.
+        let copy = [home.0.join("config/a.json"), place.join("artifacts/a.json")];
+        let copied = boxed(plan(), "cp", &[&copy[0], &copy[1]]);
+        assert!(!copied.status.success() && !copy[1].exists(), "{copied:?}");
+    }
+
+    /// Home and Browser's machine both go by the signed release, so the machine changes
+    /// it nowhere: not in its place of today, nor in the earlier one, nor in the outer Home.
+    #[test]
+    fn the_vm_host_cannot_change_the_signed_release_that_it_sees() {
+        let (outer, _) = home_with_key();
+        let (outer, public) = (
+            outer.0.canonicalize().unwrap(),
+            outer.0.join("config/a.json"),
+        );
+        let home = outer.join("managed-runtimes/home/home/data");
+        let own = [&home, &outer].map(|home| home.join("installation"));
+        let earlier = home.join(crate::SIGNED_RELEASE.0);
+        let folders = [&earlier, &own[0], &own[1]];
+        for folder in folders {
+            std::fs::create_dir_all(folder).unwrap();
+            for name in crate::SIGNED_RELEASE.1 {
+                std::fs::write(folder.join(name), name).unwrap();
+            }
+        }
+        let plan = || FencePlan::vm_host(&home, Vec::new(), Vec::new()).unwrap();
+        // The rest of the Home takes what the machine writes, so a refusal is the box's.
+        let beside = home.join("beside.json");
+        assert!(boxed(plan(), "cp", &[&public, &beside]).status.success());
+        for (folder, name) in folders
+            .into_iter()
+            .flat_map(|folder| crate::SIGNED_RELEASE.1.map(|name| (folder, name)))
+        {
+            let file = folder.join(name);
+            let kept = |done: std::process::Output| {
+                assert!(!done.status.success(), "{file:?}: {done:?}");
+                assert_eq!(std::fs::read(&file).unwrap(), name.as_bytes(), "{done:?}");
+            };
+            assert_eq!(boxed(plan(), "cat", &[&file]).stdout, name.as_bytes());
+            kept(boxed(plan(), "cp", &[&public, &file]));
+            kept(boxed(plan(), "mv", &["-f".as_ref(), &beside, &file]));
+            kept(boxed(plan(), "rm", &["-f".as_ref(), &file]));
+            kept(boxed(plan(), "chmod", &["777".as_ref(), &file]));
+        }
+        for folder in &own {
+            let (new, away) = (folder.join("new.json"), folder.with_extension("away"));
+            assert!(!boxed(plan(), "cp", &[&public, &new]).status.success());
+            assert!(!boxed(plan(), "mv", &[folder, &away]).status.success());
+            assert!(!new.exists() && !away.exists());
+        }
+    }
+
+    /// A person's disk has mount flags of its own, and in the box nobody may take one away.
+    /// The machine starts on each such disk, and the release is as closed there as elsewhere.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_vm_host_starts_whatever_mount_flags_the_disk_has() {
+        let disk = TestHome::new();
+        let tests = [
+            "stdio::tests::the_vm_host_sees_the_signed_release_of_an_earlier_home",
+            "stdio::tests::the_vm_host_cannot_change_the_signed_release_that_it_sees",
+        ];
+        let script = r#"mount -t tmpfs -o "$1" none "$2" && echo "disk $(findmnt -no OPTIONS "$2")" && shift 2 && exec "$@""#;
+        // Linux names each of them but "strictatime", and "relatime" where nothing was said.
+        for (flags, shown) in [
+            ("noatime", "noatime"),
+            ("nodiratime", "nodiratime,relatime"),
+            ("noatime,nodiratime", "noatime,nodiratime"),
+            ("strictatime", ""),
+            ("nosuid", "nosuid,relatime"),
+            ("nodev", "nodev,relatime"),
+            ("noexec", "noexec,relatime"),
+            ("nosuid,nodev,noexec,noatime", "nosuid,nodev,noexec,noatime"),
+        ] {
+            let mut own = Command::new("unshare");
+            own.args(["-Urm", "sh", "-c", script, "sh", flags]);
+            own.arg(&disk.0).arg(std::env::current_exe().unwrap());
+            own.arg("--exact").args(tests).env("TMPDIR", &disk.0);
+            let done = own.output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            let has = said
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("disk ");
+            let mut has: Vec<_> = has.split(',').collect();
+            has.retain(|word| word.ends_with("atime") || word.starts_with("no"));
+            assert_eq!(has.join(","), shown, "{flags}: {said} {done:?}");
+            assert!(said.contains("2 passed"), "{flags}: {said} {done:?}");
+        }
+    }
+
+    /// A Home that opens by itself has half of its key in a folder beside it.
+    #[test]
+    fn the_vm_host_sees_no_half_of_the_key_beside_the_home() {
+        let (outer, _) = home_with_key();
+        // Both the Home of the machine and the one around it can have one.
+        let home = outer.0.join("around/managed-runtimes/home/data");
+        std::fs::create_dir_all(&home).unwrap();
+        let halves = [&home, &outer.0.join("around")].map(|home| {
+            let beside = crate::key_beside(home).unwrap();
+            assert_eq!(beside.parent(), home.parent());
+            std::fs::create_dir(&beside).unwrap();
+            let half = beside.join("key");
+            std::fs::write(&half, b"private").unwrap();
+            half
+        });
+        let plan = || FencePlan::vm_host(&home, Vec::new(), Vec::new()).unwrap();
+        for half in &halves {
+            let read = boxed(plan(), "cat", &[half]);
+            assert!(!read.status.success() && read.stdout.is_empty(), "{read:?}");
+            std::fs::remove_dir_all(half.parent().unwrap()).unwrap();
+        }
+        // That folder says that the owner chose this, so no start makes one.
+        assert!(boxed(plan(), "true", &[]).status.success());
+        assert!(halves.iter().all(|half| !half.parent().unwrap().exists()));
     }
 
     /// Browser keeps the sign-ins to websites of each person on a disk of its

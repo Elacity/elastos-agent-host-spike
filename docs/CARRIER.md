@@ -112,7 +112,7 @@ Carrier is not identical to `elastos://`:
 
 - Carrier gives decentralized peer/content semantics to the relevant parts of `elastos://`
 - the runtime routes and authorizes `elastos://` operations
-- providers define the meaning of subspaces such as `elastos://peer/`, `elastos://did/`, `elastos://chain/`, and `elastos://model/`
+- providers define the meaning of subspaces such as `elastos://peer/`, `elastos://chain/`, and `elastos://content/`; services on this computer have `localhost://` names, see [NAMESPACES.md](NAMESPACES.md)
 
 `elastos://` is the namespace and contract surface. Carrier is one substrate
 behind selected peer and content operations. Runtime hosts the authority,
@@ -222,7 +222,7 @@ Runtime, but the capsule-facing contract remains the typed Runtime
 Browser/Net/Exit resource model:
 
 ```text
-browser capsule -> elastos://net/* -> Runtime Net provider -> Carrier/Exit provider
+browser capsule -> localhost://net/* -> Runtime Net provider -> Carrier/Exit provider
 ```
 
 The first `net-provider` implementation is deliberately not an exit provider.
@@ -234,8 +234,8 @@ privacy, paid, or enterprise exit backends, not a direct host-network escape.
 The first constrained `http_fetch` backend is operator-configured through
 `ELASTOS_EXIT_PROVIDER_CONFIG`, host allowlists, body limits, and private-target
 blocking by default. Browser capsules call the Runtime-owned Browser open route;
-Runtime performs the internal handoff from `elastos://net/*` to
-`elastos://exit/*` only after Net validation.
+Runtime performs the internal handoff from `localhost://net/*` to
+`localhost://exit/*` only after Net validation.
 The first `stream_relay` backend proof reserves typed stream-session receipts.
 Configured stream backends can return two private Unix-socket descriptors:
 `elastos.adapter-ipc/v1` for the engine-side bridge and
@@ -452,10 +452,10 @@ and blocks private resolved IPs unless the operator explicitly enables them.
 
 The visible Browser capsule uses `/api/apps/browser/open` as its product ABI.
 That route is still Runtime-owned: it validates the Browser launch grant,
-derives the stream target, calls `elastos://net/stream`, performs the internal
-`elastos://exit/open_stream` handoff, and only then calls
-`elastos://browser-engine/launch`. Ordinary apps never receive a route to
-`elastos://exit/*` or `elastos://browser-engine/*`.
+derives the stream target, calls `localhost://net/stream`, performs the internal
+`localhost://exit/open_stream` handoff, and only then calls
+`localhost://browser-engine/launch`. Ordinary apps never receive a route to
+`localhost://exit/*` or `localhost://browser-engine/*`.
 If the selected stream backend has an `elastos.adapter-ipc/v1` endpoint, Runtime
 passes that descriptor only to the Browser Engine Adapter and strips it from the
 Browser UI response.
@@ -463,7 +463,7 @@ Browser UI response.
 For general browsing, the browser engine should own TLS while the selected exit
 provider relays streams. HTTP-fetch proxying is a narrower compatibility tool,
 not the default browser model. Dapp wallet access should go through
-`elastos://wallet/*` and Wallet/Inbox approval, not through app-owned
+`localhost://wallet/*` and Wallet/Inbox approval, not through app-owned
 wallet SDK state. See [BROWSER_CAPSULE.md](BROWSER_CAPSULE.md).
 
 ### Device identity
@@ -529,11 +529,12 @@ Source Homes select
 `ELASTOS_RELAY_SPKI_SHA256` explicitly. Released Homes use their built-in pair;
 an explicit direct-only setting uses IP routes and accepts an empty relay override. Conflicting relay settings stop startup with an explanation.
 
-Chat shows the message time after the recipient's signed receipt arrives. An
-unconfirmed message retains its signed envelope and retries while Home is on,
-for up to 24 hours. After one minute Chat shows Unconfirmed, the current reason
-and Retry. A missing answer does not establish whether the other Home is off or
-its network is unreachable. Warnings are limited to one per minute per Home.
+Chat shows two ticks after the recipient's signed receipt arrives. Before that
+one tick says that this Home has the message and goes on delivering it, however
+long that takes ([Chat between friends](PEOPLE_CONVERSATIONS.md#chat-between-friends)).
+A missing answer does not establish whether the other Home is off or its network
+is unreachable, so Chat says neither. Warnings are limited to one per minute per
+Home.
 
 #### Meeting point operator
 
@@ -727,6 +728,10 @@ An owner can choose a signed [connection module](CONNECTION_MODULE.md) for that
 endpoint. The module then moves the endpoint's sealed packets, and the built-in
 sockets, relay and LAN discovery stay off. Identity, encryption, admission and
 routing stay in the Runtime.
+
+Two Homes on one computer call each other through a [named
+pipe](SAME_COMPUTER.md). It carries the same sealed packets to a second endpoint
+with the same key, which has no socket. An owner can switch it off.
 
 This placement is an implementation choice, not a rule that all Carrier
 protocol logic belongs in the trusted core. A later adapter may move protocol

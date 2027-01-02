@@ -46,13 +46,13 @@ CASES = [
     (
         "any bus version is accepted",
         "host/src/admission.rs",
-        [("            Some((interface, BUS_V2)) => {", "            Some((interface, _)) => {")],
+        [("    PACKAGES.contains(&(package, version))", "    PACKAGES.iter().any(|(known, _)| !version.is_empty() && *known == package)")],
         [("admission", "anything_outside_bus_v2_is_refused")],
     ),
     (
         "any bus v2 interface is accepted",
         "host/src/admission.rs",
-        [("if !V2_INTERFACES.contains(&interface) {", "if false && !V2_INTERFACES.contains(&interface) {")],
+        [("if !V2_INTERFACES.contains(&name.as_str()) {", "if false && !V2_INTERFACES.contains(&name.as_str()) {")],
         [("admission", "a_bus_v2_interface_outside_the_world_is_refused")],
     ),
     (

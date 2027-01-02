@@ -63,7 +63,8 @@ Qualify decoding, audio playback policy, datachannels, focus and input on the
 selected browser. Browser names and user-agent strings alone are insufficient
 compatibility evidence. [WebRTC specification](https://www.w3.org/TR/webrtc/).
 
-The current guest baseline uses an OpenH264 video encoder and a separate audio
+The current guest baseline uses an OpenH264 video encoder, so the web browser
+that shows Home needs H.264; Browser says so when it is missing. It adds a separate audio
 offer when the required audio stack is present. The receipt must record the
 actual negotiated codec, profile, channels, resolution and rate. Alternative
 encoders and codecs have separate qualification results. An image or video-only

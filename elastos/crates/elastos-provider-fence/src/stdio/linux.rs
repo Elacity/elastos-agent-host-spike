@@ -8,6 +8,9 @@ use std::os::{
     unix::{ffi::OsStrExt, process::CommandExt},
 };
 
+mod limits;
+use limits::push_own_limits;
+
 const EXECUTE: u64 = 1;
 const WRITE_FILE: u64 = 1 << 1;
 const READ_FILE: u64 = 1 << 2;
@@ -36,6 +39,8 @@ struct PathRule {
     access: u64,
     fd: libc::c_int,
 }
+
+mod shown;
 
 fn add_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> std::io::Result<()> {
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
@@ -116,7 +121,7 @@ fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
 pub(super) fn build_vm_host(
     executable: &Path,
     secrets: &[std::path::PathBuf],
-    _home: &Path,
+    home: &Path,
 ) -> Result<Command, &'static str> {
     use std::ffi::CString;
     let closed = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
@@ -131,6 +136,7 @@ pub(super) fn build_vm_host(
         let real = CString::new(real.as_os_str().as_bytes()).map_err(|_| CONFINEMENT_REFUSAL)?;
         super::push_unique(&mut covers, (real, flags));
     }
+    let release = shown::ShownRelease::of(home)?;
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let maps = [
         (c"/proc/self/setgroups", "deny".to_owned()),
@@ -169,6 +175,7 @@ pub(super) fn build_vm_host(
                 libc::MS_REC | libc::MS_PRIVATE,
                 std::ptr::null(),
             ))?;
+            let shown = release.take()?;
             for (cover, flags) in &covers {
                 check(libc::mount(
                     c"/dev/null".as_ptr(), // Covers a file. A folder gets a tmpfs of its own.
@@ -178,6 +185,7 @@ pub(super) fn build_vm_host(
                     c"size=4k,mode=0555".as_ptr().cast(),
                 ))?;
             }
+            release.show(shown, closed)?;
             let program = libc::sock_fprog {
                 len: refused.len() as u16,
                 filter: refused.as_ptr().cast_mut(),
@@ -505,7 +513,9 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
         // For `close_the_hand_over`, whose filter then refuses this one too.
         options.push(libc::PR_SET_SECCOMP as u32);
     }
-    if !options.is_empty() {
+    if limits::tightens(role) {
+        limits::push_tightening(&mut program, deny, allow);
+    } else if !options.is_empty() {
         push_when_arg_is(&mut program, libc::SYS_prctl, 16, &options, deny, allow);
     }
     if !pairs.is_empty() {
@@ -765,28 +775,6 @@ fn push_when_arg_is(
     program.push(allow);
 }
 
-/// Permit reading the caller's own limits: process 0 and no new limit. Another
-/// process of the same user is refused, and so is every change.
-fn push_own_limits(
-    program: &mut Vec<libc::sock_filter>,
-    call: i64,
-    deny: libc::sock_filter,
-    allow: libc::sock_filter,
-) {
-    let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-    program.extend([
-        bpf(0x15, 0, 8, call as u32),
-        bpf(0x20, 0, 0, 16),
-        bpf(0x15, 0, 5, 0),
-        bpf(0x20, 0, 0, 32),
-        bpf(0x15, 0, 3, 0),
-        bpf(0x20, 0, 0, 36),
-        bpf(0x15, 0, 1, 0),
-        allow,
-        deny,
-    ]);
-}
-
 /// Check the family and base type of socket or socketpair, ignoring type flags.
 fn push_socket_domain(
     program: &mut Vec<libc::sock_filter>,
@@ -873,6 +861,7 @@ pub(super) fn build(
     // Nothing the storage helper or its engine makes is open to others, so the
     // engine's request for mode 0600 can be answered without a change.
     let owner_only = role.storage;
+    let tightens = limits::tightens(role);
     // Install only after stdio is mapped. CLOEXEC preserves Rust's private
     // error pipe until exec; a failed install cannot turn into a live provider.
     let parent_read = supervisor.as_ref().map(|item| item.parent_read);
@@ -882,6 +871,9 @@ pub(super) fn build(
             if owner_only {
                 // Before the filter, which refuses any later change.
                 libc::umask(0o077);
+            }
+            if tightens {
+                limits::pin_limits()?;
             }
             let program = libc::sock_fprog {
                 len: filters.len() as u16,
@@ -1076,24 +1068,18 @@ fn supervise_addresses(read_fd: OwnedFd, controls: Vec<ControlSocket>) {
     let Some(listener) = recv_listener(read_fd.as_raw_fd()) else {
         return;
     };
+    drop(read_fd);
     let recv = seccomp_ioctl(0, std::mem::size_of::<SeccompNotif>());
     let send = seccomp_ioctl(1, std::mem::size_of::<SeccompNotifResp>());
-    loop {
-        let mut notif = SeccompNotif {
-            id: 0,
-            pid: 0,
-            flags: 0,
-            data: SeccompData {
-                nr: 0,
-                arch: 0,
-                instruction_pointer: 0,
-                args: [0; 6],
-            },
-        };
+    // The end of the box ends this. Waiting in the question itself misses it on many kernels.
+    while crate::process_end::ready(&listener, -1).is_ok_and(|news| news & libc::POLLIN != 0) {
+        // SAFETY: plain numbers, and the kernel wants them all zero.
+        let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::ioctl(listener.as_raw_fd(), recv, &mut notif) };
         if rc < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EINTR) {
+            let error = std::io::Error::last_os_error().raw_os_error();
+            // ENOENT: who asked has ended meanwhile. Others of the box may go on.
+            if matches!(error, Some(libc::EINTR | libc::ENOENT)) {
                 continue;
             }
             break;
@@ -1990,6 +1976,43 @@ mod tests {
                 check(&program, libc::SYS_prlimit64, libc::SYS_socket);
             }
         }
+    }
+
+    #[test]
+    fn a_stdio_provider_only_tightens_its_own_limits() {
+        let role = Role {
+            tightens: true,
+            ..Role::default()
+        };
+        let program = filter(false, &role, None);
+        jumps_stay_inside(&program);
+        let limits = |pid, resource: u32, new| {
+            wide_verdict(
+                &program,
+                libc::SYS_prlimit64,
+                [pid, u64::from(resource), new],
+            ) == libc::SECCOMP_RET_ALLOW
+        };
+        let files: u32 = libc::RLIMIT_NOFILE as _;
+        let core: u32 = libc::RLIMIT_CORE as _;
+        let size: u32 = libc::RLIMIT_FSIZE as _;
+        assert!(limits(0, files, 0x1000) && limits(0, core, 0x1000));
+        assert!(limits(0, size, 0));
+        assert!(!limits(0, size, 0x1000));
+        assert!(!limits(1, files, 0x1000) && !limits(1 << 32, files, 0x1000));
+        let prctl =
+            |option: i32, value| permits(&program, libc::SYS_prctl, [option as u32, value, 0]);
+        assert!(prctl(libc::PR_SET_DUMPABLE, 0));
+        assert!(!prctl(libc::PR_SET_DUMPABLE, 1));
+        assert!(prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER));
+        assert!(!prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_STRICT));
+        assert!(!prctl(libc::PR_SET_PDEATHSIG, 0));
+        assert!(!permits(&program, libc::SYS_seccomp, [1, 0, 0]));
+        assert!(!permits(
+            &program,
+            libc::SYS_socket,
+            [libc::AF_INET as u32, 1, 0]
+        ));
     }
 
     #[test]

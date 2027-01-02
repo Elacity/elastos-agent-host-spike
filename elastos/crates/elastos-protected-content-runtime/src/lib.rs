@@ -104,10 +104,11 @@ pub use mint_journal::{
 };
 pub use open::{
     bind_buy, cancel_prepared_recipient, cancel_prepared_recipient_with_result_by_handle,
-    close_viewer_session, close_viewer_session_with_result, open_viewer_session, prepare_recipient,
-    read_viewer_media_part, read_viewer_object_chunk, reject_bearer_playback, RuntimeBuyReceipt,
-    RuntimeDecryptProvider, RuntimeOpenError, RuntimeOpenViewerContentV1,
-    RuntimeOpenViewerSessionInput, RuntimePreparedRecipient, RuntimePreparedRecipientCancelResult,
+    close_viewer_session, close_viewer_session_with_result, open_local_pool_viewer_session,
+    open_viewer_session, prepare_recipient, read_viewer_media_part, read_viewer_object_chunk,
+    reject_bearer_playback, RuntimeBuyReceipt, RuntimeDecryptProvider, RuntimeOpenError,
+    RuntimeOpenLocalPoolSessionInput, RuntimeOpenViewerContentV1, RuntimeOpenViewerSessionInput,
+    RuntimePreparedRecipient, RuntimePreparedRecipientCancelResult,
     RuntimeProtectedContentPurchaseIntent, RuntimePurchaseEffectAuthority,
     RuntimeVerifiedPurchaseEffect, RuntimeViewerMediaPart, RuntimeViewerObjectChunk,
     RuntimeViewerSession, RuntimeViewerSessionCloseResult,

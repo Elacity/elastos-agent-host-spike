@@ -1727,6 +1727,84 @@ fn archive_dates_are_civil_utc_dates() {
     }
 }
 
+/// A new publication asks the notes of the earlier ones what became of them.
+/// Only those of its own file count, on whichever day they were set aside, and
+/// a note that cannot be read is no proof that there was none.
+#[test]
+fn the_notes_of_a_file_name_its_publications_that_were_set_aside() {
+    let home = tempfile::tempdir().unwrap();
+    let named = |file: &str| super::set_aside_publications(home.path(), file);
+    assert!(named("song").is_empty(), "no publication yet");
+
+    let write = |day: &str, attempt: &str, note: &str| {
+        let folder = home
+            .path()
+            .join("protected-content")
+            .join(day)
+            .join(attempt);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("archive.json"), note).unwrap();
+    };
+    let note = |file: &str, id: serde_json::Value, transaction: &str| {
+        let chain = serde_json::json!({"effect_id": id, "transaction": transaction});
+        serde_json::json!({"object_uri": file, "chain": chain}).to_string()
+    };
+    let first = "runtime-mint-set-aside-20261230";
+    let second = "runtime-mint-set-aside-20261231";
+    write(first, "a", &note("song", "one".into(), "unknown"));
+    write(second, "b", &note("song", "two".into(), "none"));
+    write(second, "c", &note("film", "other file".into(), "unknown"));
+    write(second, "d", &note("song", "refused".into(), "reverted"));
+    write(second, "e", &note("song", "never".into(), "cannot_land"));
+    // Wallet was not asked for this one.
+    write(second, "f", &note("song", serde_json::Value::Null, "none"));
+    write(
+        "another-folder",
+        "g",
+        &note("song", "no note".into(), "unknown"),
+    );
+    // Home stopped before it wrote the note, and the attempt went on.
+    let days = home.path().join("protected-content");
+    fs::create_dir(days.join(second).join("h")).unwrap();
+    fs::write(days.join(second).join(".DS_Store"), "").unwrap();
+
+    let one = |id: &str, nobody_knows| super::SetAsidePublication {
+        effect_id: id.to_string(),
+        nobody_knows,
+    };
+    let sorted = |file: &str| {
+        let mut found = named(file);
+        found.sort_by(|left, right| left.effect_id.cmp(&right.effect_id));
+        found
+    };
+    assert_eq!(sorted("song"), [one("one", true), one("two", false)]);
+    assert_eq!(sorted("film"), [one("other file", true)]);
+
+    write(second, "i", "{");
+    assert_eq!(
+        sorted("song"),
+        [one("", true), one("one", true), one("two", false)]
+    );
+
+    // Home reads a note only up to a length that no note has. The longest one
+    // that it reads still names its file, and a longer one names none.
+    let longest = super::MAX_SET_ASIDE_NOTE_BYTES as usize;
+    let of_another = note("film", "long".into(), "unknown");
+    let filled = |to: usize| of_another.clone() + &" ".repeat(to - of_another.len());
+    write(second, "j", &filled(longest));
+    assert_eq!(sorted("song").len(), 3);
+    write(second, "j", &filled(longest + 1));
+    assert_eq!(
+        sorted("song"),
+        [
+            one("", true),
+            one("", true),
+            one("one", true),
+            one("two", false)
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // DASH v2 read side (T8b)
 // ---------------------------------------------------------------------------
@@ -2806,6 +2884,8 @@ mod custody;
 mod format_fixtures;
 #[cfg(unix)]
 mod homes_of_2_1;
+#[cfg(unix)]
+mod homes_of_rc5;
 mod library_publish;
 mod listing;
 #[cfg(unix)]

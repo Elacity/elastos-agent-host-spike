@@ -38,11 +38,11 @@ pass "bash -n on the driver"
 
 # --- 2. usage lists every phase; unknown --phase fails naming them -------
 #
-# Exit codes are checked EXACTLY, not just "nonzero" (fix round 2): a bare
+# Exit codes are checked EXACTLY, not just "nonzero": a bare
 # `[ "$rc" -ne 0 ]` would happily accept 127 ("command not found") in place
 # of the driver's real 0/1/2, which is exactly the shape of bug that let
 # the on_exit/run_restore_stack forward-reference regression (see
-# assertion 11 below) slip past the original fix round's smoke suite.
+# assertion 11 below) slip past an earlier version of this smoke suite.
 
 set +e
 help_output="$("$DRIVER" --help 2>&1)"
@@ -221,7 +221,7 @@ pass "chain-config-real validates 2..=5 distinct evidence RPC origins and real m
 
 # --- 6. wallet_call is bash-3.2 `set -u` safe on its empty-body path -----
 #
-# Critical 1 in the fix round: on bash < 4.4, expanding an empty array as
+# On bash < 4.4, expanding an empty array as
 # "${arr[@]}" under `set -u` is an "unbound variable" error -- the ONE
 # empty-array call site this driver has (wallet_call's bodyless-GET
 # curl-arg path) was fixed to `${extra[@]+"${extra[@]}"}`, but the modern
@@ -230,7 +230,7 @@ pass "chain-config-real validates 2..=5 distinct evidence RPC origins and real m
 # wallet_call() function body from the driver (not a copy) and exercises
 # it under macOS's stock /bin/bash (3.2) when available, so a future
 # regression of this exact class fails HERE instead of silently passing
-# smoke and only breaking on a real macOS run (per reviewer minor 17).
+# smoke and only breaking on a real macOS run.
 
 SMOKE_BASH="/bin/bash"
 [ -x "$SMOKE_BASH" ] || SMOKE_BASH="bash"
@@ -249,8 +249,8 @@ SMOKE_BASH="/bin/bash"
 # definition it most recently executed, and a name can legitimately have
 # an earlier throwaway/forward-declared definition before its real one
 # (e.g. run_restore_stack's own bash-3.2 forward-declaration stub,
-# `run_restore_stack() { :; }`, ahead of `trap on_exit EXIT` -- see fix
-# round 2). A first-match extractor would silently grab that one-line stub
+# `run_restore_stack() { :; }`, ahead of `trap on_exit EXIT`).
+# A first-match extractor would silently grab that one-line stub
 # instead of the real, later body and make every assertion built on it
 # pass trivially without exercising any real logic. Scans the WHOLE file
 # (no early exit) and keeps only the most recently completed match.
@@ -319,7 +319,7 @@ pass "wallet_call's empty-body curl-arg path is bash-3.2 set -u safe ($SMOKE_BAS
 
 # --- 7. record_transcript redacts secrets ---------------------------------
 #
-# Important 5 in the fix round: the transcript is the evidence artifact
+# The transcript is the evidence artifact
 # meant to be reviewed/attached, so it must never carry raw recovery_key/
 # step_up_token/home_token values. Extracts the REAL record_transcript()
 # function and exercises it directly with fake secret-bearing request/
@@ -380,13 +380,13 @@ pass "record_transcript redacts recovery_key/step_up_token/home_token fragments"
 
 # --- 8. restore-stack push/remove/run is bash-3.2 set -u safe ------------
 #
-# Important 4's restore stack (push_restore_docker_start/
+# The restore stack (push_restore_docker_start/
 # remove_restore_docker_start/push_restore_tamper/remove_restore_tamper/
 # run_restore_stack) re-packs its parallel arrays after removing an entry
 # ("RESTORE_KINDS=(\"${RESTORE_KINDS[@]}\")" and 3 siblings) -- when the
-# removed entry was the LAST one, that re-pack is itself exactly Critical
-# 1's bug class (an unguarded "${arr[@]}" of a now-empty array under
-# bash-3.2 `set -u`). This was caught and fixed during this same fix round
+# removed entry was the LAST one, that re-pack is itself exactly that
+# bug class (an unguarded "${arr[@]}" of a now-empty array under
+# bash-3.2 `set -u`). This was caught and fixed
 # by dry-running the pack-to-zero-elements case directly; this assertion
 # keeps that regression covered going forward.
 

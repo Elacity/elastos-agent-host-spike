@@ -1,0 +1,16 @@
+{
+  "asks": [
+    {
+      "resource": "elastos://messaging/inbox/send",
+      "actions": ["message"]
+    },
+    {
+      "resource": "elastos://messaging/inbox/next_event",
+      "actions": ["message"]
+    },
+    {
+      "resource": "elastos://messaging/inbox/shown",
+      "actions": ["message"]
+    }
+  ]
+}

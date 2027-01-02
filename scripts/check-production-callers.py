@@ -319,7 +319,10 @@ class Source:
             self.silencers(tokens, spans, file, f"{owner}::{name}" if owner else name)
             line = tokens.line[start]
             if word == "use":
-                self.use(tokens, i + 1, stop - 1, module, [])
+                # `use linux as platform` and `use macos as platform`: each system has its own, so both count.
+                twin = any(text[a + 1:a + 3] == ["cfg", "("] and cfg(text, a + 3, b, self.features)[0] is None
+                           for a, b in spans)
+                self.use(tokens, i + 1, stop - 1, module, [], twin)
             elif word == "mod":
                 self.child(tokens, i, stop, module, directory, name, spans)
             elif word == "impl":
@@ -472,8 +475,8 @@ class Source:
             self.find("fn-reference", file, value[-1], tokens.line[i],
                       "named only in a `const _` so the compiler does not report it unused")
 
-    def use(self, tokens, i, end, module, prefix):
-        """Record `use a::{b, c as d, e::*}`."""
+    def use(self, tokens, i, end, module, prefix, twin=False):
+        """Record `use a::{b, c as d, e::*}`. A twin stands beside the same name for another system."""
         text, path = tokens.text, list(prefix)
         while i < end:
             value = text[i]
@@ -482,7 +485,7 @@ class Source:
                 for p in range(i + 1, stop + 1):
                     if (text[p] == "," and not depth) or p == stop:
                         if start < p:
-                            self.use(tokens, start, p, module, path)
+                            self.use(tokens, start, p, module, path, twin)
                         start = p + 1
                     depth += (text[p] in OPEN) - (text[p] in CLOSE)
                 return
@@ -493,7 +496,8 @@ class Source:
                 if len(path) > 1 and path[-1] == "self":  # use a::{self as b}
                     path.pop()
                 if text[i + 1] != "_":
-                    module.uses[text[i + 1]] = tuple(path)
+                    before = module.uses.get(text[i + 1], []) if twin else []
+                    module.uses[text[i + 1]] = before + [tuple(path)]
                 return
             if value != "::":
                 path.append(value)
@@ -501,7 +505,9 @@ class Source:
         if path and path[-1] == "self":
             path.pop()
         if path:
-            module.uses.setdefault(path[-1], tuple(path))
+            targets = module.uses.setdefault(path[-1], [])
+            if twin or not targets:
+                targets.append(tuple(path))
 
     # -- bodies -----------------------------------------------------------------------------------
     def scan(self, tokens, i, end, item, module, attribute=False):
@@ -689,8 +695,7 @@ class Graph:
             found += [("item", item) for item in module.items.get(name, ())]
             if name in module.children:
                 found.append(("module", module.children[name]))
-            if not found and name in module.uses:
-                target = module.uses[name]
+            for target in module.uses.get(name, []) if not found else []:
                 if target != (name,):
                     found += self.resolve(place, target, plain)
                 elif name in self.crates:
@@ -858,6 +863,17 @@ def closure(root, package):
     return crates
 
 
+def used_by_modules(root, config, source, live, crate):
+    """A crate for makers of connection modules, which Home loads and never links. It counts while the module named here
+    uses it, and while the function of Home that answers such a module is reached."""
+    for entry in config.get("for_modules", []):
+        module, home = root / entry["used_by"], entry["answered_by"]
+        name = Path(crate).name.replace("-", "_")
+        if entry["crate"] == crate and module.is_file() and re.search(rf"\buse {name}::", module.read_text()):
+            return any(item in live and (item.file, item.name) == (home["file"], home["fn"]) for item in source.items)
+    return False
+
+
 def analyse(root, config):
     """({finding key: finding}, [entry point rows])."""
     shipped = {}
@@ -866,6 +882,9 @@ def analyse(root, config):
             if directory in shipped:
                 info["on"] |= shipped[directory]["on"]
             shipped[directory] = info
+    for entry in config.get("loaded", []):
+        for directory, info in closure(root, entry["crate"]).items():
+            shipped.setdefault(directory, info)
     source = Source(root, set(config["v3_files"]))
     roots = []
     for directory, info in sorted(shipped.items()):
@@ -882,13 +901,23 @@ def analyse(root, config):
             roots += source.modules[(crate,)].items["main"]
     if not roots:
         raise SystemExit("check-production-callers: no main function found; the check cannot run")
+    # A library that a shipped program brings and loads: the functions that are called in it begin a part of the graph.
+    for entry in config.get("loaded", []):
+        directory = (root / entry["crate"]).resolve()
+        crate = shipped[directory]["name"].replace("-", "_")
+        roots += [item for name in entry["exports"] for item in source.modules[(crate,)].items[name]]
     graph = Graph(source)
     live = graph.reach(roots)
+    for entry in config.get("loaded", []):
+        starter = entry["loaded_by"]
+        if not any(item in live and (item.file, item.name) == (starter["file"], starter["fn"]) for item in source.items):
+            source.find("dead-crate", entry["crate"], Path(entry["crate"]).name, 1,
+                        f"{starter['fn']}, which loads it, is not reached from main")
 
     # A crate that no shipped program links.
     for folder in sorted((root / "elastos/crates").glob("*/Cargo.toml")):
         relative = folder.parent.relative_to(root).as_posix()
-        if folder.parent.resolve() not in shipped:
+        if folder.parent.resolve() not in shipped and not used_by_modules(root, config, source, live, relative):
             source.find("dead-crate", relative, folder.parent.name, 1, "no shipped program links this crate")
 
     # A file none of whose functions is reached.

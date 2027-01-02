@@ -57,13 +57,17 @@ pub enum RuntimeResponse {
     Error { code: String, message: String },
 
     /// Capability token received (capsule requested, shell approved).
-    /// `max_uses` and `expires_at_ms` are absent on a v1 grant.
+    /// `max_uses` and `expires_at_ms` are absent on a v1 grant. `resource` is
+    /// there for a right to reach a person, who can have been asked for by a
+    /// number.
     CapabilityToken {
         token: String,
         #[serde(default)]
         max_uses: Option<u32>,
         #[serde(default)]
         expires_at_ms: Option<u64>,
+        #[serde(default)]
+        resource: Option<String>,
     },
 
     /// Resource invoke result
@@ -351,13 +355,15 @@ impl RuntimeClient {
         // Map API responses back to SDK response types
         match request {
             RuntimeRequest::RequestCapability { .. } => {
-                if resp_json.get("status").and_then(|s| s.as_str()) == Some("denied") {
+                // "unavailable": there is no room for the question, so nobody is asked.
+                let status = resp_json.get("status").and_then(|s| s.as_str());
+                if let Some(code @ ("denied" | "unavailable")) = status {
                     return Ok(RuntimeResponse::Error {
-                        code: "denied".to_string(),
+                        code: code.to_string(),
                         message: resp_json
                             .get("reason")
                             .and_then(|r| r.as_str())
-                            .unwrap_or("denied")
+                            .unwrap_or(code)
                             .to_string(),
                     });
                 }
@@ -379,6 +385,7 @@ impl RuntimeClient {
                                         token: tok.to_string(),
                                         max_uses: None,
                                         expires_at_ms: None,
+                                        resource: None,
                                     });
                                 }
                                 if status.get("status").and_then(|s| s.as_str()) == Some("denied") {
@@ -417,6 +424,7 @@ impl RuntimeClient {
                         token: tok.to_string(),
                         max_uses: None,
                         expires_at_ms: None,
+                        resource: None,
                     })
                 } else {
                     Ok(RuntimeResponse::Error {

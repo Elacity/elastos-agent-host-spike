@@ -16,9 +16,9 @@ use wasmtime::StoreContextMut;
 
 /// Bytes one guest chunk may hold. The bridge call itself asks once.
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
-/// The host cap on one read, and on every read one provider holds together.
+/// The host cap on one read, and on every read one app holds together.
 pub(crate) const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
-/// How many reads one provider may hold open. Each hold is its own allocation,
+/// How many reads one app may hold open. Each hold is its own allocation,
 /// so a count is capped as well as the bytes.
 const MAX_OPEN_HOLDS: usize = 256;
 
@@ -34,8 +34,8 @@ struct Ledger {
     open: Vec<Weak<Slot>>,
 }
 
-/// One provider's read budget. A new provider starts empty, so two providers
-/// do not refuse each other's guests.
+/// One running app's read budget. Every start of an app has its own, so no app
+/// and no person can take the reading room of another.
 #[derive(Debug)]
 pub(crate) struct ReadBudget {
     inner: Mutex<Ledger>,
@@ -60,7 +60,7 @@ fn release(ledger: &mut Ledger, slot: &Slot) {
     ledger.held = ledger.held.saturating_sub(bytes);
 }
 
-/// Bytes this provider is keeping for reads that are still open.
+/// Bytes Home is keeping for reads of this app that are still open.
 #[derive(Debug)]
 pub(crate) struct ReadHold {
     slot: Arc<Slot>,
@@ -79,7 +79,7 @@ impl ReadHold {
         }
     }
 
-    /// Reserves `bytes` against this provider's cap. `None` means that cap is
+    /// Reserves `bytes` against this app's cap. `None` means that cap is
     /// already in use, so the caller makes no bridge call. The bytes stay
     /// counted until this hold is dropped.
     pub(crate) fn try_reserve(budget: &Arc<ReadBudget>, bytes: usize) -> Option<Self> {
@@ -120,7 +120,7 @@ impl ReadHold {
 
     /// Moves this hold to `bytes` under the ledger lock. A smaller size
     /// releases the spare. A larger size takes only the extra, and leaves
-    /// this hold unchanged when the provider cap cannot hold the new size.
+    /// this hold unchanged when the app's cap cannot hold the new size.
     /// `false` means this hold was already released, or the growth does not fit.
     pub(crate) fn resize(&mut self, bytes: usize) -> bool {
         let mut ledger = self.budget.inner.lock().expect("read ledger");

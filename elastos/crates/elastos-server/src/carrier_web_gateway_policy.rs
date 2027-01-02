@@ -54,7 +54,7 @@ impl AllowlistEntry {
     }
 }
 
-const UNSIGNED_SECTION: &str = "Home does not use the unsigned [carrier.web_gateway] section in config.toml. Remove it, then allow each address in System > Models > Web access.";
+const UNSIGNED_SECTION: &str = say!("server.home_does_not_use_the_unsigned_carrier_web");
 const DOMAIN: &str = "elastos.web-gateway-policy.v1";
 pub(crate) const FILE: &str = "web-gateway-policy.sig.json";
 
@@ -78,7 +78,7 @@ fn load_section(data_dir: &Path) -> Result<Option<WebGatewaySection>> {
     let bytes: Option<Vec<u8>> = {
         anyhow::ensure!(
             !dir.join(FILE).try_exists()?,
-            "Web gateways are unavailable on this system."
+            say!("server.web_gateways_are_unavailable_on_this_system")
         );
         None
     };
@@ -90,10 +90,10 @@ fn load_section(data_dir: &Path) -> Result<Option<WebGatewaySection>> {
         optional: &[],
     };
     let (payload, signer) = verify_envelope(&bytes, DOMAIN, &policy)
-        .context("The web gateway signature is invalid.")?;
+        .context(say!("server.the_web_gateway_signature_is_invalid"))?;
     anyhow::ensure!(
-        signer == elastos_identity::load_existing_did(data_dir)?.1,
-        "Another Home signed the web gateway policy."
+        signer == elastos_identity::existing_runtime_did(data_dir)?,
+        say!("server.another_home_signed_the_web_gateway_policy")
     );
     serde_json::from_slice(&payload)
         .map(Some)
@@ -122,7 +122,8 @@ impl std::fmt::Display for TooManyGateways {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Home can use {MAX_ALLOWLIST_ENTRIES} publisher addresses."
+            say!("server.home_can_use_max_allowlist_entries_publisher"),
+            MAX_ALLOWLIST_ENTRIES = MAX_ALLOWLIST_ENTRIES
         )
     }
 }
@@ -134,9 +135,9 @@ type TrustedGateway = (String, Option<(RawEntry, AllowlistEntry)>);
 /// The gateways of Home's trusted sources, and for each what Home can sign.
 /// That is nothing when its source does not say which publisher answers there.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn trusted_gateways(data_dir: &Path) -> Result<Vec<TrustedGateway>> {
+fn trusted_gateways(sources: &crate::sources::TrustedSourcesConfig) -> Result<Vec<TrustedGateway>> {
     let mut trusted = Vec::new();
-    for source in crate::sources::load_trusted_sources(data_dir)?.sources {
+    for source in &sources.sources {
         let publisher = source.publisher_node_id.parse::<iroh::PublicKey>().ok();
         let did = publisher
             .as_ref()
@@ -171,7 +172,9 @@ pub(crate) struct HostGateways {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn gateways_on(data_dir: &Path, host: &str) -> HostGateways {
     let mut found = HostGateways::default();
-    for (origin, entry) in trusted_gateways(data_dir).unwrap_or_default() {
+    let gateways = crate::sources::load_trusted_sources(data_dir)
+        .and_then(|sources| trusted_gateways(&sources));
+    for (origin, entry) in gateways.unwrap_or_default() {
         if Url::parse(&origin).is_ok_and(|url| url.host_str() == Some(host)) {
             found.usable |= entry.is_some();
             found.incomplete |= entry.is_none();
@@ -186,11 +189,12 @@ pub(crate) fn gateways_on(data_dir: &Path, host: &str) -> HostGateways {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn with_trusted_gateways(
     data_dir: &Path,
+    sources: &crate::sources::TrustedSourcesConfig,
     allows: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<u8>>> {
     let mut section = load_section(data_dir)?.unwrap_or_default();
     let before = serde_json::to_vec(&section)?;
-    let trusted = trusted_gateways(data_dir)?;
+    let trusted = trusted_gateways(sources)?;
     let trusted: Vec<_> = trusted.into_iter().filter_map(|(_, entry)| entry).collect();
     // Home can sign a plain entry again later. One with pins or peers is kept.
     let plain = |raw: &RawEntry| raw.spki_sha256_pins.is_none() && raw.peer_dids.is_empty();
@@ -232,7 +236,7 @@ pub(crate) fn with_trusted_gateways(
 /// Home's signature on the list from `with_trusted_gateways`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn signed_with_trusted_gateways(data_dir: &Path, list: &[u8]) -> Result<Vec<u8>> {
-    let (key, _) = elastos_identity::load_existing_did(data_dir)?;
+    let key = elastos_identity::existing_runtime_signer(data_dir)?;
     crate::signature_envelope::sign_envelope(&key, list, DOMAIN)
 }
 

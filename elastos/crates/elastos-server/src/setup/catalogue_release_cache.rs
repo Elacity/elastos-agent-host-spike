@@ -260,6 +260,24 @@ fn publisher_verification_discards_changed_inputs_and_skips_unstable_stamps() {
     assert!(cache.lock().unwrap().is_none());
 }
 
+/// A list whose time cannot tell a later change yet is read, and not kept.
+#[cfg(test)]
+#[test]
+fn components_with_unstable_stamps_are_read_and_not_kept() {
+    let home = crate::installed_release::tests::Fixture::new();
+    let data = &home.data;
+    let source = super::installed_release_source(data).unwrap().unwrap();
+    let runtime = fs::canonicalize(&source.install_path).unwrap();
+    let list = data.join("components.json");
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(&list).unwrap();
+    file.set_modified(future).unwrap();
+    let read = verified_components(data, &runtime, &source).unwrap();
+    assert_eq!(read, fs::read(&list).unwrap());
+    let kept = VERIFIED.get_or_init(Default::default).lock().unwrap();
+    assert!(kept.as_ref().is_none_or(|kept| kept.key.data != *data));
+}
+
 pub(super) fn file_state(path: &Path) -> Option<Option<FileState>> {
     match fs::symlink_metadata(path) {
         // A reader can follow sources.json through a link. The link's own
@@ -352,7 +370,10 @@ pub(super) fn verified_components(
     count_verification(data);
     let (_, components) = crate::installed_release::read_catalogue_release(data, runtime, source)?;
     let after = key(data, runtime, source);
-    if before.is_some() && before == after {
+    let stable = after
+        .as_ref()
+        .is_some_and(ReleaseKey::publisher_stamps_stable);
+    if stable && before == after {
         if let Ok(mut guard) = VERIFIED.get_or_init(Default::default).lock() {
             *guard = Some(VerifiedRelease {
                 key: after.unwrap(),

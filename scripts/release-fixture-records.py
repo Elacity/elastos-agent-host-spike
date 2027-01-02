@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -98,7 +99,11 @@ def bundle_helper(cleanup=None, *, parent=None):
     result = subprocess.run(["cargo", "build", "--offline", "--locked", "-p", "elastos-bundle-identity",
                     "--bin", "bundle-cid", "--message-format=json"], cwd=root / "elastos",
                     check=True, stdout=subprocess.PIPE, text=True)
-    artifacts = [json.loads(line) for line in result.stdout.splitlines()]
+    # A builder can forward Cargo's final progress line to stdout. All other
+    # lines are records, including ones with leading whitespace.
+    finished = re.compile(r"\s*Finished `[^`]+` profile \[[^\]]+\] target\(s\) in (?:\d+m )?\d+(?:\.\d+)?s")
+    artifacts = [json.loads(line) for line in result.stdout.splitlines()
+                 if not finished.fullmatch(line)]
     binary, = [item["executable"] for item in artifacts if item.get("reason") == "compiler-artifact"
                and item.get("target", {}).get("name") == "bundle-cid" and item.get("executable")]
     return stage_bundle_helper(binary, cleanup=cleanup, parent=parent)

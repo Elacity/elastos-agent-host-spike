@@ -148,13 +148,13 @@ select {
   border-color: var(--el-focus);
   background: var(--el-inset);
   box-shadow: 0 0 0 3px rgba(246, 146, 26, 0.15);
-  text-align: left;
+  text-align: start;
 }
 
 .browser-settings-panel {
   position: absolute;
   top: 56px;
-  right: 8px;
+  inset-inline-end: 8px;
   z-index: 20;
   width: min(280px, calc(100% - 16px));
   border: 1px solid var(--line);
@@ -213,7 +213,7 @@ select {
   border-radius: 999px;
   background: var(--el-inset);
   color: var(--ink);
-  padding: 0 26px 0 10px;
+  padding-block: 0; padding-inline: 10px 26px;
   outline: none;
   font-size: 12px;
 }
@@ -329,7 +329,7 @@ select {
 
 .browser-keyboard-capture {
   position: absolute;
-  inset: 0 auto auto 0;
+  inset: 0 auto auto 0; /* stays */
   width: 1px;
   height: 1px;
   padding: 0;
@@ -414,7 +414,7 @@ select {
 
 .browser-status {
   position: absolute;
-  right: 12px;
+  inset-inline-end: 12px;
   bottom: 12px;
   max-width: min(520px, calc(100% - 24px));
   border: 1px solid var(--line);
@@ -471,7 +471,7 @@ select {
 
 .browser-metrics {
   position: absolute;
-  left: 12px;
+  inset-inline-start: 12px;
   bottom: 12px;
   max-width: min(720px, calc(100% - 24px));
   border: 1px solid var(--line);
@@ -561,7 +561,7 @@ body[data-loading="true"] .browser-address {
    the pill instead of a small chip. */
 :root[data-el-form-factor="phone"] .browser-status[data-copyable="true"] {
   padding-block: 0;
-  padding-right: 4px;
+  padding-inline-end: 4px;
 }
 
 :root[data-el-form-factor="phone"] .browser-status-copy {
@@ -569,7 +569,7 @@ body[data-loading="true"] .browser-address {
   padding: 0 12px;
   border: 0;
   background: transparent;
-  color: var(--accent);
+  color: var(--el-accent-words);
   font-size: 13px;
 }
 

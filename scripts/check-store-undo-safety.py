@@ -24,6 +24,37 @@ IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 # and never write to disk; new optional fields are caller-gated for compatibility.
 WIRE_ONLY_EXEMPTIONS: set[tuple[str, str]] = {
     ('elastos/crates/elastos-server/src/custody_node_card.rs', 'NodeCardAnswer'),
+    # Questions and answers between two processes of one Home, which one release brings together.
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'Answer'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'FileName'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'How'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'KeyStoreStep'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'Question'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'Seals'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'WalletFrom'),
+    ('elastos/crates/elastos-server/src/key_keeper/mod.rs', 'What'),
+    ('elastos/crates/elastos-server/src/key_keeper/wire.rs', 'Refusal'),
+    ('elastos/crates/elastos-server/src/home_key_slot.rs', 'State'),
+    ('elastos/crates/elastos-server/src/home_secrets/signing.rs', 'Answer'),
+    ('elastos/crates/elastos-server/src/home_secrets/signing.rs', 'Request'),
+    ('elastos/crates/elastos-server/src/api/home_door.rs', 'Answer'),
+    ('elastos/crates/elastos-server/src/abilities.rs', 'Elsewhere'),
+    ('elastos/crates/elastos-server/src/api/home_lock_gateway.rs', 'HomeLockStatus'),
+    ('elastos/crates/elastos-server/src/runtime.rs', 'LaunchSelector'),
+    ('elastos/crates/elastos-server/src/api/gateway_chat_app.rs', 'Shown'),
+    ('elastos/crates/elastos-server/src/api/gateway_system_app.rs', 'Change'),
+    # What a phone and a page hold while they are connected. It stays in memory.
+    ('elastos/crates/elastos-server/src/api/gateway_phone_wallet.rs', 'News'),
+    ('elastos/crates/elastos-server/src/api/gateway_phone_wallet_requests.rs', 'Asked'),
+    ('elastos/crates/elastos-server/src/api/gateway_phone_wallet_requests.rs', 'Purpose'),
+    ('elastos/crates/elastos-server/src/api/gateway_phone_wallet_requests.rs', 'Window'),
+    # Said from one Home to another. An answer that somebody signed says only what its reader knows.
+    ('elastos/crates/elastos-server/src/collaboration_direct_messages/numbers.rs', 'NumberAsk'),
+    ('elastos/crates/elastos-server/src/person_move/wire.rs', 'Question'),
+    ('elastos/crates/elastos-server/src/sealed/letter.rs', 'Letter'),
+    ('elastos/crates/elastos-server/src/paid_witness.rs', 'Question'),
+    ('elastos/crates/elastos-server/src/paid_witness.rs', 'WitnessSaid'),
+    ('elastos/crates/elastos-server/src/paid_witness.rs', 'Yes'),
 }
 
 # Baseline reachable Serialize + Deserialize + deny_unknown_fields types at origin/develop
@@ -121,7 +152,7 @@ BASELINE_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {
     ('elastos/crates/elastos-server/src/audit_record.rs', 'SurfaceReadV1'): frozenset({'repaired', 'surface', 'written_percent'}),
     ('elastos/crates/elastos-server/src/auth.rs', 'AuditChainActivationV2'): frozenset({'activated_at', 'checkpoint', 'schema', 'signature', 'signer_did'}),
     ('elastos/crates/elastos-server/src/auth.rs', 'AuditChainCheckpointV1'): frozenset({'anchor_hash', 'anchor_sequence', 'head_hash', 'head_sequence'}),
-    ('elastos/crates/elastos-server/src/auth.rs', 'AuthState'): frozenset({'audit', 'audit_chain', 'audit_chain_anchor', 'audit_chain_state', 'challenges', 'guest_registration_enabled', 'guest_registrations', 'owner_audit', 'owner_enrollment', 'owner_recovery', 'owner_setup_completed_at', 'principal_root_protections', 'principals', 'quarantined', 'quarantined_raw', 'schema', 'sessions'}),
+    ('elastos/crates/elastos-server/src/auth.rs', 'AuthState'): frozenset({'audit', 'audit_chain', 'audit_chain_anchor', 'audit_chain_state', 'challenges', 'guest_registration_enabled', 'guest_registrations', 'merged_agents', 'owner_audit', 'owner_enrollment', 'owner_recovery', 'owner_setup_completed_at', 'principal_root_protections', 'principals', 'quarantined', 'quarantined_raw', 'schema', 'sessions'}),
     ('elastos/crates/elastos-server/src/auth.rs', 'GuestRegistration'): frozenset({'binding_digest', 'candidate', 'ceremony_id', 'claimant_digest', 'intent', 'previous_history', 'response_digest', 'terminal'}),
     ('elastos/crates/elastos-server/src/auth.rs', 'GuestRegistrationCapacityExceeded'): frozenset({'retry_after_secs'}),
     ('elastos/crates/elastos-server/src/auth.rs', 'GuestRegistrationTerminal'): frozenset({'expires_at', 'session_id'}),
@@ -188,7 +219,10 @@ BASELINE_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {
     ('elastos/crates/elastos-server/src/collaboration_presence_grant.rs', 'PresenceRequest'): frozenset({'at', 'scope', 'status'}),
     ('elastos/crates/elastos-server/src/collaboration_presence_grant.rs', 'PresenceScope'): frozenset({'conversation_id', 'network_id'}),
     ('elastos/crates/elastos-server/src/collaboration_profile_authority.rs', 'CollaborationProfileAuthorityBundle'): frozenset({'previous_profiles', 'profile_signing_seed_hex', 'schema', 'signed_profile'}),
-    ('elastos/crates/elastos-server/src/collaboration_profile_authority.rs', 'CollaborationProfileDocument'): frozenset({'collaboration_endpoint', 'collaboration_signers', 'display_name', 'handle', 'previous_profile_sha256', 'profile_did', 'revision', 'schema', 'updated_at'}),
+    # identity_renewals is written only once a person exchanged a stolen key, in a bundle of form v2. An older Home
+    # has to refuse that Profile: it would go on with the stolen key. Until then nothing changes for it
+    # (an_older_home_reads_a_profile_until_its_key_was_exchanged).
+    ('elastos/crates/elastos-server/src/collaboration_profile_authority.rs', 'CollaborationProfileDocument'): frozenset({'collaboration_endpoint', 'collaboration_signers', 'display_name', 'handle', 'identity_renewals', 'previous_profile_sha256', 'profile_did', 'revision', 'schema', 'updated_at'}),
     ('elastos/crates/elastos-server/src/collaboration_profile_authority.rs', 'CollaborationProfileEndpointAuthority'): frozenset({'bindings', 'generation', 'purpose'}),
     ('elastos/crates/elastos-server/src/collaboration_profile_authority.rs', 'CollaborationProfileEndpointBinding'): frozenset({'endpoint_did', 'profile_revision'}),
     ('elastos/crates/elastos-server/src/collaboration_profile_authority.rs', 'CollaborationProfileSigningAuthority'): frozenset({'delegations', 'generation', 'service'}),
@@ -332,6 +366,58 @@ BASELINE_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {
 }
 
 
+# Types that 3.0 brings, strict on purpose, by the reason. A later version cannot add a field to one of them: it needs
+# another file, or a schema of its own. Undo from 3.0 goes to releases that have none of these files. Only the
+# pre-release 2.1.0-rc.4 has two of them, InstalledAppRecord and Listing: with an app of 3.0 installed it refuses its
+# list of apps until the owner updates again, and it could not run that app.
+STRICT_SINCE_3_0: dict[str, dict[tuple[str, str], frozenset[str]]] = {
+    "Says what an app, a module or a person may do. Read past a field that narrows it, it would allow more, so an older Home has to refuse it.": {
+        ('elastos/crates/elastos-server/src/app_answers.rs', 'Book'): frozenset({'answers', 'lasts', 'schema'}),
+        ('elastos/crates/elastos-server/src/app_answers.rs', 'Kept'): frozenset({'action', 'allowed', 'answered_at', 'app_name', 'asks', 'id', 'install_number', 'principal_id', 'publisher_did', 'resource', 'used_at'}),
+        ('elastos/crates/elastos-server/src/app_install.rs', 'InstalledAppRecord'): frozenset({'access', 'active_cid', 'active_version', 'app_name', 'approved_asks', 'declined_cid', 'install_number', 'pending_update', 'previous_cid', 'publisher_did', 'publisher_ticket', 'updated_at', 'wit_interfaces'}),
+        ('elastos/crates/elastos-server/src/built_webspaces/files.rs', 'Came'): frozenset({'bundle_cid', 'ticket', 'version'}),
+        ('elastos/crates/elastos-server/src/built_webspaces/files.rs', 'LetIn'): frozenset({'at', 'came', 'name', 'operator', 'schema', 'sha256'}),
+        ('elastos/crates/elastos-server/src/collaboration_contact_store/blocked.rs', 'BlockedBinding'): frozenset({'local_profile_did'}),
+        ('elastos/crates/elastos-server/src/collaboration_contact_store/blocked.rs', 'BlockedPeopleState'): frozenset({'binding', 'people', 'schema'}),
+        ('elastos/crates/elastos-server/src/collaboration_contact_store/blocked.rs', 'BlockedPerson'): frozenset({'blocked_at', 'display_name', 'handle', 'profile_did'}),
+        ('elastos/crates/elastos-server/src/connection_lines.rs', 'Rule'): frozenset({'connection', 'only'}),
+        ('elastos/crates/elastos-server/src/connection_lines.rs', 'Settings'): frozenset({'apps', 'everything', 'people', 'schema', 'second', 'unfinished_starts'}),
+        ('elastos/crates/elastos-server/src/connection_pass.rs', 'Seen'): frozenset({'block', 'held', 'pass'}),
+        ('elastos/crates/elastos-server/src/connection_pass.rs', 'Store'): frozenset({'passes', 'schema'}),
+        ('elastos/crates/elastos-server/src/outside_services.rs', 'Removal'): frozenset({'apps', 'bundle_cid', 'delete_files', 'service'}),
+        ('elastos/crates/elastos-server/src/outside_services.rs', 'User'): frozenset({'app_name', 'install_number', 'publisher_did'}),
+        ('elastos/crates/elastos-server/src/paid_witness.rs', 'Kept'): frozenset({'account_id', 'address', 'chain_namespace', 'home', 'item', 'person', 'request', 'signature', 'until', 'witness'}),
+    },
+    "Signed, or compared with what somebody signed. An unknown field makes the signature wrong.": {
+        ('elastos/crates/elastos-server/src/built_webspaces/key.rs', 'Signed'): frozenset({'payload', 'signature'}),
+        ('elastos/crates/elastos-server/src/built_webspaces/offer.rs', 'Offer'): frozenset({'about'}),
+        ('elastos/crates/elastos-server/src/collaboration_direct_messages/content.rs', 'DirectReply'): frozenset({'own', 'request_id'}),
+        ('elastos/crates/elastos-server/src/marketplace_capsule_discovery.rs', 'Listing'): frozenset({'access', 'asks', 'bundle_cid', 'dependencies', 'description', 'detached_signature', 'holder_did', 'name', 'published_at', 'publisher_did', 'publisher_fingerprint', 'schema', 'screenshots', 'service', 'version', 'webspace', 'wit_interfaces'}),
+        ('elastos/crates/elastos-server/src/outside_services.rs', 'Service'): frozenset({'computers', 'description', 'file', 'keeps_files', 'methods', 'name', 'operations', 'publisher_did', 'reason', 'version', 'word'}),
+        ('elastos/crates/elastos-server/src/owned_copies/edition.rs', 'Allowed'): frozenset({'give', 'lend_days', 'maker_share', 'sell'}),
+        ('elastos/crates/elastos-server/src/owned_copies/register.rs', 'Change'): frozenset(),
+        ('elastos/crates/elastos-server/src/owned_copies/register.rs', 'CopyId'): frozenset({'edition', 'number'}),
+        ('elastos/crates/elastos-server/src/owned_copies/register.rs', 'Entry'): frozenset({'at', 'height', 'previous', 'what'}),
+        ('elastos/crates/elastos-server/src/owned_copies/register.rs', 'Offer'): frozenset(),
+        ('elastos/crates/elastos-server/src/owned_copies/register.rs', 'Stored'): frozenset({'entries', 'head', 'schema'}),
+        ('elastos/crates/elastos-server/src/person_move.rs', 'Cleared'): frozenset({'cleared_at', 'files', 'from', 'left', 'parcel'}),
+        ('elastos/crates/elastos-server/src/person_move.rs', 'Signed'): frozenset({'home', 'says', 'signature'}),
+        ('elastos/crates/elastos-server/src/signed_form.rs', 'Method'): frozenset({'about', 'gives', 'takes'}),
+    },
+    "A person who is half way to another Home. Only the version that began a step knows how it ends.": {
+        ('elastos/crates/elastos-server/src/person_move.rs', 'Sealed'): frozenset({'nonce', 'sealed'}),
+        ('elastos/crates/elastos-server/src/person_move/arriving.rs', 'Arriving'): frozenset({'by', 'cleared', 'head', 'home', 'parcel', 'placed', 'receipt', 'schema', 'secret', 'stage', 'started_at'}),
+        ('elastos/crates/elastos-server/src/person_move/leaving.rs', 'Leaving'): frozenset({'asked_at', 'asked_by', 'cleared', 'head', 'keys_given', 'made_at', 'parcel', 'profile', 'receipt', 'schema', 'secret', 'stage', 'who'}),
+    },
+    "In a maker's own project, or in this source. Home keeps none of them.": {
+        ('elastos/crates/elastos-server/src/build_cmd/c_lang.rs', 'Built'): frozenset({'compiler', 'program_sha256', 'source_sha256'}),
+        ('elastos/crates/elastos-server/src/build_cmd/c_lang.rs', 'Lock'): frozenset({'programs', 'schema'}),
+        ('elastos/crates/elastos-server/src/service_kit.rs', 'Project'): frozenset({'description', 'keeps_files', 'name', 'operations', 'reason', 'says', 'version'}),
+        ('elastos/crates/elastos-server/src/speed.rs', 'Limits'): frozenset({'app_helper_memory_mib', 'first_app_open_ms', 'home_idle_memory_mib', 'room_percent', 'standard_app_package_mib'}),
+    },
+}
+
+
 def _module_stem(rel_posix: str) -> str:
     """Return module stem so foo.rs and foo/bar.rs map to the same module root."""
     if rel_posix.endswith(".rs"):
@@ -350,7 +436,10 @@ def _parse_serde_types(root: Path) -> dict[tuple[str, str], dict[str, object]]:
             if not match:
                 continue
             name = match.group(1)
-            attr_start = max(0, idx - 10)
+            # The attributes of this type alone: what stands above ends with the item before it.
+            attr_start = idx
+            while attr_start and not nt[attr_start - 1].no_comments_or_strings.rstrip().endswith(("}", ";", "{")):
+                attr_start -= 1
             attrs = "\n".join(nt[k].no_comments_or_strings for k in range(attr_start, idx))
             if "Serialize" not in attrs or "Deserialize" not in attrs:
                 continue
@@ -406,7 +495,9 @@ def _reachable_persisted_types(parsed: dict[tuple[str, str], dict[str, object]])
 def _normalize_allowlist(
     allowlist: Mapping[tuple[str, str], Iterable[str]] | Iterable[tuple[str, str]] | None,
 ) -> dict[tuple[str, str], frozenset[str] | None]:
-    raw = BASELINE_ALLOWLIST if allowlist is None else allowlist
+    if allowlist is None:
+        allowlist = {**BASELINE_ALLOWLIST, **{key: fields for types in STRICT_SINCE_3_0.values() for key, fields in types.items()}}
+    raw = allowlist
     if isinstance(raw, Mapping):
         return {k: frozenset(v) for k, v in raw.items()}
     return {k: None for k in raw}

@@ -1,3 +1,3 @@
-;; A bus v2 interface the world does not have: refused (unknown_bus_interface).
+;; An interface that its package does not have: refused (unknown_bus_interface).
 (component
-  (import "elastos:bus/shell@2.0.0" (instance)))
+  (import "elastos:core/shell@0.1.0" (instance)))

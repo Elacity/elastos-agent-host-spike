@@ -3,9 +3,11 @@
 //! The signed catalog allows 48 apps, 64 withdrawals and 64 KiB in total.
 //! All three limits rise when CC-4 unit 1 raises the envelope cap.
 use crate::auth_state_files as custody;
+use crate::built_webspaces::offer;
 use crate::bundle_admission::{admit_bundle_manifest, BundleKind};
 use crate::bundle_revocation::{sign_revocation, verify_revocation_envelope, RevocationPayload};
 use crate::marketplace_capsule_discovery::CapsuleAnnouncementV1;
+use crate::outside_services::Service;
 use crate::publisher_key::{open_publisher_key, sign_bundle, PublisherKey};
 use crate::signature_envelope::{sign_envelope, verify_envelope, EnvelopeV1, SignaturePolicy};
 use anyhow::{ensure, Context, Result};
@@ -39,9 +41,21 @@ pub(crate) enum CatalogLimit {
 impl std::fmt::Display for CatalogLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Apps => write!(f, "Catalog exceeds {MAX_CATALOG_ENTRIES} apps"),
-            Self::Withdrawals => write!(f, "Catalog exceeds {MAX_REVOCATIONS} withdrawals"),
-            Self::Bytes => write!(f, "Signed catalog exceeds {MAX_CATALOG_BYTES} bytes"),
+            Self::Apps => write!(
+                f,
+                say!("server.catalog_exceeds_max_catalog_entries_apps"),
+                MAX_CATALOG_ENTRIES = MAX_CATALOG_ENTRIES
+            ),
+            Self::Withdrawals => write!(
+                f,
+                say!("server.catalog_exceeds_max_revocations_withdrawals"),
+                MAX_REVOCATIONS = MAX_REVOCATIONS
+            ),
+            Self::Bytes => write!(
+                f,
+                say!("server.signed_catalog_exceeds_max_catalog_bytes"),
+                MAX_CATALOG_BYTES = MAX_CATALOG_BYTES
+            ),
         }
     }
 }
@@ -71,6 +85,57 @@ pub struct CatalogAppEntry {
     pub archive_sha256: String,
     pub archive_size: u64,
     pub requires_cids: Vec<String>,
+}
+
+/// How the archive of a service is called. A Home that knows only apps reads the
+/// same list and leaves such an entry alone.
+pub(crate) const SERVICE_ARCHIVE: &str = "service-";
+
+/// The same for the archive of a WebSpace.
+pub(crate) const WEBSPACE_ARCHIVE: &str = "webspace-";
+pub(crate) const APP_ARCHIVE: &str = "app-";
+
+/// What an entry offers. One name of a publisher stands for one of the three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Offered {
+    App,
+    Service,
+    WebSpace,
+}
+
+impl Offered {
+    fn archive(self) -> &'static str {
+        match self {
+            Self::App => APP_ARCHIVE,
+            Self::Service => SERVICE_ARCHIVE,
+            Self::WebSpace => WEBSPACE_ARCHIVE,
+        }
+    }
+
+    pub(crate) fn bundle_kind(self) -> BundleKind {
+        match self {
+            Self::App => BundleKind::Program,
+            Self::Service => BundleKind::Provider,
+            Self::WebSpace => BundleKind::Content,
+        }
+    }
+}
+
+impl CatalogAppEntry {
+    pub(crate) fn offers(&self) -> Offered {
+        let other = [Offered::Service, Offered::WebSpace].into_iter();
+        let mut other = other.filter(|kind| self.archive_path.starts_with(kind.archive()));
+        other.next().unwrap_or(Offered::App)
+    }
+
+    /// Whether it is a service for apps and not an app.
+    pub(crate) fn is_service(&self) -> bool {
+        self.offers() == Offered::Service
+    }
+
+    pub(crate) fn is_app(&self) -> bool {
+        self.offers() == Offered::App
+    }
 }
 
 pub fn verify_catalog_envelope(bytes: &[u8]) -> Result<AppCatalogPayload> {
@@ -337,9 +402,26 @@ pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPaylo
         );
         ensure!(signed.signer_did == key.did(), "Publisher key changed");
         let app = admit_bundle_manifest(&bundle)?;
-        ensure!(app.kind == BundleKind::Program, "Expected an app component");
+        let offered = match Service::of(&bundle, &app, key.did())? {
+            Some(_) => Offered::Service,
+            None if offer::sealed_in(&bundle, &app, key.did())?.is_some() => Offered::WebSpace,
+            None => Offered::App,
+        };
+        ensure!(
+            app.kind == offered.bundle_kind(),
+            "Expected an app component"
+        );
         let manifest = app.manifest;
+        ensure!(
+            semver::Version::parse(&manifest.version).is_ok(),
+            say!("cli.publish_version_format")
+        );
         if let Some(old) = catalog.entries.iter().find(|e| e.name == manifest.name) {
+            // The one would take the place of the other for everybody.
+            ensure!(
+                old.offers() == offered,
+                say!("server.you_offer_an_app_and_a_service_under_one_name")
+            );
             ensure!(
                 old.bundle_cid == signed.cid
                     || crate::update::compare_release_versions(&old.version, &manifest.version)?
@@ -349,7 +431,7 @@ pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPaylo
         }
         let bytes = archive(&bundle)?;
         let archive_sha256 = hex::encode(Sha256::digest(&bytes));
-        let archive_path = format!("app-{archive_sha256}.tar.gz");
+        let archive_path = format!("{}{archive_sha256}.tar.gz", offered.archive());
         catalog.entries.retain(|e| e.name != manifest.name);
         catalog.entries.push(CatalogAppEntry {
             name: manifest.name,
@@ -391,11 +473,34 @@ pub fn publish_catalog_revocation(
     // This Home no longer offers it to others either.
     if let Ok(offer) = cid.parse::<elastos_bundle_identity::LabCid>() {
         let notice = data.join(format!("marketplace-published/{offer}.notice"));
+        // An older Home, or an interrupted publish, may still hold the reservation.
+        let paid = read_file(data, &notice, 65536)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<CapsuleAnnouncementV1>(&bytes).ok())
+            .filter(|listing| {
+                listing.bundle_cid() == cid
+                    && listing.publisher_did() == withdrawn.publisher_did
+                    && crate::marketplace_capsule_discovery::verify_notice(listing).is_ok()
+            })
+            .and_then(|listing| Some((listing.payload.name, listing.payload.access?)));
+        if let Some((name, access)) = paid {
+            if let Err(error) = crate::app_pass_sale::mark_published(data, &name, &access) {
+                tracing::warn!(%error, "could not release the withdrawn app's reservation");
+            }
+        }
         match std::fs::remove_file(notice) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
         crate::carrier::remove_published_bundle(data, &offer)?;
+    }
+    // A service of this publisher can be here too, and no other Home tells of it.
+    let here = crate::outside_services::kept::here(data)?;
+    if here.values().any(|service| service.all.contains(cid)) {
+        let mut notices = withdrawn.revocations.clone();
+        notices.retain(|it| verify_revocation_envelope(it).is_ok_and(|it| it.revoked_cid == cid));
+        crate::bundle_revocation::record_revocations(data, &notices)?;
     }
     Ok(withdrawn)
 }
@@ -420,6 +525,41 @@ fn offered_apps(data: &Path) -> Result<BTreeMap<String, String>> {
     Ok(apps)
 }
 
+/// Older withdrawals kept only the signed CID and the bundle, without a notice.
+pub(crate) fn published_pass(data: &Path, sale: &crate::app_pass_sale::PassSale) -> bool {
+    let crate::app_pass_sale::Progress::OnSale { item, .. } = &sale.progress else {
+        return false;
+    };
+    let Ok(Some(bytes)) = catalog_bytes(data) else {
+        return false;
+    };
+    let Ok(catalog) = verify_catalog(&bytes) else {
+        return false;
+    };
+    if catalog.payload.publisher_did != sale.publisher_did {
+        return false;
+    }
+    // The catalog can list a bundle before Home starts offering it.
+    catalog.withdrawals.keys().any(|cid| {
+        let slot = data.join("marketplace-published").join(cid);
+        // Walk the whole bundle only for a matching manifest.
+        let limit = elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES as usize;
+        let Ok(Some(bytes)) = read_file(data, &slot.join("capsule.json"), limit) else {
+            return false;
+        };
+        crate::bundle_admission::ordinary_manifest(&bytes).is_ok_and(|app| {
+            app.name == sale.app_name
+                && app
+                    .access
+                    .as_ref()
+                    .is_some_and(|access| crate::app_pass_sale::same_item(item, access))
+        }) && crate::stage_cmd::staged_bundle(&slot).is_ok_and(|bundle| {
+            bundle.cid().to_string() == *cid
+                && bundle.entry("capsule.json") == Some(bytes.as_slice())
+        })
+    })
+}
+
 /// The IDs that this publisher has withdrawn.
 pub(crate) fn withdrawn_ids(data: &Path) -> Result<HashSet<String>> {
     let Some(catalog) = catalog_bytes(data)? else {
@@ -430,14 +570,16 @@ pub(crate) fn withdrawn_ids(data: &Path) -> Result<HashSet<String>> {
 
 fn offer_list(apps: &BTreeMap<String, String>) -> String {
     if apps.is_empty() {
-        return "You offer no app now.".into();
+        return say!("server.you_offer_no_app_now").into();
     }
     let lines = apps.iter().map(|(cid, app)| format!("\n  {app}  {cid}"));
-    format!("You offer now:{}", lines.collect::<String>())
+    format!(
+        say!("server.you_offer_now_lines"),
+        lines = lines.collect::<String>()
+    )
 }
 
-const NEXT_VERSION: &str = "Give a repaired version a higher number than the withdrawn one. \
-     A Home that has the withdrawn version updates only to a higher one.";
+const NEXT_VERSION: &str = say!("server.give_a_repaired_version_a_higher_number_than");
 
 /// Withdraw an app for the person who published it, and tell them what they
 /// still offer. Home refuses an ID that it does not offer, unless the person
@@ -453,10 +595,8 @@ pub fn withdraw_app(
     let withdrawn = withdrawn_ids(data)?.contains(cid);
     ensure!(
         unlisted || withdrawn || offered.contains_key(cid),
-        "Nothing was withdrawn. You offer no app with this ID now.\n\
-         Publishing can give an app another ID than its build had.\n{}\n\
-         To withdraw an app that is not listed, such as an earlier version, add --unlisted.",
-        offer_list(&offered)
+        say!("server.nothing_was_withdrawn_you_offer_no_app_with"),
+        offered = offer_list(&offered)
     );
     let catalog = publish_catalog_revocation(data, cid, reason)?;
     let app = offered.get(cid).map_or(cid, String::as_str);

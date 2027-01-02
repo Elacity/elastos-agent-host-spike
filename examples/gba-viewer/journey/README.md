@@ -25,8 +25,8 @@ there, and the journey writes nothing into the tree.
    `elastos setup` lays them out.
 2. The GBA core built from a throwaway copy of `examples/gba-viewer/core` under the work folder. Three
    publishers with a key each made for this run: the core, the product page
-   (`capsules/gba-emulator/browser`, pinning the core) and the product ROM
-   (`capsules/gba-ucity/ucity.gba`, pinning the page). `prepare_bundles.py` copies the page assets and the ROM
+   (`examples/gba-viewer/page/browser`, pinning the core) and the product ROM
+   (`capsules/gba-nonogram/nonogram.gba`, pinning the page). `prepare_bundles.py` copies the page assets and the ROM
    byte-for-byte and derives both manifests; `elastos stage-bundle` names the core, the page and the content in
    dependency order, then stages them under this Home's trust.
 3. `elastos gateway`, which holds the host lock, and `elastos serve` under it as Home's Runtime, writing its
@@ -45,7 +45,7 @@ name and its length; the page and page URL only in their expected shapes.
 
 A wrapper installed with `page.addInitScript` (before the page's own scripts) counts
 `window.requestAnimationFrame` calls by callback name. The census of this page found exactly two callers:
-mGBA's rendering loop `MainLoop_runner` (`capsules/gba-emulator/browser/mgba.js:5810,5949-5952`) and the page's
+mGBA's rendering loop `MainLoop_runner` (`examples/gba-viewer/page/browser/mgba.js:5810,5949-5952`) and the page's
 own input poller `pollInput` (`emulator.js:661-669`). The check counts only `MainLoop_runner`, so the page's input
 loop alone cannot make the counter grow; the recorded samples name the callers they saw. Each sample also saves
 a `#canvas` screenshot (`canvas-sample-1.png`, `canvas-sample-2.png`) as information, not as a pass condition.
@@ -62,11 +62,11 @@ It does not prove: saves (a by-CID launch is play-only; the page skips the saved
 save state or library), the installed by-name GBA app (unchanged, out of this journey's subject), a Home control
 button for a by-CID launch (there is none yet), that the picture is the game's animation (frame counting is
 independent of what the game draws; the canvas shots are information), or gameplay, audio or input. The Linux
-x86-64 receipt is owed when the ROG returns; this Mac receipt is the only one.
+x86-64 run needs a separate receipt.
 
 AP4 ("gba viewer named by CID from its content capsules") counts only when this journey passes at a merged head
-with its four falsifiers red **and** Sash has re-confirmed the ruling's Option 2 with the new fact that one Runtime
-operation `digest` is added. Until then the journey proves the mechanism and is reported as such.
+with its four falsifiers red **and** the product owner confirms that Option 2 covers the additional
+Runtime operation `digest`. Until then the journey proves the mechanism and is reported as such.
 
 ## Planted faults (`falsify-journey.sh`)
 
@@ -77,7 +77,7 @@ Each one run must fail with the named check and the named refusal or page text i
 | `wrong-content-cid` | a valid CID the store never staged is given the page's files in its slot | `Home opens the game by its CID`: non-2xx, `bundle_cid_mismatch`, no token |
 | `token-dropped` | the launch page loaded without its `#home_token` fragment | the boot check: `#status` shows `Open GBA from Home or Library.` |
 | `rom-record-mismatch` | a throwaway copy of the core source copies the Runtime's digest answer and alters one hex digit; that core is rebuilt and restaged | the boot check: `#status` shows `gba_launch_rom_hash_mismatch` |
-| `content-byte-flipped` | one byte of the staged `ucity.gba` changed in the store | `Home opens the game by its CID`: non-2xx, `bundle_cid_mismatch`, no token |
+| `content-byte-flipped` | one byte of the staged `nonogram.gba` changed in the store | `Home opens the game by its CID`: non-2xx, `bundle_cid_mismatch`, no token |
 
 The first and last plants share one production fault class: a store slot that no longer recomputes to its name
 (`BundleRefusal::CidMismatch`, `bundle_cid_mismatch`). They differ only in which slot is tampered: a foreign bundle

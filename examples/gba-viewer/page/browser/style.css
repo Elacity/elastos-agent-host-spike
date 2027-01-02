@@ -1,0 +1,883 @@
+:root {
+  --bg: var(--el-surface-canvas);
+  --bg-strong: color-mix(in srgb, var(--el-surface-canvas) 78%, var(--el-accent-weak) 22%);
+  --panel: color-mix(in srgb, var(--el-surface-raised) 88%, transparent);
+  --panel-strong: var(--el-surface-raised);
+  --panel-soft: color-mix(in srgb, var(--el-surface-raised) 76%, var(--el-accent-weak) 24%);
+  --line: var(--el-hairline-soft);
+  --line-strong: color-mix(in srgb, var(--el-hairline) 84%, transparent);
+  --ink: var(--el-text-primary);
+  --muted: var(--el-text-muted);
+  --brand: var(--el-accent);
+  --brand-soft: color-mix(in srgb, var(--el-accent-weak) 64%, var(--el-surface-raised) 36%);
+  --accent: var(--el-accent);
+  --accent-soft: var(--el-accent-weak);
+  --accent-deep: var(--el-accent-strong);
+  --danger: var(--el-danger);
+  --shadow: var(--el-shadow-3);
+  --control-size: 2.7rem;
+  --action-size: 3.15rem;
+  --control-gap: 0.75rem;
+  font-family: var(--el-font);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  height: 100%;
+}
+
+body {
+  background:
+    radial-gradient(circle at top left, color-mix(in srgb, var(--el-accent) 14%, transparent), transparent 28%),
+    radial-gradient(circle at bottom right, color-mix(in srgb, var(--el-accent-strong) 12%, transparent), transparent 24%),
+    linear-gradient(180deg, color-mix(in srgb, var(--el-surface-canvas) 82%, white 18%) 0%, var(--bg) 100%);
+  color: var(--ink);
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.shell {
+  width: min(980px, calc(100% - 1rem));
+  height: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0 auto;
+  padding: 0.4rem 0;
+  display: flex;
+}
+
+body[data-emulator-host-mode="embedded"] .shell {
+  width: 100%;
+  height: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 0.4rem;
+  display: flex;
+}
+
+.emulator-card {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 15.75rem;
+  gap: 0.75rem;
+  align-items: stretch;
+}
+
+.screen-card,
+.utility-card {
+  border: 1px solid var(--line);
+  border-radius: 1.25rem;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+}
+
+.screen-card {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 0.65rem;
+  min-height: 0;
+  padding: 0.65rem;
+}
+
+body[data-emulator-host-mode="standalone"] .screen-card {
+  grid-template-rows: auto auto;
+  align-content: start;
+  gap: 0.5rem;
+  padding: 0.55rem;
+}
+
+h2,
+p {
+  margin: 0;
+}
+
+h2 {
+  font-size: 0.96rem;
+  line-height: 1.1;
+}
+
+.screen-frame {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  padding: 0.7rem;
+  border-radius: 1rem;
+  background: linear-gradient(180deg, #141e33 0%, #0d1424 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+body[data-emulator-host-mode="standalone"] .screen-frame {
+  padding: 0.55rem;
+}
+
+#screen-container {
+  position: relative;
+  width: min(100%, 560px);
+  aspect-ratio: 3 / 2;
+  max-height: 100%;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  background: #000;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04),
+    inset 0 18px 36px rgba(0, 0, 0, 0.34);
+}
+
+#power-led {
+  position: absolute;
+  left: 0.85rem;
+  bottom: 0.75rem;
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: #62dfb4;
+  box-shadow: 0 0 0.55rem rgba(98, 223, 180, 0.7);
+}
+
+#power-led.off {
+  background: rgba(255, 255, 255, 0.2);
+  box-shadow: none;
+}
+
+#screen-container:focus,
+#screen-container:focus-visible,
+#screen-bezel:focus,
+#screen-bezel:focus-visible,
+canvas:focus,
+canvas:focus-visible {
+  outline: none;
+}
+
+body[data-emulator-host-mode="standalone"] #screen-container {
+  width: min(100%, 500px);
+}
+
+#screen-bezel:fullscreen {
+  width: 100%;
+  height: 100%;
+  padding: clamp(1rem, 3vw, 2rem);
+  border-radius: 0;
+  display: grid;
+  place-items: center;
+  background: #050811;
+}
+
+#screen-bezel:fullscreen #screen-container {
+  width: min(calc((100dvh - 4rem) * 1.5), calc(100dvw - 4rem));
+  max-width: none;
+  max-height: calc(100dvh - 4rem);
+}
+
+.screen-status {
+  position: absolute;
+  left: 50%;
+  bottom: 1.1rem;
+  transform: translateX(-50%);
+  max-width: min(calc(100% - 2.4rem), 24rem);
+  padding: 0.42rem 0.7rem;
+  border-radius: 999px;
+  background: rgba(13, 20, 36, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #edf2ff;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  text-align: center;
+  backdrop-filter: blur(10px);
+}
+
+.screen-status.error {
+  color: #ffd9df;
+  border-color: rgba(177, 76, 90, 0.42);
+}
+
+#btn-save-recovery:not([hidden]) {
+  position: absolute;
+  top: 0.6rem;
+  right: 0.6rem;
+  z-index: 1;
+  padding: 0.55rem 0.7rem;
+}
+
+#drop-zone {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 0.8rem;
+  padding: 1.4rem;
+  background: rgba(8, 14, 25, 0.92);
+  color: #dfe6ff;
+  text-align: center;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+#drop-zone:hover {
+  background: rgba(12, 20, 36, 0.95);
+}
+
+/* The screen of the game is dark in both looks. */
+#screen-container {
+  --el-focus: #a7bfff;
+}
+
+#drop-zone:focus-visible,
+#canvas:focus-visible {
+  outline-offset: -2px;
+}
+
+#drop-zone.drag-over {
+  background: rgba(95, 118, 216, 0.18);
+  box-shadow: inset 0 0 0 2px rgba(95, 118, 216, 0.5);
+}
+
+#drop-zone.hidden {
+  display: none;
+}
+
+.drop-zone-copy {
+  display: grid;
+  gap: 0.45rem;
+  max-width: 22rem;
+}
+
+#drop-zone .icon {
+  font-size: 2rem;
+  line-height: 1;
+}
+
+#drop-zone-copy {
+  font-size: 0.94rem;
+  line-height: 1.45;
+  color: #dfe6ff;
+}
+
+.rom-library {
+  width: min(100%, 22rem);
+  padding: 0.8rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(95, 118, 216, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(10px);
+}
+
+.rom-library-head {
+  margin-bottom: 0.55rem;
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #dfe6ff;
+}
+
+.rom-library-list {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.rom-library-item {
+  width: 100%;
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.72rem 0.82rem;
+  text-align: left;
+  border-radius: 0.85rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(14, 24, 40, 0.9);
+  color: #f7f9ff;
+  cursor: pointer;
+}
+
+.rom-library-item strong {
+  font-size: 0.86rem;
+}
+
+.rom-library-item span {
+  font-size: 0.72rem;
+  line-height: 1.35;
+  color: rgba(223, 230, 255, 0.72);
+}
+
+.rom-library-item:hover,
+.rom-library-item:focus-visible {
+  border-color: rgba(95, 118, 216, 0.48);
+  background: rgba(22, 34, 58, 0.94);
+  outline: none;
+}
+
+.touch-controls {
+  display: grid;
+  gap: 0.65rem;
+  touch-action: none;
+  user-select: none;
+}
+
+.shoulder-buttons {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--control-gap);
+}
+
+.controls-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: var(--control-gap);
+  align-items: center;
+}
+
+.control-group,
+.center-buttons,
+.action-buttons {
+  min-width: 0;
+}
+
+.control-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-self: start;
+}
+
+.dpad-row {
+  display: flex;
+}
+
+.center-buttons {
+  display: grid;
+  gap: 0.55rem;
+  justify-items: center;
+}
+
+.action-buttons {
+  display: flex;
+  gap: var(--control-gap);
+  align-items: flex-start;
+  justify-self: end;
+}
+
+#btn-a {
+  margin-top: 0.75rem;
+}
+
+.shoulder-btn,
+.dpad-btn,
+.small-btn,
+.action-btn,
+#emulator-controls button {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-strong);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.04s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.shoulder-btn:hover,
+.dpad-btn:hover,
+.small-btn:hover,
+.action-btn:hover,
+#emulator-controls button:hover,
+.state-actions button:hover {
+  background: var(--accent-soft);
+  border-color: rgba(95, 118, 216, 0.32);
+}
+
+.shoulder-btn:active,
+.shoulder-btn.pressed,
+.dpad-btn:active,
+.dpad-btn.pressed,
+.small-btn:active,
+.small-btn.pressed,
+.action-btn:active,
+.action-btn.pressed,
+#emulator-controls button:active,
+.state-actions button:active {
+  transform: translateY(1px);
+}
+
+.shoulder-btn {
+  display: grid;
+  justify-items: center;
+  gap: 0.08rem;
+  min-height: 2rem;
+  padding: 0.35rem 0.72rem;
+  border-radius: 0.9rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.dpad-btn {
+  width: var(--control-size);
+  height: var(--control-size);
+  display: grid;
+  place-items: center;
+  border-radius: 0.82rem;
+}
+
+.dpad-center {
+  background: transparent;
+  border-color: transparent;
+  cursor: default;
+}
+
+.dpad-center:hover,
+.dpad-center:active {
+  background: transparent;
+  transform: none;
+}
+
+.arrow {
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.small-btn {
+  display: grid;
+  justify-items: center;
+  gap: 0.1rem;
+  min-width: 4rem;
+  min-height: 2rem;
+  padding: 0.45rem 0.78rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.action-btn {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 0.1rem;
+  width: var(--action-size);
+  height: var(--action-size);
+  border-radius: 999px;
+  background: linear-gradient(180deg, #7f95e4 0%, var(--accent) 100%);
+  border: 0;
+  color: white;
+  font-size: 0.98rem;
+  font-weight: 800;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.button-label {
+  display: block;
+}
+
+.key-hint {
+  display: block;
+  font-size: 0.58rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  opacity: 0.7;
+}
+
+.action-btn .key-hint {
+  color: rgba(255, 255, 255, 0.92);
+  opacity: 0.84;
+}
+
+.utility-card {
+  display: grid;
+  align-content: start;
+  gap: 0.62rem;
+  min-height: 0;
+  padding: 0.7rem;
+  overflow: auto;
+}
+
+.utility-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.utility-title {
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.utility-panel {
+  display: grid;
+  gap: 0.62rem;
+}
+
+.utility-section {
+  display: grid;
+  gap: 0.38rem;
+}
+
+#emulator-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+  align-items: stretch;
+}
+
+#emulator-controls button,
+.state-actions button {
+  min-height: 2.1rem;
+  padding: 0.56rem 0.8rem;
+  border-radius: 0.9rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+#emulator-controls button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  aspect-ratio: 1;
+}
+
+.icon-glyph {
+  font-size: 1rem;
+  line-height: 1;
+}
+
+#emulator-controls button.active {
+  background: var(--accent);
+  color: white;
+  border-color: var(--accent);
+}
+
+#emulator-controls button:disabled,
+.state-actions button:disabled,
+input:disabled {
+  opacity: 0.56;
+  cursor: default;
+}
+
+#volume-group {
+  display: grid;
+  gap: 0.18rem;
+}
+
+#volume-group label {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+#volume-slider {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.state-grid {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.state-slot {
+  display: grid;
+  gap: 0.38rem;
+  padding: 0.56rem;
+  border-radius: 0.95rem;
+  border: 1px solid var(--line);
+  background: var(--panel-strong);
+}
+
+.state-slot-name {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.state-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.state-slot-status {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.state-slot-status[data-slot-state="saved"] {
+  color: var(--accent-deep);
+}
+
+.state-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+@media (max-width: 780px) {
+  :root {
+    --control-size: clamp(2.75rem, 13vw, 3.25rem);
+    --action-size: clamp(3rem, 14vw, 3.7rem);
+    --control-gap: clamp(0.4rem, 2vw, 0.65rem);
+  }
+
+  .shell {
+    width: 100%;
+    padding: 0.2rem;
+  }
+
+  .emulator-card {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+    gap: 0.35rem;
+    min-height: 0;
+  }
+
+  .screen-card {
+    grid-template-rows: auto auto;
+    align-content: start;
+    padding: 0.38rem;
+    gap: 0.38rem;
+    min-height: 0;
+  }
+
+  .screen-frame {
+    min-height: 0;
+    padding: 0.32rem;
+  }
+
+  #screen-container {
+    width: min(100%, 34rem);
+    max-height: none;
+  }
+
+  .touch-controls {
+    grid-template-columns:
+      minmax(5.5rem, 1fr)
+      minmax(3.55rem, auto)
+      minmax(3.55rem, auto)
+      minmax(5.5rem, 1fr);
+    grid-template-areas:
+      "left select start right"
+      "dpad dpad actions actions";
+    align-items: center;
+    justify-items: center;
+  }
+
+  .shoulder-buttons,
+  .controls-row {
+    display: contents;
+  }
+
+  #btn-l {
+    grid-area: left;
+    width: 100%;
+    justify-self: stretch;
+  }
+
+  #btn-r {
+    grid-area: right;
+    width: 100%;
+    justify-self: stretch;
+  }
+
+  .control-group {
+    grid-area: dpad;
+    justify-self: center;
+  }
+
+  .action-buttons {
+    grid-area: actions;
+    width: auto;
+    justify-content: center;
+  }
+
+  .center-buttons {
+    display: contents;
+  }
+
+  #btn-select {
+    grid-area: select;
+  }
+
+  #btn-start {
+    grid-area: start;
+  }
+
+  .shoulder-btn {
+    min-height: 2.2rem;
+    padding: 0.28rem 0.58rem;
+  }
+
+  .small-btn {
+    min-width: 3.55rem;
+    min-height: 2.2rem;
+    padding: 0.34rem 0.58rem;
+  }
+
+  #btn-a {
+    margin-top: 0.55rem;
+  }
+
+  .utility-card {
+    max-height: min(8.25rem, 22dvh);
+    padding: 0.32rem;
+  }
+
+  .emulator-card .utility-panel {
+    grid-template-columns: minmax(7rem, 0.7fr) minmax(0, 1.3fr);
+    align-items: start;
+    gap: 0.5rem;
+  }
+
+  .emulator-card .utility-section {
+    gap: 0.28rem;
+  }
+
+  .emulator-card #emulator-controls {
+    gap: 0.34rem;
+  }
+
+  .emulator-card #emulator-controls button {
+    min-height: 1.8rem;
+    aspect-ratio: auto;
+    border-radius: 0.72rem;
+  }
+
+  .emulator-card .state-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.34rem;
+  }
+
+  .emulator-card .state-slot {
+    padding: 0.3rem;
+    gap: 0.2rem;
+    border-radius: 0.76rem;
+  }
+
+  .emulator-card .state-slot-head {
+    display: flex;
+    gap: 0.24rem;
+    justify-content: space-between;
+  }
+
+  .emulator-card .state-slot-name {
+    font-size: 0.72rem;
+  }
+
+  .emulator-card .state-slot-status {
+    font-size: 0.6rem;
+  }
+
+  .emulator-card .state-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.24rem;
+  }
+
+  .emulator-card .state-actions button {
+    min-height: 1.48rem;
+    padding: 0.22rem 0.3rem;
+    border-radius: 0.64rem;
+    font-size: 0.62rem;
+  }
+
+  .utility-card-head {
+    min-height: 1.55rem;
+  }
+}
+
+@media (max-width: 420px) {
+  :root {
+    --control-size: clamp(2.55rem, 12.8vw, 3.05rem);
+    --action-size: clamp(2.85rem, 14vw, 3.35rem);
+    --control-gap: 0.38rem;
+  }
+
+  .screen-card {
+    padding: 0.32rem;
+  }
+
+  .touch-controls {
+    grid-template-columns:
+      minmax(5.25rem, 1fr)
+      minmax(3.45rem, auto)
+      minmax(3.45rem, auto)
+      minmax(5.25rem, 1fr);
+  }
+
+  .key-hint {
+    font-size: 0.52rem;
+  }
+
+  .button-label {
+    font-size: 0.72rem;
+  }
+}
+
+@media (max-height: 620px) and (max-width: 780px) {
+  .screen-card {
+    gap: 0.38rem;
+  }
+
+  .touch-controls {
+    gap: 0.42rem;
+  }
+
+  .shoulder-btn {
+    min-height: 2.05rem;
+  }
+
+  .small-btn {
+    min-height: 1.7rem;
+  }
+
+  .screen-frame {
+    min-height: 0;
+  }
+
+  /* A low window, as with a web browser at 200 %: the page scrolls, and the
+     screen of the game does not lie on the buttons. */
+  body {
+    overflow: auto;
+  }
+
+  .shell,
+  body[data-emulator-host-mode="embedded"] .shell {
+    height: auto;
+  }
+}

@@ -29,6 +29,15 @@ impl Artifact {
         &self,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<fs::File, String> {
+        self.held_cancellable_by(cancelled, sha256_of)
+    }
+    /// The same with the caller's SHA-256. A model's weights are some GB, and the Runtime's
+    /// version of `sha2` reads them with the instructions of an ARM processor.
+    pub fn held_cancellable_by(
+        &self,
+        cancelled: &std::sync::atomic::AtomicBool,
+        sha256: fn(&mut dyn Read) -> std::io::Result<[u8; 32]>,
+    ) -> Result<fs::File, String> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -44,9 +53,9 @@ impl Artifact {
         {
             return Err("engine start refused: unsafe artifact".into());
         }
-        let mut hash = Sha256::new();
-        hash_cancellable(&mut file, &mut hash, cancelled)?;
-        if format!("sha256:{:x}", hash.finalize()) != self.digest {
+        let digest = sha256(&mut Cancellable(&mut file, cancelled));
+        let digest = digest.map_err(|error| error.to_string())?;
+        if format!("sha256:{}", hex::encode(digest)) != self.digest {
             return Err("engine start refused: changed artifact digest".into());
         }
         let now = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
@@ -73,26 +82,28 @@ impl Artifact {
     }
 }
 
-fn hash_cancellable(
-    reader: &mut impl Read,
-    hash: &mut Sha256,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<(), String> {
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("engine ensure refused: launch cancelled".into());
+/// Reads until the start is cancelled.
+struct Cancellable<'a, R>(&'a mut R, &'a std::sync::atomic::AtomicBool);
+
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.load(std::sync::atomic::Ordering::Acquire) {
+            let refusal = "engine ensure refused: launch cancelled";
+            return Err(std::io::Error::other(refusal));
         }
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
-        if count == 0 {
-            return Ok(());
-        }
-        hash.update(&buffer[..count]);
+        let count = self.0.read(buffer)?;
         #[cfg(feature = "test-hooks")]
-        test_hooks::after_chunk(&buffer[..count]);
+        if count > 0 {
+            test_hooks::after_chunk(&buffer[..count]);
+        }
+        Ok(count)
     }
+}
+
+fn sha256_of(file: &mut dyn Read) -> std::io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    std::io::copy(file, &mut hash)?;
+    Ok(hash.finalize().into())
 }
 
 fn safe_name(name: &str) -> bool {
@@ -467,11 +478,40 @@ mod r24_tests {
             cancelled: &cancelled,
             reads: 0,
         };
-        assert!(
-            hash_cancellable(&mut reader, &mut Sha256::new(), &cancelled)
-                .unwrap_err()
-                .contains("cancelled")
-        );
+        assert!(sha256_of(&mut Cancellable(&mut reader, &cancelled))
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled"));
         assert_eq!(reader.reads, 1);
+    }
+
+    /// A signal in the middle of a read does not refuse a start, and it does not hide a Stop.
+    #[test]
+    fn an_interrupted_read_goes_on_and_still_sees_a_cancellation() {
+        struct Interrupted<'a>(&'a [u8], bool, Option<&'a AtomicBool>);
+        impl Read for Interrupted<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    if let Some(cancelled) = self.2 {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let first = self.0.len().min(1);
+                self.0.read(&mut bytes[..first])
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut reader = Interrupted(b"abc", false, None);
+        let digest = sha256_of(&mut Cancellable(&mut reader, &cancelled)).unwrap();
+        assert_eq!(digest[..], Sha256::digest(b"abc")[..]);
+        let mut reader = Interrupted(b"abc", false, Some(&cancelled));
+        let refusal = sha256_of(&mut Cancellable(&mut reader, &cancelled)).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "engine ensure refused: launch cancelled"
+        );
+        assert_eq!(reader.0, b"abc");
     }
 }

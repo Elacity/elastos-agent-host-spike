@@ -20,12 +20,19 @@ elastos-runtime = { path = "../elastos-runtime" }
 elastos-bundle-identity = { path = "../elastos-bundle-identity" }
 elastos-common = { path = "../elastos-common" }
 elastos-module-record = { path = "../elastos-module-record" }
+elastos-number = { path = "../elastos-number" }
+elastos-webspace = { path = "../elastos-webspace" }
+elastos-fixed-host = { path = "../elastos-fixed-host" }
 elastos-namespace = { path = "../elastos-namespace" }
+elastos-abilities = { path = "../elastos-abilities" }
+elastos-photo = { path = "../elastos-photo" }
 elastos-storage = { path = "../elastos-storage" }
 elastos-compute = { path = "../elastos-compute" }
 elastos-tls = { path = "../elastos-tls" }
 elastos-identity = { path = "../elastos-identity" }
+elastos-home-desk = { path = "../elastos-home-desk" }
 elastos-wallet-contract = { path = "../elastos-wallet-contract" }
+elastos-phone-wallet = { path = "../elastos-phone-wallet" }
 elastos-protected-content-runtime = { path = "../elastos-protected-content-runtime" }
 elastos-protected-content-rights = { path = "../elastos-protected-content-rights" }
 # Promoted from dev-dependencies for ONE item: `framed_chunk_ranges_v1`, the
@@ -49,6 +56,8 @@ elastos-model-contract = { path = "../elastos-model-contract" }
 # HTTP server
 axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
+# Home's own services call the functions of Home's pages without a connection.
+tower = { version = "0.5", features = ["util"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 
 # TLS. aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
@@ -79,6 +88,8 @@ wasmparser = "=0.254.2"
 wasm-encoder = "=0.254.2"
 # Encoder already in elastos/Cargo.lock. A different wit-component version is a new package.
 wit-component = "=0.247.0"
+# The parser that this encoder already brings, to name the interfaces of an app in C.
+wit-parser = "=0.247.0"
 
 # Async trait support
 async-trait = "0.1"
@@ -99,6 +110,8 @@ memchr = "2"
 rand = "0.8"
 subtle = "2.6"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
+# For a person's files: rustls brings it anyway, and it uses the processor of ARM machines too.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 zeroize = "1"
 hkdf = "0.12"
 argon2 = "0.5"
@@ -159,6 +172,7 @@ custody-provider = { path = "../../../capsules/custody-provider", optional = tru
 
 [build-dependencies]
 base64 = "0.22"
+flate2 = "1.0"
 sha2 = "0.10"
 url = "2.5"
 
@@ -180,11 +194,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 protected-content-protect-provider = { path = "../../../capsules/protected-content-protect-provider" }
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3.10"
-tower = { version = "0.5", features = ["util"] }
 # Test fixtures only: turns component text into bytes.
 wat = "=1.254.2"
 elastos-auth = { path = "../elastos-auth" }
-elastos-common = { path = "../elastos-common", features = ["test-fixtures", "test-hooks"] }
+# Compiled for the example module that checks the Home which loads it.
+elastos-home-proof = { path = "../elastos-home-proof" }
+elastos-phone-wallet = { path = "../elastos-phone-wallet", features = ["test-fixtures"] }
+elastos-common = { path = "../elastos-common", features = ["test-fixtures", "test-hooks", "test-programs"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
 x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
@@ -207,7 +223,10 @@ objc2 = "0.6"
 elastos-provider-fence = { path = "../elastos-provider-fence", features = ["test-hooks"] }
 
 [target.'cfg(unix)'.dependencies]
+elastos-commands = { path = "../elastos-commands" }
+elastos-person-parcel = { path = "../elastos-person-parcel" }
 elastos-crosvm = { path = "../elastos-crosvm" }
+elastos-household = { path = "../elastos-household" }
 localhost-provider = { path = "../../capsules/localhost-provider" }
 # Safe process, signal and lock calls (ADV-04); exact pin at the locked version (rust-dkms rule 4).
 # Unix only, like every other nix dependency in the workspace (P2-11 Windows build).

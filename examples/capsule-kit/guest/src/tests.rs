@@ -434,6 +434,10 @@ fn every_refusal_names_the_app_and_maps_to_its_bus_error() {
         ),
         (call(CallError::Bus(failure(BusFailure::Denied))), "denied"),
         (
+            call(CallError::Bus(failure(BusFailure::Conflict))),
+            "conflict",
+        ),
+        (
             call(CallError::Bus(failure(BusFailure::NotFound))),
             "not_found",
         ),
@@ -473,6 +477,7 @@ fn every_refusal_names_the_app_and_maps_to_its_bus_error() {
             BusFailure::Invalid(m) => ("invalid", m),
             BusFailure::Unavailable(m) => ("unavailable", m),
             BusFailure::Timeout(m) => ("timeout", m),
+            BusFailure::Conflict(m) => ("conflict", m),
             BusFailure::Internal(m) => ("internal", m),
         };
         assert_eq!(mapped, (kind, message), "{refusal:?}");

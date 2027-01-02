@@ -1133,8 +1133,11 @@ def verify_release_provenance(policy, manifest, records, root_fd, fetch, scratch
         require(sha256(data) == records[name]["sha256"] and json_bytes(parse_json(data)) == derived,
                 "release components differ from attested inputs: " + name)
     for platform, descriptor in manifest["release"]["platforms"].items():
-        name = f"elastos-{platform}"
-        require(name in records and descriptor["binary"]["sha256"] == records[name]["sha256"], "release Runtime differs from attested platform")
+        programs = {f"elastos-{platform}": descriptor["binary"]}
+        if "glibc" in descriptor:
+            programs[f"elastos-{platform}-glibc"] = descriptor["glibc"]["binary"]
+        for name, program in programs.items():
+            require(name in records and program["sha256"] == records[name]["sha256"], "release Runtime differs from attested platform")
     return approval
 
 
@@ -1474,9 +1477,16 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
             require(value, "empty descriptor refused")
             for child in value.values():
                 refs(child)
-    for platform in platforms.values():
-        require(type(platform) is dict and set(platform) == {"binary", "components"}, "platform fields refused")
-        refs(platform)
+    for name, platform in platforms.items():
+        require(type(platform) is dict and set(platform) - {"glibc"} == {"binary", "components"}, "platform fields refused")
+        refs({"binary": platform["binary"], "components": platform["components"]})
+        if "glibc" in platform:
+            # The second Runtime of a Linux platform, for systems with at least this C library.
+            second = platform["glibc"]
+            require(name.endswith("-linux") and type(second) is dict and set(second) == {"min_version", "binary"}
+                    and type(second["min_version"]) is str
+                    and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", second["min_version"]), "platform fields refused")
+            refs(second["binary"])
     # Component/capsule records must also be bound by a snapshotted JSON manifest.
     capsule_records = {}
     agent_apps = {}

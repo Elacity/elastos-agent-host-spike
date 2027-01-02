@@ -9,13 +9,13 @@
   --muted: rgba(245, 247, 250, 0.7);
   --brand: #f6921a;
   --brand-strong: #ffb457;
-  --brand-focus: rgba(246, 146, 26, 0.55);
+  --brand-focus: var(--el-focus);
   --brand-border: rgba(246, 146, 26, 0.72);
   --brand-ring: rgba(246, 146, 26, 0.24);
   --shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
   --shadow-soft: 0 12px 28px rgba(0, 0, 0, 0.22);
   /* Home's own landscape. The colours stand in until the picture is there. */
-  --home-landscape: url("/apps/home-gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
+  --home-landscape: url("/apps/home/gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
 }
 
 * {
@@ -63,14 +63,6 @@ button {
 
 img {
   display: block;
-}
-
-.hide-scrollbar {
-  scrollbar-width: none;
-}
-
-.hide-scrollbar::-webkit-scrollbar {
-  display: none;
 }
 
 .home-host-shell {
@@ -123,7 +115,7 @@ body[data-home-shell="alternate"] {
 
 .home-arrival-check {
   position: relative;
-  margin: -26px 0 0 68px;
+  margin-block: -26px 0; margin-inline: 68px 0;
 }
 
 #home-arrival h1 {
@@ -156,7 +148,7 @@ body[data-home-shell="alternate"] {
 .home-arrival-bar::before {
   content: "";
   position: absolute;
-  inset: 0 60% 0 0;
+  inset-block: 0; inset-inline: 0 60%;
   border-radius: 4px;
   background: #fff;
   animation: home-arrival-moves 1.4s ease-in-out infinite alternate;
@@ -167,7 +159,7 @@ body[data-home-shell="alternate"] {
 }
 
 @keyframes home-arrival-moves {
-  to { transform: translateX(150%); }
+  to { transform: translateX(calc(150% * var(--el-side, 1))); }
 }
 
 @media (max-width: 720px) {
@@ -229,6 +221,18 @@ body[data-home-shell="alternate"] {
   pointer-events: auto;
 }
 
+/* Keep both delays when the shared reduced-motion rule shortens animations.
+   At 20 seconds the reload link replaces the opening message. */
+@media (prefers-reduced-motion: reduce) {
+  #home-opening > :first-child {
+    animation: home-opening-says 0s 2s forwards, home-opening-hides 0s 20s forwards !important;
+  }
+
+  #home-opening > :last-child {
+    animation-delay: 20s !important;
+  }
+}
+
 #home-opening a {
   color: inherit;
   font-weight: 600;
@@ -236,6 +240,10 @@ body[data-home-shell="alternate"] {
 
 @keyframes home-opening-says {
   from, to { visibility: visible; }
+}
+
+@keyframes home-opening-hides {
+  from, to { visibility: hidden; }
 }
 
 .home-unlock {
@@ -371,7 +379,9 @@ body[data-home-shell="alternate"] {
 .home-unlock .home-unlock-time {
   margin: 6px 0 0;
   color: #f5f5f7;
-  font-size: clamp(72px, 12.5vw, 112px);
+  /* "10:58 AM" stands in one line, also on a small phone. */
+  font-size: clamp(56px, max(12.5vw, min(16.5vw, 72px)), 112px);
+  white-space: nowrap;
   font-weight: 500;
   letter-spacing: 0;
   line-height: 0.94;
@@ -611,7 +621,7 @@ body[data-home-shell="alternate"] {
   gap: 12px;
   margin-top: 20px;
   color: #a9b0bb;
-  text-align: left;
+  text-align: start;
 }
 
 .home-unlock .home-unlock-next[hidden] {
@@ -670,6 +680,17 @@ body[data-home-shell="alternate"] {
 
 .home-unlock-input[hidden] {
   display: none;
+}
+
+/* The words of a field stand with it, clear of the field above. */
+.home-unlock-card label:not([hidden]) {
+  display: block;
+  margin-top: 22px;
+  font-size: 14px;
+}
+
+.home-unlock-card label + .home-unlock-input {
+  margin-top: 8px;
 }
 
 .home-unlock-input::placeholder {
@@ -733,9 +754,8 @@ body[data-home-shell="alternate"] {
   display: none;
 }
 
-#home-transaction, #home-web-access { margin: auto; max-height: 90dvh; color: var(--text); }
-#home-transaction::backdrop, #home-web-access::backdrop { background: rgba(0,0,0,.68); }
-#home-transaction #transaction-fields { white-space: pre-wrap; text-align: left; overflow-wrap: anywhere; user-select: text; }
+#home-web-access, .home-outside-copy { margin: auto; max-height: 90dvh; color: var(--text); }
+#home-web-access::backdrop, .home-outside-copy::backdrop { background: rgba(0,0,0,.68); }
 #home-web-access-hosts { margin: 12px 0; padding: 0; list-style: none; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
 .home-prompt-card {
   width: min(390px, 100%);
@@ -747,6 +767,24 @@ body[data-home-shell="alternate"] {
   background: #1c1c1e;
   box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.62);
   text-align: center;
+}
+
+.home-media-player {
+  width: min(960px, 100%);
+}
+
+.home-media-player video,
+.home-media-player audio {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  margin: 18px 0;
+}
+
+.home-outside-copy h1 {
+  font-size: 22px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 
 .home-prompt-eyebrow {
@@ -790,7 +828,7 @@ body[data-home-shell="alternate"] {
   color: var(--text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 13px;
-  text-align: left;
+  text-align: start;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -819,6 +857,74 @@ body[data-home-shell="alternate"] {
   margin-top: 24px;
 }
 
+/* Home keys and its second sheet: one field or one choice on each line. */
+#home-keys p,
+#home-key-choice p {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+#home-keys label,
+#home-key-choice label {
+  display: block;
+  margin-top: 16px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: start;
+}
+
+#home-keys [hidden],
+#home-key-choice [hidden] {
+  display: none;
+}
+
+/* 16 px keeps a phone from zooming into the field. */
+#home-keys input[type="password"],
+#home-key-choice input[type="password"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 0 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 16px;
+}
+
+#home-keys input[type="password"]:focus-visible,
+#home-key-choice input[type="password"]:focus-visible {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 2px;
+}
+
+#home-keys input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  margin-block: 0; margin-inline: 0 6px;
+  vertical-align: middle;
+  accent-color: var(--brand);
+}
+
+#home-keys .home-prompt-button,
+#home-key-choice .home-prompt-button {
+  margin: 18px 3px 0;
+}
+
+.home-keys-more {
+  margin-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.home-keys-more:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
 .home-prompt-button {
   min-height: 44px;
   padding: 0 18px;
@@ -845,8 +951,73 @@ body[data-home-shell="alternate"] {
   outline-offset: 3px;
 }
 
+/* Home's own question for a payment, a signature or a key. The whole of it
+   scrolls as one, so nothing that is signed stands in a box of its own, and the
+   buttons come after its end. */
+.home-question {
+  width: min(560px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 24px 24px max(24px, env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 18px;
+  background: #1c1c1e;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.home-question::backdrop { background: rgba(0, 0, 0, 0.68); }
+.home-question h2 { margin: 0 0 12px; font-size: 22px; line-height: 1.2; outline: none; }
+.home-question h3 { margin: 18px 0 6px; font-size: 14px; }
+.home-question p { margin: 8px 0; }
+.home-question dl { display: grid; grid-template-columns: minmax(90px, max-content) 1fr; gap: 6px 14px; margin: 8px 0; }
+.home-question dt { color: var(--muted); }
+.home-question dd { margin: 0; user-select: text; }
+.home-question-warning { padding: 10px 12px; border-radius: 10px; background: rgba(255, 176, 32, 0.16); }
+.home-question-long, .home-question-secret {
+  display: block;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.home-question label { display: grid; gap: 6px; margin: 12px 0; color: var(--muted); }
+.home-question textarea, .home-question input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+.home-question-status:empty { display: none; }
+.home-question-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.home-question-choices { display: grid; flex: 1 0 100%; gap: 8px; }
+.home-question-choices:empty { display: none; }
+.home-question-buttons .home-prompt-button:not(.home-question-yes, .home-question-danger) {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+}
+.home-question-buttons .home-question-danger { background: #ff6961; }
+
+@media (max-width: 480px) {
+  .home-question dl { grid-template-columns: 1fr; gap: 0; }
+  .home-question dd { margin-bottom: 8px; }
+  .home-question-buttons .home-prompt-button { flex: 1 1 100%; }
+}
+
 /* The passphrase sheet. A new Home shows nothing but its landscape behind it. */
-:is(#home-keys, #home-passphrase) {
+:is(#home-keys, #home-passphrase, #home-opens-itself) {
   margin: auto;
   width: min(400px, calc(100% - 32px));
   max-height: calc(100dvh - 24px);
@@ -854,19 +1025,19 @@ body[data-home-shell="alternate"] {
   color: var(--text);
 }
 
-:is(#home-keys, #home-passphrase)::backdrop {
+:is(#home-keys, #home-passphrase, #home-opens-itself)::backdrop {
   background: rgba(0, 0, 0, 0.28);
 }
 
 #home-keys.keys-first::backdrop {
-  background: url("/apps/home-gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
+  background: url("/apps/home/gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
 }
 
-:is(#home-keys, #home-passphrase) [hidden] {
+:is(#home-keys, #home-passphrase, #home-opens-itself) [hidden] {
   display: none;
 }
 
-:is(#home-keys, #home-passphrase) p {
+:is(#home-keys, #home-passphrase, #home-opens-itself) p {
   margin: 10px 0 0;
   color: #a9b0bb;
   font-size: 14px;
@@ -874,13 +1045,13 @@ body[data-home-shell="alternate"] {
   text-wrap: pretty;
 }
 
-:is(#home-keys, #home-passphrase) p:empty {
+:is(#home-keys, #home-passphrase, #home-opens-itself) p:empty {
   display: none;
 }
 
 .keys-part {
   margin-top: 20px;
-  text-align: left;
+  text-align: start;
 }
 
 .keys-part label {
@@ -896,7 +1067,7 @@ body[data-home-shell="alternate"] {
 }
 
 .keys-label button {
-  margin: -14px -8px -14px 0;
+  margin-block: -14px; margin-inline: 0 -8px;
   padding: 14px 8px;
   border-radius: 8px;
   color: #8fb0ff;
@@ -911,7 +1082,7 @@ body[data-home-shell="alternate"] {
 }
 
 #keys-note {
-  text-align: left;
+  text-align: start;
 }
 
 #keys-kit {
@@ -923,7 +1094,7 @@ body[data-home-shell="alternate"] {
   padding: 14px;
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.05);
-  text-align: left;
+  text-align: start;
 }
 
 .keys-kit-mark {
@@ -972,7 +1143,7 @@ body[data-home-shell="alternate"] {
 #keys-ready {
   flex: 1;
   min-width: 0;
-  padding: 14px 4px 14px 16px;
+  padding-block: 14px; padding-inline: 16px 4px;
   font-size: 16px;
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -1015,9 +1186,9 @@ body[data-home-shell="alternate"] {
   flex: 1;
   min-width: 0;
   min-height: 50px;
-  padding: 0 4px 0 16px;
+  padding-block: 0; padding-inline: 16px 4px;
   border: 0;
-  outline: 0;
+  --el-focus-ring: 0 none;
   background: none;
   color: var(--text);
   font-size: 16px;
@@ -1044,7 +1215,7 @@ body[data-home-shell="alternate"] {
 }
 
 #keys-count {
-  text-align: left;
+  text-align: start;
 }
 
 .keys-bar {
@@ -1075,7 +1246,7 @@ body[data-home-shell="alternate"] {
   font-weight: 600;
 }
 
-#home-keys form > .keys-quiet {
+:is(#home-keys, #home-passphrase) form > .keys-quiet {
   width: auto;
   min-height: 44px;
   margin-top: 8px;
@@ -1103,7 +1274,7 @@ body[data-home-shell="alternate"] {
   line-height: 1.5;
 }
 
-:is(#home-keys, #home-passphrase) form > button {
+:is(#home-keys, #home-passphrase, #home-opens-itself) form > button {
   width: 100%;
   min-height: 50px;
   margin-top: 18px;
@@ -1111,23 +1282,23 @@ body[data-home-shell="alternate"] {
   font-weight: 700;
 }
 
-:is(#home-keys, #home-passphrase) form > button + button {
+:is(#home-keys, #home-passphrase, #home-opens-itself) form > button + button {
   margin-top: 10px;
 }
 
-:is(#home-keys, #home-passphrase) form > button:not([type]) {
+:is(#home-keys, #home-passphrase, #home-opens-itself) form > button:not([type]) {
   background: var(--el-accent);
   color: var(--el-accent-ink);
 }
 
-:is(#home-keys, #home-passphrase) form > button:not([type]):disabled {
+:is(#home-keys, #home-passphrase, #home-opens-itself) form > button:not([type]):disabled {
   background: rgba(255, 255, 255, 0.1);
   color: rgba(245, 247, 250, 0.6);
   opacity: 1;
 }
 
 @media (max-width: 720px) {
-  :is(#home-keys, #home-passphrase) {
+  :is(#home-keys, #home-passphrase, #home-opens-itself) {
     padding: 26px 22px 24px;
   }
 }
@@ -1171,7 +1342,7 @@ body[data-home-shell="alternate"] {
 
 .keys-face .keys-field {
   margin: 0;
-  padding-right: 50px;
+  padding-inline-end: 50px;
   border-color: rgba(255, 255, 255, 0.22);
   border-radius: 999px;
   background: rgba(16, 20, 28, 0.6);
@@ -1179,13 +1350,13 @@ body[data-home-shell="alternate"] {
 }
 
 .keys-face .keys-field input {
-  padding-left: 20px;
+  padding-inline-start: 20px;
 }
 
 #home-keys.keys-face form > button:not([type]) {
   position: absolute;
   top: 4px;
-  right: 4px;
+  inset-inline-end: 4px;
   width: 46px;
   min-height: 46px;
   margin: 0;
@@ -1211,7 +1382,7 @@ body[data-home-shell="alternate"] {
   padding: 13px 16px;
   border-radius: 16px;
   background: rgba(16, 20, 28, 0.78);
-  text-align: left;
+  text-align: start;
   text-shadow: none;
 }
 
@@ -1254,7 +1425,7 @@ body[data-home-shell="alternate"] {
   gap: 14px;
   width: max-content;
   max-width: calc(100% - 24px);
-  padding: 6px 6px 6px 18px;
+  padding-block: 6px; padding-inline: 18px 6px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 999px;
   background: #1c1c1e;
@@ -1276,6 +1447,191 @@ body[data-home-shell="alternate"] {
 
 .home-update-bar > button[hidden] {
   display: none;
+}
+
+/* "Your Home is not answering" (home-link-status.js): over the open page, and
+   as the page that a device keeps (away.html). It gives way to a Home sheet
+   and to the sign-in, which speak for themselves. */
+.home-away {
+  position: fixed;
+  inset: 0;
+  z-index: 206000;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 32px;
+  overflow: auto;
+  padding: max(24px, env(safe-area-inset-top, 0px)) 16px max(24px, env(safe-area-inset-bottom, 0px));
+  background: rgba(5, 6, 8, 0.56);
+  animation: home-unlock-fade 180ms ease-out both;
+}
+
+.home-away[hidden],
+.home-away [hidden],
+.home-host-shell:has(> .home-unlock:not([hidden]), > .home-prompt:not([hidden])) > .home-away {
+  display: none;
+}
+
+.home-away-page {
+  min-height: 100dvh;
+}
+
+.home-away-ground {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.home-away-page .home-away {
+  background:
+    radial-gradient(ellipse at 50% 42%, rgba(5, 6, 8, 0.2), rgba(5, 6, 8, 0.52) 62%, rgba(5, 6, 8, 0.72));
+}
+
+.home-away-logo {
+  width: 132px;
+  height: auto;
+}
+
+.home-away-card {
+  width: min(440px, 100%);
+  padding: 32px 34px 28px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 20px;
+  background: rgba(28, 28, 30, 0.96);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+  text-align: center;
+}
+
+.home-away-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.14;
+  text-wrap: balance;
+}
+
+.home-away-lead {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+
+.home-away-sides {
+  margin: 18px 0 0;
+  border-block: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.home-away-side {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 0;
+  text-align: start;
+}
+
+.home-away-side + .home-away-side {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.home-away-side svg {
+  width: 1em;
+  height: 1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.home-away-picture {
+  display: grid;
+  flex: 0 0 44px;
+  height: 44px;
+  place-items: center;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 23px;
+}
+
+.home-away-words {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.home-away-words b {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.home-away-words span {
+  color: var(--muted);
+}
+
+.home-away-mark {
+  display: grid;
+  color: var(--brand-strong);
+  font-size: 21px;
+}
+
+.home-away-mark[data-fine="true"] {
+  color: var(--el-ok);
+}
+
+.home-away-looking {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin: 20px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.home-away-pulse {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--brand-strong);
+  box-shadow: 0 0 0 5px rgba(255, 180, 87, 0.2);
+  animation: home-away-pulse 2s ease-in-out infinite;
+}
+
+@keyframes home-away-pulse {
+  50% { box-shadow: 0 0 0 8px rgba(255, 180, 87, 0.08); }
+}
+
+.home-away-stays {
+  margin: 16px 0 0;
+  color: rgba(245, 247, 250, 0.86);
+  font-size: 14px;
+  line-height: 1.45;
+  text-wrap: balance;
+}
+
+.home-away-aside {
+  margin-top: 20px;
+}
+
+@media (max-width: 480px) {
+  .home-away-card {
+    padding: 26px 22px 24px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-away,
+  .home-away-pulse {
+    animation: none;
+  }
 }
 
 .home-update-bar[hidden],
@@ -1436,15 +1792,6 @@ body[data-home-shell="alternate"] {
   background: var(--home-landscape);
 }
 
-body[data-home-shell="resolving"] .active-shell-root,
-body[data-home-gui="dormant"] .active-shell-root,
-html[data-home-shell-boot="alternate"] .active-shell-root,
-html[data-home-shell-hint="alternate"] .active-shell-root,
-body[data-home-shell="alternate"] .active-shell-root {
-  inset: 0;
-  z-index: 190000;
-}
-
 .active-shell-root[hidden] {
   display: none;
 }
@@ -1453,12 +1800,13 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   display: block !important;
 }
 
-.active-shell-frame {
-  display: block;
-  width: 100%;
-  height: 100%;
-  border: 0;
+/* The desktop. What lies over what in it stays in it. */
+.home-desk-place {
   background: var(--home-landscape);
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  isolation: isolate;
 }
 
 .shell-host-recovery {
@@ -1514,7 +1862,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   color: rgba(255, 255, 255, 0.78);
   font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   white-space: pre-wrap;
-  text-align: left;
+  text-align: start;
 }
 
 .shell-host-recovery-detail[hidden] {
@@ -1546,6 +1894,55 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   color: var(--text);
 }
 
+.home-settings {
+  position: fixed;
+  inset: 0;
+  z-index: 197000;
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) var(--home-keyboard-inset, 0px) env(safe-area-inset-left);
+  background: var(--el-bg);
+  color: var(--el-text);
+}
+
+.home-settings[hidden] {
+  display: none;
+}
+
+.home-settings-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding-inline: 16px;
+}
+
+.home-settings-bar h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.home-settings > p {
+  margin: 16px;
+}
+
+.home-settings-page {
+  flex: 1;
+  min-height: 0;
+}
+
+.home-settings-failed {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  justify-items: start;
+}
+
+.home-settings-failed button {
+  min-height: 44px;
+}
+
 .shell-host-recovery-button:disabled {
   cursor: not-allowed;
   opacity: 0.46;
@@ -1558,9 +1955,11 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 .home-publisher-fingerprint { font-variant-numeric: tabular-nums; }
 .home-publisher-fingerprint, .home-publisher-did { overflow-wrap: anywhere; }
 
-.home-publisher-manage { position: fixed; right: 16px; bottom: 72px; z-index: 195000; }
+.home-publisher-manage { position: fixed; inset-inline-end: 16px; bottom: 72px; z-index: 195000; }
 
-.home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > .home-publisher-manage {
+/* It stands on the bare Desktop. A window, Assistant beside it or a panel has that place for itself. */
+.home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden]),
+  .window:not(.hidden), .desk-rail[data-shown="true"], .desk-panel) > .home-publisher-manage {
   display: none;
 }
 
@@ -1585,6 +1984,8 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 /* A question that the app has open lies over every prompt and takes each press, so
    it stays in sight until it is answered. A locked Home shows nothing of an app. */
 #home-v2-frame[hidden],
+#home-v2-frame[data-behind="true"],
+#home-v2-frame[data-behind="true"] + #home-v2-frame-status,
 .home-host-shell:has(> .home-unlock:not([hidden])) > #home-v2-frame,
 .home-host-shell:has(.shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame:not(:has(dialog[open])),
 .home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame-status {
@@ -1603,7 +2004,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 #home-v2-frame > [data-frame-part="close"] {
   position: absolute;
   top: 12px;
-  right: 12px;
+  inset-inline-end: 12px;
   z-index: 1;
   margin: 0;
 }
@@ -1615,7 +2016,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   gap: 6px;
   min-width: 44px;
   min-height: 44px;
-  margin: 8px 8px 0 0;
+  margin-block: 8px 0; margin-inline: 0 8px;
   padding: 0 16px;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
@@ -1753,24 +2154,29 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   font-size: 13px;
 }
 
+/* The code that People shows is an ID: a person reads and selects the whole of it. */
+#home-v2-frame[data-app="people"] pre {
+  white-space: pre-wrap;
+}
+
 :is(#home-v2-frame, #home-view-frame) blockquote {
   margin: 12px 0;
   padding-inline-start: 14px;
   border-inline-start: 3px solid var(--line-strong);
 }
 
-/* A picture of an app lies in a page of its own, without any rights. */
-:is(#home-v2-frame, #home-view-frame) iframe {
-  display: block;
-  margin: 12px 0;
-  border: 0;
-  background: #fff;
-}
+/* A picture that an app shows. What is clear in it stands on white. */
 :is(#home-v2-frame, #home-view-frame) img {
   display: block;
   max-width: 100%;
   height: auto;
   border-radius: 12px;
+}
+:is(#home-v2-frame, #home-view-frame) img[data-frame-part="media"] {
+  margin: 12px 0;
+  border-radius: 0;
+  object-fit: cover;
+  background: #fff;
 }
 
 /* A view that is a sealed app fills Home. Its words keep a readable width. */
@@ -1781,12 +2187,6 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   padding: calc(env(safe-area-inset-top, 0px) + 24px) max(24px, calc(50% - 380px))
     max(env(safe-area-inset-bottom, 0px) + 24px, var(--home-keyboard-inset, 0px) + 12px);
   color: var(--text);
-}
-
-/* The empty desktop frame gives its place to the view. It keeps its size while
-   the desktop loads, so the desktop is laid out once. */
-.active-shell-root:has(> #home-view-frame:not([hidden])) > .active-shell-frame {
-  display: none;
 }
 
 #home-view-frame > h2 {
@@ -1807,7 +2207,7 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 }
 
 #home-view-frame :is(th, td) {
-  padding: 8px 12px 8px 0;
+  padding-block: 8px; padding-inline: 0 12px;
   border-bottom: 1px solid var(--line);
   text-align: start;
   vertical-align: top;
@@ -1829,6 +2229,19 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
    scanned. */
 #home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > :is(h3, p) {
   text-align: center;
+}
+
+/* What does not fit is reached by moving the panel. Its lower edge fades there,
+   so that nobody takes a line that goes on below for one that is cut off. */
+#home-v2-frame::after {
+  content: "";
+  position: sticky;
+  bottom: -20px;
+  display: block;
+  height: 24px;
+  margin: -4px -24px -20px;
+  background: linear-gradient(transparent, #16181d);
+  pointer-events: none;
 }
 
 /* Below Close, which lies over the panel's corner. */
@@ -1862,15 +2275,17 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   display: grid;
   justify-items: center;
   gap: 8px;
-  margin-block: 20px;
+  margin-block: 12px;
 }
 
 #home-v2-frame .home-invite-card {
   display: grid;
   gap: 8px;
   box-sizing: border-box;
+  /* On a lower screen the picture is smaller, so that the way to the contacts
+     is in sight. A phone reads it from 160 pixels on. */
   width: min(300px, 100%);
-  padding: 20px 24px 24px;
+  padding: 14px 24px 16px;
   border-radius: 24px;
   background: #fff;
   color: #14161a;
@@ -1903,7 +2318,8 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 }
 
 #home-v2-frame .home-invite-card img {
-  width: 100%;
+  justify-self: center;
+  width: clamp(160px, 23dvh, 252px);
   border-radius: 0;
   image-rendering: pixelated;
 }
@@ -1922,6 +2338,34 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   text-align: start;
 }
 
+/* On a lower desk the field for an invite and the way to the contacts stand
+   beside the card, so that all of it is in sight. */
+@media (min-width: 700px) and (max-height: 840px) and (min-height: 501px) {
+  #home-v2-frame > [data-frame-part="body"]:has(> .home-invite) {
+    display: grid;
+    grid-template-columns: 300px minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto 1fr;
+    column-gap: 32px;
+    align-items: start;
+    justify-items: start;
+  }
+
+  #home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > :is(h3, h3 + p) {
+    grid-column: 1 / -1;
+    justify-self: center;
+  }
+
+  #home-v2-frame > [data-frame-part="body"] > .home-invite {
+    grid-row: 3 / span 3;
+  }
+
+  #home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > :is(form, .home-invite ~ p) {
+    justify-self: stretch;
+    margin-top: 24px;
+    text-align: start;
+  }
+}
+
 /* The phone list of docs/HOME_MOBILE.md. */
 @media (max-width: 640px), (max-width: 1100px) and (max-height: 500px) and (pointer: coarse) {
   #home-v2-frame {
@@ -1929,6 +2373,23 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
     width: calc(100% - 16px);
     max-height: calc(100dvh - env(safe-area-inset-top, 0px) - max(env(safe-area-inset-bottom, 0px) + 72px, var(--home-keyboard-inset, 0px) + 8px) - 8px);
     padding: 16px;
+  }
+
+  #home-v2-frame > [data-frame-part="body"]:has(> .home-invite) > h3 {
+    font-size: 20px;
+  }
+
+  #home-v2-frame .home-invite {
+    margin-block: 8px;
+  }
+
+  #home-v2-frame .home-invite-card img {
+    width: clamp(160px, 19dvh, 200px);
+  }
+
+  #home-v2-frame::after {
+    bottom: -16px;
+    margin: -8px -16px -16px;
   }
 }
 
@@ -1955,4 +2416,328 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 #home-view-frame-status:empty,
 #home-v2-frame-status[hidden] {
   display: none;
+}
+
+/* Home's own sheets over an app: its question, and the window for choosing a
+   file. They stand in the browser's top layer, so nothing of an app or of the
+   desktop lies over them. */
+.home-sheet {
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 28px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: #1c1d21;
+  color: var(--text);
+  text-align: center;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+}
+
+.home-sheet::backdrop {
+  background: rgba(5, 6, 8, 0.5);
+}
+
+.home-sheet h1 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  outline: none;
+  overflow-wrap: anywhere;
+}
+
+.home-sheet p {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.home-sheet svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.home-sheet-pair {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  margin-bottom: 20px;
+  color: var(--soft);
+}
+
+.home-sheet-app,
+.home-sheet-place {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+}
+
+.home-sheet-app {
+  background: linear-gradient(160deg, #ffd9a8, #f39a5c);
+  color: #7a3410;
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.home-sheet-place {
+  background: linear-gradient(160deg, #ffc46b, #f6921a);
+  color: #fff;
+}
+
+.home-sheet-place svg {
+  width: 32px;
+  height: 32px;
+}
+
+.home-sheet-answers {
+  display: grid;
+  gap: 10px;
+  margin-top: 24px;
+}
+
+.home-sheet-button {
+  min-height: 46px;
+  padding: 0 18px;
+  border: 1px solid color-mix(in srgb, var(--el-accent, #4f7fff) 55%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--el-accent, #4f7fff) 24%, transparent);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.home-sheet-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--el-accent, #4f7fff) 34%, transparent);
+}
+
+.home-sheet-button-main {
+  border-color: transparent;
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #fff);
+}
+
+.home-sheet-button-main:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--el-accent, #4f7fff) 86%, #fff);
+}
+
+.home-sheet-button-plain,
+.home-chooser-back,
+.home-chooser-foot .home-sheet-button:first-child {
+  border-color: var(--line);
+  background: var(--panel-soft);
+}
+
+.home-sheet-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.home-sheet :is(button, summary):focus-visible {
+  outline: 2px solid var(--el-accent, #4f7fff);
+  outline-offset: 2px;
+}
+
+.home-sheet .home-sheet-status {
+  min-height: 20px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.home-sheet-more {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.home-sheet-more summary {
+  display: inline-block;
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.home-sheet-more p {
+  font-size: 13px;
+}
+
+.home-sheet-more code {
+  display: block;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  text-align: start;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.home-chooser {
+  width: min(640px, calc(100vw - 32px));
+  text-align: start;
+}
+
+.home-chooser-where {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  margin-top: 18px;
+  color: var(--muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.home-chooser-back {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+
+.home-chooser-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-content: start;
+  gap: 12px;
+  height: min(380px, 46dvh);
+  margin-top: 10px;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.home-chooser-item {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  min-width: 0;
+  padding: 0;
+  border-radius: 14px;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.home-chooser-item:disabled {
+  cursor: default;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.home-chooser-face {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+}
+
+.home-chooser-face svg {
+  width: 34%;
+  height: 34%;
+}
+
+.home-chooser-face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.home-chooser-name {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.home-chooser-item[aria-selected="true"] .home-chooser-face {
+  box-shadow: 0 0 0 3px #1c1d21, 0 0 0 6px var(--el-accent, #4f7fff);
+}
+
+.home-chooser-item[aria-selected="true"] .home-chooser-face::after {
+  content: "✓";
+  position: absolute;
+  top: 8px;
+  inset-inline-end: 8px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--el-accent, #4f7fff);
+  color: var(--el-accent-ink, #fff);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.home-chooser-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+@media (max-width: 640px) {
+  .home-sheet {
+    width: calc(100vw - 16px);
+    max-width: none;
+    max-height: calc(100dvh - max(16px, env(safe-area-inset-top, 0px)) - 8px);
+    margin: auto 8px max(8px, env(safe-area-inset-bottom, 0px));
+    padding: 24px 20px 20px;
+    border-radius: 24px;
+  }
+
+  .home-chooser-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    height: 48dvh;
+  }
+
+  .home-chooser-foot .home-sheet-button {
+    flex: 1;
+  }
+}
+/* Home for everybody (docs/HOME_FOR_EVERYBODY.md): these pages are dark in
+   both looks, so the mark of the keyboard is the light one in both. */
+:root,
+:root[data-el-theme="light"] {
+  --el-focus: color-mix(in srgb, var(--el-accent) 50%, #ffffff);
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-el-theme="light"] {
+    --el-focus: #ffffff;
+    --muted: #e6e9ee;
+    --soft: #ced3db;
+    --line: rgba(255, 255, 255, 0.55);
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  :root[data-el-theme="light"] {
+    --el-focus: Highlight;
+  }
 }

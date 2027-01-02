@@ -78,8 +78,11 @@ def main():
     if action not in ('install', 'setup'):
         raise RuntimeError('Invalid Browser host action')
     payload = sys.stdin.buffer.read(MAX_HELPER_BYTES + 1)
+    # The Home user reads what this and the setup leave, and sudo adds that user's own umask.
+    os.umask(0o022)
     directory = trusted_directory(os.path.dirname(ROOT_HELPER), 0)
     try:
+        os.fchmod(directory, 0o755)
         verified = verified_copy(directory, os.path.basename(ROOT_HELPER), expected, payload, 0)
     finally:
         os.close(directory)

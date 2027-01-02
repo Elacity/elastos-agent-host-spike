@@ -214,16 +214,40 @@ pub(in crate::api::gateway) async fn wallet_inventory(
     response
 }
 
+fn removed_last_walletconnect_account(data: &serde_json::Value) -> bool {
+    let account = &data["account"];
+    account["connector_id"] == WALLET_WALLETCONNECT_CAPSULE_ID
+        && !account["revoked_at"].is_null()
+        && data["connector_accounts_remaining"] == 0
+}
+
+/// Both ways to a phone wallet end when its last address leaves Wallet.
+async fn after_wallet_answer(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    data: &serde_json::Value,
+) {
+    if cleanup_removed_walletconnect_account(&state.data_dir, data).is_err() {
+        tracing::warn!(
+            "WalletConnect session cleanup requires operator retry after account removal"
+        );
+    }
+    if removed_last_walletconnect_account(data) {
+        if let Err(error) = gateway_walletconnect::phone::end_with_addresses(state, authority).await
+        {
+            tracing::warn!(
+                "the WalletConnect phone is still connected after its removal: {error:#}"
+            );
+        }
+    }
+}
+
 fn cleanup_removed_walletconnect_account(
     data_dir: &FsPath,
     data: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let account = &data["account"];
-    if account["connector_id"] == WALLET_WALLETCONNECT_CAPSULE_ID
-        && !account["revoked_at"].is_null()
-        && data["connector_accounts_remaining"] == 0
-    {
-        let owner = account["principal_id"]
+    if removed_last_walletconnect_account(data) {
+        let owner = data["account"]["principal_id"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Removed account owner is missing"))?;
         gateway_walletconnect::clear_principal_storage(data_dir, owner)?;
@@ -246,11 +270,7 @@ pub(in crate::api::gateway) async fn runtime_wallet_data(
         .result
     {
         elastos_wallet_contract::WalletResultV2::Ok { data } => {
-            if cleanup_removed_walletconnect_account(&state.data_dir, &data).is_err() {
-                tracing::warn!(
-                    "WalletConnect session cleanup requires operator retry after account removal"
-                );
-            }
+            after_wallet_answer(state, authority, &data).await;
             Ok(data)
         }
         elastos_wallet_contract::WalletResultV2::Error { message, .. } => anyhow::bail!(message),
@@ -273,11 +293,7 @@ pub(in crate::api::gateway) async fn runtime_wallet_data_with_request_id(
         .result
     {
         elastos_wallet_contract::WalletResultV2::Ok { data } => {
-            if cleanup_removed_walletconnect_account(&state.data_dir, &data).is_err() {
-                tracing::warn!(
-                    "WalletConnect session cleanup requires operator retry after account removal"
-                );
-            }
+            after_wallet_answer(state, authority, &data).await;
             Ok(data)
         }
         elastos_wallet_contract::WalletResultV2::Error { message, .. } => anyhow::bail!(message),
@@ -546,9 +562,9 @@ pub(in crate::api) async fn provision_default_evm_wallet_on_enrollment(
     }
 }
 
-/// The owner opened Home. The default wallet that waited for this is made now;
-/// each later unlock finds it made. A Home that was restored, or that an older
-/// version set up, has no such note.
+/// The owner opened Home, or signed in to an open one. The default wallet that
+/// waited for this is made now; each later time finds it made. A Home that was
+/// restored, or that an older version set up, has no such note.
 #[cfg(unix)]
 pub(in crate::api) async fn provision_deferred_default_evm_wallet(
     state: &GatewayState,

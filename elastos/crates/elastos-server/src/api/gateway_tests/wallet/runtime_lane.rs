@@ -420,6 +420,8 @@ async fn marketplace_poll_after_approval_preserves_metamask_handoff() {
     .unwrap();
     assert_eq!(result["handoff"]["payload_hash"], pending["payload_hash"]);
     assert_eq!(result["handoff"]["transaction"]["value"], request.value);
+    // The chain fixture supplied no public address for this payment.
+    assert_eq!(result["evm_chains"], json!([]));
 }
 
 #[tokio::test]

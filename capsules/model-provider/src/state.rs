@@ -386,7 +386,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         run.error = Some(RunError {
             class: ErrorClass::SettlementUnknown,
             code: "settlement_unknown".into(),
-            message: "Model history was recovered. The previous outcome is unknown.".into(),
+            message: say!("model.model_history_was_recovered_the_previous").into(),
         });
         let sequence = run.next_sequence.min(MAX_EVENT_SEQUENCE);
         run.events = vec![RunEvent {
@@ -481,8 +481,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             return Err(ProviderFault::request_expired());
         }
         if self.journal.archive_recovery_pending()? {
-            return Err(ProviderFault::policy_limit(
-                "Model history needs recovery. Reclaim the active models in System, then use them again. Unconfirmed outcomes stay unknown.",
+            return Err(ProviderFault::history_needs_recovery(
                 "legacy model history awaits owner Reclaim and confirmed execution closure",
             ));
         }
@@ -553,15 +552,14 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
         )?;
         self.journal.store_run(&run)?;
 
-        let active_runs = self.journal.active_run_count(&offer.id)?;
-        if active_runs > offer.policy.concurrency_limit as usize {
+        if !self.journal.has_room(&offer, &run, &self.adapters.line())? {
             transition_error(
                 &offer,
                 &mut run,
                 RunError {
                     class: ErrorClass::RateLimited,
                     code: "model_busy".to_string(),
-                    message: "Model is busy.".to_string(),
+                    message: say!("model.model_is_busy").to_string(),
                 },
             )?;
             self.journal.store_run(&run)?;
@@ -633,12 +631,10 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             let offer = self.current_execution_offer_for_run(&run)?;
             self.refresh_run_if_needed(offer.as_ref(), &mut run)?;
         }
-        let after_sequence = request.after_sequence.unwrap_or(0);
-        Ok(ok_response(
-            serde_json::to_value(page_run_events(&run, after_sequence)?).map_err(|err| {
-                ProviderFault::internal(format!("failed to serialize run events: {err}"))
-            })?,
-        ))
+        let page = page_run_events(&run, request.after_sequence.unwrap_or(0))?;
+        Ok(ok_response(serde_json::to_value(page).map_err(|err| {
+            ProviderFault::internal(format!("failed to serialize run events: {err}"))
+        })?))
     }
 
     pub fn handle_runs_cancel(
@@ -973,6 +969,8 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             .adapters
             .reconcile(&offer.adapter, offer, &run.runtime_binding, backend_state)
         {
+            // Nothing happened since the last look, so nothing is written.
+            Ok(result) if result.is_nothing_new(run) => return Ok(()),
             Ok(result) => {
                 let stored_offer = run.offer.clone();
                 apply_reconcile_result(&stored_offer, run, result)?
@@ -1011,13 +1009,68 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
     }
 }
 
+impl ModelProviderState<crate::adapters::LiveAdapterExecutor> {
+    /// The coordinator alone acknowledges deltas. At the end of a stream it
+    /// still owns the worker, including any words awaiting their first tick.
+    pub(crate) fn keep_live_text(&self, id: &str) -> Result<(), ProviderFault> {
+        let Some(words) = self.adapters.pending_words(id) else {
+            return Ok(());
+        };
+        let Some(mut run) = self.journal.load_run_if_present(id)? else {
+            return Ok(());
+        };
+        if run.status.is_terminal() {
+            return Ok(());
+        }
+        let offer = run.offer.clone();
+        let mut rest = words.as_str();
+        while !rest.is_empty() {
+            let end = crate::adapters::local_text_chunk_end(rest, offer.event_bytes_limit())
+                .map_err(|fault| ProviderFault::internal(fault.error.message))?;
+            append_event(
+                &offer,
+                &mut run,
+                "text_delta",
+                json!({"text": &rest[..end]}),
+                false,
+            )?;
+            rest = &rest[end..];
+        }
+        self.journal.store_run(&run)?;
+        self.adapters.live_text_recorded(id, words.len());
+        Ok(())
+    }
+}
+
 fn normalize_worker_result(
     run: &StoredRun,
     guard: WorkerApplyGuard,
     result: ReconcileResult,
 ) -> Result<Option<ReconcileResult>, ProviderFault> {
     match guard {
-        WorkerApplyGuard::None | WorkerApplyGuard::LocalStopSettlement => Ok(Some(result)),
+        // A delta queued before Stop can still arrive after the cancellation
+        // reservation. Record its text without resetting the run to Running.
+        WorkerApplyGuard::None => {
+            let mut result = result;
+            if let (
+                Some(reserved),
+                ReconcileResult::StillRunning {
+                    backend_state,
+                    status,
+                    ..
+                },
+            ) = (
+                run.backend_state
+                    .as_ref()
+                    .filter(|state| local_text_cancel_requested(state)),
+                &mut result,
+            ) {
+                *backend_state = reserved.clone();
+                *status = run.status.clone();
+            }
+            Ok(Some(result))
+        }
+        WorkerApplyGuard::LocalStopSettlement => Ok(Some(result)),
         // A Stop that came meanwhile keeps its place in the record.
         WorkerApplyGuard::LocalTurn { .. } => {
             Ok((run.status == RunStatus::Running).then_some(result))
@@ -1236,54 +1289,8 @@ fn append_adapter_event_seed(
     append_event(offer, run, event.kind, event.data, false)
 }
 
-fn page_run_events(run: &StoredRun, after_sequence: u64) -> Result<RunEventsPage, ProviderFault> {
-    let current_cursor = run.next_sequence.saturating_sub(1);
-    if after_sequence >= current_cursor {
-        return Ok(RunEventsPage {
-            schema: RUN_EVENTS_SCHEMA.to_string(),
-            run_id: run.run_id.clone(),
-            next_cursor: current_cursor,
-            has_more: false,
-            events: Vec::new(),
-        });
-    }
-
-    let mut events = Vec::new();
-    let mut total_bytes = 0u64;
-    let mut next_cursor = after_sequence;
-    let mut has_more = false;
-
-    for event in run
-        .events
-        .iter()
-        .filter(|event| event.sequence > after_sequence)
-    {
-        let encoded_len = encoded_run_event_len(event)?;
-        if !events.is_empty()
-            && (events.len() >= MAX_RUN_EVENTS_PAGE_COUNT_LIMIT
-                || total_bytes.saturating_add(encoded_len) > MAX_RUN_EVENTS_PAGE_BYTES_LIMIT)
-        {
-            has_more = true;
-            break;
-        }
-        if encoded_len > MAX_RUN_EVENTS_PAGE_BYTES_LIMIT {
-            return Err(ProviderFault::internal(
-                "stored model event exceeds provider page limit",
-            ));
-        }
-        total_bytes = total_bytes.saturating_add(encoded_len);
-        next_cursor = event.sequence;
-        events.push(event.clone());
-    }
-
-    Ok(RunEventsPage {
-        schema: RUN_EVENTS_SCHEMA.to_string(),
-        run_id: run.run_id.clone(),
-        next_cursor,
-        has_more,
-        events,
-    })
-}
+mod event_pages;
+use event_pages::*;
 
 fn transition_terminal(
     offer: &impl OfferLimitsView,
@@ -1681,18 +1688,6 @@ fn validate_terminal_payload(
     }
 }
 
-fn encoded_run_event_len(event: &RunEvent) -> Result<u64, ProviderFault> {
-    Ok(serde_json::to_vec(event)
-        .map_err(|err| ProviderFault::internal(format!("failed to encode run event: {err}")))?
-        .len() as u64)
-}
-
-fn run_event_bytes_total(events: &[RunEvent]) -> Result<u64, ProviderFault> {
-    events.iter().try_fold(0u64, |total, event| {
-        encoded_run_event_len(event).map(|bytes| total.saturating_add(bytes))
-    })
-}
-
 fn reject_untrusted_binding_fields_at(input: &Value) -> Result<(), ProviderFault> {
     const FORBIDDEN_KEYS: &[&str] = &[
         "principal_id",
@@ -2005,6 +2000,43 @@ mod tests {
             adapters,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn method_examples_model_replies() {
+        use crate::method_examples::{check, check_output};
+        check("model-provider", "offers_list", |mut body| {
+            body["op"] = "offers_list".into();
+            serde_json::from_value::<OffersListRequest>(body).is_ok()
+        });
+        let root = temp_root("method-examples");
+        let model = offer("operator");
+        let state = init_state(&root, vec![model.clone()], FakeAdapters::default());
+        let answer = state
+            .handle_offers_list(OffersListRequest {
+                op: "offers_list".into(),
+            })
+            .unwrap();
+        assert_eq!(answer["data"]["offers"][0]["id"], model.id);
+        check_output(
+            "model-provider/offers_list",
+            std::slice::from_ref(&answer["data"]),
+        );
+        let binding = create_binding("request:example", &model.id, &json!({"prompt":"Hello"}));
+        let run = run_with_id_for_offer(deterministic_run_id(&binding), binding, &model, now_ms());
+        let view = serialize_run_view(&run).unwrap();
+        // Create, get and cancel all return serialize_run_view.
+        for op in ["runs_create", "runs_get", "runs_cancel"] {
+            check_output(
+                &format!("model-provider/{op}"),
+                std::slice::from_ref(&view["data"]),
+            );
+        }
+        let page = page_run_events(&run, 0).unwrap();
+        check_output(
+            "model-provider/runs_events",
+            &[serde_json::to_value(page).unwrap()],
+        );
     }
 
     #[test]
@@ -3423,6 +3455,64 @@ mod tests {
 
         assert_eq!(response["data"]["status"], "running");
         assert_eq!(*adapters.reconcile_calls.lock().unwrap(), 1);
+    }
+
+    /// A page looks four times a second. As long as nothing happened, the look
+    /// leaves the record alone; what did happen is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_finds_nothing_new_writes_nothing() {
+        use std::os::unix::fs::MetadataExt as _;
+        let still = |status| {
+            Ok(ReconcileResult::StillRunning {
+                events: Vec::new(),
+                backend_state: running_backend_state(),
+                status,
+            })
+        };
+        let root = temp_root("quiet-look");
+        let adapters = FakeAdapters {
+            reconcile_results: Arc::new(Mutex::new(vec![
+                still(RunStatus::Running),
+                still(RunStatus::Running),
+                still(RunStatus::Reconciling),
+            ])),
+            ..Default::default()
+        };
+        let mut state = init_state(&root, vec![offer("local-text")], adapters.clone());
+        let input = serde_json::json!({"schema": "elastos.model.input.text/v1", "prompt": "quiet"});
+        let binding = create_binding("request:quiet-look", "local-text", &input);
+        let run = running_run_for_offer(binding.clone(), &offer("local-text"));
+        state.journal.store_run(&run).unwrap();
+        // Each write puts a new file in the place of the old one.
+        let record = || {
+            let file = std::fs::metadata(run_path(&root, &run.run_id)).unwrap();
+            (file.ino(), file.mtime(), file.mtime_nsec())
+        };
+        let before = record();
+        let get = |state: &mut ModelProviderState<FakeAdapters>| {
+            state
+                .handle_runs_get(RunsGetRequest {
+                    op: "runs_get".to_string(),
+                    run_id: run.run_id.clone(),
+                    runtime_binding: access_binding(&binding),
+                })
+                .unwrap()
+        };
+        assert_eq!(get(&mut state)["data"]["status"], "running");
+        let page = state
+            .handle_runs_events(RunsEventsRequest {
+                op: "runs_events".to_string(),
+                run_id: run.run_id.clone(),
+                after_sequence: None,
+                runtime_binding: access_binding(&binding),
+            })
+            .unwrap();
+        assert_eq!(page["status"], "ok");
+        assert_eq!(record(), before, "a look wrote the record again");
+        assert_eq!(get(&mut state)["data"]["status"], "reconciling");
+        assert_ne!(record(), before, "a change was not written");
+        assert_eq!(*adapters.reconcile_calls.lock().unwrap(), 3);
     }
 
     #[test]
@@ -6148,7 +6238,7 @@ mod tests {
                     expected_execution_binding_hash: None,
                 })
                 .unwrap_err();
-            assert_eq!(error.code(), "policy_limit");
+            assert_eq!(error.code(), "history_full");
             assert!(!run_path(&root, &run_id).exists());
             assert_eq!(*adapters.dispatch_calls.lock().unwrap(), 0);
             assert_eq!(*adapters.reconcile_calls.lock().unwrap(), 0);
@@ -6257,8 +6347,8 @@ mod tests {
                 expected_execution_binding_hash: None,
             })
             .unwrap_err();
-        assert_eq!(error.code(), "policy_limit");
-        assert!(error.message().contains("history window"));
+        assert_eq!(error.code(), "history_full");
+        assert!(error.message().contains("too many answers"));
         assert!(!run_path(&root, &run_id).exists());
         assert_eq!(*adapters.dispatch_calls.lock().unwrap(), dispatched);
     }
@@ -6309,7 +6399,7 @@ mod tests {
                 ))
                 .unwrap_err()
                 .code(),
-            "policy_limit"
+            "history_full"
         );
         let response = state
             .handle_runs_create(RunsCreateRequest {
@@ -6715,7 +6805,7 @@ mod tests {
         let fresh = create_binding("fresh-while-recovery-pending", &model.id, &input);
         assert_eq!(
             state.handle_runs_create(request(fresh)).unwrap_err().code(),
-            "policy_limit"
+            "history_needs_recovery"
         );
         assert_eq!(std::fs::read(&archived_path).unwrap(), original);
         assert_eq!(*state.adapters.dispatch_calls.lock().unwrap(), 0);

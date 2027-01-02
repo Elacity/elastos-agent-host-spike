@@ -1,6 +1,6 @@
 ;; A small Bus v2 guest: read events until the host closes the stream.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -49,11 +49,11 @@
     (export "new" (func $shim-new)) (export "join" (func $shim-join))
     (export "new-stream" (func $shim-new-stream)))
   (core module $guest
-    (import "elastos:bus/types@2.0.0" "read" (func $read (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/types@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
-    (import "elastos:bus/types@2.0.0" "new" (func $new (result i32)))
-    (import "elastos:bus/types@2.0.0" "new-stream" (func $new-stream (result i64)))
-    (import "elastos:bus/types@2.0.0" "join" (func $join (param i32 i32)))
+    (import "elastos:core/types@0.1.0" "read" (func $read (param i32 i32 i32) (result i32)))
+    (import "elastos:core/types@0.1.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:core/types@0.1.0" "new" (func $new (result i32)))
+    (import "elastos:core/types@0.1.0" "new-stream" (func $new-stream (result i64)))
+    (import "elastos:core/types@0.1.0" "join" (func $join (param i32 i32)))
     (memory (export "memory") 1)
     (global $heap (mut i32) (i32.const 1024))
     (global $events (mut i32) (i32.const 0))
@@ -93,7 +93,7 @@
         i32.const 0 return
       end
       global.get $set i32.const 4 i32.shl i32.const 2 i32.or))
-  (core instance $guest-i (instantiate $guest (with "elastos:bus/types@2.0.0" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:core/types@0.1.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $read (canon stream.read $events (memory $memory) (realloc $realloc) async))
@@ -118,4 +118,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

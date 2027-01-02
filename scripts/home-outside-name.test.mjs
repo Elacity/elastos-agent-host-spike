@@ -5,11 +5,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import "../capsules/_shared/yes-no-sheet.js";
-import { createLibraryDialog } from "../capsules/library/browser/src/dialog.js";
-import { escapeHtml, outsideNameHtml } from "../capsules/library/browser/src/model.js";
+import { createLibraryDialog } from "../scripts/fixtures/former-pages/library/browser/src/dialog.js";
+import { escapeHtml, outsideNameHtml } from "../scripts/fixtures/former-pages/library/browser/src/model.js";
+import { spoken } from "./words.mjs";
 
 const root = new URL("../", import.meta.url);
-const read = (path) => readFileSync(new URL(path, root), "utf8");
+const read = (path) => spoken(readFileSync(new URL(path, root), "utf8"));
 const RLO = "\u202E";
 const SPOOF = `invoice_${RLO}fdp.exe`;
 const SHOWN = "invoice_\uFFFDfdp.exe";
@@ -33,20 +34,17 @@ test("the shared theme runtime matches train-5 and does not watch page text", ()
   for (const name of [
     "browser/browser",
     "home/browser",
-    "home-gui/browser",
-    "assistant/browser",
-    "system/browser",
-    "inbox/browser",
-    "chat-room/browser",
-    "library/browser",
+    "../scripts/fixtures/former-pages/assistant/browser",
+    "home/browser/settings",
+    "../scripts/fixtures/former-pages/inbox/browser",
+    "../scripts/fixtures/former-pages/chat-room/browser",
+    "../scripts/fixtures/former-pages/library/browser",
     "creator/browser",
     "custody/browser",
-    "marketplace/browser",
+    "../scripts/fixtures/former-pages/marketplace/browser",
     "wallet/browser",
-    "wallet-metamask/browser",
-    "wallet-unisat/browser",
     "wallet-walletconnect/browser",
-    "gba-emulator/browser",
+    "../examples/gba-viewer/page/browser",
   ]) {
     const copy = read(`capsules/${name}/elastos-theme.js`);
     assert.equal(copy.includes(source), true, `${name} copy matches the source`);
@@ -209,9 +207,9 @@ async function loadInbox(entries) {
     }),
   };
   vm.createContext(context);
-  vm.runInContext(read("capsules/inbox/browser/yes-no-sheet.js"), context);
-  vm.runInContext(read("capsules/inbox/browser/inbox.js"), context, {
-    filename: "capsules/inbox/browser/inbox.js",
+  vm.runInContext(read("scripts/fixtures/former-pages/inbox/browser/yes-no-sheet.js"), context);
+  vm.runInContext(read("scripts/fixtures/former-pages/inbox/browser/inbox.js"), context, {
+    filename: "scripts/fixtures/former-pages/inbox/browser/inbox.js",
   });
   for (let attempt = 0; attempt < 8; attempt += 1) {
     await Promise.resolve();
@@ -496,9 +494,9 @@ test("Inbox keeps Home's sentences about a yes and a right taken back outside th
   const source = read("elastos/crates/elastos-server/src/api/gateway_inbox.rs");
   const lasts = /const YES_LASTS: &str = "([^"\\]+)";/.exec(source)?.[1];
   assert.ok(lasts, "Home says how long a yes holds");
-  // Its only use is on Unix, so it stands there only.
-  const taken = /#\[cfg\(unix\)\]\nconst TAKEN_BACK: &str = "([^"\\]+)";/.exec(source)?.[1];
+  const taken = /const TAKEN_BACK: &str = "([^"\\]+)";/.exec(source)?.[1];
   assert.ok(taken, "Home says that a right was taken back");
+  assert.match(source, /#\[cfg\(unix\)\]\n\s+if super::super::home_door::was_taken_back/);
   const body = `"Notes" asks to read ${SPOOF}. ${taken} ${lasts}`;
   const nodes = await loadInbox([
     {
@@ -517,6 +515,35 @@ test("Inbox keeps Home's sentences about a yes and a right taken back outside th
   assert.equal(inboxText(shown), body.replace(SPOOF, SHOWN));
   const isolated = inboxDescendants(shown).filter((node) => node.tagName === "BDI");
   assert.deepEqual(isolated.map((node) => node.textContent), ['"Notes"', SHOWN]);
+});
+
+test("Inbox shows Home's question about the files of version 2.0.2 as Home's own words", async () => {
+  const source = read("elastos/crates/elastos-server/src/old_app_files.rs");
+  const said = (name) => new RegExp(`pub\\(crate\\) const ${name}: &str =\\s*"([^"\\\\]+)";`).exec(source)?.[1];
+  const [place, yours] = [said("PLACE"), said("YOURS")];
+  assert.ok(place && yours, "Home asks whose files these are");
+  const ask = async (body) => {
+    const nodes = await loadInbox([
+      {
+        id: "cap-old-files",
+        kind: "capability_request",
+        title: "Read access request",
+        body,
+        severity: "attention",
+        read: true,
+        created_at: 1,
+        source_app: "system",
+        action_ref: { action_id: "capability-approve-request:cap-old-files" },
+      },
+    ]);
+    const shown = inboxDescendants(nodes.get("entry-detail")).find((node) => node.tagName === "P");
+    return [inboxText(shown), inboxDescendants(shown).filter((node) => node.tagName === "BDI").map((node) => node.textContent)];
+  };
+  const body = `"Notes" asks to read ${place}. ${yours}`;
+  assert.deepEqual(await ask(body), [body, ['"Notes"']]);
+  // An app that writes these words into its place gets them marked as its own.
+  const forged = `"Notes" asks to read "${place}. ${yours}".`;
+  assert.deepEqual((await ask(forged))[1], ['"Notes"', `"${place}. ${yours}"`]);
 });
 
 test("Inbox fact lists and custody facts isolate outside names", async () => {
@@ -587,11 +614,12 @@ test("People remove confirmation isolates the contact name and Escape means no",
   const helper = /const MARKS = \/\[(.+)\]\/g;/.exec(read("capsules/_shared/yes-no-sheet.js"))[1];
   const code = (character) => character.codePointAt(0).toString(16);
   const asked = [...helper.matchAll(/(.)(?:-(.))?/gu)].map(([, from, to]) => `${code(from)}${to ? `-${code(to)}` : ""};`).join("");
-  const arm = /match ch \{\s*([\s\S]*?)\s*=>/.exec(view)[1];
+  const arm = /const MARKS: \[char; \d+\] = \[([^\]]+)\]/.exec(view)[1];
   const cleaned = [...arm.matchAll(/'\\u\{([0-9a-f]+)\}'(?:\.\.='\\u\{([0-9a-f]+)\}')?/g)]
     .map(([, from, to]) => `${from}${to ? `-${to}` : ""};`).join("");
   assert.equal(marks(asked).length > 10, true, "the marks of the helper are read");
   assert.deepEqual(marks(cleaned), marks(asked), "People and Home's pages know the same direction marks");
+  assert.match(view, /ch if MARKS\.contains\(&ch\) => '\\u\{fffd\}',/, "and People shows each as a sign");
   assert.match(view, /Span::Plain\("Remove "\.into\(\)\),\s*Span::Plain\(clean\(&contact\.title\(\)\)\),\s*Span::Plain\(" from People\?"\.into\(\)\)/);
   assert.match(frame, /function spans\([\s\S]{0,420}const node = box\(doc\.createElement\(tag\)\);/, "each piece is an element of its own");
   assert.match(frame, /function box\(el\) \{\s*el\.dir = "auto";/, "whose direction is its own");
@@ -599,8 +627,24 @@ test("People remove confirmation isolates the contact name and Escape means no",
   assert.match(frame, /dialog\.oncancel = \(event\) => \{/);
 });
 
+// People is an app that Home draws. It cleans every name itself, its question
+// "Remove ... from People?" too, and src/tests.rs tries that with a name. Here
+// only: it turns the same marks into the same sign as every other question. The
+// version that a release packs is the one in capsules/_next.
+for (const source of ["capsules/_next/people/src/words.rs", "capsules/people/src/view.rs"]) test(`People turns the same direction marks into a sign as the shared helper: ${source}`, () => {
+  const list = read(source).match(/const MARKS: \[char; (\d+)\] = \[([^\]]+)\]/);
+  const marks = [...list[2].matchAll(/'\\u\{([0-9a-f]+)\}'/g)].map(([, hex]) => parseInt(hex, 16));
+  assert.equal(marks.length, Number(list[1]));
+  const helper = [];
+  for (let point = 0x80; point <= 0xffff; point += 1) {
+    if (point >= 0xd800 && point <= 0xdfff || point === 0xfffd) continue;
+    if (globalThis.elastosSheet.clean(String.fromCodePoint(point)) === "\uFFFD") helper.push(point);
+  }
+  assert.deepEqual(marks, helper);
+});
+
 test("Marketplace Buy, Install and Remove sheets isolate the outside name", () => {
-  const source = read("capsules/marketplace/browser/marketplace.js");
+  const source = read("scripts/fixtures/former-pages/marketplace/browser/marketplace.js");
   const content = { innerHTML: "", querySelector: () => null };
   const listing = { mintId: "mint", accessState: "available", displayName: SPOOF, mimeType: "text/plain",
     price: "1", quantity: "1", payToken: "token", sellerAddress: "seller" };
@@ -610,14 +654,14 @@ test("Marketplace Buy, Install and Remove sheets isolate the outside name", () =
     pendingMediaBuys: new Map(), icons: {}, FOUND_ICON: "", isOver: () => false,
     state: { mediaListings: [listing], foundApps: [app], apps: [app], passPresses: new Map() },
     els: { detailContent: content, detailModal: { classList: { add() {} } } },
-    ...Object.fromEntries(["bindAppActions", "activateDetail"].map((name) => [name, () => {}])),
+    ...Object.fromEntries(["bindAppActions", "activateDetail", "rememberShown"].map((name) => [name, () => {}])),
     ...Object.fromEntries(["uint256Decimal", "abbreviateAddress", "availabilitySummary", "appIconHtml", "aboutSection",
       "requestSection", "foundButton", "badgesHtml", "mediaKindWord", "packageLabel", "detailPublisher", "listSection", "statusItems",
       "relationshipSection", "availableActionItems", "technicalDetails"].map((name) => [name, () => ""])),
     foundAction: () => "Install", formatMoney: () => ({ value: "1", unit: "units", title: "1 base units of token" }),
   });
-  for (const name of ["escapeHtml", "escapeAttr", "outsideNameHtml", "mediaSubtitle", "renderDetail",
-    "showBuyConfirmation", "foundApp", "showFoundDetail", "showAppDetail"]) {
+  for (const name of ["escapeHtml", "escapeAttr", "outsideNameHtml", "mediaSubtitle", "dropShownDetail", "renderDetail",
+    "showBuyConfirmation", "foundApp", "foundStands", "showFoundDetail", "updateOf", "showAppDetail"]) {
     vm.runInContext(functionSource(source, name), context);
   }
   for (const [question, open] of [["Buy", () => context.showBuyConfirmation("mint")],
@@ -630,7 +674,7 @@ test("Marketplace Buy, Install and Remove sheets isolate the outside name", () =
 });
 
 test("Marketplace install and remove details isolate the outside app name", () => {
-  const source = read("capsules/marketplace/browser/marketplace.js");
+  const source = read("scripts/fixtures/former-pages/marketplace/browser/marketplace.js");
   const needles = [
     "isolateTitle: true",
     "isolateTitle: Boolean(app.removable)",
@@ -642,6 +686,25 @@ test("Marketplace install and remove details isolate the outside app name", () =
     assert.equal("planted isolateTitle: true isolateTitle: Boolean(app.removable) isolateTitle ? outsideNameHtml(title) : escapeHtml(title) store-row-title\">${escapeHtml(app.name)}".includes(needle), true);
   }
   assert.equal(source.includes("outsideNameHtml(listing.displayName)"), false);
+});
+
+test("Paid apps keeps the app name separate from its sale state", () => {
+  const source = read("scripts/fixtures/former-pages/marketplace/browser/src/paid-apps.js");
+  const list = new InboxNode("ul");
+  list.contains = () => false;
+  const document = pageDocument();
+  const create = document.createElement;
+  document.createElement = (tag) => Object.assign(create(tag), { querySelector: () => null });
+  const context = vm.createContext({
+    list, rows: "", document, state: { passes: [{ app_name: TWO_WORD }] },
+    saleRow: () => ({ state: "On sale" }),
+    elastosSheet: { fill: (target, parts) => elastosSheet.fill(target, parts, document) },
+  });
+  vm.runInContext(["node", "paintList"].map((name) => functionSource(source, name)).join("\n"), context);
+  context.paintList();
+  const line = inboxDescendants(list).find((node) => node.getAttribute("class") === "offer-row-price");
+  assert.equal(isolatedName(line)?.textContent, TWO_WORD);
+  assert.equal(inboxText(line), `${TWO_WORD}: On sale`);
 });
 
 // A document whose nodes keep children, so a test reads what a person reads.
@@ -676,7 +739,7 @@ test("System asks to remove a person with the name isolated, and Escape means no
   const context = vm.createContext({
     elastosSheet, document: pageDocument(), passkeyRemoveDialog: dialog, readText: (value) => String(value || "").trim(),
   });
-  vm.runInContext(functionSource(read("capsules/system/browser/system.js"), "confirmPasskeyRemoval"), context);
+  vm.runInContext(functionSource(read("capsules/home/browser/settings/system.js"), "confirmPasskeyRemoval"), context);
   // The page fills the sheet through the global document.
   const savedDocument = globalThis.document;
   globalThis.document = context.document;
@@ -689,15 +752,10 @@ test("System asks to remove a person with the name isolated, and Escape means no
   assert.equal(await answer, false);
 });
 
-test("closing the MetaMask review means no", () => {
-  assert.equal(read("capsules/system/browser/system.js").includes("window.elastosName"), false);
+test("no page keeps an older way to name or to leave", () => {
+  assert.equal(read("capsules/home/browser/settings/system.js").includes("window.elastosName"), false);
   const flows = read("capsules/wallet/browser/wallet-flows.js");
   assert.equal(flows.includes("hideAccountsBack();\n      return;"), false);
-  const host = read("capsules/home/browser/home-shell-host.js");
-  for (const needle of ["sheet.onclose = cancel;", "confirm.onclick = null;"]) {
-    assert.equal(host.includes(needle), true, needle);
-    assert.equal(`sheet.onclose = cancel; confirm.onclick = null;`.includes(needle), true, `host search fires: ${needle}`);
-  }
 });
 
 test("Library Share and Download isolate an outside filename", () => {
@@ -853,8 +911,8 @@ test("Inbox leaves no direction mark in words nobody marked as outside", async (
 });
 
 test("ordinary Library list and preview names stay unchanged", () => {
-  const render = read("capsules/library/browser/src/render.js");
-  const preview = read("capsules/library/browser/src/preview.js") + read("capsules/library/browser/src/preview-window.js");
+  const render = read("scripts/fixtures/former-pages/library/browser/src/render.js");
+  const preview = read("scripts/fixtures/former-pages/library/browser/src/preview.js") + read("scripts/fixtures/former-pages/library/browser/src/preview-window.js");
   assert.equal(render.includes("outsideNameHtml"), false);
   assert.equal(preview.includes("outsideNameHtml"), false);
   assert.match(render, /escapeHtml\(object\.name\)/);

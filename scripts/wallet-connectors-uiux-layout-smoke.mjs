@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {importProductSmokePlaywright,productSmokeLaunchOptions} from './product-smoke-browser.mjs';
-import {fixture as extensionFixture} from './lib/wallet-extension-window-fixture.mjs';
 import {windowFixture,observeWindowErrors,walletWindowLifetime} from './lib/walletconnect-phone-window-fixture.mjs';
 import {scriptedPhoneWallet} from './lib/walletconnect-phone-wallet.mjs';
 import {temporaryDirectory} from './lib/wallet-connection-test-temp.mjs';
@@ -12,9 +11,6 @@ const ownedPictures=process.env.WALLETCONNECT_SCREENSHOTS?null:temporaryDirector
 const screenshotRoot=process.env.WALLETCONNECT_SCREENSHOTS||ownedPictures.path;
 await mkdir(screenshotRoot,{recursive:true});let browser;
 const screenshots=[];
-async function assertExtensionAuthority(f){
- assert(f.reads.length>0);for(const read of f.reads)assert.equal(read.headers['x-elastos-home-token'],'fixture-token');
-}
 async function capture(page,frame,id,control){
  for(const [width,theme] of [[1280,'dark'],[640,'light'],[390,'light']]){
   await page.setViewportSize({width,height:900});
@@ -34,18 +30,6 @@ async function capture(page,frame,id,control){
 }
 try{
  browser=await chromium.launch({headless:true,...productSmokeLaunchOptions()});
- for(const kind of ['metamask','unisat']){
-  const locked=await extensionFixture(browser,kind,{launch:false});
-  try{await locked.state('window-expired');assert.equal(await locked.frame.locator('button').count(),0);assert.equal(locked.reads.length,0);}finally{await locked.close();}
-  const f=await extensionFixture(browser,kind);
-  try{
-   await f.state('ready');await capture(f.top,f.frame,kind,'connect');
-   await f.action('connect').click();await f.state('linked');
-   await assertExtensionAuthority(f);assert.equal(await f.frame.locator('.connection-account').count(),1);await capture(f.top,f.frame,kind,'copy-address');
-  }finally{await f.close();}
-  const review=await extensionFixture(browser,kind,{saved:true,requests:true});
-  try{await review.state('request-waiting');await assertExtensionAuthority(review);assert.equal(await review.frame.locator('.connection-request-account').count(),1);await capture(review.top,review.frame,kind,'send-request');}finally{await review.close();}
- }
  const f=await windowFixture(),peer=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:f.origin.replace('http','ws')});
  const page=await browser.newPage({viewport:{width:480,height:560}}),{errors}=observeWindowErrors(page,f);
  await page.route('**/*',route=>new URL(route.request().url()).origin===f.origin?route.continue():route.abort());

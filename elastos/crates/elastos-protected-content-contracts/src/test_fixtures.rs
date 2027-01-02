@@ -1116,3 +1116,49 @@ pub fn malformed_current_v2_operation_bytes(
         .expect("request bytes");
     operation_bytes_with_rights_request(operation, &request[..request.len() - 1])
 }
+
+/// A direct release that the 2.1.0-rc.5 candidate wrote at `NOW`, with
+/// the Runtime key of seed 0x43 and the nodes of seeds 1 and 2.
+/// `elastos-server/tests/fixtures/homes-of-2.1.0-rc.5.md` says how.
+pub mod rc5 {
+    use crate::{
+        CanonicalContract, SignedNodeContributionV1, SignedPoolMintShareAnyV1,
+        SignedRuntimeReleaseOperationV2Direct, SignedTerminalReceiptV1,
+    };
+
+    pub const NOW: u64 = 2_000_000_000;
+    pub const RUNTIME_SEED: u8 = 0x43;
+    pub const SHARE: &[u8] = include_bytes!("../tests/fixtures/rc5-direct/share.bin");
+    pub const OPERATION: &[u8] = include_bytes!("../tests/fixtures/rc5-direct/operation.bin");
+    pub const RECEIPT: &[u8] = include_bytes!("../tests/fixtures/rc5-direct/receipt.bin");
+    pub const CONTRIBUTIONS: [&[u8]; 2] = [
+        include_bytes!("../tests/fixtures/rc5-direct/contribution-0.bin"),
+        include_bytes!("../tests/fixtures/rc5-direct/contribution-1.bin"),
+    ];
+    pub const NODE_1_SLOT: &str =
+        "253ca2da0534762e1fcaa812182b0c9173ae207ecb0f6d7b28d20124a0fe36a5";
+    pub const NODE_1_ENTRY: &[u8] = include_bytes!("../tests/fixtures/rc5-direct/node-1.bin");
+
+    pub fn share() -> SignedPoolMintShareAnyV1 {
+        SignedPoolMintShareAnyV1::from_canonical_bytes(SHARE).expect("recorded share")
+    }
+
+    pub fn operation() -> SignedRuntimeReleaseOperationV2Direct {
+        SignedRuntimeReleaseOperationV2Direct::from_canonical_bytes(OPERATION)
+            .expect("recorded operation")
+    }
+
+    pub fn receipt() -> SignedTerminalReceiptV1 {
+        SignedTerminalReceiptV1::from_canonical_bytes(RECEIPT).expect("recorded receipt")
+    }
+
+    pub fn contributions() -> Vec<SignedNodeContributionV1> {
+        CONTRIBUTIONS
+            .iter()
+            .map(|bytes| {
+                SignedNodeContributionV1::from_canonical_bytes(bytes)
+                    .expect("recorded contribution")
+            })
+            .collect()
+    }
+}

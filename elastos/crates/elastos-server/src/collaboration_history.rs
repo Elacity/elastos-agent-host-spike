@@ -1,13 +1,15 @@
 //! Bounded Community catch-up through the private Runtime/Carrier provider plane.
 //! Live gossip admission and its replay/receipt lifetime remain unchanged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use elastos_common::collaboration_protocol::MAX_COLLABORATION_ENVELOPE_BYTES;
+use elastos_common::collaboration_protocol::{
+    collaboration_message_envelope_sha256, MAX_COLLABORATION_ENVELOPE_BYTES,
+};
 use elastos_runtime::provider::{
     Provider, ProviderCarrierRoute, ProviderError, ProviderInvocation, ProviderInvocationTransport,
     ProviderRegistry, ProviderTransfer, ResourceRequest, ResourceResponse,
@@ -47,8 +49,8 @@ const HISTORY_SHORT_MAX_WAIT_SECS: u64 = 60;
 const HISTORY_OPEN_SIGNAL_SECS: u64 = 45;
 // History requests carry this Home's own signed presence, which exists only
 // for people who granted Community presence.
-const NOT_SHOWN_DETAIL: &str = "Show yourself in Community to load earlier posts.";
-const ALONE_DETAIL: &str = "No other members are online right now.";
+const NOT_SHOWN_DETAIL: &str = say!("server.show_yourself_in_community_to_load_earlier");
+const ALONE_DETAIL: &str = say!("server.no_other_members_are_online_right_now");
 
 #[derive(Clone)]
 pub(crate) struct CollaborationHistoryService {
@@ -62,6 +64,9 @@ struct HistoryInner {
     data_root: PathBuf,
     peers: Mutex<HistoryPeerRound>,
     cadence: Mutex<HistoryCadence>,
+    /// Present Homes that answer only a request without `known`: they run a
+    /// release that does not know the field. One that goes away is forgotten.
+    whole_only: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -145,6 +150,10 @@ struct HistoryRequest {
     conversation_id: String,
     sender_service: String,
     presence: String,
+    /// The posts the asking Home keeps already, by envelope hash. The answer
+    /// leaves them out. A Home that keeps none does not send the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -179,6 +188,7 @@ impl CollaborationHistoryService {
                 data_root,
                 peers: Mutex::new(HistoryPeerRound::default()),
                 cadence: Mutex::new(HistoryCadence::default()),
+                whole_only: Mutex::new(BTreeSet::new()),
             }),
         };
         registry
@@ -192,7 +202,7 @@ impl CollaborationHistoryService {
         Ok(service)
     }
 
-    fn request(&self, presence: UsableOwnPresence) -> HistoryRequest {
+    fn request(&self, presence: UsableOwnPresence, known: Vec<String>) -> HistoryRequest {
         let (network_id, conversation_id) = self.inner.product.history_scope();
         HistoryRequest {
             schema: REQUEST_SCHEMA.to_string(),
@@ -201,7 +211,47 @@ impl CollaborationHistoryService {
             conversation_id: conversation_id.to_string(),
             sender_service: CHAT_SERVICE.to_string(),
             presence: presence.into_envelope(),
+            known,
         }
+    }
+
+    /// The posts this Home keeps, for `HistoryRequest::known`. A list it cannot
+    /// read names none, so the others send all of theirs.
+    fn known_posts(&self, now: u64) -> Vec<String> {
+        let kept = self.inner.product.retained_history(now).unwrap_or_default();
+        kept.iter()
+            .map(|bytes| collaboration_message_envelope_sha256(bytes))
+            .collect()
+    }
+
+    fn whole_only(&self) -> anyhow::Result<std::sync::MutexGuard<'_, BTreeSet<String>>> {
+        self.inner
+            .whole_only
+            .lock()
+            .map_err(|_| anyhow::anyhow!("history peer notes are unavailable"))
+    }
+
+    /// One question to one Home for the posts that this Home does not keep.
+    async fn ask(
+        &self,
+        endpoint_did: &str,
+        request: &HistoryRequest,
+    ) -> anyhow::Result<Result<serde_json::Value, ProviderError>> {
+        let invocation = ProviderInvocation {
+            source: HISTORY_PROVIDER.to_string(),
+            target: HISTORY_PROVIDER.to_string(),
+            op: HISTORY_OP.to_string(),
+            request: serde_json::to_value(request)?,
+            transfer: ProviderTransfer::Json,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                peer_did: endpoint_did.to_string(),
+                timeout_ms: Some(PEER_TIMEOUT.as_millis() as u64),
+                reply_wait_ms: None,
+            }),
+        };
+        Ok(self.inner.registry.invoke_provider(invocation).await)
     }
 
     fn receive(
@@ -218,6 +268,7 @@ impl CollaborationHistoryService {
             || request.conversation_id != conversation
             || request.sender_service != CHAT_SERVICE
             || request.presence.len() > MAX_COLLABORATION_ENVELOPE_BYTES
+            || request.known.len() > MAX_CONVERSATION_HISTORY_MESSAGES
         {
             anyhow::bail!("history request has an invalid scope or presence");
         }
@@ -226,11 +277,13 @@ impl CollaborationHistoryService {
             source,
             now,
         )?;
+        let known = request.known.into_iter().collect::<BTreeSet<_>>();
         let envelopes = self
             .inner
             .product
-            .retained_history(now)?
+            .history_for_others(now)?
             .into_iter()
+            .filter(|bytes| !known.contains(&collaboration_message_envelope_sha256(bytes)))
             .map(String::from_utf8)
             .collect::<Result<Vec<_>, _>>()?;
         let response = HistoryResponse {
@@ -273,6 +326,10 @@ impl CollaborationHistoryService {
             .into_iter()
             .map(String::into_bytes)
             .collect::<Vec<_>>();
+        let messages =
+            self.inner
+                .product
+                .history_with_known_keys(&self.inner.data_root, messages, now)?;
         self.inner
             .product
             .project_history(&self.inner.data_root, &messages, now)
@@ -382,6 +439,10 @@ impl CollaborationHistoryService {
             self.inner.product.set_history_unavailable(ALONE_DETAIL);
             return Ok(false);
         }
+        let present = remote
+            .iter()
+            .map(|peer| peer.endpoint_did.clone())
+            .collect::<BTreeSet<_>>();
         let round_complete = {
             let mut round = self
                 .inner
@@ -406,10 +467,17 @@ impl CollaborationHistoryService {
             remote = remote[start..end].to_vec();
             complete
         };
+        self.whole_only()?.retain(|noted| present.contains(noted));
         let mut available = false;
-        for peer in remote {
-            // Each peer is a separate disclosure. The previous peer can take
-            // seconds to reply; its authorization never carries to this send.
+        // A Home of an older release refuses a request with `known`. It is asked
+        // once more without it, and from then on only that way.
+        let mut questions = remote
+            .into_iter()
+            .map(|peer| (peer, false))
+            .collect::<VecDeque<_>>();
+        while let Some((peer, refused)) = questions.pop_front() {
+            // Each question is a separate disclosure. The previous one can take
+            // seconds to be answered; its authorization never carries to this send.
             let OwnHistoryPresence::Usable(own) = self
                 .inner
                 .presence
@@ -419,32 +487,31 @@ impl CollaborationHistoryService {
                 self.inner.product.set_history_unavailable(NOT_SHOWN_DETAIL);
                 return Ok(false);
             };
-            let request = serde_json::to_value(self.request(own))?;
+            let whole = refused || self.whole_only()?.contains(&peer.endpoint_did);
+            let known = if whole {
+                Vec::new()
+            } else {
+                self.known_posts(now)
+            };
+            let named = !known.is_empty();
+            let request = self.request(own, known);
             // History reads have no remote effect. A lost response can be
             // abandoned safely, and the next scheduled pass retries normally.
-            let response = tokio::time::timeout(
-                PEER_TIMEOUT,
-                self.inner.registry.invoke_provider(ProviderInvocation {
-                    source: HISTORY_PROVIDER.to_string(),
-                    target: HISTORY_PROVIDER.to_string(),
-                    op: HISTORY_OP.to_string(),
-                    request,
-                    transfer: ProviderTransfer::Json,
-                    range: None,
-                    progress: None,
-                    transport: ProviderInvocationTransport::Carrier(
-                        ProviderCarrierRoute::PeerDid {
-                            peer_did: peer.endpoint_did.clone(),
-                            timeout_ms: Some(PEER_TIMEOUT.as_millis() as u64),
-                            reply_wait_ms: None,
-                        },
-                    ),
-                }),
-            )
-            .await;
-            let Ok(Ok(mut response)) = response else {
-                continue;
+            // Each question has the whole time: a refusal takes none of it from
+            // the full answer.
+            let answer =
+                tokio::time::timeout(PEER_TIMEOUT, self.ask(&peer.endpoint_did, &request)).await;
+            let mut response = match answer {
+                Ok(Ok(Ok(response))) => response,
+                Ok(Ok(Err(ProviderError::Provider(_)))) if named => {
+                    questions.push_front((peer, true));
+                    continue;
+                }
+                _ => continue,
             };
+            if refused {
+                self.whole_only()?.insert(peer.endpoint_did.clone());
+            }
             if let Some(object) = response.as_object_mut() {
                 object.remove("_runtime_transfer");
             }
@@ -839,6 +906,213 @@ mod tests {
             .is_err());
     }
 
+    /// The plane above, which notes for each question whether it named posts and
+    /// how many posts the answer held. `older` answers as a release that does
+    /// not know the field `known`.
+    #[cfg(unix)]
+    struct Counted {
+        plane: Plane,
+        older: bool,
+        /// How long a refusal takes, and how long an answer.
+        takes: [Duration; 2],
+        answers: Mutex<Vec<(usize, Option<usize>)>>,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl ProviderCarrierInvoker for Counted {
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            request: serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            let named = request["known"].as_array().map_or(0, Vec::len);
+            let refuses = self.older && request.get("known").is_some();
+            tokio::time::sleep(self.takes[usize::from(!refuses)]).await;
+            let answer = if refuses {
+                Err(ProviderError::Provider("refused".to_string()))
+            } else {
+                self.plane
+                    .invoke_carrier_provider(route, invocation, request)
+                    .await
+            };
+            let posts = answer
+                .as_ref()
+                .ok()
+                .map(|answer| answer["envelopes"].as_array().unwrap().len());
+            self.answers.lock().unwrap().push((named, posts));
+            answer
+        }
+    }
+
+    /// Two Homes keep posts, and one keeps a post more. Nobody sends a post
+    /// that the asking Home has, and none is missed. Homes of an older release
+    /// are asked for everything, as before, after one refusal each.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_home_sends_a_post_that_this_home_keeps() {
+        for older in [false, true] {
+            let now = now_secs();
+            let a = fixture("history-known", "community", now).await;
+            let mut peers = [
+                fixture("history-known", "community", now).await,
+                fixture("history-known", "community", now).await,
+            ];
+            peers.sort_by_key(|peer| peer.product.local_device_did());
+            let (first, second) = (&peers[0], &peers[1]);
+            let mut shared = Vec::new();
+            for number in 0..3 {
+                let id = format!("known-{number}");
+                shared.push(store_chat(first, &id, &id, now - 600 + number));
+            }
+            second
+                .product
+                .project_history(second.root.path(), &shared, now)
+                .unwrap();
+            observe(&a, first, now);
+            observe(&a, second, now);
+            let plane = Arc::new(Counted {
+                plane: Plane {
+                    source: a.product.local_device_did(),
+                    peers: peers
+                        .iter()
+                        .map(|peer| (peer.product.local_device_did(), peer.registry.clone()))
+                        .collect(),
+                    calls: Mutex::new(Vec::new()),
+                    stall: false,
+                },
+                older,
+                takes: [Duration::ZERO; 2],
+                answers: Mutex::new(Vec::new()),
+            });
+            a.registry.set_carrier_invoker(plane.clone()).await;
+            let pass = async || {
+                assert!(a.service.fetch_once(now).await.unwrap());
+                std::mem::take(&mut *plane.answers.lock().unwrap())
+            };
+            // This Home keeps nothing yet, so it names nothing.
+            let expected = if older {
+                vec![(0, Some(3)), (3, None), (0, Some(3))]
+            } else {
+                vec![(0, Some(3)), (3, Some(0))]
+            };
+            assert_eq!(pass().await, expected);
+            assert_eq!(a.product.retained_history(now).unwrap(), shared);
+            shared.push(store_chat(second, "known-new", "new", now - 500));
+            let expected = if older {
+                vec![(3, None), (0, Some(3)), (0, Some(4))]
+            } else {
+                vec![(3, Some(0)), (3, Some(1))]
+            };
+            assert_eq!(pass().await, expected);
+            assert_eq!(a.product.retained_history(now).unwrap(), shared);
+            let expected = if older {
+                vec![(0, Some(3)), (0, Some(4))]
+            } else {
+                vec![(4, Some(0)), (4, Some(0))]
+            };
+            assert_eq!(pass().await, expected);
+            assert_eq!(a.product.retained_history(now).unwrap(), shared);
+            let view = a.product.conversation_transport_view().history.unwrap();
+            assert_eq!(view.status, "available");
+        }
+    }
+
+    /// A Home of an older release that keeps a post more than the asking Home,
+    /// which keeps one and so names it. Its refusal and its answer take `takes`.
+    #[cfg(unix)]
+    async fn asks_an_older_home(now: u64, takes: [u64; 2]) -> (Fixture, Fixture, Arc<Counted>) {
+        let a = fixture("history-slow", "community", now).await;
+        let b = fixture("history-slow", "community", now).await;
+        let kept = store_chat(&b, "kept", "kept", now - 600);
+        a.product
+            .project_history(a.root.path(), &[kept], now)
+            .unwrap();
+        store_chat(&b, "missed", "missed", now - 500);
+        observe(&a, &b, now);
+        let plane = Arc::new(Counted {
+            plane: Plane {
+                source: a.product.local_device_did(),
+                peers: BTreeMap::from([(b.product.local_device_did(), b.registry.clone())]),
+                calls: Mutex::new(Vec::new()),
+                stall: false,
+            },
+            older: true,
+            takes: takes.map(Duration::from_secs),
+            answers: Mutex::new(Vec::new()),
+        });
+        (a, b, plane)
+    }
+
+    /// The refusal of an older Home takes nothing from the time that its full
+    /// answer has: 2 s for the one and 4 s for the other bring the posts.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_older_home_still_gives_its_posts() {
+        let now = now_secs();
+        let (a, _b, plane) = asks_an_older_home(now, [2, 4]).await;
+        a.registry.set_carrier_invoker(plane.clone()).await;
+        assert!(a.service.fetch_once(now).await.unwrap());
+        assert_eq!(a.product.retained_history(now).unwrap().len(), 2);
+        // From then on it is asked the older way at once.
+        assert!(a.service.fetch_once(now).await.unwrap());
+        assert_eq!(
+            *plane.answers.lock().unwrap(),
+            [(1, None), (0, Some(2)), (0, Some(2))]
+        );
+    }
+
+    /// Whoever hides while an older Home refuses is not named to it again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_home_is_not_asked_again_after_hidden_or_epoch() {
+        let now = now_secs();
+        for hidden in [false, true] {
+            let (a, _b, plane) = asks_an_older_home(now, [0, 0]).await;
+            a.registry
+                .set_carrier_invoker(Arc::new(ChangeAfterFirstRequest {
+                    plane: plane.clone(),
+                    authority: a.authority.clone(),
+                    root: a.root.path().to_path_buf(),
+                    profile_did: a.profile_did.clone(),
+                    scope: a.presence.presence_scope(),
+                    hidden,
+                }))
+                .await;
+            assert!(!a.service.fetch_once(now).await.unwrap());
+            assert_eq!(*plane.answers.lock().unwrap(), [(1, None)]);
+            let view = a.product.conversation_transport_view().history.unwrap();
+            assert_eq!(view.detail, NOT_SHOWN_DETAIL);
+        }
+    }
+
+    /// The hashes of a full list fit into a request, and one more is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_names_no_more_posts_than_a_home_keeps() {
+        let now = now_secs();
+        let a = fixture("history-many", "community", now).await;
+        let b = fixture("history-many", "community", now).await;
+        let bytes = store_chat(&a, "kept", "kept", now - 600);
+        for (count, posts) in [
+            (MAX_CONVERSATION_HISTORY_MESSAGES, Some(1)),
+            (MAX_CONVERSATION_HISTORY_MESSAGES + 1, None),
+        ] {
+            let mut known = vec![collaboration_message_envelope_sha256(b"another"); count];
+            let ask = |known| {
+                let request = b.service.request(unchecked(&b), known);
+                a.service
+                    .receive(request, &b.product.local_device_did(), now)
+                    .ok()
+                    .map(|answer| answer.envelopes.len())
+            };
+            assert_eq!(ask(known.clone()), posts);
+            known[0] = collaboration_message_envelope_sha256(&bytes);
+            assert_eq!(ask(known), posts.map(|_| 0));
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn history_refuses_foreign_scope_source_expired_presence_and_untrusted_payloads() {
@@ -846,7 +1120,7 @@ mod tests {
         let a = fixture("history-test", "community", now).await;
         let b = fixture("history-test", "community", now).await;
         let foreign = fixture("foreign-history", "other", now).await;
-        let request = b.service.request(unchecked(&b));
+        let request = b.service.request(unchecked(&b), Vec::new());
         assert!(a
             .service
             .receive(request.clone(), &b.product.local_device_did(), now)
@@ -862,7 +1136,7 @@ mod tests {
         assert!(a
             .service
             .receive(
-                foreign.service.request(unchecked(&foreign)),
+                foreign.service.request(unchecked(&foreign), Vec::new()),
                 &foreign.product.local_device_did(),
                 now
             )
@@ -1005,7 +1279,7 @@ mod tests {
         let now = now_secs();
         let a = fixture("history-private", "community", now).await;
         let b = fixture("history-private", "community", now).await;
-        let request = serde_json::to_value(b.service.request(unchecked(&b))).unwrap();
+        let request = serde_json::to_value(b.service.request(unchecked(&b), Vec::new())).unwrap();
         assert!(a
             .registry
             .send_raw(HISTORY_PROVIDER, &request)
@@ -1486,7 +1760,7 @@ mod tests {
 
     #[cfg(unix)]
     struct ChangeAfterFirstRequest {
-        plane: Arc<Plane>,
+        plane: Arc<dyn ProviderCarrierInvoker>,
         authority: Arc<PresenceAuthority>,
         root: PathBuf,
         profile_did: String,

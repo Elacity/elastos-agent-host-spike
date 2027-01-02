@@ -74,6 +74,14 @@ pub(crate) fn new_request_id() -> String {
     format!("model-v1:{now_ms}:{:032x}", rand::random::<u128>())
 }
 
+/// A new id for a run whose answer the model provider keeps off its disk.
+pub(crate) fn new_private_request_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now_ms = now.unwrap_or_default().as_millis();
+    let private = elastos_model_contract::PRIVATE_MODEL_REQUEST_NONCE;
+    format!("model-v1:{now_ms}:{private}{:032x}", rand::random::<u128>())
+}
+
 fn is_cancelled(answer: &Value) -> bool {
     let data = &answer["data"];
     let in_events = |events: &Vec<Value>| events.iter().any(|event| event["kind"] == "cancelled");
@@ -149,16 +157,25 @@ impl ModelRuns {
             if !busy || again >= deadline {
                 return Ok(answer);
             }
-            while Instant::now() < again {
+            loop {
                 if stopped() {
                     return Ok(answer);
+                }
+                if Instant::now() >= again {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             pause = (pause * 2).min(Duration::from_secs(12));
             // The provider keeps the refusal under the old id. The model never
             // heard of that run, so the account's one hold is for the next one.
-            request["runtime_binding"]["request_id"] = json!(new_request_id());
+            let before = request["runtime_binding"]["request_id"].as_str();
+            let next = if before.is_some_and(elastos_model_contract::is_private_model_request) {
+                new_private_request_id()
+            } else {
+                new_request_id()
+            };
+            request["runtime_binding"]["request_id"] = json!(next);
         }
     }
 
@@ -196,6 +213,12 @@ impl ModelRuns {
             answer
         });
         answered.await.map_err(|_| "the model request was lost")
+    }
+
+    /// The requests that would end the open runs. Each names a run and its owner.
+    pub(crate) fn open(&self) -> Vec<Value> {
+        let state = self.state();
+        state.open.values().map(|(end, _)| end.clone()).collect()
     }
 
     /// A later answer about a run says that it has ended.
@@ -368,6 +391,10 @@ fn pages(home: &Path) -> Pages {
 /// record as soon as Home is open again. The Runtime beside Home has a folder of
 /// its own, and Home's folder says whether Home is open.
 pub(crate) fn of_pages(home: &Path) -> Arc<ModelRuns> {
+    elastos_common::local_engine::set_home_open_check(|home| {
+        let keys = crate::api::gateway::home_launch_auth_data_dir(home);
+        !crate::shared_files::home_is_locked(&keys)
+    });
     let now = pages(home).now;
     let keys = crate::api::gateway::home_launch_auth_data_dir(home);
     if !now.state().ended || crate::shared_files::home_is_locked(&keys) {
@@ -429,7 +456,7 @@ pub(crate) fn explain_to_page(home: &Path, run_id: &str, answer: &mut Value) {
     }
 }
 
-const ENDED_BY_LOCK: &str = "This answer ended because Home was locked.";
+const ENDED_BY_LOCK: &str = say!("server.this_answer_ended_because_home_was_locked");
 
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]
 mod tests {
@@ -493,6 +520,49 @@ mod tests {
         }
     }
 
+    /// The stop comes at the end of the pause before the next question.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_model_is_not_asked_again_after_a_stop() {
+        struct Busy(Mutex<usize>);
+        #[async_trait::async_trait]
+        impl elastos_runtime::provider::Provider for Busy {
+            async fn handle(
+                &self,
+                _request: elastos_runtime::provider::ResourceRequest,
+            ) -> Result<elastos_runtime::provider::ResourceResponse, ProviderError> {
+                Err(ProviderError::Provider("raw request required".into()))
+            }
+            fn schemes(&self) -> Vec<&'static str> {
+                vec!["model"]
+            }
+            fn name(&self) -> &'static str {
+                "busy-model"
+            }
+            async fn send_raw(&self, _request: &Value) -> Result<Value, ProviderError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(
+                    json!({"status": "ok", "data": {"run_id": "run:1", "status": "failed",
+                    "terminal": {"status": "failed", "error": {"code": "model_busy"}}}}),
+                )
+            }
+        }
+        let (busy, registry) = (Arc::new(Busy(Mutex::new(0))), ProviderRegistry::new());
+        let registry = Arc::new(registry);
+        let known = registry.register_sub_provider("model", busy.clone());
+        known.await.unwrap();
+        let since = Instant::now();
+        let stopped = || since.elapsed() >= Duration::from_millis(900);
+        let (runs, deadline) = (
+            Arc::new(ModelRuns::default()),
+            since + Duration::from_secs(9),
+        );
+        let request = request();
+        let answer = runs.create_when_free(&registry, &request, deadline, stopped);
+        let answer = answer.await.unwrap();
+        assert_eq!(answer["data"]["terminal"]["error"]["code"], "model_busy");
+        assert_eq!(*busy.0.lock().unwrap(), 1);
+    }
+
     /// Nobody asks for this run again, as when its page was closed.
     #[tokio::test]
     async fn an_open_run_of_a_page_does_not_hold_the_registry() {
@@ -546,6 +616,7 @@ mod tests {
     /// key file. A lock of Home counts there, and so does the unlock.
     #[tokio::test]
     async fn the_runtime_beside_home_starts_no_run_while_home_is_locked() {
+        use elastos_common::local_engine::{may_keep_model, HostMemory, MemoryPressure};
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
         let (home, beside) = (root.path().join("home"), root.path().join("home/runtime"));
@@ -558,6 +629,11 @@ mod tests {
         };
         open();
         let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(&home);
+        let room = HostMemory {
+            total: 8 << 30,
+            available: 6 << 30,
+            pressure: MemoryPressure::Normal,
+        };
         let ask = async || {
             let answer = async { json!({"status": "error"}) };
             let read = |answer: &Value| Some(answer.clone());
@@ -566,10 +642,13 @@ mod tests {
             runs.track(&request(), cancel, answer, read).await.is_ok()
         };
         assert!(ask().await);
+        assert!(may_keep_model(&beside, Ok(room)));
         crate::HomeKeyVault::lock(&home);
+        assert!(!may_keep_model(&beside, Ok(room)));
         assert!(pages_end_with_home(&beside).await);
         assert!(!ask().await, "a run started while Home was locked");
         open();
+        assert!(may_keep_model(&beside, Ok(room)));
         assert!(ask().await);
         crate::HomeKeyVault::lock(&home);
     }

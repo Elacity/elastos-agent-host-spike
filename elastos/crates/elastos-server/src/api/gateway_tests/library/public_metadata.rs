@@ -107,7 +107,7 @@ struct PrivateContent {
 #[async_trait::async_trait]
 impl Provider for PrivateContent {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        MockContentProvider.handle(request).await
+        MockContentProvider { counted: true }.handle(request).await
     }
 
     fn schemes(&self) -> Vec<&'static str> {
@@ -173,10 +173,18 @@ impl Provider for PrivateContent {
                 match served {
                     Some(bytes) => Ok(json!({"status":"ok","data":{
                         "data": base64::engine::general_purpose::STANDARD.encode(bytes)}})),
-                    None => MockContentProvider.send_raw(request).await,
+                    None => {
+                        MockContentProvider { counted: true }
+                            .send_raw(request)
+                            .await
+                    }
                 }
             }
-            _ => MockContentProvider.send_raw(request).await,
+            _ => {
+                MockContentProvider { counted: true }
+                    .send_raw(request)
+                    .await
+            }
         }
     }
 }
@@ -740,9 +748,9 @@ async fn public_expired_unsigned_approval_cannot_be_reraised_while_disabled() {
     );
 }
 
-/// An expired approval that went to a connector reads as still in the
-/// connector, but the approval step raises it again: a reissue, so new
-/// authority. Prepare the expired connector approval of one fresh mint.
+/// An approval for a connector that ran out before the connector got it is
+/// closed with nothing sent, and the approval step raises it again: a reissue,
+/// so new authority. Prepare the expired connector approval of one fresh mint.
 async fn expired_connector_approval(seed: u8, name: &str) -> PublicTail {
     let tail = public_tail(seed, name, false).await;
     tail.link_connector().await;
@@ -753,7 +761,7 @@ async fn expired_connector_approval(seed: u8, name: &str) -> PublicTail {
         .await;
     assert_eq!(
         tail.progress().await,
-        RuntimeTransactionEffectProgress::InConnector("metamask".into())
+        RuntimeTransactionEffectProgress::ClosedWithoutSignature
     );
     tail
 }
@@ -860,6 +868,7 @@ fn public_inbox_card_states_public_metadata() {
         created_at: 10,
         expires_at: 20,
         completed_at: None,
+        rejected_at: None,
         approved_at: None,
         transaction_hash: None,
         signed_transaction_hash: None,
@@ -870,6 +879,11 @@ fn public_inbox_card_states_public_metadata() {
         vec![
             request(RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON),
             request("Buy protected content"),
+            request("Buy protected content. It asked for the same before, and that one was sent."),
+            request(&format!(
+                "{RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON}. It asked for the same before, \
+                 and that one was sent."
+            )),
         ],
         true,
     );
@@ -882,6 +896,18 @@ fn public_inbox_card_states_public_metadata() {
     assert_eq!(
         entries[1]["body"],
         "creator requests wallet approval for Buy protected content."
+    );
+    assert_eq!(
+        entries[2]["body"],
+        "creator requests wallet approval for Buy protected content. \
+         It asked for the same before, and that one was sent."
+    );
+    // A new publication of a file whose first one may have been sent.
+    assert_eq!(
+        entries[3]["body"],
+        "creator requests wallet approval for Create protected-content creator listing. \
+         It asked for the same before, and that one was sent. \
+         This asset's metadata is public on IPFS."
     );
 }
 
@@ -912,6 +938,7 @@ fn public_inbox_line_only_when_offered() {
             created_at: 10,
             expires_at: 20,
             completed_at: None,
+            rejected_at: None,
             approved_at: None,
             transaction_hash: None,
             signed_transaction_hash: None,

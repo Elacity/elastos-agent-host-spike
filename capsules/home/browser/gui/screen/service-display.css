@@ -1,0 +1,93 @@
+/* A moving picture of one of Home's services, see service-display.js. */
+.service-display {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  background: var(--el-bg);
+  touch-action: none;
+}
+
+.service-display:focus-within {
+  box-shadow: inset 0 0 0 2px var(--el-focus);
+}
+
+/* It takes the keys and brings up a phone's keyboard. 16px keeps iOS from zooming. */
+.service-display-keyboard {
+  position: absolute;
+  inset-block: 0 auto; inset-inline: 0 auto;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  pointer-events: none;
+  overflow: hidden;
+  font-size: 16px;
+}
+
+.service-display-picture {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--el-bg);
+  object-fit: contain;
+  touch-action: none;
+}
+
+.service-display [hidden] {
+  display: none;
+}
+
+.service-display-empty {
+  position: absolute;
+  inset: 0;
+  background: var(--el-bg);
+}
+
+.service-display-note {
+  position: absolute;
+  inset-block: auto 12px; inset-inline: 50% auto;
+  max-width: calc(100% - 24px);
+  padding: 7px 12px;
+  border: 1px solid var(--el-hairline);
+  border-radius: var(--el-radius-lg);
+  background: var(--el-surface-raised);
+  color: var(--el-text);
+  font: var(--el-text-md) / 1.4 var(--el-font);
+  text-align: center;
+  overflow-wrap: anywhere;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.service-display-again {
+  position: absolute;
+  inset-block: 50% auto; inset-inline: 50% auto;
+  min-height: 44px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--el-radius-pill);
+  background: var(--el-accent);
+  color: var(--el-accent-ink);
+  font: 600 var(--el-text-lg) / 1 var(--el-font);
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+}
+
+/* The page goes on, so this one leaves its middle free. The note is below it. */
+.service-display-again.service-display-aside {
+  inset-block: auto 64px;
+  transform: translateX(-50%);
+}
+
+.service-display-again:focus-visible {
+  outline: 2px solid var(--el-focus);
+  outline-offset: 3px;
+}

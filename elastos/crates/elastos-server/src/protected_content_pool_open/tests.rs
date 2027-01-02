@@ -1396,7 +1396,7 @@ async fn open_sends_the_delivery_key_the_wallet_signed() {
         assert_eq!(open.operation, operation);
         // F3: the key whose identity the Wallet signed.
         assert_eq!(
-            open.delivery_public_key.identity(),
+            Some(open.delivery_public_key.identity()),
             authenticated.delivery_key()
         );
         // Only this server's contributions, under a receipt over the
@@ -1432,7 +1432,7 @@ async fn open_sends_the_delivery_key_the_wallet_signed() {
     }
 }
 
-/// User 2026-11-13 04:45: the delivery entry and the viewer record end at
+/// The delivery entry and the viewer record end at
 /// the session's end, the signed rights expiry capped by the attestations,
 /// not at the release operation's expiry.
 #[tokio::test]
@@ -1619,7 +1619,7 @@ async fn polling_a_pending_approval_twice_logs_the_delivery_key_once() {
     assert_eq!(ports.persisted.lock().unwrap().len(), 1);
 }
 
-/// User decision 2026-11-13 13:05 (reverses item 4's display): the approval
+/// The approval
 /// progress the viewer reads carries no delivery key fingerprint; the open
 /// logs it once at info, with the approval request and the operation's audit
 /// id, equal to the Wallet text's `Delivery key:` line.
@@ -2193,7 +2193,7 @@ async fn read_reports_server_lost() {
     );
 }
 
-/// User 2026-11-13 04:45: a long read continues past the release
+/// A long read continues past the release
 /// operation's expiry while the rights are valid.
 #[tokio::test]
 async fn long_read_continues_past_the_operation_expiry_while_rights_are_valid() {

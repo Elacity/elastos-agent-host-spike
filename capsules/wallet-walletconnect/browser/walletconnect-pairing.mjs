@@ -1,14 +1,16 @@
+import "./words.js";
 import QRCode from './qrcode.mjs';
 
 // Same provider.connect, deadline and cleanup as scripts/walletconnect/adapter.mjs.
 // Only QR presentation moves to the window's shared view.
+/* words: english */
 export async function connectWithView(adapter, options, presentation) {
   const provider = await adapter.restoreWalletConnectEvm(options);
   if (provider.connected && provider.session?.expiry > Date.now() / 1000) return provider;
   const lifetime = new AbortController();
   let rejectCancel, timer, active = true;
   const cancelled = new Promise((_, reject) => { rejectCancel = reject; });
-  const stop = (error = new Error('Wallet connection cancelled.')) => {
+  const stop = (error = new Error(say.english("wallet-walletconnect.wallet_connection_cancelled"))) => {
     active = false;
     lifetime.abort();
     presentation.hide();
@@ -37,7 +39,7 @@ export async function connectWithView(adapter, options, presentation) {
     catch (error) { proposalError = error; throw error; }
   };
   try {
-    timer = setTimeout(() => stop(new Error('The QR code expired. Select Connect wallet for a new one.')), 180000);
+    timer = setTimeout(() => stop(new Error(say.english("wallet-walletconnect.the_qr_code_expired_select_connect_wallet_for"))), 180000);
     await Promise.race([provider.connect(), cancelled]);
     return provider;
   } catch (error) {

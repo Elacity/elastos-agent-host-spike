@@ -1,0 +1,183 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "library",
+  "version": "0.3.0",
+  "description": "Browse local files, folders, and published content",
+  "role": "app",
+  "window_policy": "hybrid",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "author": "elastos",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "asks": [
+    {
+      "resource": "elastos://home/library",
+      "actions": [
+        "read",
+        "write"
+      ]
+    }
+  ],
+  "entrypoint": "library.component.wasm",
+  "icon": "icons",
+  "interfaces": [
+    {
+      "id": "elastos.library.objects",
+      "version": "0.5.0",
+      "description": "Browse files and choose content for other apps",
+      "methods": [
+        {
+          "id": "objects.browse",
+          "description": "List a folder or find files by name or text. Reading a folder leaves its files unchanged. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://library/objects",
+          "operation": "browse",
+          "input_schema": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {"type": "string", "description": "Folder address."},
+                  "from": {"type": "integer", "minimum": 0},
+                  "max": {"type": ["integer", "null"], "minimum": 1, "maximum": 500}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "find": {"type": "string"},
+                  "max": {"type": ["integer", "null"], "minimum": 0},
+                  "fresh": {"type": "boolean"},
+                  "wait": {"type": "boolean"}
+                },
+                "required": ["find"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["file", "folder", "link"]},
+                    "media_type": {"type": "string"},
+                    "size": {"type": "integer", "minimum": 0},
+                    "revision": {"type": "string"},
+                    "viewers": {"type": "array", "items": {"type": "object"}}
+                  },
+                  "required": ["id", "name", "kind", "size"]
+                }
+              },
+              "total": {"type": "integer", "minimum": 0},
+              "id": {"type": "string"},
+              "unsure": {"type": "boolean"},
+              "unread": {"type": "integer", "minimum": 0}
+            },
+            "required": ["objects", "total"]
+          }
+        },
+        {
+          "id": "object.open",
+          "description": "Open a folder, show a file in a compatible app or play it here. The file stays in place. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://library/object",
+          "operation": "open",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string", "description": "Item address."},
+              "with": {"type": ["string", "null"]},
+              "revision": {"type": ["string", "null"]}
+            },
+            "required": ["id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "library": {"type": "string"},
+                  "viewer": {"type": "string"},
+                  "start": {"type": "object"}
+                },
+                "required": ["library", "viewer", "start"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "library": {"type": "string"},
+                  "name": {"type": "string"},
+                  "media_type": {"type": "string"}
+                },
+                "required": ["library", "name", "media_type"]
+              }
+            ]
+          }
+        },
+        {
+          "id": "object.choose",
+          "description": "Choose one file to send to Browser. Home sends the file to the requesting window and keeps the original. This is free. It deletes nothing.",
+          "risk": "read",
+          "approval": "user",
+          "audit": "event",
+          "resource": "localhost://library/object",
+          "operation": "choose",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "object",
+                "properties": {
+                  "mode": {"type": "string", "enum": ["attach"]},
+                  "returnTarget": {"type": "string", "enum": ["browser"]}
+                },
+                "required": ["mode", "returnTarget"],
+                "additionalProperties": false
+              },
+              "requestId": {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"},
+              "documentNonce": {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"}
+            },
+            "required": ["query", "requestId", "documentNonce"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "type": {"type": "string", "enum": ["browser:file-picker-selection"]},
+              "fileName": {"type": "string"},
+              "mimeType": {"type": "string"},
+              "blob": {"type": "object", "description": "A Blob of 1 to 16777216 bytes."},
+              "pickerId": {"type": "string"},
+              "requestId": {"type": "string"},
+              "documentNonce": {"type": "string"},
+              "deliveryId": {"type": "string"}
+            },
+            "description": "Home sends this selection to the requesting Browser window.",
+            "required": ["type", "fileName", "mimeType", "blob", "pickerId", "requestId", "documentNonce", "deliveryId"]
+          }
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 128,
+    "gpu": false
+  }
+}

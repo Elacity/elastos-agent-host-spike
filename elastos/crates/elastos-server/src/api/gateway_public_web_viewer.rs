@@ -72,7 +72,7 @@ const MAX_SINGLE_READ_RESERVATION_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONCURRENT_STREAMS: usize = 4096;
 const MAX_REQUESTS_PER_MIN: u32 = 1_000_000;
 const MAX_ALLOWED_ORIGINS: usize = 32;
-const SIWE_STATEMENT: &str = "Authorize read-only protected content access.";
+const SIWE_STATEMENT: &str = say!("server.authorize_read_only_protected_content_access");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

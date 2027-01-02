@@ -61,7 +61,7 @@ pub(super) async fn protected_content_default_pool_connect(
     if pool_state == DefaultConnectionState::OtherPool {
         return super::gateway_custody::custody_refusal_response(
             "custom_pool_configured",
-            Some("This Home already uses a different hosting pool. Open Custody to manage its pools."),
+            Some(say!("server.this_home_already_uses_a_different_hosting")),
         );
     }
     let approved_request = serde_json::json!({ "schema": DEFAULT_POOL_CONNECT_SCHEMA });

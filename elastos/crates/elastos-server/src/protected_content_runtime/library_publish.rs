@@ -17,11 +17,12 @@ const RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE: &str =
     "Runtime custody media preparation requires settlement reconciliation";
 
 /// Creator shows this to the person who publishes a video or a sound file.
-pub(crate) const MEDIA_PREPARATION_UNAVAILABLE_MESSAGE: &str = "Home cannot prepare video or audio on this computer yet. In a terminal, run `elastos setup --with media-provider`, then restart Home.";
+pub(crate) const MEDIA_PREPARATION_UNAVAILABLE_MESSAGE: &str =
+    say!("server.home_cannot_prepare_video_or_audio_on_this");
 
 /// More than one pool is used and none was chosen.
 pub(crate) const RUNTIME_CUSTODY_MINT_POOL_CHOICE_MESSAGE: &str =
-    "This Home uses more than one pool: choose one in Creator.";
+    say!("server.this_home_uses_more_than_one_pool_choose_one");
 
 /// The pools this Home uses (Plan B POOL-MINT): those added under "Pools
 /// this Home uses" whose descriptor verifies at `now` and is v3
@@ -159,7 +160,9 @@ pub(crate) fn runtime_custody_mint_pool_choices(data_dir: &Path) -> Vec<Value> {
     if let Ok(Some(own)) = crate::custody_pool_descriptor::owner_descriptor(data_dir, now) {
         let pool = *own.statement().pool();
         if let Ok(did) = pool.to_did_key() {
-            choices.push(json!({ "pool_did": did, "label": "This Home's pool", "own": true }));
+            choices.push(
+                json!({ "pool_did": did, "label": say!("server.this_homes_pool"), "own": true }),
+            );
             own_pool = Some(pool);
         }
     }
@@ -168,8 +171,10 @@ pub(crate) fn runtime_custody_mint_pool_choices(data_dir: &Path) -> Vec<Value> {
             continue;
         };
         let label = format!(
-            "Pool {}",
-            crate::custody_node_card::Fingerprint::of(descriptor.pool().issuer().as_bytes()).short
+            say!("server.pool_short"),
+            short =
+                crate::custody_node_card::Fingerprint::of(descriptor.pool().issuer().as_bytes())
+                    .short
         );
         choices.push(json!({ "pool_did": did, "label": label, "own": false }));
     }
@@ -184,7 +189,7 @@ pub(super) async fn restore_completed_pool_mint(
     mint_id: Digest32,
     request_id: Digest32,
     descriptor: Option<&SignedPoolDescriptorAnyV1>,
-    device_key: &elastos_runtime::signature::SigningKey,
+    device_key: &elastos_identity::DidSigner,
 ) -> anyhow::Result<()> {
     let Some(descriptor) = descriptor else {
         return Ok(());

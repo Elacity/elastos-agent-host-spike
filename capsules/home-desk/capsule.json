@@ -1,0 +1,63 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "home-desk",
+  "version": "0.1.0",
+  "description": "Desktop Home view that runs as a sealed app",
+  "author": "elastos",
+  "role": "shell",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "projections": ["facts", "affordances", "gates"],
+  "entrypoint": "home-desk.component.wasm",
+  "icon": "icons",
+  "interfaces": [
+    {
+      "id": "elastos.shell.gui",
+      "version": "0.5.0",
+      "description": "Desktop, launcher, taskbar, and app windows",
+      "methods": [
+        {
+          "id": "desktop.render",
+          "description": "Show the ElastOS desktop",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://home/desktop",
+          "operation": "render"
+        },
+        {
+          "id": "capsule.open",
+          "description": "Open an available app",
+          "risk": "launch",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://capsules/*",
+          "operation": "launch"
+        },
+        {
+          "id": "shell.switch",
+          "description": "Switch to another Home view",
+          "risk": "privileged",
+          "approval": "user",
+          "audit": "event",
+          "resource": "localhost://home/shell",
+          "operation": "switch"
+        }
+      ]
+    }
+  ],
+  "requires": [],
+  "resources": {
+    "memory_mb": 32,
+    "gpu": false
+  },
+  "permissions": {
+    "storage": [],
+    "messaging": []
+  },
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:home-view@0.1": "876ec7fc3bb89156b2a533a4884a96c7ef1c60ab44e7d477b2f9b02ed15238f5"
+  }
+}

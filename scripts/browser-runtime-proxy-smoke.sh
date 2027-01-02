@@ -49,7 +49,8 @@ NODE
 site_port="$(SMOKE_URL="$smoke_url" node -e 'console.log(new URL(process.env.SMOKE_URL).port)')"
 export BROWSER_SMOKE_URL="$smoke_url"
 
-cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml
+local_exit_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-local-exit/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml --target-dir "$local_exit_target"
 
 local_exit_socket="$tmp_dir/local-exit.sock"
 control_socket="$tmp_dir/playwright-control.sock"
@@ -70,7 +71,7 @@ const config = {
 console.log(JSON.stringify(config));
 NODE
 )" \
-  elastos/tools/browser-local-exit/target/debug/browser-local-exit \
+  "$local_exit_target/debug/browser-local-exit" \
   >"$tmp_dir/local-exit.out" 2>"$tmp_dir/local-exit.err" &
 local_exit_pid="$!"
 

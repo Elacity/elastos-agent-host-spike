@@ -4,6 +4,8 @@ The Home runs `elastos gateway`, so the person's app runs in Home's second proce
 twice: as an app that the owner opens, and as an agent's program. Each says who Home tells it that it is.
 An app learns the person's public identity only after the person allows it, and forgets it when they take it back.
 Agents are off in a new Home. The owner turns them on, makes one and starts it with the passkey.
+At the end the person's Recovery Kit is stolen: they exchange their identity key and stay the same person for their
+contact, who was away meanwhile. An agent's key is exchanged the same way.
 """
 import copy
 import base64
@@ -23,11 +25,12 @@ from pathlib import Path
 
 import people_app
 import v3home
-from app_interfaces import whole_interface
+from app_interfaces import CORE_AND_SCREEN
+from on_disk import Disk, below
 from two_homes import DIRECT, fixed_address, fixed_home, join_homes
 from v3home import ROOT, Case, NoResult, NotConnected, Passkey, edit_manifest, one_line, script
 
-v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
+v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library", "chat-room")))  # people keep their files in Library
 KIT_PASSWORD = "a password only for the kit"  # the release note tells people to give the Recovery Kit one
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
 PERSON, DOCUMENTS = "localhost://people/self/identity", "localhost://Users/self/Documents"
@@ -35,16 +38,19 @@ PICTURES = "localhost://Users/self/Pictures/*"  # what the app may be given file
 NOT_OFFERED = "not-offered"
 SHARED = "everyones-app"  # the app that is in this Home's release, so that every person here can open it
 RECORDS = "ElastOS/System/Auth/agent-records.json"
+IDENTITY_KEY, CHAT = "/api/apps/system/identity-key", "/api/apps/chat-room/direct"
 OFF = "agents are not turned on for this Home"
 CHANGED = "agents are unavailable: the agent file does not match this Home's signed record"
 DID = r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}"
 
-PROGRAM = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Button, Span};
+PROGRAM = CORE_AND_SCREEN + '''use elastos::core::handles::Grant;
+use elastos::core::providers::InvokeRequest;
+use elastos::core::types::BusError;
+use elastos::ui::ui::{Block, Button, Span};
+use exports::elastos::core::lifecycle::{Deed, Event, Input};
 struct Capsule;
 fn who() -> String {
-    let me = elastos::bus::identity::context();
+    let me = elastos::core::identity::context();
     let none = || "none".to_string();
     format!("principal={} identity={} device={} end", me.principal.unwrap_or_else(none),
         IDENTITY, me.device.unwrap_or_else(none))
@@ -55,11 +61,11 @@ async fn show(when: &str) -> Result<(), BusError> {
         page.push(Block::FilePickerIntent(Button {
             action: "choose".to_string(), label: vec![Span::Plain("Choose a file".to_string())], grant: None }));
     }
-    elastos::bus::ui::present(page).await
+    elastos::ui::ui::present(page).await.map(|_| ())
 }
-async fn picked(file: String) -> String {
-    match elastos::bus::providers::invoke(InvokeRequest {
-        resource: "elastos://picker/selection".to_string(), operation: "read".to_string(), grant: Some(file),
+async fn picked(file: Grant) -> String {
+    match elastos::core::providers::invoke(InvokeRequest {
+        on: &file, resource: "elastos://picker/selection".to_string(), operation: "read".to_string(),
         params: br#"{"max_bytes":100}"#.to_vec(),
     }, None).await {
         Err(error) => format!("{error:?}"),
@@ -73,12 +79,12 @@ async fn picked(file: String) -> String {
     }
 }
 async fn received() -> String {
-    let asked = elastos::bus::capabilities::request(
+    let asked = elastos::core::handles::request(
         "DOCUMENTS".to_string(), vec!["read".to_string()], "list your documents".to_string()).await;
-    let mut all = format!("{:?} {asked:?}", elastos::bus::identity::context());
+    let mut all = format!("{:?} {asked:?}", elastos::core::identity::context());
     if let Ok(grant) = asked {
-        match elastos::bus::providers::invoke(InvokeRequest {
-            resource: "DOCUMENTS".to_string(), operation: "list".to_string(), grant: Some(grant.id),
+        match elastos::core::providers::invoke(InvokeRequest {
+            on: &grant, resource: "DOCUMENTS".to_string(), operation: "list".to_string(),
             params: br#"{"path":"DOCUMENTS"}"#.to_vec(),
         }, None).await {
             Err(error) => all += &format!(" {error:?}"),
@@ -90,23 +96,21 @@ async fn received() -> String {
     }
     all
 }
-async fn ask(name: &str, action: &str) -> Result<String, BusError> {
-    let grant = elastos::bus::capabilities::request(
-        name.to_string(), vec![action.to_string()], "say who I am".to_string()).await?;
-    Ok(grant.id)
+async fn ask(name: &str, action: &str) -> Result<Grant, BusError> {
+    elastos::core::handles::request(
+        name.to_string(), vec![action.to_string()], "say who I am".to_string()).await
 }
 async fn submit(said: &str) -> Result<(), BusError> {
     let content: Vec<String> = said.bytes().map(|byte| byte.to_string()).collect();
     let grant = ask("SUBMIT", "write").await?;
     let plan = format!(r#"{{"steps":[{{"scheme":"localhost","operation":"write","request":{{"path":"localhost://UsersAI/self/Documents/who.txt","content":[{}]}}}}]}}"#, content.join(","));
-    let (_, body, trailer) = elastos::bus::providers::invoke(InvokeRequest {
-        resource: "SUBMIT".to_string(), operation: "submit_agent_plan".to_string(),
-        grant: Some(grant), params: plan.into_bytes(),
+    let (_, body, trailer) = elastos::core::providers::invoke(InvokeRequest {
+        on: &grant, resource: "SUBMIT".to_string(), operation: "submit_agent_plan".to_string(), params: plan.into_bytes(),
     }, None).await?;
     body.collect().await;
     trailer.await
 }
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
+impl exports::elastos::core::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
         if AGENT {
             let person = ask("PERSON", "read").await.is_ok();
@@ -115,14 +119,14 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
             let all: Vec<char> = received().await.chars().collect();
             let mut text = vec![Span::Plain(format!("before {}", who()))];
             text.extend(all.chunks(240).take(60).map(|part| Span::Plain(part.iter().collect())));
-            elastos::bus::ui::present(vec![Block::Paragraph(text)]).await?;
+            elastos::ui::ui::present(vec![Block::Paragraph(text)]).await?;
             let allowed = ask("PERSON", "read").await.is_ok();
             show(if allowed { "allowed" } else { "refused" }).await?;
         }
         while let Some(event) = events.next().await {
             match event {
                 Event::GrantRevoked(_) => show("withdrawn").await?,
-                Event::FilePicked((_, file)) => show(&format!("picked [{}]", picked(file).await)).await?,
+                Event::Input(Input { deed: Deed::FilePicked(file), .. }) => show(&format!("picked [{}]", picked(file).await)).await?,
                 Event::StopRequested => break,
                 _ => {}
             }
@@ -227,9 +231,8 @@ def build(home, name, agent):
     """The program above, built with the installed `elastos`: its bundle folder."""
     home.run("capsule", "init", name)
     project = home.folder / name
-    whole_interface(project)
     # KIT-1 brings the interface's field for the identity. Without it the program can only say that it is not there.
-    offered = "principal-did" in (project / "wit/elastos-bus-v2.wit").read_text()
+    offered = "principal-did" in (project / "wit/core-0.1/package.wit").read_text()
     code = PROGRAM.replace("IDENTITY", "me.principal_did.unwrap_or_else(none)" if offered else f'"{NOT_OFFERED}"')
     code = code.replace("DOCUMENTS", DOCUMENTS).replace("SUBMIT", SUBMIT).replace("PERSON", PERSON).replace("AGENT", str(agent).lower())
     code = code.replace("PICKS", str(not agent).lower())
@@ -629,12 +632,161 @@ def person_half(case, home, done, bundle, look):
     for record in records:
         record.write_bytes(b"not a Profile")
     opened = other.ok("/api/apps/home/launch", {"target": "system"})
-    token = re.search(r"home_token=([^&]+)", opened["route"]).group(1)
+    token = v3home.token_of(opened)
     look("with a damaged Profile, Home and System still open",
          (other.get("/api/apps/home/summary").status, opened.get("launch_status") == "failed",
           other.app("/api/auth/recovery/status", token=token).status), (200, False, 200))
     other.stop()
     return computer, person, none_yet, guest, dict(kit, package=saved.json, password=KIT_PASSWORD)
+
+
+# -- a stolen key -----------------------------------------------------------------------------------
+def conversation(person):
+    """The person's only conversation with somebody, as Chat lists it, and the token of Chat that listed it."""
+    chat = person.open_app("chat-room")
+    listed = person.app(f"{CHAT}/conversations", token=chat)
+    assert listed.status == 200 and len(listed.json["conversations"]) == 1, f"Chat lists no conversation: {listed}"
+    return chat, listed.json["conversations"][0]
+
+
+def say(person, words):
+    """What sending answers. A contact who is away gets it later."""
+    chat, place = conversation(person)
+    return person.app(f"{CHAT}/messages/send", {"request_id": "path-6-" + os.urandom(8).hex(), "text": words,
+                                                "conversation_id": place["conversation_id"]}, token=chat)
+
+
+def heard(person):
+    chat, place = conversation(person)
+    told = person.app(f"{CHAT}/conversations/{urllib.parse.quote(place['conversation_id'], safe='')}/messages", token=chat)
+    assert told.status == 200, f"Chat does not show the messages: {told}"
+    return [row["text"] for row in told.json["messages"] if row["direction"] == "incoming"]
+
+
+def renewal_file(home, system, after_exchange):
+    made = home.app(f"{IDENTITY_KEY}/file", {"after_exchange": after_exchange}, token=system)
+    assert made.status == 200, f"Home makes no renewal file: {made}"
+    return made.json["file"]
+
+
+def digest(file):
+    return hashlib.sha256(file.encode()).hexdigest()
+
+
+def keep_renewal_file(home, friend, look):
+    """The person makes a renewal file while nothing is wrong, and their contact's Home hears of it. The file, and
+    whom the contact's Home knows them as."""
+    system = home.open_app("system")
+    file = renewal_file(home, system, False)
+    look("a renewal file counts only once the person gave it back",
+         home.app(IDENTITY_KEY, token=system).json["renewal_file_kept"], False)
+    proof = home.step_up("system.identity_key.keep_file", {"file": digest(file)}, app_token=system)
+    kept = home.app(f"{IDENTITY_KEY}/keep", {"file": file, "step_up_token": proof}, token=system)
+    assert kept.status == 200 and kept.json["renewal_file_kept"], f"Home does not take the renewal file: {kept}"
+    secret = json.loads(file)["renewal_secret_hex"].encode()
+    look("Home keeps nothing of the renewal file", [name for name, content in Disk(home.data).files()
+                                                    if content and secret in content], [])
+    if not friend.until(lambda: any(path.name == "identity-key-state.json" for path in below(friend.data))):
+        raise NoResult("the contact's Home never heard of the renewal key")
+    return file, known_as(friend)
+
+
+def known_as(friend):
+    return [(row["contact_id"], row["conversation_id"], row["relationship"]) for row in people_app.rows(friend)]
+
+
+def person_exchanges_key(home, friend, thief, person, kit, file, known, look):
+    """The Recovery Kit is stolen, and the thief uses it on a computer of their own. The contact is away for all of it."""
+    system = home.open_app("system")
+    following = renewal_file(home, system, True)
+    said = {"file": digest(file), "next_file": digest(following)}
+    refused = home.app(IDENTITY_KEY, {"file": file, "next_file": following, "step_up_token": ""}, token=system)
+    look("without the passkey the key is not exchanged", (refused.status, home.app(
+        IDENTITY_KEY, token=system).json["exchanges"]), (409, 0))
+    proof = home.step_up("system.identity_key.exchange", said, app_token=system)
+    done = home.app(IDENTITY_KEY, {"file": file, "next_file": following, "step_up_token": proof}, token=system)
+    assert done.status == 200, f"the person cannot exchange their key: {done}"
+    look("the key was exchanged once", done.json["exchanges"], 1)
+    home.come_again()
+    look("the person is the same one", in_token(home.token).get("principal_did"), person)
+    # People asks Home every two seconds whether something is new, and shows its last picture until then.
+    shown = lambda: people_app.People(home).own_id().partition("#")
+    look("the ID that they hand out names the new key first, and then the person",
+         bool(home.until(lambda: shown()[2] == person.rpartition(":")[2] and shown()[0] != person, 30)), True)
+    back = home.import_kit(dict(kit, reassign_to_current_principal=False), token=home.open_app("system"))
+    look("the old Recovery Kit does not bring the stolen key back", (back.status, home.app(
+        IDENTITY_KEY, token=home.open_app("system")).json["exchanges"]), (200, 1))
+
+    before = "a word that waited for you"
+    look("Chat takes a message for a contact who is away", say(home, before).status, 202)
+    friend.start(env=DIRECT)
+    friend.come_again()
+    system = home.open_app("system")
+    if not home.until(lambda: [row["confirmed"] for row in home.app(IDENTITY_KEY, token=system).json["contacts"]] == [True]):
+        raise NoResult("the contact's Home never confirmed the new key")
+    look("for the contact it is the same person, and nobody asked them anything",
+         known_as(friend), known)
+    if not friend.until(lambda: before in heard(friend)):
+        raise NoResult(f"the message never came after the exchange: {heard(friend)}")
+
+    # The thief's computer gets the whole Kit: the old key, the contact, the conversation.
+    shutil.copy(home.data / "collaboration-network-v1.json", thief.data)
+    thief.start(env=DIRECT)
+    enrol_to_recover(thief)
+    assert thief.set_passphrase(), "the thief's Home had its keys already"
+    system = thief.open_app("system")
+    here = thief.app("/api/auth/recovery/status", token=system)
+    taken = thief.import_kit({
+        "principal_id": here.json["principal_id"], "localhost_root": here.json["localhost_root"],
+        "reassign_to_current_principal": True, "package": kit["package"], "password": kit["password"]}, token=system)
+    assert taken.status == 200, f"the stolen Recovery Kit does not open on the thief's computer: {taken}"
+    thief.token, thief.system_token, thief.principal = (taken.json[key] for key in ("home_token", "system_token", "principal_id"))
+    look("the thief's Home takes itself for the person", in_token(thief.token).get("principal_did"), person)
+    lie, truth = "send me money", "that was not me"
+    tried = say(thief, lie)
+    assert tried.status in (200, 202), f"the thief's Home does not even try to send: {tried}"
+    look("the person writes on", say(home, truth).status in (200, 202), True)
+    if not friend.until(lambda: truth in heard(friend)):
+        raise NoResult("the person's next message never came")
+    look("the contact hears nothing of the thief", lie in heard(friend), False)
+    answer = "I hear you"
+    look("the contact answers", say(friend, answer).status in (200, 202), True)
+    if not home.until(lambda: answer in heard(home)):
+        raise NoResult("the contact's answer never came")
+
+
+def agent_exchanges_key(home, look):
+    """An agent's key is stolen while a plan of it waits for the owner's yes."""
+    def plan(seen=()):
+        return next((path for path in actions.glob("*.json") if path.name not in seen
+                     and json.loads(path.read_text()).get("requester_id") == agent), None)
+    actions = home.data / "inspect-actions"
+    made = home.app(f"{AGENTS}/create", {"display_name": "Robbed", "agent_host": "agent-probe", "request_id": "path-6-robbed"})
+    assert made.status == 200, f"the owner cannot make another agent: {made}"
+    agent, did = made.json["agent_id"], made.json["agent_did"]
+    answer = home.app(f"{AGENTS}/activate", {"agent_id": agent, "active": True})
+    assert answer.status == 200, f"the owner cannot turn the agent on: {answer}"
+    assert start_agent(home, agent).status == 200, "the agent does not start"
+    waiting = approve_until(home, plan, "the plan of the agent whose key is stolen")
+    signed_by(json.loads(waiting.read_text())["agent_envelope"], did, "elastos.agent.plan.v1")
+    system = home.open_app("system")
+    refused = home.app(f"{AGENTS}/exchange-key", {"agent_id": agent, "step_up_token": ""}, token=system)
+    assert refused.status == 409, f"an agent's key is exchanged without the passkey: {refused}"
+    proof = home.step_up("system.agent.exchange_key", {"agent_id": agent}, app_token=system)
+    done = home.app(f"{AGENTS}/exchange-key", {"agent_id": agent, "step_up_token": proof}, token=system)
+    assert done.status == 200, f"the owner cannot exchange the agent's key: {done}"
+    look("the agent stays the same one", (done.json["agent_id"], done.json["agent_did"], done.json["key_exchanges"]), (agent, did, 1))
+    look("what the stolen key signed waits no more", json.loads(waiting.read_text())["status"] == "pending", False)
+    stopped = home.app(f"{AGENTS}/stop", {"agent_id": agent}, token=system)
+    assert stopped.status in (200, 202, 409), f"the agent does not stop: {stopped}"
+    if not home.until(lambda: start_agent(home, agent).status == 200, 120):
+        raise NoResult("the agent never started again after its key was exchanged")
+    fresh = approve_until(home, lambda: plan({waiting.name}), "the agent's plan after the exchange")
+    envelope = json.loads(fresh.read_text())["agent_envelope"]
+    look("its next plan is signed with another key", envelope["signer_did"] != did, True)
+    signed_by(envelope, envelope["signer_did"], "elastos.agent.plan.v1")
+    answer = home.app(f"{AGENTS}/retire", {"agent_id": agent})
+    assert answer.status == 200, f"the owner cannot retire the agent: {answer}"
 
 
 def bound(plan):
@@ -689,7 +841,7 @@ def agent_half(home, computer, person, none_yet, guest, kit, look):
     assert re.fullmatch(DID, did) and did not in (computer, person), f"the agent has no identity of its own: {did}"
     older = records.read_bytes()
     assert b"signing_seed" not in b"".join(
-        path.read_bytes() for path in (home.data / "UsersAI").rglob("*") if path.is_file()), "the key is readable"
+        content for _, content in Disk(home.data / "UsersAI").files() if content is not None), "the key is readable"
     answer = home.app(f"{AGENTS}/activate", {"agent_id": agent, "active": True})
     assert answer.status == 200, f"the owner cannot turn the agent on: {answer}"
 
@@ -794,11 +946,15 @@ with Case("ID-1") as case:
         done = home.enrol()
         friend.enrol("Friend")
         of_path_9()["become_contacts"](home, friend)
+        file, known = keep_renewal_file(home, friend, look)
         friend.stop()
         computer, person, *rest = person_half(case, home, done, build(home, "person-probe", False), look)
         assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
         agent_half(home, computer, person, *rest, look)
         assert not wrong, f"an agent's identity: {'; '.join(what for what, _ in wrong)}"
+        agent_exchanges_key(home, look)
+        person_exchanges_key(home, friend, case.home("thief").install(), person, rest[-1], file, known, look)
+        assert not wrong, f"a stolen key: {'; '.join(what for what, _ in wrong)}"
         if later:
             raise NotConnected("; ".join(later) + ": not yet")
         proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
@@ -806,4 +962,8 @@ with Case("ID-1") as case:
                "contact to another Home, and with a wrong password it brings nothing; the agent signs its plan with its "
                "own, a plan with another signature or of an unknown agent is not approved, and an older or missing "
                "agent record and a retired agent are refused; a picked file belongs to the person who picked it, a bare "
-               "grant is refused, and another owner's agent survives the first owner's Recovery Kit")
+               "grant is refused, and another owner's agent survives the first owner's Recovery Kit; a stolen key is "
+               "exchanged with the renewal file and the passkey: the person keeps their ID, their contact and their "
+               "messages although the contact was away, the old Recovery Kit brings the stolen key back nowhere, and "
+               "whoever has it reaches the contact no more; an agent whose key is exchanged stays the same one, and "
+               "what the stolen key signed waits no more")

@@ -317,7 +317,8 @@ fn connect_target(target: &Url, config: &LocalExitConfig) -> Result<TcpStream, S
     let port = target
         .port_or_known_default()
         .ok_or_else(|| "relay target requires a port".to_string())?;
-    let addrs = (host, port)
+    // An IPv6 address stands in brackets in a target, and nowhere else.
+    let addrs = (host.trim_matches(['[', ']']), port)
         .to_socket_addrs()
         .map_err(|err| format!("target DNS resolution failed: {err}"))?;
     let addrs = ordered_socket_addrs(addrs, config.address_family);
@@ -1209,6 +1210,26 @@ mod tests {
 
         exit_task.join().unwrap().unwrap();
         tcp_task.join().unwrap();
+    }
+
+    /// Browser names a site by an IPv6 address in brackets.
+    #[test]
+    fn a_site_with_an_ipv6_address_is_reached() {
+        let Ok(site) = TcpListener::bind("[::1]:0") else {
+            return; // This computer has no such addresses.
+        };
+        let port = site.local_addr().unwrap().port();
+        let mut config = config(String::new(), Vec::new());
+        config.allowed_private_targets = vec![PrivateTargetConfig {
+            host: "::1".to_string(),
+            schemes: vec!["tcp".to_string()],
+            ports: vec![port],
+        }];
+        let open = relay_open(&format!("tcp://[::1]:{port}"), "[::1]");
+        let open: RelayOpen = serde_json::from_str(&open).unwrap();
+        let target = validate_relay_open(&open, &config).unwrap();
+        connect_target(&target, &config).unwrap();
+        site.accept().unwrap();
     }
 
     #[test]

@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Digest;
 
+use crate::notifications::ShareRestoreNotice;
+
 const AVAILABILITY_RECEIPT_SCHEMA: &str = "elastos.content.availability.receipt/v1";
 const AVAILABILITY_RECEIPT_DOMAIN: &str = "elastos.content.availability.receipt.v1";
 const HOLDER_SERVE_RECEIPT_SCHEMA: &str = "elastos.content.serve.receipt/v1";
@@ -130,6 +132,9 @@ const LOCAL_OBJECT_WALK_SKIP: &[&str] = &[
     "target",
     ".git",
 ];
+
+// Library can withdraw a copy through a different ContentProvider on this Home.
+pub(crate) static RESTORE_OR_WITHDRAW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct ContentProvider {
     data_dir: PathBuf,
@@ -345,7 +350,7 @@ struct ContentFetchTransfer {
     progress: Option<ProviderProgress>,
     bounded_read: bool,
     max_bytes: Option<u64>,
-    /// A local whole read's own limit, applied by the local backend.
+    /// A local whole read or a capped prefix sets the backend's byte limit.
     whole_max_bytes: Option<u64>,
     /// After a local miss, ask only the holders Carrier knows now rather
     /// than wait for one to announce itself.
@@ -459,6 +464,27 @@ impl ContentFetchTransfer {
                 "a whole read bound requires a local whole read".into(),
             ));
         }
+        // A normal range slices the result even when the file is larger.
+        // Only the capped helpers ask both backends to refuse a larger file.
+        let whole_max_bytes = match request.get("capped_prefix") {
+            None | Some(Value::Bool(false)) => whole_max_bytes,
+            Some(Value::Bool(true)) => {
+                let end = range
+                    .filter(|r| r.start == 0)
+                    .and_then(|r| r.end)
+                    .filter(|_| request.get("bounded_read").is_none())
+                    .ok_or_else(|| ProviderError::Provider("invalid capped prefix".into()))?;
+                Some(
+                    end.saturating_add(1)
+                        .min(elastos_common::MAX_WHOLE_CONTENT_BYTES as u64),
+                )
+            }
+            _ => {
+                return Err(ProviderError::Provider(
+                    "capped_prefix must be a boolean".into(),
+                ))
+            }
+        };
         Ok(Self {
             transfer,
             range,
@@ -678,10 +704,9 @@ impl ContentProvider {
             return Ok(publisher_did.to_string());
         }
 
-        let (_signing_key, default_did) = elastos_identity::load_or_create_did(&self.data_dir)
-            .map_err(|err| {
-                ProviderError::Provider(format!("content default publisher DID unavailable: {err}"))
-            })?;
+        let default_did = elastos_identity::runtime_did(&self.data_dir).map_err(|err| {
+            ProviderError::Provider(format!("content default publisher DID unavailable: {err}"))
+        })?;
         Ok(default_did)
     }
 }
@@ -3298,6 +3323,7 @@ async fn fetch_bytes_via_content(
     }
     if let Some(range) = range {
         request["range"] = json!({ "start": range.start, "end": range.end });
+        request["capped_prefix"] = Value::Bool(true);
     }
     if known_holders_only {
         request["known_holders_only"] = Value::Bool(true);
@@ -3385,13 +3411,31 @@ pub(crate) async fn content_pinned_here(registry: &ProviderRegistry, cid: &str) 
     crate::carrier::local_cid_pinned(registry, cid).await == Some(true)
 }
 
-/// A source-less preview only asks whether the bytes are readable now.
-pub(crate) async fn content_readable_here(registry: &ProviderRegistry, cid: &str) -> bool {
+/// How long a person waits for the look at a file that a message names.
+const LOOK_AT_NAMED_FILE: Duration = Duration::from_secs(15);
+
+/// A source-less preview only asks whether the bytes are readable now. `None`:
+/// nobody can tell, because the file store failed or gave no answer in time. A
+/// Home without a file store has no such file.
+pub(crate) async fn content_readable_here(registry: &ProviderRegistry, cid: &str) -> Option<bool> {
     let request = json!({"op":"pin_status","cid":cid,"include_indirect":true});
-    registry
-        .send_raw("ipfs", &request)
-        .await
-        .is_ok_and(|reply| reply["status"] == "ok" && reply["data"]["pinned"] == true)
+    let look = registry.send_raw("ipfs", &request);
+    match tokio::time::timeout(LOOK_AT_NAMED_FILE, look).await {
+        Ok(Ok(reply)) if reply["status"] == "ok" => reply["data"]["pinned"].as_bool(),
+        Ok(Err(ProviderError::NoProvider(_))) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the file store says that it has nothing at `cid`, pinned or not. A
+/// store that fails, or gives no answer in time, does not say so.
+pub(crate) async fn content_is_missing_here(registry: &ProviderRegistry, cid: &str) -> bool {
+    let look = fetch_verified_local_bytes_via_provider(registry, cid, None, 1);
+    match tokio::time::timeout(LOOK_AT_NAMED_FILE, look).await {
+        // Kubo's own words for it.
+        Ok(Err(error)) => format!("{error:#}").contains("not found locally"),
+        _ => false,
+    }
 }
 
 // Only the local get may pass an already verified handle to import_exact.
@@ -3425,13 +3469,18 @@ pub(crate) async fn import_received(
         .await
 }
 
+pub(crate) use crate::library::ComesFor;
+
 /// Gets `cid` from the Home at `peer_did` with its existing local-only
 /// `content/fetch`, waiting at most `reply_wait` for the answer, then imports
 /// it with `import_exact`: added unpinned, compared with `cid`, pinned only on
 /// a match. The holder reads at most [`HOME_SHARED_CONTENT_MAX_BYTES`], and the
-/// answer this Home accepts is bounded to match.
+/// answer this Home accepts is bounded to match. Before the import, and not
+/// earlier, Home notes that the file is there for `person` alone: a file that
+/// the other Home never gave leaves no note.
 pub(crate) async fn get_shared_content_from_peer(
     registry: &ProviderRegistry,
+    person: ComesFor<'_>,
     peer_did: &str,
     cid: &str,
     filename: &str,
@@ -3506,25 +3555,30 @@ pub(crate) async fn get_shared_content_from_peer(
         }
     }
     drop(response);
-    match import_received(registry, staged, import).await {
-        Ok(response) if response.get("status").and_then(Value::as_str) == Some("ok") => {
-            Ok(SharedContentGet::Local)
+    let imported = async {
+        match import_received(registry, staged, import).await {
+            Ok(response) if response.get("status").and_then(Value::as_str) == Some("ok") => {
+                Ok(SharedContentGet::Local)
+            }
+            Ok(response)
+                if response.get("code").and_then(Value::as_str) == Some("cid_mismatch") =>
+            {
+                Ok(SharedContentGet::Mismatch)
+            }
+            Err(err) if err.to_string().contains("import_exact payload exceeds") => {
+                Ok(SharedContentGet::TooLarge)
+            }
+            Ok(response) => Err(anyhow::anyhow!(
+                "shared content import failed: {}",
+                response
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            )),
+            Err(err) => Err(anyhow::anyhow!("shared content import failed: {err}")),
         }
-        Ok(response) if response.get("code").and_then(Value::as_str) == Some("cid_mismatch") => {
-            Ok(SharedContentGet::Mismatch)
-        }
-        Err(err) if err.to_string().contains("import_exact payload exceeds") => {
-            Ok(SharedContentGet::TooLarge)
-        }
-        Ok(response) => anyhow::bail!(
-            "shared content import failed: {}",
-            response
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-        ),
-        Err(err) => anyhow::bail!("shared content import failed: {err}"),
-    }
+    };
+    crate::library::store_for_person(person.data_dir, cid, person.principal_id, imported).await
 }
 
 /// Validate signed catalog metadata using the existing content closure list.
@@ -3672,8 +3726,7 @@ pub fn parse_content_object_manifest(
 
 /// What `elastos run/serve --cid` say for a CID this Home's store lacks. The
 /// CLI has no Carrier node and Kubo is offline, so only Home can fetch it.
-pub const CID_NOT_ON_THIS_HOME: &str =
-    "This content isn't on this Home. Open it from Home, which can fetch it from a contact.";
+pub const CID_NOT_ON_THIS_HOME: &str = say!("server.this_content_isnt_on_this_home_open_it_from");
 
 /// Materialize a published capsule through the content availability contract.
 ///
@@ -3879,8 +3932,21 @@ impl ContentProvider {
                     "a local-only fetch does not answer a distinct-holder request".into(),
                 ));
             }
+            Err(local_err)
+                if local_err
+                    .to_string()
+                    .contains(elastos_common::WHOLE_CONTENT_TOO_LARGE) =>
+            {
+                return Err(local_err);
+            }
             Err(local_err) if local_only => {
-                if local_backend_needs_prepare(&local_err)
+                // A small read that was cut off is made once more. A long one is
+                // not: it could take its whole time a second time.
+                let cut_off = transfer.bounded_read
+                    && local_err
+                        .to_string()
+                        .contains(elastos_common::SHARED_READ_CUT_OFF);
+                if (cut_off || local_backend_needs_prepare(&local_err))
                     && registry.prepare_local_ipfs_backend().await.is_ok()
                 {
                     match self
@@ -4077,6 +4143,9 @@ impl ContentProvider {
         if transfer.known_holders_only {
             request["known_holders_only"] = Value::Bool(true);
         }
+        if let Some(limit) = transfer.whole_max_bytes {
+            request["whole_max_bytes"] = json!(limit);
+        }
         // A bounded read travels as its own request so the holder applies the
         // exact range or metadata bound once and returns only those bytes.
         // Runtime's outer invocation carries no range to slice again.
@@ -4265,7 +4334,7 @@ impl ContentProvider {
         // The content boundary owns the final byte release. Check the holder
         // proofs against this Home's DID before a provider row can count.
         let data_dir = distinct_holder_signer_dir(signer_data_dir)?;
-        let (_, requester_did) = elastos_identity::load_or_create_did(data_dir)
+        let requester_did = elastos_identity::runtime_did(data_dir)
             .map_err(|_| ProviderError::Provider("content receipt signer unavailable".into()))?;
         if for_request.iter().any(|receipt| {
             receipt.verified
@@ -4329,7 +4398,7 @@ impl ContentProvider {
         receipts: Vec<FetchReceipt>,
         answer: &mut Value,
     ) -> Result<(), ProviderError> {
-        let (signing_key, _) = elastos_identity::load_or_create_did(data_dir).map_err(|err| {
+        let signing_key = elastos_identity::runtime_signer(data_dir).map_err(|err| {
             ProviderError::Provider(format!("content receipt signer unavailable: {err}"))
         })?;
         let signed = sign_fetch_receipt_set(&signing_key, cid, required, request_nonce, receipts)?;
@@ -4371,7 +4440,7 @@ impl ContentProvider {
         if for_request.is_empty() {
             return Ok(false);
         }
-        let (_, requester_did) = elastos_identity::load_or_create_did(data_dir)
+        let requester_did = elastos_identity::runtime_did(data_dir)
             .map_err(|_| ProviderError::Provider("content receipt signer unavailable".into()))?;
         if for_request.iter().any(|receipt| {
             receipt.verified
@@ -4565,6 +4634,11 @@ impl ContentProvider {
         // apart. A publish that takes minutes is almost always the second, and
         // saying so should not require inferring it.
         let started = std::time::Instant::now();
+        let staging = staged
+            .filter(|_| pin)
+            .map(|_| crate::ipfs_exchange::staging_guard(&self.data_dir))
+            .transpose()
+            .map_err(ProviderError::Io)?;
         let ipfs_response = if let Some(staged) = staged {
             use crate::custody_pool_seal::storage::{
                 is_remote_seal_spool, reserve_spool_import, settle_spool_import,
@@ -4625,6 +4699,7 @@ impl ContentProvider {
             self.pin_imported_cid(&registry, &cid, "content staged publication")
                 .await?;
         }
+        drop(staging);
         tracing::debug!(
             phase = "ipfs_add",
             op = %ipfs_op,
@@ -4945,6 +5020,8 @@ impl ContentProvider {
             .filter(|filename| !filename.trim().is_empty())
             .unwrap_or("content.bin");
         let registry = self.registry()?;
+        let staging =
+            crate::ipfs_exchange::staging_guard(&self.data_dir).map_err(ProviderError::Io)?;
         let matches = if let Some(mut file) = staged {
             // The storage provider reads it from this operation's own folder,
             // which stays until add_path ends.
@@ -4954,9 +5031,8 @@ impl ContentProvider {
             let mut dest = tokio::fs::File::create_new(&path)
                 .await
                 .map_err(ProviderError::Io)?;
-            tokio::io::copy(&mut file, &mut dest)
-                .await
-                .map_err(ProviderError::Io)?;
+            let (cid_version, raw_leaves) =
+                cid_import_layout(cid, size, &mut file, &mut dest).await?;
             tokio::io::AsyncWriteExt::flush(&mut dest)
                 .await
                 .map_err(ProviderError::Io)?;
@@ -4965,7 +5041,13 @@ impl ContentProvider {
                     &registry,
                     "ipfs",
                     "add_path",
-                    json!({"op":"add_path","path":path,"pin":false}),
+                    json!({
+                        "op": "add_path",
+                        "path": path,
+                        "pin": false,
+                        "cid_version": cid_version,
+                        "raw_leaves": raw_leaves
+                    }),
                     ProviderTransfer::Json,
                 )
                 .await?;
@@ -4982,6 +5064,7 @@ impl ContentProvider {
         }
         self.pin_imported_cid(&registry, cid, "content import_exact")
             .await?;
+        drop(staging);
 
         let outcome = AvailabilityOutcome {
             provider: "ipfs-provider".to_string(),
@@ -5075,6 +5158,7 @@ impl ContentProvider {
         }
 
         let registry = self.registry()?;
+        let _guard = RESTORE_OR_WITHDRAW.lock().await;
         let ipfs_response = self
             .invoke_provider(
                 &registry,
@@ -5377,7 +5461,17 @@ impl ContentProvider {
         registry: &ProviderRegistry,
         cid: &str,
     ) -> Result<bool, ProviderError> {
-        for dir in complete_local_object_dirs(&self.data_dir) {
+        let dirs = match complete_local_object_dirs(&self.data_dir).await {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                // The original pin failure still needs a receipt and a retry.
+                tracing::warn!(%error, "content: repair could not scan local objects");
+                return Ok(false);
+            }
+        };
+        for dir in dirs {
+            let _staging =
+                crate::ipfs_exchange::staging_guard(&self.data_dir).map_err(ProviderError::Io)?;
             match self.import_local_object_dir(registry, &dir).await {
                 // The import is unpinned; only the requested CID is pinned.
                 Ok(imported_cid) if imported_cid == cid => {
@@ -5417,26 +5511,83 @@ impl ContentProvider {
     /// object is pinned and announced only when its imported CID has a Content
     /// receipt that was not withdrawn by unpublish.
     pub async fn restore_complete_local_objects(&self) {
-        let Ok(registry) = self.registry() else {
-            return;
+        let notice = match self.restore_shares().await {
+            Ok(notice) => notice,
+            Err(error) => {
+                tracing::warn!(%error, "content: share restore stopped");
+                Some(ShareRestoreNotice::Failed)
+            }
         };
+        self.share_restore_notice(notice);
+    }
+
+    fn share_restore_notice(&self, notice: Option<ShareRestoreNotice>) {
+        if let Err(error) = crate::notifications::share_restore_notice(&self.data_dir, notice) {
+            tracing::warn!(%error, "content: could not update the share restore notice");
+        }
+    }
+
+    async fn restore_shares(&self) -> Result<Option<ShareRestoreNotice>, ProviderError> {
         let mut receipts = match self.latest_receipts() {
             Ok(receipts) => receipts,
-            Err(e) => return tracing::warn!(error = %e, "content: local object restore skipped"),
+            Err(error) => {
+                // A damaged ledger alone says nothing about local shares.
+                if complete_local_object_dirs(&self.data_dir).await?.is_empty() {
+                    tracing::warn!(%error, "content: cannot read receipts, no local objects to restore");
+                    return Ok(None);
+                }
+                return Err(error);
+            }
         };
         receipts.retain(|receipt| receipt.payload.status != "local_unpinned");
         let held: BTreeSet<String> = receipts.into_iter().map(|r| r.payload.cid).collect();
         // Finding an object's CID copies all its files into Kubo and starts it.
         if held.is_empty() {
-            return;
+            return Ok(None);
         }
-        for dir in complete_local_object_dirs(&self.data_dir) {
-            match self.import_local_object_dir(&registry, &dir).await {
+        let registry = self.registry()?;
+        let mut notice = None;
+        let mut wait_deadline = None;
+        for dir in complete_local_object_dirs(&self.data_dir).await? {
+            // Retry this folder without holding up startup. Shutdown can cancel
+            // the wait. All folders share the minute named in the notice.
+            let _staging = loop {
+                match crate::ipfs_exchange::staging_guard(&self.data_dir) {
+                    Ok(guard) => break guard,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        let deadline = wait_deadline.get_or_insert_with(|| {
+                            tracing::warn!("content: share restore waiting for collection");
+                            self.share_restore_notice(Some(ShareRestoreNotice::Waiting));
+                            tokio::time::Instant::now() + Duration::from_secs(60)
+                        });
+                        if tokio::time::Instant::now() >= *deadline {
+                            tracing::warn!("content: collection still busy after one minute");
+                            return Ok(Some(ShareRestoreNotice::Failed));
+                        }
+                        let next = tokio::time::Instant::now() + Duration::from_millis(250);
+                        tokio::time::sleep_until(next.min(*deadline)).await;
+                    }
+                    Err(error) => return Err(ProviderError::Io(error)),
+                }
+            };
+            // Import returns the CID without pinning. Serialize only the
+            // current receipt check and ensure with withdrawal.
+            let imported = self.import_local_object_dir(&registry, &dir).await;
+            let _guard = RESTORE_OR_WITHDRAW.lock().await;
+            match imported {
                 Ok(cid) if !held.contains(&cid) => tracing::warn!(
                     dir = %dir.display(),
                     cid = %cid,
                     "content: local object CID has no Content receipt; not restored"
                 ),
+                Ok(cid)
+                    if !matches!(
+                        self.latest_receipt_for_cid(&cid),
+                        Some(Ok(receipt)) if receipt.payload.status != "local_unpinned"
+                    ) =>
+                {
+                    continue
+                }
                 Ok(cid) => match self
                     .ensure(&json!({
                         "cid": cid,
@@ -5448,23 +5599,29 @@ impl ContentProvider {
                     }))
                     .await
                 {
+                    Ok(reply)
+                        if reply["status"] != "ok"
+                            || reply["data"]["availability"]["status"] == "repair_needed" =>
+                    {
+                        notice = Some(ShareRestoreNotice::Failed);
+                        tracing::warn!(%cid, "content: restored object still needs repair");
+                    }
                     Ok(_) => tracing::info!(
                         cid = %cid,
                         "content: restored complete local object replica"
                     ),
-                    Err(err) => tracing::warn!(
-                        cid = %cid,
-                        error = %err,
-                        "content: restore local object replica failed"
-                    ),
+                    Err(err) => {
+                        notice = Some(ShareRestoreNotice::Failed);
+                        tracing::warn!(%cid, error = %err, "content: restore local object replica failed");
+                    }
                 },
-                Err(err) => tracing::debug!(
-                    dir = %dir.display(),
-                    error = %err,
-                    "content: restore local object import skipped"
-                ),
+                Err(err) => {
+                    notice = Some(ShareRestoreNotice::Failed);
+                    tracing::warn!(dir = %dir.display(), error = %err, "content: restore local object import skipped");
+                }
             }
         }
+        Ok(notice)
     }
 
     async fn ensure_network_availability(
@@ -5823,11 +5980,11 @@ impl ContentProvider {
         &self,
         input: ReceiptInput,
     ) -> Result<SignedAvailabilityReceipt, ProviderError> {
-        let (signing_key, default_did) = elastos_identity::load_or_create_did(&self.data_dir)
-            .map_err(|err| {
-                ProviderError::Provider(format!("content receipt signer unavailable: {err}"))
-            })?;
-        let publisher_did = input.publisher_did.unwrap_or(default_did);
+        let signing_key =
+            elastos_identity::runtime_signer(&self.data_dir).map_err(receipt_not_signed)?;
+        let publisher_did = input
+            .publisher_did
+            .unwrap_or_else(|| signing_key.did().to_string());
         let receipt = AvailabilityReceipt {
             schema: AVAILABILITY_RECEIPT_SCHEMA.to_string(),
             cid: input.cid.clone(),
@@ -5853,11 +6010,12 @@ impl ContentProvider {
         let payload = serde_json::to_string(&payload_value).map_err(|err| {
             ProviderError::Provider(format!("content receipt encode failed: {err}"))
         })?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             &signing_key,
             AVAILABILITY_RECEIPT_DOMAIN,
             payload.as_bytes(),
-        );
+        )
+        .map_err(receipt_not_signed)?;
         let signed = SignedAvailabilityReceipt {
             payload: receipt,
             signature,
@@ -5981,34 +6139,16 @@ impl ContentProvider {
     fn latest_storage_accounting_entries(
         &self,
     ) -> Result<Vec<ContentStorageAccountingEntry>, ProviderError> {
-        let path = self.storage_accounting_path();
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
+        Ok(Self::storage_accounting_entries(&self.latest_receipts()?))
+    }
 
-        let file = std::fs::File::open(&path)?;
-        let reader = std::io::BufReader::new(file);
-        let mut latest = BTreeMap::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let entry: ContentStorageAccountingEntry =
-                serde_json::from_str(&line).map_err(|err| {
-                    ProviderError::Provider(format!(
-                        "content storage accounting ledger decode failed: {err}"
-                    ))
-                })?;
-            if entry.schema != CONTENT_STORAGE_ACCOUNTING_ENTRY_SCHEMA {
-                return Err(ProviderError::Provider(format!(
-                    "content storage accounting ledger schema mismatch: {}",
-                    entry.schema
-                )));
-            }
-            latest.insert(entry.cid.clone(), entry);
-        }
-        Ok(latest.into_values().collect())
+    fn storage_accounting_entries(
+        receipts: &[SignedAvailabilityReceipt],
+    ) -> Vec<ContentStorageAccountingEntry> {
+        receipts
+            .iter()
+            .map(|receipt| content_storage_accounting_entry_from_receipt(&receipt.payload))
+            .collect()
     }
 
     async fn availability_dashboard(
@@ -6017,8 +6157,9 @@ impl ContentProvider {
     ) -> Result<Value, ProviderError> {
         let receipts = self.latest_receipts()?;
         let tasks = self.latest_repair_tasks()?;
-        let storage_accounting_ledger = self.storage_accounting_ledger_status()?;
-        let storage_accounting_entries = self.latest_storage_accounting_entries()?;
+        let storage_accounting_entries = Self::storage_accounting_entries(&receipts);
+        let storage_accounting_ledger =
+            Self::storage_accounting_ledger_status(&storage_accounting_entries);
         let mut by_status: BTreeMap<String, u32> = BTreeMap::new();
         let mut by_provider: BTreeMap<String, u32> = BTreeMap::new();
         let mut by_quota_status: BTreeMap<String, u32> = BTreeMap::new();
@@ -6745,23 +6886,23 @@ impl ContentProvider {
         local_admission: &Value,
         request: &Value,
     ) -> Result<Value, ProviderError> {
-        let (signing_key, _) =
-            elastos_identity::load_or_create_did(&self.data_dir).map_err(|err| {
-                ProviderError::Provider(format!(
-                    "content federated quota-ledger exchange signer unavailable: {err}"
-                ))
-            })?;
+        let signing_key = elastos_identity::runtime_signer(&self.data_dir).map_err(|err| {
+            ProviderError::Provider(format!(
+                "content federated quota-ledger exchange signer unavailable: {err}"
+            ))
+        })?;
         let payload = federated_quota_ledger_exchange_request(local_admission, request);
         let canonical = serde_json::to_string(&payload).map_err(|err| {
             ProviderError::Provider(format!(
                 "content federated quota-ledger exchange request encode failed: {err}"
             ))
         })?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             &signing_key,
             CONTENT_FEDERATED_QUOTA_LEDGER_EXCHANGE_REQUEST_DOMAIN,
             canonical.as_bytes(),
-        );
+        )
+        .map_err(receipt_not_signed)?;
         Ok(json!({
             "payload": payload,
             "signature": signature,
@@ -6774,23 +6915,23 @@ impl ContentProvider {
         local_admission: &Value,
         request: &Value,
     ) -> Result<Value, ProviderError> {
-        let (signing_key, _) =
-            elastos_identity::load_or_create_did(&self.data_dir).map_err(|err| {
-                ProviderError::Provider(format!(
-                    "content federated abuse-control exchange signer unavailable: {err}"
-                ))
-            })?;
+        let signing_key = elastos_identity::runtime_signer(&self.data_dir).map_err(|err| {
+            ProviderError::Provider(format!(
+                "content federated abuse-control exchange signer unavailable: {err}"
+            ))
+        })?;
         let payload = federated_abuse_control_exchange_request(local_admission, request);
         let canonical = serde_json::to_string(&payload).map_err(|err| {
             ProviderError::Provider(format!(
                 "content federated abuse-control exchange request encode failed: {err}"
             ))
         })?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             &signing_key,
             CONTENT_FEDERATED_ABUSE_CONTROL_EXCHANGE_REQUEST_DOMAIN,
             canonical.as_bytes(),
-        );
+        )
+        .map_err(receipt_not_signed)?;
         Ok(json!({
             "payload": payload,
             "signature": signature,
@@ -6798,7 +6939,7 @@ impl ContentProvider {
         }))
     }
 
-    fn storage_accounting_ledger_status(&self) -> Result<Value, ProviderError> {
+    fn storage_accounting_ledger_status(entries: &[ContentStorageAccountingEntry]) -> Value {
         #[derive(Default)]
         struct PrincipalTotals {
             tracked_objects: u32,
@@ -6812,7 +6953,6 @@ impl ContentProvider {
             by_quota_status: BTreeMap<String, u32>,
         }
 
-        let entries = self.latest_storage_accounting_entries()?;
         let mut by_principal: BTreeMap<String, PrincipalTotals> = BTreeMap::new();
         let mut active_objects = 0_u32;
         let mut active_principals = BTreeSet::new();
@@ -6821,7 +6961,7 @@ impl ContentProvider {
         let mut quota_enforced = 0_u32;
         let mut latest_recorded_at = 0_u64;
 
-        for entry in &entries {
+        for entry in entries {
             let active = entry.replicas > 0 && entry.status != "local_unpinned";
             let quota_status = availability_quota_status(&entry.quota);
             let storage_quota_enforced = entry
@@ -6887,7 +7027,7 @@ impl ContentProvider {
             })
             .collect::<BTreeMap<_, _>>();
 
-        Ok(json!({
+        json!({
             "schema": CONTENT_STORAGE_ACCOUNTING_LEDGER_SCHEMA,
             "durable": true,
             "source": "signed_availability_receipts",
@@ -6930,9 +7070,9 @@ impl ContentProvider {
                     },
                     quota_enforced > 0,
                 ),
-                "next": "External pricing, escrow/settlement, storage-market admission, and cross-peer SLA policy remain production-network work."
+                "next": say!("server.external_pricing_escrow_settlement_storage")
             },
-        }))
+        })
     }
 }
 
@@ -6995,9 +7135,13 @@ pub struct SignedHolderServeReceipt {
     pub signer_did: String,
 }
 
+fn receipt_not_signed(error: anyhow::Error) -> ProviderError {
+    ProviderError::Provider(format!("content receipt signer unavailable: {error}"))
+}
+
 /// The holder node key signs a canonical payload in the serve-receipt domain.
 pub(crate) fn sign_holder_serve_receipt(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: &impl crate::crypto::DomainSigner,
     cid: &str,
     requester_did: &str,
     bytes: u64,
@@ -7026,11 +7170,12 @@ pub(crate) fn sign_holder_serve_receipt(
             .map_err(|_| ProviderError::Provider("holder serve receipt encode failed".into()))?,
     )
     .map_err(|_| ProviderError::Provider("holder serve receipt encode failed".into()))?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
         signing_key,
         HOLDER_SERVE_RECEIPT_DOMAIN,
         canonical.as_bytes(),
-    );
+    )
+    .map_err(receipt_not_signed)?;
     Ok(SignedHolderServeReceipt {
         payload,
         signature,
@@ -7357,7 +7502,7 @@ pub struct SignedFetchReceiptSet {
 /// peer DIDs; the caller's required count is stored beside it and is not used
 /// as the observed count.
 pub(crate) fn sign_fetch_receipt_set(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: &impl crate::crypto::DomainSigner,
     cid: &str,
     required_distinct_holders: u8,
     request_nonce: &str,
@@ -7391,11 +7536,9 @@ pub(crate) fn sign_fetch_receipt_set(
     let canonical = serde_json::to_string(&payload_value).map_err(|err| {
         ProviderError::Provider(format!("fetch receipt set encode failed: {err}"))
     })?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        signing_key,
-        FETCH_RECEIPT_SET_DOMAIN,
-        canonical.as_bytes(),
-    );
+    let (signature, signer_did) =
+        crate::crypto::sign_in_domain(signing_key, FETCH_RECEIPT_SET_DOMAIN, canonical.as_bytes())
+            .map_err(receipt_not_signed)?;
     Ok(SignedFetchReceiptSet {
         payload,
         signature,
@@ -10221,6 +10364,11 @@ fn provider_response_ok(response: &Value, operation: &str) -> Result<(), Provide
             .get("message")
             .and_then(|message| message.as_str())
             .unwrap_or("unknown error");
+        // A sentence for the person. With words before it, it is said half in
+        // English in every other language.
+        if message == elastos_common::SHARED_READ_CUT_OFF {
+            return Err(ProviderError::Provider(message.into()));
+        }
         return Err(ProviderError::Provider(format!(
             "{operation} failed: {message}"
         )));
@@ -10233,6 +10381,35 @@ fn provider_response_ok(response: &Value, operation: &str) -> Result<(), Provide
 // them to the caller. A CID with another codec or import recipe fails closed.
 pub(crate) fn verify_carrier_content_cid(cid: &str, bytes: &[u8]) -> Result<bool, ProviderError> {
     verify_carrier_content_cid_reader(cid, bytes)
+}
+
+// A multi-chunk CIDv1 file has a DAG-PB root with either leaf layout.
+// Check the raw layout during the copy. Kubo still has to return the exact CID.
+async fn cid_import_layout(
+    cid: &str,
+    size: u64,
+    mut source: impl tokio::io::AsyncRead + Unpin,
+    mut dest: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<(u8, bool), ProviderError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let requested = cid::Cid::try_from(cid)
+        .map_err(|err| ProviderError::Provider(format!("invalid content CID: {err}")))?;
+    let v1 = requested.version() == cid::Version::V1;
+    if !v1 || requested.codec() != 0x70 || size <= UNIXFS_CHUNK_BYTES as u64 {
+        tokio::io::copy(&mut source, &mut dest).await?;
+        return Ok((u8::from(v1), requested.codec() == 0x55));
+    }
+    let mut raw = FileCidReducer::new(&requested);
+    raw.legacy_enabled = false;
+    let mut buffer = vec![0; 32 * 1024];
+    loop {
+        let n = source.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok((1, raw.matches(&requested)));
+        }
+        raw.push(&buffer[..n]);
+        dest.write_all(&buffer[..n]).await?;
+    }
 }
 
 fn verify_carrier_content_cid_base64(cid: &str, data: &str) -> Result<bool, ProviderError> {
@@ -10380,175 +10557,8 @@ fn verify_carrier_content_cid_stream(cid: &str, stream: &Value) -> Result<bool, 
     Ok(reducer.matches(&requested))
 }
 
-const UNIXFS_CHUNK_BYTES: usize = 262_144;
-const UNIXFS_FILE_LINKS: usize = 174;
-
-#[derive(Clone)]
-struct FileCidNode {
-    cid: cid::Cid,
-    file_size: u64,
-    dag_size: u64,
-}
-
-// Keep at most one partial UnixFS chunk plus compact leaf metadata. Base64
-// payloads are decoded through this reducer without a second whole-file copy.
-pub(crate) struct FileCidReducer {
-    version: cid::Version,
-    raw: Vec<FileCidNode>,
-    legacy: Vec<FileCidNode>,
-    partial: Vec<u8>,
-    raw_enabled: bool,
-    legacy_enabled: bool,
-}
-
-impl FileCidReducer {
-    pub(crate) fn new(requested: &cid::Cid) -> Self {
-        Self {
-            version: requested.version(),
-            raw: Vec::new(),
-            legacy: Vec::new(),
-            partial: Vec::with_capacity(UNIXFS_CHUNK_BYTES),
-            raw_enabled: requested.version() == cid::Version::V1,
-            legacy_enabled: requested.codec() == 0x70,
-        }
-    }
-
-    pub(crate) fn push(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            let count = bytes.len().min(UNIXFS_CHUNK_BYTES - self.partial.len());
-            self.partial.extend_from_slice(&bytes[..count]);
-            bytes = &bytes[count..];
-            if self.partial.len() == UNIXFS_CHUNK_BYTES {
-                self.push_leaf();
-            }
-        }
-    }
-
-    fn push_leaf(&mut self) {
-        if self.raw_enabled {
-            self.raw
-                .push(file_leaf(&self.partial, cid::Version::V1, true));
-        }
-        if self.legacy_enabled {
-            self.legacy
-                .push(file_leaf(&self.partial, self.version, false));
-        }
-        self.partial.clear();
-    }
-
-    pub(crate) fn matches(mut self, requested: &cid::Cid) -> bool {
-        if !self.partial.is_empty() || (self.raw.is_empty() && self.legacy.is_empty()) {
-            self.push_leaf();
-        }
-        (self.raw_enabled && file_cid_from_leaves(self.raw, cid::Version::V1) == *requested)
-            || (self.legacy_enabled
-                && file_cid_from_leaves(self.legacy, self.version) == *requested)
-    }
-}
-
-fn pb_varint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 128 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-fn pb_number(out: &mut Vec<u8>, field: u64, value: u64) {
-    pb_varint(out, field << 3);
-    pb_varint(out, value);
-}
-
-fn pb_bytes(out: &mut Vec<u8>, field: u64, value: &[u8]) {
-    pb_varint(out, (field << 3) | 2);
-    pb_varint(out, value.len() as u64);
-    out.extend_from_slice(value);
-}
-
-fn hashed_cid(block: &[u8], version: cid::Version, codec: u64) -> cid::Cid {
-    let digest = sha2::Sha256::digest(block);
-    let hash = cid::multihash::Multihash::<64>::wrap(0x12, digest.as_slice())
-        .expect("SHA-256 fits a multihash");
-    match version {
-        cid::Version::V0 => cid::Cid::new_v0(hash).expect("CIDv0 uses dag-pb SHA-256"),
-        cid::Version::V1 => cid::Cid::new_v1(codec, hash),
-    }
-}
-
-fn file_leaf(chunk: &[u8], version: cid::Version, raw: bool) -> FileCidNode {
-    if raw {
-        return FileCidNode {
-            cid: hashed_cid(chunk, cid::Version::V1, 0x55),
-            file_size: chunk.len() as u64,
-            dag_size: chunk.len() as u64,
-        };
-    }
-    let mut unixfs = Vec::with_capacity(chunk.len() + 16);
-    pb_number(&mut unixfs, 1, 2); // UnixFS File
-    if !chunk.is_empty() {
-        pb_bytes(&mut unixfs, 2, chunk);
-    }
-    pb_number(&mut unixfs, 3, chunk.len() as u64);
-    let mut block = Vec::with_capacity(unixfs.len() + 8);
-    pb_bytes(&mut block, 1, &unixfs);
-    FileCidNode {
-        cid: hashed_cid(&block, version, 0x70),
-        file_size: chunk.len() as u64,
-        dag_size: block.len() as u64,
-    }
-}
-
-fn file_parent(children: &[FileCidNode], version: cid::Version) -> FileCidNode {
-    let file_size = children.iter().map(|node| node.file_size).sum();
-    let mut unixfs = Vec::with_capacity(children.len() * 5 + 16);
-    pb_number(&mut unixfs, 1, 2);
-    pb_number(&mut unixfs, 3, file_size);
-    for child in children {
-        pb_number(&mut unixfs, 4, child.file_size);
-    }
-    // Kubo's legacy PBNode field order is Links, then Data. An empty Name is
-    // serialized on each link, and Tsize is the child's cumulative DAG size.
-    let mut block = Vec::with_capacity(children.len() * 70 + unixfs.len());
-    for child in children {
-        let mut link = Vec::with_capacity(64);
-        pb_bytes(&mut link, 1, &child.cid.to_bytes());
-        pb_bytes(&mut link, 2, b"");
-        pb_number(&mut link, 3, child.dag_size);
-        pb_bytes(&mut block, 2, &link);
-    }
-    pb_bytes(&mut block, 1, &unixfs);
-    FileCidNode {
-        cid: hashed_cid(&block, version, 0x70),
-        file_size,
-        dag_size: block.len() as u64 + children.iter().map(|node| node.dag_size).sum::<u64>(),
-    }
-}
-
-fn file_cid_from_leaves(mut level: Vec<FileCidNode>, version: cid::Version) -> cid::Cid {
-    while level.len() > 1 {
-        // Kubo keeps one-link intermediate nodes when a balanced level opens;
-        // promoting a trailing singleton changes the file CID.
-        level = level
-            .chunks(UNIXFS_FILE_LINKS)
-            .map(|children| file_parent(children, version))
-            .collect();
-    }
-    level.pop().expect("file has one root").cid
-}
-
-#[cfg(unix)]
-#[cfg(test)]
-pub(crate) fn file_cid(bytes: &[u8], version: cid::Version, raw: bool) -> cid::Cid {
-    let level: Vec<FileCidNode> = if bytes.is_empty() {
-        vec![file_leaf(bytes, version, raw)]
-    } else {
-        bytes
-            .chunks(UNIXFS_CHUNK_BYTES)
-            .map(|chunk| file_leaf(chunk, version, raw))
-            .collect()
-    };
-    file_cid_from_leaves(level, version)
-}
+mod file_cids;
+pub(crate) use file_cids::*;
 
 async fn verify_exact_content_cid_with_filename(
     registry: &ProviderRegistry,
@@ -10561,6 +10571,8 @@ async fn verify_exact_content_cid_with_filename(
             "content exceeds exact-CID read limit".into(),
         ));
     }
+    let (cid_version, raw_leaves) =
+        cid_import_layout(cid, bytes.len() as u64, bytes, tokio::io::sink()).await?;
     let response = registry
         .invoke_provider(ProviderInvocation {
             source: "content-provider".into(),
@@ -10571,6 +10583,8 @@ async fn verify_exact_content_cid_with_filename(
                 "data": base64::engine::general_purpose::STANDARD.encode(bytes),
                 "filename": filename,
                 "pin": false,
+                "cid_version": cid_version,
+                "raw_leaves": raw_leaves,
             }),
             transfer: ProviderTransfer::Bytes,
             range: None,
@@ -10721,15 +10735,33 @@ fn validate_content_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn complete_local_object_dirs(data_dir: &Path) -> Vec<PathBuf> {
+/// Hashing a share can take much longer than starting or stopping Home.
+/// Dropping the receiver tells the blocking worker to stop between reads.
+async fn complete_local_object_dirs(data_dir: &Path) -> Result<Vec<PathBuf>, ProviderError> {
+    let data_dir = data_dir.to_owned();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result = scan_local_object_dirs(&data_dir, &|| send.is_closed());
+        let _ = send.send(result);
+    });
+    receive
+        .await
+        .map_err(|_| ProviderError::Provider(say!("server.share_scan_stopped").into()))?
+        .map_err(ProviderError::Io)
+}
+
+fn scan_local_object_dirs(
+    data_dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    walk_local_object_dirs(data_dir, 0, &mut found);
+    walk_local_object_dirs(data_dir, 0, &mut found, cancelled)?;
     if let Some(owner) = managed_home_owner_data_dir() {
         if owner != data_dir {
-            walk_local_object_dirs(&owner, 0, &mut found);
+            walk_local_object_dirs(&owner, 0, &mut found, cancelled)?;
         }
     }
-    found
+    Ok(found)
 }
 
 fn managed_home_owner_data_dir() -> Option<PathBuf> {
@@ -10749,17 +10781,45 @@ fn managed_home_owner_data_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute() && path.is_dir())
 }
 
-fn walk_local_object_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+fn walk_local_object_dirs(
+    dir: &Path,
+    depth: usize,
+    found: &mut Vec<PathBuf>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
     if found.len() >= MAX_LOCAL_OBJECT_DIRS || depth > MAX_LOCAL_OBJECT_WALK_DEPTH {
-        return;
+        return Ok(());
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if found.len() >= MAX_LOCAL_OBJECT_DIRS {
-            return;
+    // Only a failed root listing stops the scan. Children can disappear mid-walk.
+    let skipped = |error: std::io::Error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(dir = %dir.display(), %error, "content: share scan skipped an entry");
         }
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if depth == 0 => return Err(error),
+        Err(error) => {
+            skipped(error);
+            return Ok(());
+        }
+    };
+    for entry in entries {
+        if cancelled() || found.len() >= MAX_LOCAL_OBJECT_DIRS {
+            return Ok(());
+        }
+        let entry = match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
+            Ok((entry, kind)) if kind.is_dir() => entry,
+            Ok((entry, kind)) if kind.is_symlink() => {
+                tracing::warn!(path = %entry.path().display(), "content: share scan skipped a symbolic link");
+                continue;
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                skipped(error);
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -10769,17 +10829,18 @@ fn walk_local_object_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
         {
             continue;
         }
-        if !path.is_dir() {
+        if crate::setup::is_installer_folder(&path, &name) {
             continue;
         }
         if path.join(OBJECT_MANIFEST_PATH).is_file() {
-            if local_object_dir_is_complete(&path) {
+            if local_object_dir_is_complete(&path, cancelled) {
                 found.push(path);
             }
             continue;
         }
-        walk_local_object_dirs(&path, depth + 1, found);
+        walk_local_object_dirs(&path, depth + 1, found, cancelled)?;
     }
+    Ok(())
 }
 
 /// Imports the local object `dir` unpinned and answers its CID. The provider
@@ -10832,7 +10893,7 @@ pub(crate) async fn import_complete_local_object(
     data_dir: &Path,
     dir: &Path,
 ) -> Result<Option<String>, ProviderError> {
-    if !local_object_dir_is_complete(dir) {
+    if !local_object_dir_is_complete(dir, &|| false) {
         return Ok(None);
     }
     import_local_object_dir(registry, data_dir, dir)
@@ -10840,21 +10901,20 @@ pub(crate) async fn import_complete_local_object(
         .map(Some)
 }
 
-fn local_object_dir_is_complete(dir: &Path) -> bool {
+fn local_object_dir_is_complete(dir: &Path, cancelled: &dyn Fn() -> bool) -> bool {
     let Some((_, manifest)) = local_object_manifest(dir) else {
         return false;
     };
     manifest.files.iter().all(|file| {
         validate_content_path(&file.path).is_ok()
-            && local_object_file_sha256(&dir.join(&file.path), file.size).as_deref()
+            && local_object_file_sha256(&dir.join(&file.path), file.size, cancelled).as_deref()
                 == Some(file.sha256.as_str())
     })
 }
 
 fn local_object_manifest(dir: &Path) -> Option<(u64, ContentObjectManifest)> {
     let mut bytes = Vec::new();
-    std::fs::File::open(dir.join(OBJECT_MANIFEST_PATH))
-        .ok()?
+    open_local_object_file(&dir.join(OBJECT_MANIFEST_PATH))?
         .take(MAX_LOCAL_OBJECT_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -10865,12 +10925,39 @@ fn local_object_manifest(dir: &Path) -> Option<(u64, ContentObjectManifest)> {
     .then_some((bytes.len() as u64, manifest))
 }
 
+/// A pipe can wait for a writer even before the first read. Check the
+/// opened handle so a change between the directory walk and open is safe.
+fn open_local_object_file(path: &Path) -> Option<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 /// Streams a file that must be exactly `size` bytes through SHA-256.
-fn local_object_file_sha256(path: &Path, size: u64) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?.take(size + 1);
+fn local_object_file_sha256(
+    path: &Path,
+    size: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<String> {
+    let mut file = open_local_object_file(path)?.take(size.checked_add(1)?);
     let mut digest = sha2::Sha256::new();
-    let read = std::io::copy(&mut file, &mut digest).ok()?;
-    (read == size).then(|| format!("{:x}", digest.finalize()))
+    let mut buffer = [0; 64 * 1024];
+    let mut read = 0;
+    while !cancelled() {
+        match file.read(&mut buffer) {
+            Ok(0) => return (read == size).then(|| format!("{:x}", digest.finalize())),
+            Ok(n) => {
+                digest.update(&buffer[..n]);
+                read += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Paths and recorded sizes of a local object, manifest last, as the original
@@ -11084,7 +11171,8 @@ fn stage_content_publish(
             } else if file_type.is_file() {
                 let size = entry.metadata().map_err(|_| failed())?.len();
                 bytes = bytes.checked_add(size).ok_or_else(failed)?;
-                let sha256 = local_object_file_sha256(&absolute, size).ok_or_else(failed)?;
+                let sha256 =
+                    local_object_file_sha256(&absolute, size, &|| false).ok_or_else(failed)?;
                 files.push(ContentObjectFile {
                     path: path.to_owned(),
                     sha256,
@@ -11403,110 +11491,12 @@ async fn write_materialized_file(base: &Path, rel_path: &str, bytes: &[u8]) -> a
     Ok(())
 }
 
-/// One lock for every ledger append in this process, and one write per line,
-/// so concurrent appends never interleave inside a JSON line.
-static JSONL_APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn append_jsonl<T: Serialize>(path: &Path, entry: &T) -> Result<(), ProviderError> {
-    let mut line = serde_json::to_vec(entry)
-        .map_err(|err| ProviderError::Provider(format!("content receipt write failed: {err}")))?;
-    line.push(b'\n');
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _append = JSONL_APPEND
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    // Another process of this Home may write the same list or mend it. A disk
-    // without file locks keeps the lock above.
-    let _ = file.lock();
-    append_whole_line(&file, |mut file| file.write_all(&line))?;
-    Ok(())
-}
-
-/// A line that did not go in whole is taken out again, so the next one starts
-/// on a line of its own.
-fn append_whole_line(
-    file: &std::fs::File,
-    write: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let before = file.metadata()?.len();
-    write(file).inspect_err(|_| {
-        if let Err(error) = file.set_len(before) {
-            tracing::warn!(%error, "Home could not take back a half written content entry");
-        }
-    })
-}
-
-/// Home's start puts the lists right that a full disk or a power cut left with
-/// a half written entry. Home never confirmed that entry. Whole entries stay as
-/// they are, also one that was written directly behind a half.
-pub fn mend_content_lists(data_dir: &Path) {
-    let folder = data_dir.join("ElastOS/SystemServices/Content");
-    // With each list the fields that only a whole entry has, and no part of one.
-    for (name, fields) in [
-        ("availability-receipts.jsonl", ["payload", "signature"]),
-        (
-            concat!("repair-", "tasks.", "jsonl"),
-            ["cid", "next_check_after"],
-        ),
-        ("storage-accounting.jsonl", ["cid", "recorded_at"]),
-        ("operator-alert-receipts.jsonl", ["alert", "delivery"]),
-    ] {
-        match mend_jsonl(&folder.join(name), fields) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%error, "Home could not check its content list {name}");
-            }
-            _ => {}
-        }
-    }
-}
-
-fn mend_jsonl(path: &Path, fields: [&str; 2]) -> std::io::Result<()> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let _append = JSONL_APPEND
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let _ = file.lock();
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    type Entry = BTreeMap<String, serde::de::IgnoredAny>;
-    let entry = |text: &[u8]| serde_json::from_slice::<Entry>(text).ok();
-    let mut start = 0;
-    let mut mended = false;
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        let (from, ended) = (start, line.ends_with(b"\n"));
-        start += line.len() as u64;
-        // A line that is an entry, or an empty one, needs nothing.
-        if ended && (line.trim_ascii().is_empty() || entry(line).is_some()) {
-            continue;
-        }
-        let whole = (0..line.len()).filter(|&at| line[at] == b'{').find(|&at| {
-            let found = entry(&line[at..]);
-            found.is_some_and(|found| fields.iter().all(|field| found.contains_key(*field)))
-        });
-        match whole {
-            // Spaces before an entry are read over; nothing after it moves.
-            Some(at) => {
-                file.seek(SeekFrom::Start(from))?;
-                file.write_all(&vec![b' '; at])?;
-                if !ended {
-                    file.seek(SeekFrom::End(0))?;
-                    file.write_all(b"\n")?;
-                }
-            }
-            None if !ended => file.set_len(from)?,
-            None => continue,
-        }
-        mended = true;
-    }
-    if mended {
-        file.sync_all()?;
-    }
-    Ok(())
-}
+#[path = "content_jsonl.rs"]
+mod jsonl;
+use jsonl::append_jsonl;
+#[cfg(test)]
+use jsonl::append_whole_line;
+pub use jsonl::mend_content_lists;
 
 fn verify_signed_receipt(receipt: &SignedAvailabilityReceipt) -> Result<(), ProviderError> {
     let envelope = serde_json::to_vec(receipt)
@@ -11536,6 +11526,112 @@ mod tests {
     use tokio::sync::Mutex;
 
     const TEST_CID: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+
+    /// A capped prefix read must tell the local backend the limit, so a large
+    /// file is not decoded whole before the range is sliced.
+    #[tokio::test]
+    async fn a_capped_content_read_asks_the_local_backend_for_the_limit() {
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        ipfs.cat_files
+            .lock()
+            .await
+            .insert(String::new(), b"hello capped content".to_vec());
+        let bytes = fetch_bytes_via_provider_capped(&registry, TEST_CID, None, 5)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello ");
+        let cat = ipfs
+            .requests
+            .lock()
+            .await
+            .iter()
+            .find(|request| request["op"] == "cat")
+            .cloned()
+            .expect("local cat");
+        assert_eq!(
+            cat["whole_max_bytes"], 6,
+            "the backend must see the prefix limit: {cat}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_prefix_requires_a_boolean_before_fetch() {
+        let (_dir, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        for flag in [json!("true"), json!(1), Value::Null, json!([]), json!({})] {
+            let reply = content
+                .send_raw(&json!({
+                    "op":"fetch", "cid":TEST_CID, "range":{"start":0,"end":4}, "capped_prefix":flag
+                }))
+                .await;
+            assert!(reply.is_err(), "{flag}: {reply:?}");
+        }
+        assert!(ipfs.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capped_reads_respect_the_ceiling_and_plain_ranges_still_slice() {
+        let (_dir, registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        *ipfs.enforce_whole_limit.lock().await = true;
+        let ceiling = elastos_common::MAX_WHOLE_CONTENT_BYTES;
+        for cap in [ceiling, usize::MAX] {
+            let bytes = fetch_bytes_via_provider_capped(&registry, TEST_CID, None, cap)
+                .await
+                .unwrap();
+            assert_eq!(bytes, b"hello content");
+            assert_eq!(
+                ipfs.requests.lock().await.last().unwrap()["whole_max_bytes"],
+                ceiling
+            );
+        }
+        let reply = content
+            .send_raw(&json!({
+                "op": "fetch", "cid": TEST_CID, "range": {"start":0, "end":4}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(reply["data"]["data"], "aGVsbG8=");
+        assert!(ipfs
+            .requests
+            .lock()
+            .await
+            .last()
+            .unwrap()
+            .get("whole_max_bytes")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn capped_reads_stop_at_local_refusal_and_pass_the_limit_on_a_miss() {
+        let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        let availability = Arc::new(MockAvailabilityProvider {
+            requests: Mutex::new(Vec::new()),
+            response: Mutex::new(provider_ok(json!({"data": "aGVsbG8="}))),
+        });
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .unwrap();
+        *ipfs.enforce_whole_limit.lock().await = true;
+        let error = fetch_bytes_via_provider_capped(&registry, TEST_CID, None, 5)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(elastos_common::WHOLE_CONTENT_TOO_LARGE),
+            "{error}"
+        );
+        assert!(availability.requests.lock().await.is_empty());
+
+        ipfs.missing_paths.lock().await.push(String::new());
+        let bytes = fetch_bytes_from_known_holders_capped(&registry, TEST_CID, None, 5)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        let sent = availability.requests.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["whole_max_bytes"], 6);
+        assert_eq!(sent[0]["known_holders_only"], true);
+    }
 
     #[test]
     fn mint_replica_scope_survives_content_ensure_and_repair_requirements() {
@@ -13227,7 +13323,9 @@ mod tests {
         let product = source
             .split_once("\nmod tests {\n")
             .expect("content.rs tests module")
-            .0;
+            .0
+            .to_owned()
+            + include_str!("content/file_cids.rs");
         let keys = [
             ["required_", "distinct_", "holders"].concat(),
             ["distinct_", "holders"].concat(),
@@ -13527,6 +13625,7 @@ mod tests {
 
     struct MockIpfsProvider {
         add_count: Mutex<usize>,
+        fail_next_import: Mutex<bool>,
         added_files: Mutex<Vec<String>>,
         added_directories: Mutex<Vec<Vec<Value>>>,
         requests: Mutex<Vec<Value>>,
@@ -13537,7 +13636,10 @@ mod tests {
         unpinned: Mutex<Vec<String>>,
         unpin_error: Mutex<Option<String>>,
         pin_status: Mutex<Option<bool>>,
+        enforce_whole_limit: Mutex<bool>,
         bounded_read_not_ready: Mutex<bool>,
+        /// So many reads are cut off, and the store can be prepared again.
+        reads_cut_off: Mutex<Option<u32>>,
     }
 
     struct MockAvailabilityProvider {
@@ -13572,6 +13674,9 @@ mod tests {
                     let files = if op == "add_directory" {
                         &request["files"]
                     } else {
+                        if std::mem::take(&mut *self.fail_next_import.lock().await) {
+                            return Err(ProviderError::Provider("import failed".into()));
+                        }
                         // The blocks are now local, so a later pin succeeds.
                         *self.pin_error.lock().await = None;
                         &request["object"]["files"]
@@ -13592,6 +13697,11 @@ mod tests {
                     }
                     Ok(provider_ok(data))
                 }
+                Some("add_path") => {
+                    let bytes = std::fs::read(request["path"].as_str().unwrap()).unwrap();
+                    let cid = file_cid(&bytes, cid::Version::V1, request["raw_leaves"] == true);
+                    Ok(provider_ok(json!({"cid": cid.to_string()})))
+                }
                 Some("add_bytes") => {
                     let filename = request
                         .get("filename")
@@ -13602,6 +13712,10 @@ mod tests {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(request["data"].as_str().unwrap())
                         .unwrap();
+                    if bytes.len() > UNIXFS_CHUNK_BYTES && request["cid_version"] == 1 {
+                        let cid = file_cid(&bytes, cid::Version::V1, request["raw_leaves"] == true);
+                        return Ok(provider_ok(json!({"cid":cid.to_string()})));
+                    }
                     let cid = if bytes == b"remote content" {
                         "QmTHps514SCRS6tLXYihTGabLYHoCBkpByQJg39J3Jpcdw"
                     } else {
@@ -13609,12 +13723,22 @@ mod tests {
                     };
                     Ok(provider_ok(json!({ "cid": cid })))
                 }
+                Some("runtime_prepare_backend") if self.reads_cut_off.lock().await.is_some() => {
+                    Ok(json!({"status": "ok"}))
+                }
                 Some("cat") => {
                     let path = request
                         .get("path")
                         .and_then(|path| path.as_str())
                         .unwrap_or("")
                         .to_string();
+                    if let Some(left @ 1..) = self.reads_cut_off.lock().await.as_mut() {
+                        *left -= 1;
+                        return Ok(provider_error(
+                            "cat_failed",
+                            elastos_common::SHARED_READ_CUT_OFF,
+                        ));
+                    }
                     if request
                         .get("bounded_read")
                         .and_then(|value| value.as_bool())
@@ -13642,9 +13766,28 @@ mod tests {
                         .get(&path)
                         .cloned()
                         .unwrap_or_else(|| b"hello content".to_vec());
-                    Ok(provider_ok(json!({
-                        "data": base64::engine::general_purpose::STANDARD.encode(bytes)
-                    })))
+                    if *self.enforce_whole_limit.lock().await
+                        && request["whole_max_bytes"]
+                            .as_u64()
+                            .is_some_and(|limit| bytes.len() as u64 > limit)
+                    {
+                        return Ok(provider_error(
+                            "cat_failed",
+                            elastos_common::WHOLE_CONTENT_TOO_LARGE,
+                        ));
+                    }
+                    let mut data = json!({
+                        "data": base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    });
+                    if request["bounded_read"] == true && request["max_bytes"].is_u64() {
+                        data["_runtime_complete_metadata"] = json!({
+                            "schema": "elastos.provider.complete-metadata/v1",
+                            "cid": request["cid"], "path": path,
+                            "max_bytes": request["max_bytes"],
+                            "actual_bytes": bytes.len(), "completed": true,
+                        });
+                    }
+                    Ok(provider_ok(data))
                 }
                 Some("pin") => {
                     if let Some(message) = self.pin_error.lock().await.clone() {
@@ -13898,6 +14041,7 @@ mod tests {
         let registry = Arc::new(ProviderRegistry::new());
         let ipfs = Arc::new(MockIpfsProvider {
             add_count: Mutex::new(0),
+            fail_next_import: Mutex::new(false),
             added_files: Mutex::new(Vec::new()),
             added_directories: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
@@ -13908,7 +14052,9 @@ mod tests {
             unpinned: Mutex::new(Vec::new()),
             unpin_error: Mutex::new(None),
             pin_status: Mutex::new(None),
+            enforce_whole_limit: Mutex::new(false),
             bounded_read_not_ready: Mutex::new(false),
+            reads_cut_off: Mutex::new(None),
         });
         registry
             .register_sub_provider("ipfs", ipfs.clone())
@@ -14369,6 +14515,68 @@ mod tests {
             ["content.bin".to_string()]
         );
     }
+
+    #[tokio::test]
+    async fn exact_import_preserves_both_multichunk_cidv1_layouts() {
+        let bytes = vec![0; UNIXFS_CHUNK_BYTES + 1];
+        let raw = "bafybeigllfqgfpqydppr6cmv56g7ax4wyhruzswvcefv6j5kj77nzttfki";
+        let legacy = "bafybeigzrlx5fjmx5vt2ii74zustfyqpdhlv2kq26lydnxqawjcrlapwtu";
+        for cid in [raw, legacy] {
+            for staged in [false, true] {
+                let (dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+                let mut request = json!({"op":"import_exact","cid":cid});
+                let file = if staged {
+                    let path = dir.path().join("received");
+                    std::fs::write(&path, &bytes).unwrap();
+                    Some(tokio::fs::File::open(path).await.unwrap())
+                } else {
+                    request["data"] = base64::engine::general_purpose::STANDARD
+                        .encode(&bytes)
+                        .into();
+                    None
+                };
+                let reply = import_received(&registry, file, request).await.unwrap();
+                assert_eq!(reply["status"], "ok", "{cid} staged={staged}: {reply}");
+                assert_eq!(ipfs.pinned.lock().await.as_slice(), [cid]);
+                let op = if staged { "add_path" } else { "add_bytes" };
+                let requests = ipfs.requests.lock().await;
+                let add = requests.iter().find(|r| r["op"] == op).unwrap();
+                assert_eq!(add["cid_version"], 1);
+                assert_eq!(add["raw_leaves"], cid == raw);
+                assert_eq!(add["pin"], false);
+            }
+        }
+    }
+
+    /// Home accepts a CIDv1 file, then import_exact must add it with that
+    /// version. Kubo's default add is CIDv0, which would fail the match.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn content_import_exact_adds_with_the_requested_cid_version() {
+        let (_data_dir, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let response = content
+            .send_raw(&json!({
+                "op": "import_exact",
+                "cid": TEST_CID,
+                "stream": test_stream_payload(b"hello content"),
+                "_runtime_invocation": carrier_import_exact_invocation(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "ok", "{response}");
+        let adds: Vec<_> = ipfs
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|request| request["op"] == "add_bytes")
+            .cloned()
+            .collect();
+        assert_eq!(adds.len(), 1, "{adds:?}");
+        assert_eq!(adds[0]["cid_version"], 1);
+        assert_eq!(adds[0]["raw_leaves"], false);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn content_import_with_a_wrong_expected_cid_leaves_existing_pins_untouched() {
@@ -14512,13 +14720,106 @@ mod tests {
                     mend_content_lists(data_dir.path());
                     let mended = std::fs::read_to_string(&list).unwrap();
                     // The last cut lost the end of the line and nothing else.
-                    let kept = !behind.is_empty() || cut + 1 == entry.len();
-                    let expected = if kept { entry.as_str() } else { "" };
-                    assert_eq!(mended.trim_start(), expected, "cut at {cut}");
+                    let whole_half = cut + 1 == entry.len();
+                    let expected = if behind.is_empty() {
+                        if whole_half {
+                            entry.clone()
+                        } else {
+                            String::new()
+                        }
+                    } else if whole_half {
+                        format!("{entry}{entry}")
+                    } else {
+                        entry.clone()
+                    };
+                    assert_eq!(mended, expected, "cut at {cut}");
                 }
             }
             std::fs::write(&list, &entry).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_only_needs_read_access_to_the_old_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ElastOS/SystemServices/Content");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("availability-receipts.jsonl");
+        let entry = r#"{"payload":{},"signature":"ok"}"#;
+        std::fs::write(&path, entry).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        mend_content_lists(dir.path());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{entry}\n")
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+
+    /// Two whole entries on one line stay two entries. A damaged line that
+    /// already ends is taken out, so a later read still works. An append after
+    /// a line without its newline starts a line of its own.
+    #[tokio::test]
+    async fn recovery_keeps_each_joined_entry_and_drops_a_damaged_line() {
+        let (data_dir, _registry, _ipfs, content) = registry_with_content_and_ipfs().await;
+        let publish = json!({
+            "op": "publish",
+            "kind": "directory",
+            "files": [{"path": "index.md", "data": "IyBUZXN0Cg=="}],
+            "pin": true,
+        });
+        assert_eq!(content.send_raw(&publish).await.unwrap()["status"], "ok");
+        let path = content.receipts_path();
+        let entry = std::fs::read_to_string(&path).unwrap();
+        let whole = entry.trim_end();
+        let joined = format!("{whole}{entry}");
+        std::fs::write(&path, &joined).unwrap();
+        // Stop after staging the replacement, before it gets the list's name.
+        let stopped =
+            elastos_common::durable_file::stop_after(2, || mend_content_lists(data_dir.path()));
+        assert!(stopped.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), joined);
+        let mut reader = std::fs::File::open(&path).unwrap();
+        mend_content_lists(data_dir.path());
+        let mut original = String::new();
+        reader.read_to_string(&mut original).unwrap();
+        assert_eq!(original, joined, "recovery changed an open reader's file");
+        let mended = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = mended
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(lines, [whole, whole], "{mended:?}");
+        assert_eq!(
+            content.send_raw(&json!({ "op": "status" })).await.unwrap()["status"],
+            "ok"
+        );
+
+        std::fs::write(&path, format!("{entry}{{not an entry\n")).unwrap();
+        assert!(
+            content.send_raw(&json!({ "op": "status" })).await.is_err(),
+            "a damaged line still blocks a read"
+        );
+        mend_content_lists(data_dir.path());
+        assert_eq!(
+            content.send_raw(&json!({ "op": "status" })).await.unwrap()["status"],
+            "ok"
+        );
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(kept.trim_end(), whole, "{kept:?}");
+
+        std::fs::write(&path, whole).unwrap();
+        append_jsonl(&path, &json!({"payload": {}, "signature": "next"})).unwrap();
+        let appended = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = appended.lines().collect();
+        assert_eq!(lines.len(), 2, "{appended:?}");
+        assert_eq!(lines[0], whole);
+        serde_json::from_str::<Value>(lines[1]).expect("the next entry is on its own line");
     }
 
     #[test]
@@ -15006,7 +15307,7 @@ mod tests {
     async fn chat_checks_indirect_pins_without_changing_pin_ownership() {
         let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
         *ipfs.pin_status.lock().await = Some(true);
-        assert!(content_readable_here(&registry, TEST_CID).await);
+        assert_eq!(content_readable_here(&registry, TEST_CID).await, Some(true));
         assert_eq!(
             crate::carrier::local_cid_pinned(&registry, TEST_CID).await,
             Some(true)
@@ -15014,6 +15315,24 @@ mod tests {
         let calls = ipfs.requests.lock().await;
         assert_eq!(calls[0]["include_indirect"], true);
         assert!(calls[1].get("include_indirect").is_none());
+    }
+
+    /// Nobody reads "This file isn't on your Home." from a Home that cannot tell.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_at_a_named_file_that_fails_is_not_a_no() {
+        let (_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        for known in [None, Some(false), Some(true)] {
+            *ipfs.pin_status.lock().await = known;
+            assert_eq!(content_readable_here(&registry, TEST_CID).await, known);
+        }
+        // A file store that never answers. The person hears so while they still look.
+        let held = ipfs.pin_status.lock().await;
+        let asked = tokio::time::Instant::now();
+        assert_eq!(content_readable_here(&registry, TEST_CID).await, None);
+        assert_eq!(asked.elapsed(), LOOK_AT_NAMED_FILE);
+        drop(held);
+        let without = ProviderRegistry::new();
+        assert_eq!(content_readable_here(&without, TEST_CID).await, Some(false));
     }
 
     #[tokio::test]
@@ -16564,6 +16883,481 @@ mod tests {
             "carrier_announced"
         );
     }
+
+    #[test]
+    fn shared_folder_scan_can_stop_between_reads() {
+        let root = tempfile::tempdir().unwrap();
+        write_object_for_test(root.path(), "film", &vec![1; 256 * 1024]);
+        let reading = std::cell::Cell::new(false);
+        assert!(!local_object_dir_is_complete(root.path(), &|| reading.replace(true)));
+        assert!(reading.get());
+        assert!(local_object_dir_is_complete(root.path(), &|| false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_folder_scan_skips_a_pipe_without_waiting_for_a_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let songs = root.path().join("songs");
+        let films = root.path().join("films");
+        for dir in [&songs, &films] {
+            std::fs::create_dir(dir).unwrap();
+            write_object_for_test(dir, "track", b"music");
+        }
+        let pipe = films.join("track");
+        std::fs::remove_file(&pipe).unwrap();
+        use nix::sys::stat::Mode;
+        nix::unistd::mkfifo(&pipe, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let found = runtime
+                .block_on(complete_local_object_dirs(root.path()))
+                .unwrap();
+            drop(runtime);
+            send.send(found).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            // Release the reader if a regression made the open block.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(pipe);
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), [songs]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_returns_before_the_shared_folder_scan_and_restores_it_later() {
+        use crate::carrier::{
+            start_isolated_carrier_node_with_registry, CarrierAvailabilityProvider,
+            CarrierRuntimeService,
+        };
+        let (home, registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let ensure = json!({"op": "ensure", "cid": TEST_CID});
+        assert_eq!(content.send_raw(&ensure).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
+        let (key, did) = elastos_identity::derive_did(&[78; 32]);
+        let node = start_isolated_carrier_node_with_registry(
+            &key,
+            &did,
+            home.path().to_owned(),
+            Some(Arc::downgrade(&registry)),
+        )
+        .await
+        .unwrap();
+        let availability = CarrierAvailabilityProvider::with_provider_registry_and_data_dir(
+            node.gossip_state.clone(),
+            Arc::downgrade(&registry),
+            home.path().to_owned(),
+        );
+        let mut service = CarrierRuntimeService::new(node);
+        service.restore_later(Arc::new(availability), Some(content));
+        // On this single-thread runtime the worker cannot run until we yield.
+        // A share created after startup must be part of the first scan.
+        let songs = home.path().join("songs");
+        std::fs::create_dir(&songs).unwrap();
+        write_object_for_test(&songs, "song", b"music");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ipfs.pinned.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        service.shutdown().await.unwrap();
+        assert_eq!(ipfs.added_directories.lock().await.len(), 1);
+        assert_eq!(ipfs.pinned.lock().await.as_slice(), [TEST_CID.to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_reports_a_failed_import_and_continues() {
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        content.ensure(&json!({"cid": TEST_CID})).await.unwrap();
+        ipfs.pinned.lock().await.clear();
+        for name in ["songs", "films"] {
+            let dir = home.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            write_object_for_test(&dir, "track", b"music");
+        }
+        *ipfs.fail_next_import.lock().await = true;
+        content.restore_complete_local_objects().await;
+        assert_eq!(ipfs.pinned.lock().await.as_slice(), [TEST_CID]);
+        assert!(restore_failed(home.path()));
+        content.restore_complete_local_objects().await;
+        assert!(!restore_failed(home.path()));
+    }
+
+    #[cfg(unix)]
+    fn restore_failed(home: &Path) -> bool {
+        crate::notifications::load_summary(home)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.kind == "share_restore" && entry.body.contains("Restart Home"))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_reports_a_replica_that_needs_repair() {
+        let (home, registry, _ipfs, content) = registry_with_content_and_ipfs().await;
+        content.ensure(&json!({"cid": TEST_CID})).await.unwrap();
+        let dir = home.path().join("songs");
+        std::fs::create_dir(&dir).unwrap();
+        write_object_for_test(&dir, "song", b"music");
+        let availability = Arc::new(MockAvailabilityProvider {
+            requests: Mutex::new(Vec::new()),
+            response: Mutex::new(provider_error("unavailable", "try later")),
+        });
+        crate::provider_claims::replace_builtin(&registry, "test", availability)
+            .await
+            .unwrap();
+        content.restore_complete_local_objects().await;
+        assert_eq!(
+            content
+                .latest_repair_task_for_cid(TEST_CID)
+                .unwrap()
+                .unwrap()
+                .status,
+            "queued"
+        );
+        assert!(restore_failed(home.path()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_checks_for_local_objects_before_reporting_a_damaged_ledger() {
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let ledger = content.receipts_path();
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        // Startup removes torn lines. A whole but malformed entry survives.
+        std::fs::write(ledger, br#"{"payload":{},"signature":""}"#).unwrap();
+        mend_content_lists(home.path());
+        assert!(content.latest_receipts().is_err());
+        content.restore_complete_local_objects().await;
+        assert!(!restore_failed(home.path()));
+        let dir = home.path().join("songs");
+        std::fs::create_dir(&dir).unwrap();
+        write_object_for_test(&dir, "song", b"music");
+        content.restore_complete_local_objects().await;
+        assert!(restore_failed(home.path()));
+        assert!(ipfs.added_directories.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_without_receipts_needs_no_registry() {
+        let home = tempfile::tempdir().unwrap();
+        let content = ContentProvider::new(home.path().to_owned(), Weak::new());
+        content.restore_complete_local_objects().await;
+        assert!(!restore_failed(home.path()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_reports_stalled_collection() {
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        content.ensure(&json!({"cid": TEST_CID})).await.unwrap();
+        let dir = home.path().join("songs");
+        std::fs::create_dir(&dir).unwrap();
+        write_object_for_test(&dir, "song", b"music");
+        let _collection = crate::ipfs_exchange::collection_guard(home.path()).unwrap();
+        let mut restore = std::pin::pin!(content.restore_complete_local_objects());
+        tokio::select! {
+            _ = &mut restore => panic!("restore skipped the wait"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing restore notice"),
+            _ = async {
+                while crate::notifications::load_summary(home.path()).unwrap().entries.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::timeout(Duration::from_secs(1), restore)
+            .await
+            .unwrap();
+        assert!(restore_failed(home.path()));
+        assert!(ipfs.added_directories.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_scan_failure_keeps_the_repair_queued() {
+        let (_home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        *ipfs.pin_error.lock().await = Some("not available".into());
+        let pool = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let stopped = pool.handle().clone();
+        pool.shutdown_background();
+        let _entered = stopped.enter();
+        let response = content.repair(&json!({"cid": TEST_CID})).await.unwrap();
+        assert_eq!(response["status"], "ok");
+        assert_eq!(response["data"]["availability"]["status"], "repair_needed");
+        assert_eq!(response["data"]["availability"]["reason"], "not available");
+        assert_eq!(response["data"]["repair_task"]["status"], "queued");
+        assert_eq!(
+            content
+                .latest_receipt_for_cid(TEST_CID)
+                .unwrap()
+                .unwrap()
+                .payload
+                .status,
+            "repair_needed"
+        );
+        assert_eq!(
+            content
+                .latest_repair_task_for_cid(TEST_CID)
+                .unwrap()
+                .unwrap()
+                .status,
+            "queued"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_restore_reports_collection_then_resumes_the_same_share() {
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let ensure = json!({"op": "ensure", "cid": TEST_CID});
+        assert_eq!(content.send_raw(&ensure).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
+        let dir = home.path().join("songs");
+        std::fs::create_dir(&dir).unwrap();
+        write_object_for_test(&dir, "song", b"music");
+        let collection = crate::ipfs_exchange::collection_guard(home.path()).unwrap();
+        let notice = || {
+            crate::notifications::load_summary(home.path())
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|entry| entry.kind == "share_restore")
+        };
+        let mut restore = std::pin::pin!(content.restore_complete_local_objects());
+        tokio::select! {
+            _ = &mut restore => panic!("restore stopped while collection was busy"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing restore notice"),
+            _ = async {
+                while notice().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let waiting = notice().unwrap();
+        assert!(waiting.body.contains("automatically"));
+        assert!(waiting.body.contains("up to one minute"));
+        assert!(ipfs.added_directories.lock().await.is_empty());
+        drop(collection);
+        tokio::time::timeout(Duration::from_secs(5), restore)
+            .await
+            .unwrap();
+        assert_eq!(ipfs.pinned.lock().await.as_slice(), [TEST_CID.to_string()]);
+        assert!(notice().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn share_restore_keeps_readable_shares_beside_an_unreadable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let ensure = json!({"op": "ensure", "cid": TEST_CID});
+        assert_eq!(content.send_raw(&ensure).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
+        let songs = home.path().join("songs");
+        std::fs::create_dir(&songs).unwrap();
+        write_object_for_test(&songs, "song", b"music");
+        let private = home.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        content.restore_complete_local_objects().await;
+        *ipfs.pin_error.lock().await = Some("not in local repo".into());
+        let fallback = content.send_raw(&ensure).await;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fallback.unwrap()["data"]["receipt"]["payload"]["policy"],
+            "local_object_import"
+        );
+        assert_eq!(ipfs.added_directories.lock().await.len(), 2);
+        assert_eq!(ipfs.pinned.lock().await.as_slice(), [TEST_CID, TEST_CID]);
+    }
+
+    #[test]
+    fn share_restore_skips_a_child_that_disappeared() {
+        let home = tempfile::tempdir().unwrap();
+        let gone = home.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let mut found = Vec::new();
+        // The iterator has returned the entry, but the walk has not opened it yet.
+        let removed = std::cell::Cell::new(false);
+        walk_local_object_dirs(home.path(), 0, &mut found, &|| {
+            if !removed.replace(true) {
+                std::fs::remove_dir(&gone).unwrap();
+            }
+            false
+        })
+        .unwrap();
+        assert!(removed.get());
+        assert!(found.is_empty());
+        walk_local_object_dirs(&gone, 1, &mut Vec::new(), &|| false).unwrap();
+        assert_eq!(
+            walk_local_object_dirs(&gone, 0, &mut Vec::new(), &|| false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn share_restore_does_not_follow_directory_links() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_object_for_test(outside.path(), "song", b"music");
+        std::os::unix::fs::symlink(outside.path(), home.path().join("link")).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        let mut found = Vec::new();
+        walk_local_object_dirs(home.path(), 0, &mut found, &|| false).unwrap();
+        assert!(found.is_empty());
+        assert!(std::fs::read_to_string(log.path())
+            .unwrap()
+            .contains("share scan skipped a symbolic link"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_folder_scan_reports_a_root_that_cannot_be_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("file");
+        std::fs::write(&file, b"file").unwrap();
+        assert!(matches!(
+            complete_local_object_dirs(&file).await,
+            Err(ProviderError::Io(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_restore_reports_a_lost_scan_instead_of_an_empty_home() {
+        let (home, registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let ensure = json!({"op": "ensure", "cid": TEST_CID});
+        assert_eq!(content.send_raw(&ensure).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
+        // A stopped pool drops the sender before the walk can answer.
+        let pool = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let stopped = pool.handle().clone();
+        pool.shutdown_background();
+        {
+            let _entered = stopped.enter();
+            content.restore_complete_local_objects().await;
+            assert!(matches!(
+                complete_local_object_dirs(home.path()).await,
+                Err(ProviderError::Provider(message)) if message == say!("server.share_scan_stopped")
+            ));
+            assert!(!content
+                .import_complete_local_object_matching(&registry, TEST_CID)
+                .await
+                .unwrap());
+        }
+        let summary = crate::notifications::load_summary(home.path()).unwrap();
+        assert!(summary
+            .entries
+            .iter()
+            .any(|entry| entry.kind == "share_restore"
+                && entry.body.contains("Restart Home")
+                && !entry.read));
+        assert!(ipfs.pinned.lock().await.is_empty());
+        assert!(!content
+            .import_complete_local_object_matching(&registry, TEST_CID)
+            .await
+            .unwrap());
+        content.restore_complete_local_objects().await;
+        assert!(crate::notifications::load_summary(home.path())
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| entry.kind != "share_restore"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_restore_respects_withdrawal_during_the_scan() {
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let dir = home.path().join("held-object");
+        std::fs::create_dir(&dir).unwrap();
+        write_object_for_test(&dir, "song", b"music");
+        let ensure = json!({"op": "ensure", "cid": TEST_CID});
+        assert_eq!(content.send_raw(&ensure).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
+
+        // Start the scan after reading the receipts, then let unpublish finish
+        // before the caller processes the directories.
+        let imports = ipfs.added_directories.lock().await;
+        let mut restore = std::pin::pin!(content.restore_complete_local_objects());
+        assert!(futures_util::poll!(&mut restore).is_pending());
+        let withdraw = json!({"op": "unpublish", "cid": TEST_CID});
+        let result = tokio::time::timeout(Duration::from_secs(5), content.send_raw(&withdraw))
+            .await
+            .expect("unpublish can finish during the scan")
+            .unwrap();
+        assert_eq!(result["status"], "ok");
+        drop(imports);
+        restore.await;
+        assert!(ipfs.pinned.lock().await.is_empty());
+        let latest = content.latest_receipt_for_cid(TEST_CID).unwrap().unwrap();
+        assert_eq!(latest.payload.status, "local_unpinned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_restore_finishes_an_in_flight_pin_before_unpublish() {
+        let (home, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let dir = home.path().join("held-object");
+        std::fs::create_dir(&dir).unwrap();
+        write_object_for_test(&dir, "song", b"music");
+        let ensure = json!({"op": "ensure", "cid": TEST_CID});
+        assert_eq!(content.send_raw(&ensure).await.unwrap()["status"], "ok");
+        ipfs.requests.lock().await.clear();
+
+        // Stop the mock inside pin, after the final receipt check.
+        let pins = ipfs.pinned.lock().await;
+        let mut restore = std::pin::pin!(content.restore_complete_local_objects());
+        tokio::select! {
+            _ = &mut restore => panic!("restore did not reach pin"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("pin timed out"),
+            _ = async {
+                while !ipfs.requests.lock().await.iter().any(|r| r["op"] == "pin") {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let withdraw = json!({"op": "unpublish", "cid": TEST_CID});
+        let mut unpublish = std::pin::pin!(content.send_raw(&withdraw));
+        assert!(futures_util::poll!(&mut unpublish).is_pending());
+        assert!(ipfs.unpinned.lock().await.is_empty());
+        drop(pins);
+        restore.await;
+        assert_eq!(unpublish.await.unwrap()["status"], "ok");
+        let latest = content.latest_receipt_for_cid(TEST_CID).unwrap().unwrap();
+        assert_eq!(latest.payload.status, "local_unpinned");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn content_restore_pins_only_local_objects_with_a_content_receipt() {
@@ -16614,6 +17408,47 @@ mod tests {
         ipfs.pinned.lock().await.clear();
         content.restore_complete_local_objects().await;
         assert!(ipfs.pinned.lock().await.is_empty());
+    }
+    /// An update that changes the AI engine has some ten copies of it in its own
+    /// folders while the new Home starts. Handing each to IPFS took most of the time
+    /// that the start has, and more than the walk's limit left no room for the owner's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn content_restore_leaves_the_folders_of_an_update_alone() {
+        let (data_dir, registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        let object = |place: &str| {
+            let dir = data_dir.path().join(place);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_object_for_test(&dir, "engine", b"program");
+            dir
+        };
+        for copy in 0..MAX_LOCAL_OBJECT_DIRS {
+            object(&format!(".elastos.update-support/activate-{copy}"));
+        }
+        object(".elastos.update-support.1f/rollback-0");
+        object(".tmp-update-l1iMjI/libexec/llama.cpp/b1/host");
+        object(".tmpXN3Yla/libexec/llama.cpp/b1/host");
+        object("libexec/llama.cpp/b1/.elastos.removing.host");
+        object("libexec/llama.cpp/b1/.host.elastos-replace");
+        let kept = [
+            object("libexec/llama.cpp/b1/host"),
+            object(".tmp-notes/mine"),
+            object("Documents/mine"),
+        ];
+
+        let mut found = complete_local_object_dirs(data_dir.path()).await.unwrap();
+        found.sort();
+        let mut expected = kept.to_vec();
+        expected.sort();
+        assert_eq!(found, expected);
+        // A Home that holds nothing published looks at no folder at all.
+        content.restore_complete_local_objects().await;
+        assert!(ipfs.added_directories.lock().await.is_empty());
+        publish_bytes_via_provider(&registry, "note.json", b"{}", None, None)
+            .await
+            .unwrap();
+        content.restore_complete_local_objects().await;
+        assert_eq!(ipfs.added_directories.lock().await.len(), kept.len());
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -17860,6 +18695,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn content_fetch_local_only_makes_a_small_read_that_was_cut_off_once_more() {
+        let (_data_dir, _registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        ipfs.cat_files
+            .lock()
+            .await
+            .insert(OBJECT_MANIFEST_PATH.into(), b"whole".to_vec());
+        for (small, cut_off, answers, reads) in [
+            (true, 1, true, 2),
+            (true, 2, false, 2),
+            (false, 1, false, 1),
+        ] {
+            *ipfs.reads_cut_off.lock().await = Some(cut_off);
+            ipfs.requests.lock().await.clear();
+            let mut request = json!({"op": "fetch", "cid": TEST_CID, "path": OBJECT_MANIFEST_PATH, "local_only": true});
+            if small {
+                request["bounded_read"] = json!(true);
+                request["max_bytes"] = json!(65536);
+            }
+            let answer = content.send_raw(&request).await;
+            assert_eq!(answer.is_ok(), answers, "{answer:?}");
+            if let Err(error) = answer {
+                // Nothing stands before the sentence, so it is translated whole.
+                let ProviderError::Provider(said) = error else {
+                    panic!("{error}");
+                };
+                assert_eq!(said, elastos_common::SHARED_READ_CUT_OFF);
+            }
+            let asked = ipfs.requests.lock().await;
+            assert_eq!(asked.iter().filter(|it| it["op"] == "cat").count(), reads);
+        }
+    }
+
     /// A pin does not change which capsule types content can materialize.
     #[tokio::test]
     async fn content_prepare_refuses_microvm_with_or_without_a_requirement_pin() {
@@ -18895,6 +19763,40 @@ mod tests {
             1
         );
     }
+
+    /// Receipt is written first. A stop before the accounting line must not
+    /// keep unpublished content counted as active.
+    #[tokio::test]
+    async fn unpublished_content_is_not_active_when_accounting_lags_the_receipt() {
+        let (_data_dir, _registry, _ipfs, content) = registry_with_content_and_ipfs().await;
+        let published = content
+            .send_raw(&json!({
+                "op": "publish",
+                "kind": "directory",
+                "files": [{"path": "index.md", "data": "IyBUZXN0Cg=="}],
+                "pin": true,
+                "publisher_did": "did:key:z6Mkpublisher",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(published["status"], "ok", "{published}");
+        let held = std::fs::read(content.storage_accounting_path()).unwrap();
+        content
+            .send_raw(&json!({ "op": "unpublish", "cid": TEST_CID }))
+            .await
+            .unwrap();
+        std::fs::write(content.storage_accounting_path(), held).unwrap();
+        let status = content.send_raw(&json!({ "op": "status" })).await.unwrap();
+        assert_eq!(
+            status["data"]["accounting"]["ledger"]["active_objects"], 0,
+            "{status}"
+        );
+        assert_eq!(
+            status["data"]["accounting"]["ledger"]["content_bytes"], 0,
+            "{status}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn content_admission_accepts_within_principal_quota() {

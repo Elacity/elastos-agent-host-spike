@@ -28,14 +28,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
+use elastos_identity::DidSigner;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, SecretKey, Watcher};
 use iroh_gossip::net::Gossip;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
@@ -66,7 +68,7 @@ use crate::operator_control::{
     load_operator_control, OperatorHandler, OperatorRuntimeContext, OPERATOR_ALPN,
 };
 use crate::sources::{
-    load_trusted_sources, normalize_gateways, save_trusted_sources, TrustedSource,
+    load_trusted_sources, normalize_gateways, save_source_ticket_if, TrustedSource,
 };
 
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
@@ -82,6 +84,8 @@ mod endpoint_drain;
 #[path = "carrier_file.rs"]
 mod file_transfer;
 mod gossip_state;
+#[path = "carrier_lines.rs"]
+pub(crate) mod lines;
 use endpoint_drain::CarrierEndpointDrain;
 pub(crate) use gossip_state::GossipState;
 use gossip_state::*;
@@ -106,9 +110,10 @@ pub use mint_replica::{spawn_catchup_worker, wake_catchup_worker};
 use pool_wire::CARRIER_PROVIDER_DECISION_CODES;
 use pool_wire::{carrier_answer_read_error, CARRIER_PROVIDER_ERROR};
 pub(crate) use pool_wire::{
-    carrier_provider_invoke_result, peer_answered_no, CarrierNothingSent, CarrierProviderDecision,
-    CarrierTransportFailure, CARRIER_CONTENT_BUSY, CARRIER_CONTENT_NOT_FOUND,
-    CARRIER_CONTENT_TOO_LARGE, CARRIER_PEER_REFUSED, PEER_ROUTE_IN_TRANSIT,
+    carrier_provider_invoke_result, peer_answered_no, route_cause, CarrierNothingSent,
+    CarrierProviderDecision, CarrierTransportFailure, CARRIER_CONTENT_BUSY,
+    CARRIER_CONTENT_NOT_FOUND, CARRIER_CONTENT_TOO_LARGE, CARRIER_PEER_REFUSED,
+    PEER_ROUTE_IN_TRANSIT,
 };
 #[path = "carrier_module.rs"]
 pub mod module_link;
@@ -118,11 +123,20 @@ pub(crate) use peer_receive::{
     confirmed_in_time, write_in_time, SenderPlaces, SENDER_MAX_REQUESTS,
 };
 mod peer_cache;
+mod peer_door;
+pub(crate) use peer_door::next_request_stream;
+use peer_door::PeerDoor;
 #[path = "carrier_peer_route.rs"]
 mod peer_route;
 use peer_cache::PeerClientCache;
 #[path = "carrier_relay.rs"]
 mod relay;
+#[cfg(unix)]
+#[path = "carrier_same_computer.rs"]
+mod same_computer;
+#[path = "carrier_sealed.rs"]
+pub(crate) mod sealed_stream;
+pub use sealed_stream::{PeerRecv, PeerSend};
 #[path = "carrier_web_gateway_policy.rs"]
 pub mod web_gateway_policy;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
@@ -446,7 +460,7 @@ where
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             if max == CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES {
-                format!("The reply exceeds {max} bytes.")
+                format!(say!("server.the_reply_exceeds_max_bytes"), max = max)
             } else {
                 format!("Carrier peer line exceeds {max} bytes")
             },
@@ -545,7 +559,9 @@ fn now_secs() -> u64 {
 /// Topics join through configured bootstrap peers or explicit connect tickets.
 pub struct CarrierNode {
     pub endpoint: Endpoint,
-    _router: Router,
+    door: PeerDoor,
+    /// How many requests of each sender are under way, on all endpoints.
+    places: SenderPlaces,
     pub gossip_state: Arc<Mutex<GossipState>>,
     pub memory_lookup: MemoryLookup,
     /// Peer tickets remembered for the peer-DID route. Installed by the
@@ -555,6 +571,11 @@ pub struct CarrierNode {
     relay_pin: Option<iroh::RelayUrl>,
     /// The Home whose chosen connection module carries this node's packets.
     module_home: Option<PathBuf>,
+    /// The pipe for other Homes on this computer, unless its owner wants none.
+    #[cfg(unix)]
+    same_computer: Option<Arc<same_computer::Line>>,
+    /// Set while the owner uses a second connection beside this node's own.
+    pub(crate) lines: Option<Arc<crate::connection_lines::Lines>>,
 }
 
 impl CarrierNode {
@@ -574,6 +595,14 @@ impl CarrierNode {
             }
             Err(_) => tracing::warn!("carrier gossip did not shut down in time; dropping it"),
         }
+        if let Some(lines) = self.lines {
+            if tokio::time::timeout(GOODBYE_TIMEOUT, lines.finish())
+                .await
+                .is_err()
+            {
+                info!("carrier: the second connections did not end in time");
+            }
+        }
         if tokio::time::timeout(GOODBYE_TIMEOUT, self.endpoint.close())
             .await
             .is_err()
@@ -583,6 +612,10 @@ impl CarrierNode {
             // does nothing more, but the library then reports an error, as if
             // Home had never closed it.
             std::mem::forget(self.endpoint.clone());
+        }
+        #[cfg(unix)]
+        if let Some(line) = self.same_computer {
+            let _ = tokio::time::timeout(GOODBYE_TIMEOUT, line.close()).await;
         }
         crate::api::gateway::forget_served_browser_pages(&home).await;
         if let Some(home) = self.module_home {
@@ -596,6 +629,7 @@ impl CarrierNode {
 
 pub struct CarrierRuntimeService {
     node: Option<CarrierNode>,
+    restoration: tokio::task::JoinSet<()>,
     #[cfg(test)]
     stopped: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -604,6 +638,7 @@ impl CarrierRuntimeService {
     pub fn new(node: CarrierNode) -> Self {
         Self {
             node: Some(node),
+            restoration: Default::default(),
             #[cfg(test)]
             stopped: None,
         }
@@ -632,7 +667,25 @@ impl CarrierRuntimeService {
         }
     }
 
+    /// Restore shares in order, without holding up the first page. The service
+    /// owns the task so shutdown also cancels a scan in progress.
+    pub fn restore_later(
+        &mut self,
+        availability: Arc<CarrierAvailabilityProvider>,
+        content: Option<Arc<crate::content::ContentProvider>>,
+    ) {
+        self.restoration.spawn(async move {
+            availability
+                .restore_persisted_local_holder_announcements()
+                .await;
+            if let Some(content) = content {
+                content.restore_complete_local_objects().await;
+            }
+        });
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
+        self.restoration.shutdown().await;
         if let Some(node) = self.node.take() {
             node.shutdown().await;
         }
@@ -647,6 +700,7 @@ impl CarrierRuntimeService {
     pub fn test_pending_service(stopped: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             node: None,
+            restoration: Default::default(),
             stopped: Some(stopped),
         }
     }
@@ -1082,12 +1136,23 @@ enum TrustedSourceBootstrapRefresh {
     Fresh(String),
 }
 
+/// A gateway missing from the signed list never reached the host check.
+/// Record the owner's refusals for Inbox and Marketplace without contacting it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_refused_gateways(home: &Path, source: &TrustedSource) {
+    for gateway in normalize_gateways(&source.gateways) {
+        if let Ok(url) = url::Url::parse(&gateway) {
+            let _ = crate::carrier_www::check_allowed(home, &url);
+        }
+    }
+}
+
 async fn refresh_trusted_source_replica_ticket(
     data_dir: &std::path::Path,
     holder_did: &str,
     current_ticket: &str,
 ) -> TrustedSourceBootstrapRefresh {
-    let Ok(mut config) = load_trusted_sources(data_dir) else {
+    let Ok(config) = load_trusted_sources(data_dir) else {
         return TrustedSourceBootstrapRefresh::NotConfigured;
     };
     let Some(source_name) = config.sources.iter().find_map(|source| {
@@ -1102,13 +1167,8 @@ async fn refresh_trusted_source_replica_ticket(
     let live = match lookup_source_bootstrap_ticket(data_dir, &source).await {
         Ok(ticket) => ticket,
         Err(BootstrapFailure::NotConfigured) => {
-            // Inbox then tells an owner which address would have helped.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            for gateway in normalize_gateways(&source.gateways) {
-                if let Ok(url) = url::Url::parse(&gateway) {
-                    let _ = crate::carrier_www::check_allowed(data_dir, &url);
-                }
-            }
+            report_refused_gateways(data_dir, &source);
             return TrustedSourceBootstrapRefresh::NotConfigured;
         }
         Err(BootstrapFailure::Rejected) => return TrustedSourceBootstrapRefresh::Rejected,
@@ -1116,10 +1176,17 @@ async fn refresh_trusted_source_replica_ticket(
     if live == current_ticket {
         return TrustedSourceBootstrapRefresh::Current;
     }
-    if let Some(stored) = config.source_named_mut(Some(source_name.as_str())) {
-        stored.connect_ticket = live.clone();
+    // The lookup awaited. Reload under the writer so a channel or source change
+    // saved in that time stays, and only the ticket is written.
+    let saved = save_source_ticket_if(
+        data_dir,
+        source_name.as_str(),
+        |source| trusted_source_replica_did(source).as_deref() == Some(holder_did),
+        &live,
+    );
+    if saved.is_err() {
+        warn!("Home could not save the new publisher address");
     }
-    let _ = save_trusted_sources(data_dir, &config);
     TrustedSourceBootstrapRefresh::Fresh(live)
 }
 
@@ -1179,11 +1246,15 @@ pub(crate) fn is_trusted_source_runtime(data_dir: &std::path::Path) -> bool {
     // Installed clients cache release metadata under the Publisher root for
     // update checks. That does NOT make them a trusted-source runtime.
     //
-    // Only runtimes that actually serve publisher content should auto-join the
-    // internal discovery topic at startup.
+    // Neither does an app, a service or a WebSpace that a person publishes: its
+    // archive lies in the artifacts folder, and their Home goes on giving their
+    // files to the people they chose. It would give all of them to everybody if
+    // that folder counted here.
+    //
+    // Only runtimes that actually serve a release should auto-join the
+    // internal discovery topic at startup. Each has both of these files.
     publisher_install_script_path(data_dir).exists()
         || publisher_publish_state_path(data_dir).exists()
-        || publisher_artifacts_path(data_dir).exists()
 }
 
 pub fn source_carrier_addrs(source: &TrustedSource) -> Vec<String> {
@@ -1233,12 +1304,12 @@ fn source_transport_endpoint_id(source: &TrustedSource) -> Result<Option<String>
 
 /// Start the Carrier node (endpoint + gossip + file serving).
 ///
-/// Accepts an Ed25519 `SigningKey` (from DID derivation). The iroh `SecretKey`
-/// is derived directly from the same signing-key bytes. The canonical
+/// Accepts the signer behind the DID. The iroh `SecretKey` has the same bytes when
+/// this process holds them, and asks the signer otherwise. The canonical
 /// Profile/Runtime DID text and the raw Iroh transport endpoint ID stay
 /// distinct and are validated at their own boundaries.
 pub async fn start_carrier_node(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: impl Into<DidSigner>,
     did: &str,
     data_dir: PathBuf,
 ) -> Result<CarrierNode> {
@@ -1539,6 +1610,16 @@ fn short_lived_endpoint_builder_with_pin(
         .transport_config(carrier_transport_config()))
 }
 
+type Opening =
+    Pin<Box<dyn std::future::Future<Output = Result<Endpoint, iroh::endpoint::BindError>> + Send>>;
+
+/// Opens the endpoint. Its work has a type of its own: on Linux it holds the
+/// look at the network's routes, too deep for the compiler to follow from an
+/// app's call down to there (E0275).
+fn open_endpoint(builder: iroh::endpoint::Builder) -> Opening {
+    Box::pin(builder.bind())
+}
+
 fn carrier_transport_config() -> iroh::endpoint::QuicTransportConfig {
     // Carrier uses no QUIC datagrams. With no receive buffer the endpoint does
     // not offer them, and a peer that sends one anyway loses the connection.
@@ -1582,12 +1663,17 @@ async fn bind_module_endpoint(
 ) -> anyhow::Result<Endpoint> {
     let own = *secret_key.public().as_bytes();
     let transport = module_link::ModuleTransport { link, own };
-    short_lived_endpoint_builder_with_pin(secret_key, CarrierNodeNetwork::Isolated, None, None)?
-        .clear_ip_transports()
-        .clear_relay_transports()
-        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-        .add_custom_transport(Arc::new(transport))
-        .bind()
+    let builder = short_lived_endpoint_builder_with_pin(
+        secret_key,
+        CarrierNodeNetwork::Isolated,
+        None,
+        None,
+    )?
+    .clear_ip_transports()
+    .clear_relay_transports()
+    .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+    .add_custom_transport(Arc::new(transport));
+    open_endpoint(builder)
         .await
         .context("Failed to bind the connection module")
 }
@@ -1639,23 +1725,22 @@ async fn bind_carrier_endpoint_with_pin(
             let bound = requested()?
                 .bind_addr(v6)
                 .map_err(|error| anyhow::anyhow!("Invalid Carrier IPv6 address {v6}: {error}"))?;
-            match bound.bind().await {
+            match open_endpoint(bound).await {
                 Ok(endpoint) => return Ok(endpoint),
                 Err(error) => {
                     warn!("carrier: cannot listen on {v6} ({error}); IPv6 uses a random port");
-                    requested()?.bind().await
+                    open_endpoint(requested()?).await
                 }
             }
         }
-        None => requested()?.bind().await,
+        None => open_endpoint(requested()?).await,
     };
     match first {
         Ok(endpoint) => Ok(endpoint),
         Err(error) if !allow_ephemeral_fallback => Err(error).with_context(|| {
             format!("Failed to bind requested Carrier address {requested_bind_addr}")
         }),
-        Err(_) => builder()?
-            .bind()
+        Err(_) => open_endpoint(builder()?)
             .await
             .context("Failed to bind Carrier endpoint"),
     }
@@ -1758,13 +1843,12 @@ async fn bind_short_lived_carrier_dial_with_settings(
                 }
             }
         }
-        None => short_lived_endpoint_builder_with_pin(
+        None => open_endpoint(short_lived_endpoint_builder_with_pin(
             secret_key,
             network,
             approved.as_ref(),
             selected.certificate,
-        )?
-        .bind()
+        )?)
         .await
         .context("Failed to bind")?,
     };
@@ -1776,7 +1860,8 @@ pub const DEFAULT_CARRIER_BIND_ADDR: &str = "0.0.0.0:4433";
 
 /// Shown when no route to the trusted release source answers; the cause chain
 /// keeps the per-route errors.
-pub(crate) const TRUSTED_SOURCE_UNREACHABLE: &str = "Could not reach the release source. ElastOS needs outgoing UDP to port 4433 for setup and updates; check that this computer is online and what its firewall allows, then try again.";
+pub(crate) const TRUSTED_SOURCE_UNREACHABLE: &str =
+    say!("server.could_not_reach_the_release_source_elastos");
 
 /// True when no route to the trusted source answered, as opposed to a source
 /// whose configuration or Carrier identity was refused.
@@ -1787,7 +1872,7 @@ pub fn is_trusted_source_unreachable(error: &anyhow::Error) -> bool {
 }
 
 pub async fn start_carrier_node_with_registry(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: impl Into<DidSigner>,
     did: &str,
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
@@ -1806,7 +1891,7 @@ pub async fn start_carrier_node_with_registry(
 /// book seeding and provider-invoke dispatch are identical for a runtime host
 /// and a standalone provider host.
 pub async fn start_carrier_node_with_registry_bound(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: impl Into<DidSigner>,
     did: &str,
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
@@ -1837,6 +1922,8 @@ pub async fn start_carrier_node_with_registry_bound(
             certificate: selected.certificate,
             lan_discovery: carrier_mdns_enabled(),
             module: None,
+            #[cfg(unix)]
+            same_computer: usual_place(),
         },
         bind_addr,
         community_bootstrap_node_ids,
@@ -1847,7 +1934,7 @@ pub async fn start_carrier_node_with_registry_bound(
 /// The same node, whose packets go through the module the owner chose. The
 /// built-in sockets, relay and LAN discovery stay off.
 pub async fn start_carrier_node_over_module(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: impl Into<DidSigner>,
     did: &str,
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
@@ -1866,11 +1953,20 @@ pub async fn start_carrier_node_over_module(
             certificate: None,
             lan_discovery: false,
             module: Some(link),
+            #[cfg(unix)]
+            same_computer: usual_place(),
         },
         None,
         community_bootstrap_node_ids,
     )
     .await
+}
+
+/// Where a Home meets the others of this computer when its owner set nothing.
+/// See [`CarrierNetworkPolicy::same_computer`] for test nodes.
+#[cfg(unix)]
+fn usual_place() -> Option<same_computer::Place> {
+    (!cfg!(test)).then(same_computer::Place::usual)
 }
 
 /// A test node: Isolated, on a free port, reached only through the tickets
@@ -1896,6 +1992,8 @@ pub(crate) async fn start_isolated_carrier_node_with_registry(
             certificate: None,
             lan_discovery: false,
             module: None,
+            #[cfg(unix)]
+            same_computer: None,
         },
         Some("0.0.0.0:0".parse()?),
         &[],
@@ -1921,6 +2019,8 @@ pub(crate) async fn start_carrier_node_with_relay(
             certificate: None,
             lan_discovery: false,
             module: None,
+            #[cfg(unix)]
+            same_computer: None,
         },
         Some("127.0.0.1:0".parse()?),
         &[],
@@ -1948,11 +2048,61 @@ pub(crate) async fn start_isolated_community_node(
             certificate: None,
             lan_discovery: false,
             module: None,
+            same_computer: None,
         },
         Some(address),
         meeting_points,
     )
     .await
+}
+
+/// A node and the socket of this particular start. A second Home can run
+/// under the same identity, and each start has its own ten-second deadline.
+type RelayStart = (iroh::EndpointId, Option<std::net::SocketAddr>);
+static RELAY_STARTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<RelayStart, tokio::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn relay_start(endpoint: &Endpoint) -> RelayStart {
+    (endpoint.id(), endpoint.bound_sockets().first().copied())
+}
+
+pub(crate) fn start_relay_wait(endpoint: &Endpoint) {
+    let key = relay_start(endpoint);
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(10);
+    {
+        let mut starts = RELAY_STARTS.lock().unwrap_or_else(|err| err.into_inner());
+        starts.retain(|_, until| *until > now);
+        starts.insert(key, deadline);
+    }
+    let endpoint = endpoint.clone();
+    tokio::spawn(async move {
+        let online = tokio::time::timeout_at(deadline, endpoint.online());
+        let answered = endpoint.closed().run_until(online).await;
+        let mut starts = RELAY_STARTS.lock().unwrap_or_else(|err| err.into_inner());
+        if starts.get(&key) == Some(&deadline) {
+            starts.remove(&key);
+        }
+        info!(
+            "carrier: relay connected at startup: {}",
+            matches!(answered, Some(Ok(())))
+        );
+    });
+}
+
+/// Only callers giving out this address wait, outside the gossip lock.
+/// All callers share the original deadline, including an offline start.
+pub async fn wait_for_startup_relay(endpoint: &Endpoint) {
+    let key = relay_start(endpoint);
+    let deadline = RELAY_STARTS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+        .copied();
+    if let Some(until) = deadline.filter(|until| *until > tokio::time::Instant::now()) {
+        let _ = tokio::time::timeout_at(until, endpoint.online()).await;
+    }
 }
 
 /// How a starting Carrier node attaches to the network.
@@ -1966,10 +2116,42 @@ struct CarrierNetworkPolicy {
     lan_discovery: bool,
     /// The one connection in use, when it is not the built-in one.
     module: Option<Arc<module_link::ModuleLink>>,
+    /// Where this node meets the other Homes of this computer when its owner set
+    /// nothing. Test nodes have no such place: another run of the same test on
+    /// this computer has the same fixed keys.
+    #[cfg(unix)]
+    same_computer: Option<same_computer::Place>,
+}
+
+/// The transport's key. It takes part in every handshake, also when another
+/// process keeps the key and only signs.
+pub(crate) fn carrier_secret_key(signer: &DidSigner) -> Result<SecretKey> {
+    use iroh_relay::protos::handshake::{KeptKey, ToSign};
+    struct Kept(DidSigner);
+    impl KeptKey for Kept {
+        fn sign(&self, what: ToSign<'_>) -> Option<[u8; 64]> {
+            let signed = self.0.sign(match what {
+                ToSign::Message(bytes) => elastos_identity::Signable::Carrier(bytes),
+                ToSign::RelayChallenge(challenge) => {
+                    elastos_identity::Signable::RelayChallenge(challenge)
+                }
+            });
+            signed
+                .inspect_err(|error| tracing::warn!(%error, "Carrier got no signature"))
+                .ok()
+        }
+    }
+    Ok(match signer.key_here() {
+        Some(key) => SecretKey::from_bytes(&key.to_bytes()),
+        None => SecretKey::kept(
+            iroh::PublicKey::from_bytes(&signer.verifying_key().to_bytes())?,
+            Arc::new(Kept(signer.clone())),
+        ),
+    })
 }
 
 async fn start_carrier_node_with_network(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: impl Into<DidSigner>,
     did: &str,
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
@@ -1983,20 +2165,26 @@ async fn start_carrier_node_with_network(
         certificate,
         lan_discovery,
         module,
+        #[cfg(unix)]
+        same_computer,
     } = policy;
-    let expected_did = crate::crypto::encode_signing_key_did(signing_key);
+    let signing_key: DidSigner = signing_key.into();
     let decoded_did =
         decode_did_key(did).context("Carrier DID must be one canonical Ed25519 did:key")?;
-    if decoded_did.to_bytes() != signing_key.verifying_key().to_bytes() || did != expected_did {
+    if decoded_did.to_bytes() != signing_key.verifying_key().to_bytes() || did != signing_key.did()
+    {
         anyhow::bail!("Carrier DID does not match the supplied signing key");
     }
-    let secret_key = SecretKey::from_bytes(&signing_key.to_bytes());
+    let secret_key = carrier_secret_key(&signing_key)?;
 
     let requested_bind_addr = bind_addr.unwrap_or(
         DEFAULT_CARRIER_BIND_ADDR
             .parse::<std::net::SocketAddr>()
             .context("default Carrier bind address must parse")?,
     );
+    // First, so that a Home that can be reached at all is found here.
+    #[cfg(unix)]
+    let same_computer = same_computer::Line::open(&data_dir, &secret_key, same_computer).await;
     let relay_server = match module {
         Some(_) => None,
         None => relay::configured_server(&data_dir).await?,
@@ -2039,6 +2227,8 @@ async fn start_carrier_node_with_network(
             return Err(error);
         }
     }
+
+    sealed_stream::belongs_to(&endpoint, &data_dir, &signing_key);
 
     // Runtime retains these services across gossip actor replacement.
     // LAN discovery exchanges IP addresses for direct connections; the
@@ -2094,6 +2284,7 @@ async fn start_carrier_node_with_network(
         Some(signing_key.clone()),
         Some(did.to_string()),
     )));
+    let meeting_points;
     let gossip_handler = {
         let mut state = gossip_state.lock().await;
         state.mdns_lookup = mdns_lookup;
@@ -2115,6 +2306,7 @@ async fn start_carrier_node_with_network(
                 peers.push(*id);
             }
         }
+        meeting_points = peers.iter().copied().collect();
         if let Err(error) = join_gossip_topic_direct(&mut state, TOPIC, peers).await {
             warn!("carrier: published apps cannot be announced or found: {error:#}");
         }
@@ -2127,6 +2319,7 @@ async fn start_carrier_node_with_network(
         gossip_state: gossip_state.clone(),
         places: SenderPlaces::default(),
     };
+    let receiver = file_handler.clone();
     let operator_handler = OperatorHandler::new(OperatorRuntimeContext {
         data_dir: data_dir.clone(),
         local_did: did.to_string(),
@@ -2134,11 +2327,21 @@ async fn start_carrier_node_with_network(
         peers: gossip_state.lock().await.peers.clone(),
         request_serial: Arc::new(Mutex::new(())),
     });
-    let router = Router::builder(endpoint.clone())
-        .accept(CARRIER_ALPN, file_handler)
-        .accept(OPERATOR_ALPN, operator_handler)
-        .accept(iroh_gossip::ALPN, gossip_handler)
-        .spawn();
+    let door = PeerDoor::open(
+        &endpoint,
+        vec![
+            (CARRIER_ALPN, file_handler.into()),
+            (OPERATOR_ALPN, operator_handler.into()),
+            (iroh_gossip::ALPN, gossip_handler.into()),
+        ],
+        meeting_points,
+        community_hub,
+        peer_door::look_at_known(data_dir.clone(), gossip_state.clone()),
+    );
+    #[cfg(unix)]
+    if let Some(line) = &same_computer {
+        line.answer_with(door.keeper.clone(), receiver.clone());
+    }
 
     let bound_port = endpoint
         .bound_sockets()
@@ -2146,38 +2349,16 @@ async fn start_carrier_node_with_network(
         .map(|s| s.port())
         .unwrap_or(0);
 
-    // Wait for relay connection (NAT traversal requires relay). An isolated
-    // node has no relay to come online with, so the wait would only ever
-    // burn its full timeout.
     if network == CarrierNodeNetwork::Isolated {
         info!("carrier: isolated {} (port {})", did, bound_port);
     } else {
-        match tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await {
-            Ok(()) => {
-                let mut watcher = endpoint.watch_addr();
-                let addr = watcher.get();
-                let relay_count = addr
-                    .addrs
-                    .iter()
-                    .filter(|a| matches!(a, iroh::TransportAddr::Relay(_)))
-                    .count();
-                let ip_count = addr
-                    .addrs
-                    .iter()
-                    .filter(|a| matches!(a, iroh::TransportAddr::Ip(_)))
-                    .count();
-                info!(
-                    "carrier: online {} (port {}, {} relay, {} direct)",
-                    did, bound_port, relay_count, ip_count
-                );
-            }
-            Err(_) => {
-                info!("carrier: online {} (port {}, no relay)", did, bound_port);
-            }
-        }
+        info!("carrier: bound {} (port {})", did, bound_port);
+        start_relay_wait(&endpoint);
     }
 
     if community_hub || is_trusted_source_runtime(&data_dir) {
+        // These nodes publish a route as soon as they report readiness.
+        wait_for_startup_relay(&endpoint).await;
         let mut state = gossip_state.lock().await;
         match join_gossip_topic(&mut state, CHAT_DISCOVERY_TOPIC_GENERAL).await {
             Ok(()) => {
@@ -2198,13 +2379,17 @@ async fn start_carrier_node_with_network(
 
     Ok(CarrierNode {
         endpoint,
-        _router: router,
+        door,
+        places: receiver.places,
         gossip_state,
         memory_lookup,
         ticket_lookup,
         relay_server,
         relay_pin: approved.map(iroh::RelayUrl::from),
         module_home: module.map(|_| data_dir),
+        #[cfg(unix)]
+        same_computer,
+        lines: None,
     })
 }
 
@@ -2255,21 +2440,6 @@ impl ProtocolHandler for FileHandler {
     }
 }
 
-/// The next request stream of a peer, or `None` when its connection is over.
-/// Homes open no one-way stream here, and nothing reads one: a peer that does
-/// loses the connection.
-pub(crate) async fn next_request_stream(
-    conn: &iroh::endpoint::Connection,
-) -> Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
-    tokio::select! {
-        streams = conn.accept_bi() => streams.ok(),
-        _ = conn.accept_uni() => {
-            conn.close(1u32.into(), b"one-way stream");
-            None
-        }
-    }
-}
-
 async fn handle_file_connection(
     conn: iroh::endpoint::Connection,
     data_dir: &std::path::Path,
@@ -2281,34 +2451,54 @@ async fn handle_file_connection(
     let mut transport = iroh_transport_observation(&source_endpoint_id)?;
     transport.did_messages = Some(gossip_state.lock().await.did_messages.clone());
     // A contact's browser may have many streams open through this Home.
+    let own = sealed_stream::Own::of(&gossip_state.lock().await.endpoint);
     conn.set_max_concurrent_bi_streams(100u32.into());
-    while let Some((mut send, recv)) = next_request_stream(&conn).await {
+    while let Some(streams) = next_request_stream(&conn).await {
         let Some(place) = places.take(*source_endpoint_id.as_bytes(), SENDER_MAX_REQUESTS) else {
             // Drop the request unread. The answer leaves at once or not at all.
+            let (mut send, recv) = streams;
             drop(recv);
-            let busy = serde_json::json!({"ok":false,"code":CARRIER_CONTENT_BUSY,
-                "error":"This Home still works on your other requests. Try again soon."});
-            let _ = futures_util::FutureExt::now_or_never(write_json_line(&mut send, &busy));
+            if crate::sealed::is_on(data_dir) {
+                // A sealed caller takes a readable `{` as a Home that does not
+                // seal. Reset so the failure stays temporary.
+                let _ = send.reset(0u32.into());
+            } else {
+                let busy = serde_json::json!({"ok":false,"code":CARRIER_CONTENT_BUSY,
+                    "error":say!("server.this_home_still_works_on_your_other_requests")});
+                let _ = futures_util::FutureExt::now_or_never(write_json_line(&mut send, &busy));
+            }
             continue;
         };
+        let own = own.clone();
         let data_dir = data_dir.to_path_buf();
         let provider_registry = provider_registry.clone();
         let gossip_state = gossip_state.clone();
         let transport = transport.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_file_stream(
-                &mut send,
-                recv,
-                source_endpoint_id,
-                peer_receive::CarrierPeerRequestContext {
-                    data_dir: &data_dir,
-                    provider_registry,
-                    transport: &transport,
-                    hooks: &IrohPeerRequestHooks(gossip_state, std::sync::Mutex::new(Some(place))),
-                },
-            )
-            .await
-            {
+            let answered = async {
+                let sealed_stream::PeerCall {
+                    mut send,
+                    recv,
+                    readable,
+                } = sealed_stream::arrived(&data_dir, &own, source_endpoint_id, streams).await?;
+                handle_file_stream(
+                    &mut send,
+                    recv,
+                    source_endpoint_id,
+                    peer_receive::CarrierPeerRequestContext {
+                        data_dir: &data_dir,
+                        provider_registry,
+                        transport: &transport,
+                        readable,
+                        hooks: &IrohPeerRequestHooks(
+                            gossip_state,
+                            std::sync::Mutex::new(Some(place)),
+                        ),
+                    },
+                )
+                .await
+            };
+            if let Err(e) = answered.await {
                 debug!("carrier file stream error: {:#}", e);
             }
         });
@@ -2322,6 +2512,8 @@ struct FileReply<'a, H> {
     hooks: &'a H,
     path: String,
     nonce: Option<&'a str>,
+    /// What gives a pool's member the right to this copy.
+    mint_replica: Option<&'a serde_json::Value>,
     decision: std::sync::OnceLock<CarrierProviderDecision>,
     receipt: std::sync::OnceLock<serde_json::Value>,
 }
@@ -2349,9 +2541,12 @@ where
                 let _ = self.decision.set(CarrierProviderDecision {
                     code: "invalid_provider_invocation",
                 });
-                anyhow::bail!("Invalid folder path.");
+                anyhow::bail!(say!("server.invalid_folder_path"));
             }
             fetch["request"]["path"] = self.path.clone().into();
+            if let Some(grant) = self.mint_replica {
+                fetch["request"]["mint_replica"] = grant.clone();
+            }
         } else if let Some(nonce) = self.nonce {
             fetch["request"]["serve_nonce"] = nonce.into();
         }
@@ -2378,7 +2573,7 @@ where
         if let (false, Some(decision)) = (ack, self.decision.get()) {
             // The primitive owns the 30 s refusal deadline.
             let refusal = serde_json::json!({"ok":false,"code":decision.code,
-                "error":"This Home cannot send the content."});
+                "error":say!("server.this_home_cannot_send_the_content")});
             write_json_line(send.inner, &refusal).await?;
         } else if let (true, Some(receipt)) = (ack, self.receipt.get()) {
             tokio::time::timeout(IDLE_TIMEOUT, write_json_line(send.inner, receipt)).await??;
@@ -2463,7 +2658,11 @@ enum CatalogReply {
 }
 
 fn catalog_archive_hash(path: &str) -> Option<&str> {
-    let hash = path.strip_prefix("app-")?.strip_suffix(".tar.gz")?;
+    // The kinds of archives that a publisher's catalog names.
+    use crate::app_catalog::{APP_ARCHIVE, SERVICE_ARCHIVE, WEBSPACE_ARCHIVE};
+    let kinds = [APP_ARCHIVE, SERVICE_ARCHIVE, WEBSPACE_ARCHIVE];
+    let named = kinds.iter().find_map(|kind| path.strip_prefix(kind))?;
+    let hash = named.strip_suffix(".tar.gz")?;
     if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Some(hash)
     } else {
@@ -2621,6 +2820,14 @@ where
     };
 
     let msg: CarrierMessage = serde_json::from_str(line.trim())?;
+    if context.readable && !sealed_stream::answers_readably(&msg) {
+        let refusal = serde_json::json!({
+            "ok": false,
+            "code": sealed_stream::SEALED_ONLY,
+            "error": say!("server.this_home_answers_only_sealed_calls"),
+        });
+        return peer_receive::reply::<K, S, R, H>(send, &refusal, context.hooks).await;
+    }
 
     match msg.op.as_str() {
         "release_head" => {
@@ -2699,6 +2906,7 @@ where
                 hooks: context.hooks,
                 path: std::mem::take(&mut msg.path),
                 nonce: msg.data["serve_nonce"].as_str(),
+                mint_replica: msg.data.get("mint_replica"),
                 decision: Default::default(),
                 receipt: Default::default(),
             };
@@ -2706,6 +2914,7 @@ where
                 data_dir,
                 provider_registry,
                 transport,
+                readable: false,
                 hooks: &reply,
             };
             let mut writer = peer_wire::FileWriter::new(send, Some(&reply.decision));
@@ -2835,7 +3044,7 @@ where
             };
             if legacy && slot.is_none() && !limit_legacy_content_read(&mut data["request"]) {
                 let refusal = serde_json::json!({
-                    "ok":false,"code":"invalid_provider_invocation","error":"Invalid file read limit."
+                    "ok":false,"code":"invalid_provider_invocation","error":say!("server.invalid_file_read_limit")
                 });
                 return peer_receive::reply::<K, S, R, H>(send, &refusal, context.hooks).await;
             }
@@ -2914,14 +3123,10 @@ struct IrohPeerRequestHooks(
 );
 
 #[async_trait::async_trait]
-impl
-    peer_receive::CarrierPeerRequestHooks<
-        iroh::PublicKey,
-        iroh::endpoint::SendStream,
-        iroh::endpoint::RecvStream,
-    > for IrohPeerRequestHooks
+impl peer_receive::CarrierPeerRequestHooks<iroh::PublicKey, PeerSend, PeerRecv>
+    for IrohPeerRequestHooks
 {
-    async fn finish(&self, send: &mut iroh::endpoint::SendStream, file_ack: bool) -> Result<()> {
+    async fn finish(&self, send: &mut PeerSend, file_ack: bool) -> Result<()> {
         <CarrierProviderInvoker as peer_route::CarrierPeerRoute>::finish(send).await?;
         if file_ack {
             tokio::time::timeout(file_transfer::IDLE_TIMEOUT, send.stopped())
@@ -3025,8 +3230,8 @@ impl
         context: &peer_receive::CarrierPeerRequestContext<'_, Self>,
         source_endpoint_id: iroh::PublicKey,
         msg: CarrierMessage,
-        send: &mut iroh::endpoint::SendStream,
-        recv: iroh::endpoint::RecvStream,
+        send: &mut PeerSend,
+        recv: PeerRecv,
         buffered: Vec<u8>,
     ) -> Result<()> {
         let data_dir = context.data_dir;
@@ -3180,8 +3385,8 @@ struct BrowserExitAdmission {
 }
 
 async fn handle_browser_carrier_exit_stream(
-    send: &mut iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
+    send: &mut PeerSend,
+    recv: PeerRecv,
     buffered: Vec<u8>,
     registry: Arc<ProviderRegistry>,
     data: &serde_json::Value,
@@ -3237,7 +3442,7 @@ async fn handle_browser_carrier_exit_stream(
     drop(place);
     // Keep every exit after reservation on the exact close path, even if
     // authority changes during the provider call or the acknowledgement fails.
-    let splice = async |send: &mut iroh::endpoint::SendStream| {
+    let splice = async |send: &mut PeerSend| {
         anyhow::ensure!(
             tokio::time::timeout_at(deadline, authority.read()).await?? == grant,
             "Exit authority changed during admission"
@@ -3398,8 +3603,8 @@ fn browser_carrier_relay_header(
 
 #[cfg(unix)]
 async fn bridge_browser_carrier_stream_to_relay(
-    send: &mut iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
+    send: &mut PeerSend,
+    recv: PeerRecv,
     buffered: Vec<u8>,
     (permit, relay_path): (&BrowserExitPermit, PathBuf),
     stream_id: String,
@@ -3428,7 +3633,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     };
     let from_relay = async {
         io::copy(&mut relay_read, send).await?;
-        send.finish()?;
+        send.finish().await?;
         Ok::<_, anyhow::Error>(())
     };
     relay_until_idle(&activity, async { tokio::try_join!(to_relay, from_relay) }).await?;
@@ -3437,8 +3642,8 @@ async fn bridge_browser_carrier_stream_to_relay(
 
 #[cfg(not(unix))]
 async fn bridge_browser_carrier_stream_to_relay(
-    _send: &mut iroh::endpoint::SendStream,
-    _recv: iroh::endpoint::RecvStream,
+    _send: &mut PeerSend,
+    _recv: PeerRecv,
     _buffered: Vec<u8>,
     _relay: (&BrowserExitPermit, PathBuf),
     _stream_id: String,
@@ -3465,6 +3670,12 @@ pub(crate) struct CarrierTransportObservation {
 }
 
 impl CarrierTransportObservation {
+    /// A connection from this Home, as a test link between two Homes sees it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn of_home_for_test(did: &str) -> Self {
+        Self::checked_sender_runtime_did(did.to_string()).unwrap()
+    }
+
     fn checked_sender_runtime_did(did: String) -> Result<Self> {
         let key = decode_did_key(&did).context("Carrier sender Runtime DID is invalid")?;
         anyhow::ensure!(
@@ -3544,7 +3755,8 @@ pub(crate) struct CarrierPeerContentFetch<'a> {
 /// served, and Unpublish stops serving at once. A Library publication is
 /// served only to a peer whose authenticated device belongs to an accepted
 /// contact of the person who published it, as receiving Homes take files only
-/// from contacts. A protected listing's sealed payload is served to any peer:
+/// from contacts. A file shared with one person is served only to that contact,
+/// and for everybody else it is not here. A protected listing's sealed payload is served to any peer:
 /// opening it needs the key release a purchase grants. A copy this Home keeps
 /// for a pool it serves is served to any peer too (MEMBER-COPIES), within a
 /// per-peer read rate; `count_read` is false for the second admission of a
@@ -3600,7 +3812,15 @@ pub(crate) async fn admit_carrier_peer_content_fetch(
     let audience = validate_content_cid(cid)
         .ok()
         .and_then(|_| crate::library::published_cid_audience(data_dir, cid));
-    let Some(audience) = audience else {
+    let for_contacts = audience
+        .as_ref()
+        .is_some_and(|audience| !audience.principals.is_empty());
+    if let Some(audience) = audience {
+        if audience.any_peer || carrier_sender_reads(data_dir, network, audience, transport).await {
+            return Ok(());
+        }
+    }
+    if !for_contacts {
         // STAB-21 (S4, D4): the cover a protected publication's metadata
         // document names is a public, cover-only artifact, served to any
         // peer as the folder that names it.
@@ -3617,38 +3837,40 @@ pub(crate) async fn admit_carrier_peer_content_fetch(
             count_read,
         )
         .await;
-    };
-    if audience.any_peer {
-        return Ok(());
     }
-    let contact = match network.cloned() {
-        Some(network) => {
-            let (data_dir, sender_runtime_did) = (
-                data_dir.to_path_buf(),
-                transport.sending_runtime_did.clone(),
-            );
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || {
-                    crate::api::gateway::carrier_sender_did_is_contact_of(
-                        &data_dir,
-                        &network,
-                        &audience.principals,
-                        &sender_runtime_did,
-                    )
-                }),
+    Err(carrier_peer_refusal(
+        "this Home shares this content only with its contacts",
+    ))
+}
+
+/// Whether the peer's authenticated device belongs to a contact of a person
+/// who shares this content with all contacts, or with exactly this one.
+async fn carrier_sender_reads(
+    data_dir: &std::path::Path,
+    network: Option<&crate::collaboration_network::VerifiedCollaborationNetworkProfile>,
+    audience: crate::library::PublishedAudience,
+    transport: &CarrierTransportObservation,
+) -> bool {
+    let Some(network) = network.cloned() else {
+        return false;
+    };
+    let (data_dir, sender_runtime_did) = (
+        data_dir.to_path_buf(),
+        transport.sending_runtime_did.clone(),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            crate::api::gateway::carrier_sender_may_read(
+                &data_dir,
+                &network,
+                &audience,
+                &sender_runtime_did,
             )
-            .await
-            .is_ok_and(|answer| answer.is_ok_and(|contact| contact))
-        }
-        None => false,
-    };
-    if !contact {
-        return Err(carrier_peer_refusal(
-            "this Home shares this content only with its contacts",
-        ));
-    }
-    Ok(())
+        }),
+    )
+    .await
+    .is_ok_and(|answer| answer.is_ok_and(|reads| reads))
 }
 
 /// MEMBER-COPIES: reads of kept copies one peer may make per window. A copy
@@ -3822,7 +4044,7 @@ impl MemberCopyAsk {
     }
 }
 
-/// MEMBER-COPIES (owner rule 2026-11-13 14:44): joining a pool is a key
+/// MEMBER-COPIES: joining a pool is a key
 /// share and a copy of the pool's files, served to other Homes. A Home asks
 /// with the replica `ensure` it sends each member. A member keeps `cid` when
 /// it is a protected listing whose key envelope names a pool this Home
@@ -4564,6 +4786,10 @@ async fn commit_member_copy(
                 }
             }
             record.borrowed = present;
+            let _staging = (!present)
+                .then(|| crate::ipfs_exchange::staging_guard(&record_dir))
+                .transpose()
+                .map_err(ProviderError::Io)?;
             let reserved = crate::custody_consent::record_member_copy(&record_dir, record)
                 .map_err(|error| ProviderError::Provider(format!("{error:#}")))?;
             let kept = async {
@@ -4709,7 +4935,7 @@ pub(crate) async fn carrier_provider_invoke_registry(
     data: &serde_json::Value,
     transport: &CarrierTransportObservation,
     caller: CarrierProviderCaller<'_>,
-    signing_key: Option<&ed25519_dalek::SigningKey>,
+    signing_key: Option<&DidSigner>,
 ) -> Result<serde_json::Value> {
     let source = data
         .get("source")
@@ -4734,6 +4960,20 @@ pub(crate) async fn carrier_provider_invoke_registry(
         .get("request")
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("provider_invoke missing request"))?;
+    // Without the switch this Home knows neither of the two, and answers them
+    // like anything else it does not know.
+    if let CarrierProviderCaller::Peer { data_dir, .. } = caller {
+        if target == crate::sealed::call::TARGET && crate::sealed::is_on(data_dir) {
+            return sealed_stream::answer_persons_call(registry, data, transport, caller).await;
+        }
+        let letters =
+            target == "collaboration" && crate::sealed::letterbox::is_about_letters(operation);
+        if letters && !crate::sealed::is_on(data_dir) {
+            let unknown = crate::collaboration_discovery_runtime::UNSUPPORTED_RELAY_OPERATION;
+            let unknown = ProviderError::Provider(unknown.into());
+            return Ok(carrier_provider_failure_answer(target, &unknown));
+        }
+    }
 
     // Loopback is this Runtime. A peer is admitted to a custody target only
     // when this Home has protected content on.
@@ -4743,8 +4983,18 @@ pub(crate) async fn carrier_provider_invoke_registry(
         }
         CarrierProviderCaller::Loopback => true,
     };
-    if !carrier_provider_target_allowed(target)
+    // Another Home may ask about parts only while the owner has them on.
+    let parts_of = match caller {
+        CarrierProviderCaller::Peer { data_dir, .. }
+            if target == crate::abilities::TARGET && crate::abilities::enabled(data_dir) =>
+        {
+            Some(data_dir)
+        }
+        _ => None,
+    };
+    if (parts_of.is_none() && !carrier_provider_target_allowed(target))
         || (!protected_content && crate::custody_surface::carrier_target_allowed(target))
+        || !person_move_answers(target, caller)
     {
         return Ok(serde_json::json!({
             "ok": false,
@@ -4765,6 +5015,11 @@ pub(crate) async fn carrier_provider_invoke_registry(
     let source_endpoint_did = &transport.sending_runtime_did;
     if target == DID_MESSAGE_TARGET {
         return deliver_did_message(transport, &request);
+    }
+    if let Some(data_dir) = parts_of {
+        let answer =
+            crate::abilities::answer_home(registry, data_dir, source_endpoint_did, request).await;
+        return Ok(serde_json::json!({"ok": true, "result": answer}));
     }
     let runtime = request
         .get_mut("_runtime_invocation")
@@ -4869,6 +5124,7 @@ pub(crate) async fn carrier_provider_invoke_registry(
     let result = if crate::custody_surface::is_runtime_provider_target(target)
         || target == crate::collaboration_history::HISTORY_PROVIDER
         || target == crate::collaboration_transport::SHARED_PROVIDER
+        || is_person_move(target)
     {
         registry
             .send_runtime_provider_target_raw(target, &request)
@@ -4974,10 +5230,44 @@ fn carrier_provider_failure_answer(target: &str, err: &ProviderError) -> serde_j
     })
 }
 
+/// The longest answer of an old Home: one sealed piece.
+fn person_move_reply_bound(target: &str) -> Option<u64> {
+    #[cfg(unix)]
+    if is_person_move(target) {
+        return Some(crate::person_move::wire::MAX_REPLY_BYTES as u64);
+    }
+    let _ = target;
+    None
+}
+
+fn is_person_move(target: &str) -> bool {
+    #[cfg(unix)]
+    {
+        target == crate::person_move::wire::TARGET
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        false
+    }
+}
+
+/// Another Home may ask about a move only while the owner of this Home has
+/// moves turned on. Off, the answer is the one for a target nobody knows.
+fn person_move_answers(target: &str, caller: CarrierProviderCaller<'_>) -> bool {
+    #[cfg(unix)]
+    if let (true, CarrierProviderCaller::Peer { data_dir, .. }) = (is_person_move(target), caller) {
+        return crate::person_move::enabled(data_dir);
+    }
+    let _ = (target, caller);
+    true
+}
+
 /// Custody targets come from the custody surface; the DID message target
 /// (P2-9) and the other planes are listed here.
 pub(crate) fn carrier_provider_target_allowed(target: &str) -> bool {
     target == DID_MESSAGE_TARGET
+        || is_person_move(target)
         || crate::custody_surface::carrier_target_allowed(target)
         || matches!(
             target,
@@ -5198,9 +5488,9 @@ fn validate_carrier_content_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn send_json(send: &mut iroh::endpoint::SendStream, value: &serde_json::Value) -> Result<()> {
+async fn send_json(send: &mut PeerSend, value: &serde_json::Value) -> Result<()> {
     write_json_line(send, value).await?;
-    send.finish()?;
+    send.finish().await?;
     confirmed_in_time(send.stopped()).await;
     Ok(())
 }
@@ -5214,7 +5504,7 @@ async fn write_json_line<S: tokio::io::AsyncWrite + Unpin>(
     write_in_time(send, &bytes).await
 }
 
-async fn read_browser_carrier_stream_ack(recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
+async fn read_browser_carrier_stream_ack(recv: &mut PeerRecv) -> Result<()> {
     let mut line = Vec::new();
     tokio::time::timeout(CARRIER_STREAM_ACK_WAIT, async {
         loop {
@@ -5344,7 +5634,7 @@ impl CarrierAvailabilityProvider {
         self
     }
 
-    pub async fn restore_persisted_local_holder_announcements(&self) {
+    pub async fn reconcile_member_copies(&self) {
         let Some(data_dir) = self.data_dir.as_deref() else {
             return;
         };
@@ -5357,6 +5647,12 @@ impl CarrierAvailabilityProvider {
         {
             crate::custody_consent::reconcile_member_copy_pins(&registry, data_dir).await;
         }
+    }
+
+    async fn restore_persisted_local_holder_announcements(&self) {
+        let Some(data_dir) = self.data_dir.as_deref() else {
+            return;
+        };
         for holder in load_local_holder_announcements(data_dir) {
             let request = local_holder_announcement_request(&holder);
             match self.announce(&request, true).await {
@@ -5855,7 +6151,7 @@ fn carrier_peer_attestation_remote_proofs_json(
 }
 
 fn carrier_peer_attestation_exchange_request(
-    signing_key: &ed25519_dalek::SigningKey,
+    signing_key: &DidSigner,
     cid: &str,
     topic_uri: &str,
     local_node_did: &str,
@@ -5886,11 +6182,12 @@ fn carrier_peer_attestation_exchange_request(
             "Carrier peer-attestation request serialization failed: {err}"
         ))
     })?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
         signing_key,
         CARRIER_PEER_ATTESTATION_EXCHANGE_REQUEST_DOMAIN,
         canonical.as_bytes(),
-    );
+    )
+    .map_err(|err| ProviderError::Provider(err.to_string()))?;
     Ok(serde_json::json!({
         "payload": payload,
         "signature": signature,
@@ -6139,7 +6436,7 @@ struct CarrierPeerAttestationExchangeView<'a> {
 }
 
 struct CarrierPeerAttestationExchangeRequest<'a> {
-    signing_key: &'a ed25519_dalek::SigningKey,
+    signing_key: &'a DidSigner,
     cid: &'a str,
     topic_uri: &'a str,
     local_node_did: &'a str,
@@ -6260,8 +6557,9 @@ impl CarrierAvailabilityProvider {
         if let Err(err) = validate_content_cid(cid) {
             return Ok(carrier_availability_error("invalid_cid", err));
         }
-        // The signed claim comes from this node's own pin state, never from
-        // request fields.
+        let endpoint = self.state.lock().await.endpoint.clone();
+        wait_for_startup_relay(&endpoint).await;
+        // Unpublish can finish during the wait. Sign only this node's current pin state.
         let Some(replicas) = self.local_pin_replicas(cid).await else {
             return Ok(carrier_availability_error(
                 "availability_check_unavailable",
@@ -6294,7 +6592,7 @@ impl CarrierAvailabilityProvider {
             if !state.is_active() {
                 return Ok(carrier_availability_error(
                     "gossip_closed",
-                    "Carrier gossip is shut down",
+                    say!("server.carrier_gossip_is_shut_down"),
                 ));
             }
             if !state.is_topic_joined(&topic_name) && !content_topics::make_room(&mut state).await {
@@ -6378,7 +6676,7 @@ impl CarrierAvailabilityProvider {
                 announced_at,
             );
         }
-        // MEMBER-COPIES (lead ruling 2026-11-16): a pool listing's owner asks
+        // MEMBER-COPIES: a pool listing's owner asks
         // every member of the pool, itself excluded, to keep a copy.
         let placement_targets = crate::content::placement_targets(
             request
@@ -6463,11 +6761,12 @@ impl CarrierAvailabilityProvider {
                 "Carrier availability announcement serialization failed: {err}"
             ))
         })?;
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        let (signature, signer_did) = crate::crypto::sign_in_domain(
             signing_key,
             CONTENT_AVAILABILITY_ANNOUNCEMENT_DOMAIN,
             canonical.as_bytes(),
-        );
+        )
+        .map_err(|err| ProviderError::Provider(err.to_string()))?;
         let peer_attestation_signing_key = signing_key.clone();
         let announcement = serde_json::json!({
             "payload": payload,
@@ -6532,7 +6831,8 @@ impl CarrierAvailabilityProvider {
 
         let delivery = match state.topics.get(&topic_name).and_then(TopicEntry::sender) {
             Some(sender) => {
-                match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes)).await {
+                match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.tell_everybody(bytes)).await
+                {
                     Err(_) => {
                         tracing::debug!("Carrier availability broadcast timed out");
                         "local_only"
@@ -6785,7 +7085,18 @@ impl CarrierAvailabilityProvider {
             Ok(bound) => bound,
             Err(err) => return Ok(carrier_availability_error("invalid_request", err)),
         };
-        let cid_verified = path.is_empty() && bound.is_none();
+        let bound = match bound {
+            Some(bound) => Some(bound),
+            None => match BoundedContentRead::whole_from_request(request) {
+                Ok(bound) => bound,
+                Err(err) => return Ok(carrier_availability_error("invalid_request", err)),
+            },
+        };
+        let cid_verified = path.is_empty()
+            && !matches!(
+                bound,
+                Some(BoundedContentRead::Range { .. } | BoundedContentRead::Metadata { .. })
+            );
         let required_distinct = match fetch_min_distinct_holders(request) {
             Ok(required) => required,
             Err(err) => return Ok(carrier_availability_error("invalid_request", err)),
@@ -6870,6 +7181,8 @@ impl CarrierAvailabilityProvider {
                 self.discovery_wait
             };
         let mut tried = HashSet::new();
+        let mut checked_publishers = HashSet::new();
+        let mut publisher_home = self.data_dir.as_deref();
         // Counts every pass that selects a candidate, including one the filter
         // hands back again. The distinct-DID set alone does not bound that.
         let mut fetch_attempts = 0usize;
@@ -6917,7 +7230,7 @@ impl CarrierAvailabilityProvider {
                         data_dir, cid,
                     )
                     .map(|pool| {
-                        crate::custody_pool_descriptor::pool_copy_holders(data_dir, pool, now)
+                        crate::custody_pool_resolver::pool_fetch_holders(data_dir, pool, now)
                     })
                     .unwrap_or_default();
                 for copy in crate::custody_consent::served_member_copies(data_dir, cid) {
@@ -6936,9 +7249,22 @@ impl CarrierAvailabilityProvider {
                     item_pool_members,
                 );
             }
-            let next = replicas
+            let mut next = replicas
                 .into_iter()
                 .find(|replica| !tried.contains(&replica.node_did));
+            // Only a read needs the first ticket. Leave replica offers alone.
+            while next.is_none() && fetch_attempts < MAX_CARRIER_REPLICATION_CANDIDATES {
+                let Some(home) = publisher_home else { break };
+                let Some(source) = first_publisher_ticket(home, &mut checked_publishers).await
+                else {
+                    // Keep polling for announcements without repeating the lookup.
+                    publisher_home = None;
+                    break;
+                };
+                if source.node_did != self_did && !tried.contains(&source.node_did) {
+                    next = Some(source);
+                }
+            }
             if let Some(mut replica) = next {
                 // The cap bounds every pass, including after "not enough
                 // holders yet". The deadline stops a holder already tried.
@@ -7524,10 +7850,7 @@ fn carrier_distinct_holder_error(receipts: &[FetchReceipt], required: u8) -> ser
         "status": "error",
         "code": "carrier_fetch_distinct_holders",
         "message": format!(
-            "Carrier content fetch verified {} distinct holder(s); {} required",
-            distinct_holder_count(receipts),
-            required
-        ),
+            say!("server.carrier_content_fetch_verified_receipts"), receipts = distinct_holder_count(receipts), required = required),
         "data": {
             "distinct_holders": distinct_holder_count(receipts),
             "required_distinct_holders": required,
@@ -7568,6 +7891,7 @@ fn limit_legacy_content_read(request: &mut serde_json::Value) -> bool {
 enum BoundedContentRead {
     Range { start: u64, end: u64 },
     Metadata { max_bytes: u64 },
+    Whole { max_bytes: u64 },
 }
 
 const MAX_BOUNDED_CONTENT_READ_BYTES: u64 = 64 * 1024;
@@ -7613,13 +7937,30 @@ impl BoundedContentRead {
         }
     }
 
+    fn whole_from_request(
+        request: &serde_json::Value,
+    ) -> std::result::Result<Option<Self>, String> {
+        let Some(value) = request.get("whole_max_bytes") else {
+            return Ok(None);
+        };
+        let max_bytes = value
+            .as_u64()
+            .filter(|n| (1..=elastos_common::MAX_WHOLE_CONTENT_BYTES as u64).contains(n))
+            .ok_or_else(|| "invalid whole read bound".to_string())?;
+        Ok(Some(Self::Whole { max_bytes }))
+    }
+
     fn apply(self, request: &mut serde_json::Value) {
-        request["bounded_read"] = serde_json::Value::Bool(true);
         match self {
+            Self::Whole { max_bytes } => {
+                request["whole_max_bytes"] = serde_json::json!(max_bytes);
+            }
             Self::Range { start, end } => {
+                request["bounded_read"] = serde_json::Value::Bool(true);
                 request["range"] = serde_json::json!({ "start": start, "end": end });
             }
             Self::Metadata { max_bytes } => {
+                request["bounded_read"] = serde_json::Value::Bool(true);
                 request["max_bytes"] = serde_json::json!(max_bytes);
             }
         }
@@ -7629,6 +7970,7 @@ impl BoundedContentRead {
         match self {
             Self::Range { start, end } => length == end - start + 1,
             Self::Metadata { max_bytes } => (1..=max_bytes).contains(&length),
+            Self::Whole { max_bytes } => length <= max_bytes,
         }
     }
 }
@@ -7739,11 +8081,18 @@ async fn fetch_content_via_carrier_provider_invocation(
             .remember_carrier_peer_ticket(holder_did, ticket)
             .await?;
     }
-    let whole = path.is_empty() && bound.is_none();
-    let transfer = if bound.is_none() {
-        ProviderTransfer::Bytes
-    } else {
+    let whole = path.is_empty()
+        && !matches!(
+            bound,
+            Some(BoundedContentRead::Range { .. } | BoundedContentRead::Metadata { .. })
+        );
+    let transfer = if matches!(
+        bound,
+        Some(BoundedContentRead::Range { .. } | BoundedContentRead::Metadata { .. })
+    ) {
         ProviderTransfer::Stream
+    } else {
+        ProviderTransfer::Bytes
     };
     request["transfer"] = transfer.as_str().into();
     let (response, staged) = fetch_peer_content({
@@ -7765,7 +8114,10 @@ async fn fetch_content_via_carrier_provider_invocation(
     .await
     // Keep the typed cause so availability can tell transit from refusal.
     .map_err(|err| {
-        let message = format!("Carrier provider invocation failed: {err}");
+        let message = format!(
+            say!("server.carrier_provider_invocation_failed_err"),
+            err = err
+        );
         anyhow::Error::new(err).context(message)
     })?;
 
@@ -7961,7 +8313,7 @@ async fn ensure_content_via_carrier_provider_invocation(
             "repair_needed" | "local_unpinned" | "unknown"
         )
     {
-        anyhow::bail!("Copies to your own devices come in a later update.");
+        anyhow::bail!(say!("server.copies_to_your_own_devices_come_in_a_later"));
     }
     let mut remote_receipt = remote_content_receipt_summary(&ensure_response, cid)?;
     if let Some(grant) = mint_grant {
@@ -8281,178 +8633,13 @@ fn remote_content_receipt_summary(
     })))
 }
 
-fn remote_content_receipt_peer_selection_summary(
-    peer_selection: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(peer_selection) = peer_selection else {
-        return serde_json::json!({"mode": "unknown"});
-    };
-    let replicas = remote_content_receipt_peer_selection_replicas_summary(peer_selection);
-    let replica_count = peer_selection
-        .get("replicas")
-        .and_then(|value| value.as_array())
-        .map(|replicas| replicas.len())
-        .unwrap_or(0);
-    let remote_replicas = peer_selection
-        .get("replicas")
-        .and_then(|value| value.as_array())
-        .map(|replicas| {
-            replicas
-                .iter()
-                .filter(|replica| {
-                    replica.get("role").and_then(|value| value.as_str()) == Some("remote")
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    serde_json::json!({
-        "mode": peer_selection
-            .get("mode")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "strategy": peer_selection
-            .get("strategy")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "live_multi_peer_proof": peer_selection
-            .get("live_multi_peer_proof")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-        "peer_reputation_policy": peer_selection
-            .get("peer_reputation_policy")
-            .cloned()
-            .unwrap_or_else(default_carrier_peer_reputation_policy_json),
-        "peer_attestation_exchange_policy": peer_selection
-            .get("peer_attestation_exchange_policy")
-            .cloned()
-            .unwrap_or_else(default_carrier_peer_attestation_exchange_policy_json),
-        "replica_count": replica_count,
-        "remote_replicas": remote_replicas,
-        "replica_summary_limit": MAX_REMOTE_RECEIPT_REPLICA_SUMMARY_ROWS,
-        "replicas_truncated": replica_count > replicas.len(),
-        "replicas": replicas,
-    })
-}
-
-fn default_carrier_peer_reputation_policy_json() -> serde_json::Value {
-    serde_json::json!({
-        "schema": CARRIER_PEER_REPUTATION_SCHEMA,
-        "policy": "not_reported",
-        "scope": "content-availability",
-        "status": "not_reported",
-        "federation": {
-            "configured": false,
-            "cross_runtime_reputation": false,
-        },
-    })
-}
-
-fn default_carrier_peer_attestation_exchange_policy_json() -> serde_json::Value {
-    serde_json::json!({
-        "schema": CARRIER_PEER_ATTESTATION_EXCHANGE_POLICY_SCHEMA,
-        "policy": "not_reported",
-        "scope": "content-availability",
-        "status": "not_reported",
-        "attestation_exchange": {
-            "configured": false,
-            "signed_reputation_receipts": false,
-            "third_party_attestations": false,
-            "cross_runtime_trust_policy": false,
-        },
-    })
-}
-
-fn remote_content_receipt_peer_selection_replicas_summary(
-    peer_selection: &serde_json::Value,
-) -> Vec<serde_json::Value> {
-    peer_selection
-        .get("replicas")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .take(MAX_REMOTE_RECEIPT_REPLICA_SUMMARY_ROWS)
-        .map(|replica| {
-            serde_json::json!({
-                "role": replica
-                    .get("role")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-                "node_did": replica
-                    .get("node_did")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-                "endpoint_id": replica
-                    .get("endpoint_id")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-                "score": replica
-                    .get("score")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-                "selection_reason": replica
-                    .get("selection_reason")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-                "local_reputation": replica
-                    .get("local_reputation")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-                "status": replica
-                    .get("status")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-            })
-        })
-        .collect()
-}
-
-fn remote_content_receipt_quota_summary(quota: Option<&serde_json::Value>) -> serde_json::Value {
-    let Some(quota) = quota else {
-        return serde_json::json!({"policy": "unknown"});
-    };
-    serde_json::json!({
-        "policy": quota.get("policy").cloned().unwrap_or(serde_json::Value::Null),
-        "status": quota.get("status").cloned().unwrap_or(serde_json::Value::Null),
-        "enforced": quota
-            .get("enforced")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-        "used_replicas": quota
-            .get("used_replicas")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "effective_max_replicas": quota
-            .get("effective_max_replicas")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "federated_quota_ledger_policy": quota
-            .get("federated_quota_ledger_policy")
-            .cloned()
-            .unwrap_or_else(default_carrier_federated_quota_ledger_policy_json),
-    })
-}
-
-fn remote_content_receipt_repair_worker_summary(
-    repair_worker: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(repair_worker) = repair_worker else {
-        return serde_json::json!({"status": "unknown"});
-    };
-    serde_json::json!({
-        "scheduled": repair_worker
-            .get("scheduled")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-        "status": repair_worker
-            .get("status")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "worker": repair_worker
-            .get("worker")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    })
-}
+#[path = "carrier/receipt_summaries.rs"]
+mod receipt_summaries;
+use receipt_summaries::{
+    remote_content_receipt_abuse_controls_summary, remote_content_receipt_accounting_summary,
+    remote_content_receipt_peer_selection_summary, remote_content_receipt_quota_summary,
+    remote_content_receipt_repair_graph_summary, remote_content_receipt_repair_worker_summary,
+};
 
 fn remote_content_receipt_storage_market_summary(
     storage_market: Option<&serde_json::Value>,
@@ -8591,116 +8778,6 @@ fn carrier_storage_settlement_policy_json(
 
 fn default_carrier_storage_settlement_policy_json() -> serde_json::Value {
     carrier_storage_settlement_policy_json("not_reported", "not_reported", false, false)
-}
-
-fn remote_content_receipt_repair_graph_summary(
-    repair_graph: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(repair_graph) = repair_graph else {
-        return serde_json::json!({
-            "schema": CONTENT_REPAIR_GRAPH_SCHEMA,
-            "status": "not_reported",
-        });
-    };
-    serde_json::json!({
-        "schema": repair_graph
-            .get("schema")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::String(CONTENT_REPAIR_GRAPH_SCHEMA.to_string())),
-        "policy": repair_graph
-            .get("policy")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "requested_kind": repair_graph
-            .get("requested_kind")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "status": repair_graph
-            .get("status")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "refuses_exact_fallback_for_arbitrary_dag": repair_graph
-            .get("refuses_exact_fallback_for_arbitrary_dag")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-    })
-}
-
-fn remote_content_receipt_accounting_summary(
-    accounting: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(accounting) = accounting else {
-        return serde_json::json!({"observed": false});
-    };
-    serde_json::json!({
-        "schema": accounting
-            .get("schema")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "observed": accounting
-            .get("observed")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-        "files": accounting
-            .get("files")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "content_bytes": accounting
-            .get("content_bytes")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "replica_bytes_estimate": accounting
-            .get("replica_bytes_estimate")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "storage_quota_status": accounting
-            .get("storage_quota")
-            .and_then(|quota| quota.get("status"))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    })
-}
-
-fn remote_content_receipt_abuse_controls_summary(
-    abuse_controls: Option<&serde_json::Value>,
-) -> serde_json::Value {
-    let Some(abuse_controls) = abuse_controls else {
-        return serde_json::json!({"policy": "unknown", "enforced": false});
-    };
-    serde_json::json!({
-        "schema": abuse_controls
-            .get("schema")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "policy": abuse_controls
-            .get("policy")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "enforced": abuse_controls
-            .get("enforced")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-        "candidate_count": abuse_controls
-            .get("candidate_count")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "attempt_limit": abuse_controls
-            .get("attempt_limit")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "attempted_operations": abuse_controls
-            .get("attempted_operations")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "failed_operations": abuse_controls
-            .get("failed_operations")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "throttled": abuse_controls
-            .get("throttled")
-            .cloned()
-            .unwrap_or(serde_json::Value::Bool(false)),
-    })
 }
 
 fn remote_content_provider_response_bytes(response: &serde_json::Value) -> Result<Vec<u8>> {
@@ -9126,7 +9203,7 @@ fn carrier_storage_market_policy_json(
             true,
             live_multi_peer_proof,
         ),
-        "next": "Production storage markets need pricing, escrow/settlement, storage-market admission, and cross-peer SLA policy before enabling."
+        "next": say!("server.production_storage_markets_need_pricing")
     })
 }
 
@@ -9365,6 +9442,69 @@ fn append_operator_peer_store_replica_candidates(
     sort_replica_candidates(pool);
 }
 
+/// Try each configured publisher at most once per read, after known routes.
+/// The usual gateway lookup checks the returned ticket against the publisher.
+async fn first_publisher_ticket(
+    home: &Path,
+    checked: &mut HashSet<String>,
+) -> Option<CarrierAvailabilityReplica> {
+    let config = load_trusted_sources(home).ok()?;
+    for source in config.sources {
+        if checked.len() >= MAX_CARRIER_REPLICATION_CANDIDATES {
+            break;
+        }
+        if !source.connect_ticket.trim().is_empty()
+            || source.publisher_node_id.trim().is_empty()
+            || source.gateways.is_empty()
+            || !checked.insert(source.name.clone())
+        {
+            continue;
+        }
+        let ticket = match lookup_source_bootstrap_ticket(home, &source).await {
+            Ok(ticket) => ticket,
+            Err(BootstrapFailure::NotConfigured) => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                report_refused_gateways(home, &source);
+                continue;
+            }
+            Err(BootstrapFailure::Rejected) => continue,
+        };
+        let Some(node_did) = ticket_holder_did(&ticket) else {
+            continue;
+        };
+        let same_publisher = |current: &TrustedSource| {
+            current.publisher_node_id == source.publisher_node_id
+                && current.gateways == source.gateways
+        };
+        let unchanged = |current: &TrustedSource| {
+            same_publisher(current) && current.connect_ticket.trim().is_empty()
+        };
+        if save_source_ticket_if(home, &source.name, unchanged, &ticket).is_err() {
+            // Another read may have saved the same verified ticket while we waited.
+            let config = load_trusted_sources(home);
+            let current = config.as_ref().map(|c| c.source_named(Some(&source.name)));
+            if !matches!(current, Ok(Some(s)) if same_publisher(s) && s.connect_ticket == ticket) {
+                warn!("Home could not save the new publisher address");
+                // A storage error can leave this read usable. A changed source cannot.
+                if !current.ok()?.is_some_and(unchanged) {
+                    continue;
+                }
+            }
+        }
+        return Some(CarrierAvailabilityReplica {
+            node_did,
+            endpoint_id: None,
+            connect_ticket: ticket,
+            announced_at: now_secs(),
+            score: 40,
+            selection_reason: "trusted_source".into(),
+            reputation_score: 0,
+            reputation_reason: "no_local_history".into(),
+        });
+    }
+    None
+}
+
 /// Installer-written trusted sources fill the same Get/Use holder gap as
 /// `elastos node peer add`, without marking those tickets as gossip
 /// bootstrap peers. The replica DID is the connect-ticket endpoint encoded
@@ -9507,9 +9647,7 @@ fn append_known_pool_member_replica_candidates(
     // STAB-10 (J4-F7, D3): the members of the item's own pool rank ahead of
     // every other pool's, so they are asked first and never fall off the cap.
     let item_pool_members = item_pool
-        .map(|item_pool| {
-            crate::custody_pool_descriptor::pool_copy_holders(data_dir, item_pool, now)
-        })
+        .map(|item_pool| crate::custody_pool_resolver::pool_fetch_holders(data_dir, item_pool, now))
         .unwrap_or_default();
     append_pool_member_replica_candidates(
         pool,
@@ -9710,269 +9848,21 @@ fn save_carrier_peer_reputation(
     Ok(())
 }
 
-fn carrier_local_holder_announcements_path(data_dir: &std::path::Path) -> PathBuf {
-    data_dir
-        .join("ElastOS")
-        .join("SystemServices")
-        .join("Content")
-        .join("local-holder-announcements.json")
-}
+#[path = "carrier/holder_announcements.rs"]
+mod holder_announcements;
+#[cfg(test)]
+use holder_announcements::carrier_local_holder_announcements_path;
+use holder_announcements::{
+    forget_local_holder_announcement, load_local_holder_announcements,
+    record_local_holder_announcement,
+};
 
-fn load_local_holder_announcements(data_dir: &std::path::Path) -> Vec<LocalHolderAnnouncement> {
-    let path = carrier_local_holder_announcements_path(data_dir);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let Ok(store) = serde_json::from_slice::<LocalHolderAnnouncementStore>(&bytes) else {
-        debug!(
-            "carrier local holder announcements decode failed: {}",
-            path.display()
-        );
-        return Vec::new();
-    };
-    if store.schema != CARRIER_LOCAL_HOLDER_ANNOUNCEMENTS_SCHEMA {
-        debug!(
-            "carrier local holder announcements schema mismatch at {}: {}",
-            path.display(),
-            store.schema
-        );
-        return Vec::new();
-    }
-    store
-        .holders
-        .into_iter()
-        .filter(|holder| validate_content_cid(&holder.cid).is_ok())
-        .take(MAX_TOPICS)
-        .collect()
-}
-
-fn save_local_holder_announcements(
-    data_dir: &std::path::Path,
-    store: &LocalHolderAnnouncementStore,
-) -> Result<()> {
-    let path = carrier_local_holder_announcements_path(data_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(store)?;
-    Ok(elastos_common::durable_file::replace(&path, &bytes, None)?)
-}
-
-fn record_local_holder_announcement(
-    data_dir: &std::path::Path,
-    announcement: LocalHolderAnnouncement,
-) -> Result<()> {
-    if validate_content_cid(&announcement.cid).is_err() {
-        anyhow::bail!("local holder announcement requires a valid CID");
-    }
-    let mut holders = load_local_holder_announcements(data_dir);
-    holders.retain(|holder| holder.cid != announcement.cid);
-    holders.push(announcement);
-    if holders.len() > MAX_TOPICS {
-        let drop_count = holders.len() - MAX_TOPICS;
-        holders.drain(0..drop_count);
-    }
-    save_local_holder_announcements(
-        data_dir,
-        &LocalHolderAnnouncementStore {
-            schema: CARRIER_LOCAL_HOLDER_ANNOUNCEMENTS_SCHEMA.to_string(),
-            holders,
-        },
-    )
-}
-
-fn forget_local_holder_announcement(data_dir: &std::path::Path, cid: &str) -> Result<()> {
-    let mut holders = load_local_holder_announcements(data_dir);
-    let before = holders.len();
-    holders.retain(|holder| holder.cid != cid);
-    if holders.len() == before {
-        return Ok(());
-    }
-    save_local_holder_announcements(
-        data_dir,
-        &LocalHolderAnnouncementStore {
-            schema: CARRIER_LOCAL_HOLDER_ANNOUNCEMENTS_SCHEMA.to_string(),
-            holders,
-        },
-    )
-}
-
-fn gossip_cursor_error(code: &str, message: &str) -> serde_json::Value {
-    serde_json::json!({"status":"error","code":code,"message":message})
-}
-
-fn parse_gossip_cursor_identity(
-    request: &serde_json::Value,
-) -> std::result::Result<(String, String), serde_json::Value> {
-    let topic = request
-        .get("topic")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| gossip_cursor_error("invalid_topic", "topic must be a string"))?;
-    if topic != topic.trim()
-        || topic.chars().any(char::is_control)
-        || validate_carrier_gossip_topic(topic).is_err()
-    {
-        return Err(gossip_cursor_error(
-            "invalid_topic",
-            "topic must be non-empty, canonical, and within the topic bound",
-        ));
-    }
-
-    let consumer_id = request
-        .get("consumer_id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            gossip_cursor_error("invalid_consumer_id", "consumer_id must be a string")
-        })?;
-    if consumer_id.is_empty()
-        || consumer_id != consumer_id.trim()
-        || consumer_id.len() > GOSSIP_CURSOR_MAX_CONSUMER_ID_BYTES
-        || consumer_id.chars().any(char::is_control)
-    {
-        return Err(gossip_cursor_error(
-            "invalid_consumer_id",
-            "consumer_id must be non-empty, canonical, and within the consumer bound",
-        ));
-    }
-
-    Ok((topic.to_string(), consumer_id.to_string()))
-}
-
-fn parse_gossip_peek_limit(
-    request: &serde_json::Value,
-) -> std::result::Result<usize, serde_json::Value> {
-    let limit = request
-        .get("limit")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| gossip_cursor_error("invalid_limit", "limit must be an integer"))?;
-    if limit == 0 || limit > GOSSIP_PEEK_MAX_MESSAGES as u64 {
-        return Err(gossip_cursor_error(
-            "invalid_limit",
-            "limit must be within the bounded gossip peek range",
-        ));
-    }
-    Ok(limit as usize)
-}
-
-fn parse_gossip_ack_range(
-    request: &serde_json::Value,
-) -> std::result::Result<GossipCursorRange, serde_json::Value> {
-    let cursor = request
-        .get("cursor")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| gossip_cursor_error("invalid_cursor", "cursor must be an integer"))?;
-    let next_cursor = request
-        .get("next_cursor")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            gossip_cursor_error("invalid_next_cursor", "next_cursor must be an integer")
-        })?;
-    Ok(GossipCursorRange {
-        cursor,
-        next_cursor,
-    })
-}
-
-struct BoundedJsonByteCounter {
-    bytes: usize,
-    max_bytes: usize,
-}
-
-impl std::io::Write for BoundedJsonByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let Some(next) = self.bytes.checked_add(bytes.len()) else {
-            return Err(std::io::Error::other("JSON byte count overflow"));
-        };
-        if next > self.max_bytes {
-            return Err(std::io::Error::other("JSON byte limit exceeded"));
-        }
-        self.bytes = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn gossip_peek_response(
-    cursor: u64,
-    next_cursor: u64,
-    messages: &[serde_json::Value],
-    limit: usize,
-) -> serde_json::Value {
-    serde_json::json!({
-        "status":"ok",
-        "data":{
-            "cursor": cursor,
-            "next_cursor": next_cursor,
-            "messages": messages,
-            "scanned": messages.len(),
-            "limit": limit
-        }
-    })
-}
-
-fn gossip_peek_response_envelope_max_bytes() -> usize {
-    let response = gossip_peek_response(u64::MAX, u64::MAX, &[], usize::MAX);
-    let mut counter = BoundedJsonByteCounter {
-        bytes: 0,
-        max_bytes: usize::MAX,
-    };
-    if serde_json::to_writer(&mut counter, &response).is_err() {
-        return GOSSIP_PEEK_MAX_BATCH_BYTES;
-    }
-    counter.bytes.saturating_sub(2) // Exclude the empty messages array itself.
-}
-
-fn bounded_gossip_peek_prefix<'a>(
-    messages: impl Iterator<Item = (&'a GossipMessage, GossipFrameHome)>,
-    limit: usize,
-) -> std::result::Result<Vec<(&'a GossipMessage, GossipFrameHome)>, ()> {
-    let mut selected = Vec::with_capacity(limit);
-    let Some(encoded_messages_limit) =
-        GOSSIP_PEEK_MAX_BATCH_BYTES.checked_sub(gossip_peek_response_envelope_max_bytes())
-    else {
-        return Err(());
-    };
-    let mut encoded_batch_bytes = 2_usize; // JSON array brackets.
-    for (message, home) in messages.take(limit) {
-        let separator_bytes = usize::from(!selected.is_empty());
-        let Some(message_limit) = encoded_messages_limit
-            .checked_sub(encoded_batch_bytes)
-            .and_then(|remaining| remaining.checked_sub(separator_bytes))
-        else {
-            if selected.is_empty() {
-                return Err(());
-            }
-            break;
-        };
-        let mut counter = BoundedJsonByteCounter {
-            bytes: 0,
-            max_bytes: message_limit,
-        };
-        let visible = gossip_recv_message(message, gossip_shown_sender(&home));
-        if serde_json::to_writer(&mut counter, &visible).is_err() {
-            if selected.is_empty() {
-                return Err(());
-            }
-            break;
-        }
-        // Peek returns the visible frame. A direct Home DID can be longer
-        // than the stored sender_id, so that JSON counts. The stored frame
-        // can be longer than the frame peek shows, so that length counts too.
-        let counted = counter.bytes.max(gossip_message_encoded_len(message));
-        if counted > message_limit {
-            if selected.is_empty() {
-                return Err(());
-            }
-            break;
-        }
-        encoded_batch_bytes += separator_bytes + counted;
-        selected.push((message, home));
-    }
-    Ok(selected)
-}
+#[path = "carrier/gossip_cursor.rs"]
+mod gossip_cursor;
+use gossip_cursor::{
+    bounded_gossip_peek_prefix, gossip_cursor_error, gossip_peek_response, parse_gossip_ack_range,
+    parse_gossip_cursor_identity, parse_gossip_peek_limit,
+};
 
 // ── Gossip Provider (implements Provider trait) ──────────────────
 
@@ -10011,7 +9901,7 @@ impl CarrierGossipProvider {
                 Ok(state) => state,
                 Err(_) => {
                     return Ok(serde_json::json!({
-                        "status":"error", "code":"recovery_busy", "message":"Carrier gossip is busy"
+                        "status":"error", "code":"recovery_busy", "message":say!("server.carrier_gossip_is_busy")
                     }));
                 }
             };
@@ -10081,6 +9971,11 @@ impl Provider for CarrierGossipProvider {
             let topic = request["topic"].as_str().unwrap_or_default().to_string();
             return Ok(self.recover_gossip(op == "gossip_rebuild", topic).await);
         }
+        // In-process callers that only check the node id keep the ticket local.
+        if op == "get_ticket" && request["kept"] != true {
+            let endpoint = self.state.lock().await.endpoint.clone();
+            wait_for_startup_relay(&endpoint).await;
+        }
         let mut state = self.state.lock().await;
 
         match op {
@@ -10101,7 +9996,7 @@ impl Provider for CarrierGossipProvider {
                 }
                 if !state.is_active() {
                     return Ok(
-                        serde_json::json!({"status":"error","code":"gossip_closed","message":"Carrier gossip is shut down"}),
+                        serde_json::json!({"status":"error","code":"gossip_closed","message":say!("server.carrier_gossip_is_shut_down")}),
                     );
                 }
                 if state.is_topic_active(topic_name) {
@@ -10130,7 +10025,7 @@ impl Provider for CarrierGossipProvider {
                 };
                 if !state.is_active() {
                     return Ok(
-                        serde_json::json!({"status":"error","code":"gossip_closed","message":"Carrier gossip is shut down"}),
+                        serde_json::json!({"status":"error","code":"gossip_closed","message":say!("server.carrier_gossip_is_shut_down")}),
                     );
                 }
                 if state.is_topic_active(&topic_name) {
@@ -10392,7 +10287,7 @@ impl Provider for CarrierGossipProvider {
                 }
                 if !state.is_active() {
                     return Ok(
-                        serde_json::json!({"status":"error","code":"gossip_closed","message":"Carrier gossip is shut down"}),
+                        serde_json::json!({"status":"error","code":"gossip_closed","message":say!("server.carrier_gossip_is_shut_down")}),
                     );
                 }
                 let sender = match state.topics.get(topic_name).and_then(TopicEntry::sender) {
@@ -10491,6 +10386,8 @@ pub struct CarrierProviderInvoker {
     peer_clients: PeerClientCache<iroh::PublicKey, CarrierClient>,
     ticket_routes: Mutex<BTreeMap<iroh::PublicKey, RememberedPeerTicket<iroh::EndpointAddr>>>,
     ticket_lookup: Option<MemoryLookup>,
+    #[cfg(unix)]
+    same_computer: Option<Arc<same_computer::Line>>,
     did_route_resolver:
         std::sync::Mutex<Option<Arc<dyn crate::did_route_resolver::DidRouteResolver>>>,
 }
@@ -10509,8 +10406,8 @@ pub struct BrowserCarrierStreamRequest {
 }
 
 pub struct BrowserCarrierStream {
-    pub send: iroh::endpoint::SendStream,
-    pub recv: iroh::endpoint::RecvStream,
+    pub send: PeerSend,
+    pub recv: PeerRecv,
     _client: CarrierClient,
 }
 
@@ -10532,6 +10429,8 @@ impl CarrierProviderInvoker {
             // The node's policy already installed this lookup behind its
             // relay pin; the invoker only records tickets into it.
             ticket_lookup: Some(node.ticket_lookup.clone()),
+            #[cfg(unix)]
+            same_computer: node.same_computer.clone(),
             ..Self::default()
         }
     }
@@ -10667,13 +10566,28 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
     ) -> Result<CarrierClient> {
         CarrierClient::connect_known_endpoint(endpoint, addr, timeout_secs).await
     }
-    type Send = iroh::endpoint::SendStream;
-    type Recv = iroh::endpoint::RecvStream;
+    #[cfg(unix)]
+    async fn dial_here(
+        &self,
+        peer: iroh::PublicKey,
+        timeout_secs: u64,
+    ) -> Option<Result<CarrierClient>> {
+        match &self.same_computer {
+            Some(line) => line.dial(peer, timeout_secs).await,
+            None => None,
+        }
+    }
+    #[cfg(not(unix))]
+    async fn dial_here(&self, _: iroh::PublicKey, _: u64) -> Option<Result<CarrierClient>> {
+        None
+    }
+    type Send = PeerSend;
+    type Recv = PeerRecv;
     fn client_key(client: &CarrierClient) -> [u8; 32] {
         *client.conn.remote_id().as_bytes()
     }
     async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
-        tokio::time::timeout(file_transfer::IDLE_TIMEOUT, client.conn.open_bi())
+        tokio::time::timeout(file_transfer::IDLE_TIMEOUT, sealed_stream::open(client))
             .await
             .context(CarrierNothingSent)?
             .context(CarrierNothingSent)
@@ -10682,7 +10596,7 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
         client.is_closed()
     }
     async fn finish(send: &mut Self::Send) -> Result<()> {
-        Ok(send.finish()?)
+        Ok(send.finish().await?)
     }
     fn dialable_addr(&self, addr: iroh::EndpointAddr) -> iroh::EndpointAddr {
         relay::pinned_addr(addr, self.relay_pin.as_ref())
@@ -10789,9 +10703,23 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
                 ..
             } => {
                 let dial_did = self.dial_did_for_peer_route(peer_did)?;
-                peer_route::Route(self)
+                let sealed = sealed_stream::PersonsCall::seal(
+                    self.peer_endpoint.as_ref(),
+                    &dial_did,
+                    invocation,
+                    &request,
+                )?;
+                let (invocation, request) = match &sealed {
+                    Some(call) => (&call.invocation, call.request.clone()),
+                    None => (invocation, request),
+                };
+                let reply = peer_route::Route(self)
                     .invoke_peer_did(&dial_did, reply_wait_ms, timeout_secs, invocation, request)
-                    .await
+                    .await;
+                match sealed {
+                    Some(call) => call.open(reply),
+                    None => reply,
+                }
             }
         }
     }
@@ -11429,8 +11357,8 @@ impl CarrierClient {
     pub async fn open_browser_exit_stream(
         &self,
         request: &BrowserCarrierStreamRequest,
-    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+    ) -> Result<(PeerSend, PeerRecv)> {
+        let (mut send, mut recv) = sealed_stream::open(self).await?;
         let msg = serde_json::json!({
             "op": "browser_exit_stream",
             "schema": BROWSER_CARRIER_STREAM_SCHEMA,
@@ -11971,7 +11899,7 @@ pub(crate) mod tests {
         )
         .await;
         // Release components come from a node that serves publisher content.
-        std::fs::create_dir_all(publisher_artifacts_path(holder._dir.path())).unwrap();
+        serve_as_seed(holder._dir.path());
         let refusing = start_holder_runtime(
             92,
             Arc::new(MockCarrierContentProvider),
@@ -12327,7 +12255,10 @@ pub(crate) mod tests {
             TopicEntry {
                 join: gossip_state::TopicJoin::Direct(Vec::new()),
                 attachment: TopicAttachment::Active {
-                    sender: gossip_state::CarrierGossipSender(sender),
+                    sender: gossip_state::CarrierGossipSender {
+                        topic: sender,
+                        connection: endpoint.id(),
+                    },
                     receiver_task: task,
                 },
             },
@@ -18099,7 +18030,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn carrier_seed_accepts_no_replicas_from_any_peer() {
         let fixture = peer_did_route_fixture(154, 155).await;
-        std::fs::create_dir_all(publisher_artifacts_path(fixture._remote_dir.path())).unwrap();
+        serve_as_seed(fixture._remote_dir.path());
         let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
         let local_did = public_key_to_did(&fixture.local_node.endpoint.id()).unwrap();
         let invoke = |request: serde_json::Value| {
@@ -18380,7 +18311,7 @@ pub(crate) mod tests {
                     data_dir,
                     network: None,
                 },
-                Some(&elastos_identity::derive_did(&[42; 32]).0),
+                Some(&elastos_identity::derive_did(&[42; 32]).0.into()),
             )
             .await
         }
@@ -18449,6 +18380,7 @@ pub(crate) mod tests {
                 data_dir: home,
                 provider_registry: Some(Arc::downgrade(registry)),
                 transport: &transport,
+                readable: false,
                 hooks: &hooks,
             },
         )
@@ -18664,6 +18596,14 @@ pub(crate) mod tests {
         let reply = content_stream_reply(home.path(), &registry, msg.clone()).await;
         assert_eq!(reply.len(), bytes.len() + 8);
         assert_eq!(&reply[8..], bytes);
+        // A right to a copy of the pool arrives with the question, and counts alone.
+        msg["mint_replica"] = serde_json::json!({"payload":{"nonce":"no such copy"}});
+        let refused = content_stream_reply(home.path(), &registry, msg.clone()).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused).unwrap()["code"],
+            "unauthorized_provider_peer"
+        );
+        msg.as_object_mut().unwrap().remove("mint_replica");
         msg["path"] = "a/../b".into();
         let refused = content_stream_reply(home.path(), &registry, msg.clone()).await;
         assert_eq!(
@@ -18886,6 +18826,61 @@ pub(crate) mod tests {
         let reply = content_stream_reply(home.path(), &registry, line).await;
         assert_stream_busy(&reply, "This Home is already sending you content.");
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn carrier_whole_limit_reaches_the_holder_and_bounds_the_answer() {
+        let ceiling = elastos_common::MAX_WHOLE_CONTENT_BYTES as u64;
+        let parse =
+            |n| BoundedContentRead::whole_from_request(&serde_json::json!({"whole_max_bytes":n}));
+        for max_bytes in [6, ceiling] {
+            let bound = parse(max_bytes).unwrap().unwrap();
+            assert_eq!(bound, BoundedContentRead::Whole { max_bytes });
+            let mut request = serde_json::json!({"local_only":true});
+            bound.apply(&mut request);
+            assert_eq!(request["whole_max_bytes"], max_bytes);
+            assert!(bound.accepts(0) && bound.accepts(max_bytes));
+            assert!(!bound.accepts(max_bytes + 1));
+        }
+        assert!(parse(0).is_err());
+        assert!(parse(ceiling + 1).is_err());
+
+        let cid = "QmUbwMMFXd4fo4VuPz5NLSKA1e5NdNQ2Tdr6UYkdj8v7tp";
+        let (holder, did) =
+            signed_content_availability_message(cid, [82; 32], "ticket:holder", "", now_secs());
+        let invoker = Arc::new(MockCarrierProviderPlaneInvoker::default());
+        let (provider, _registry, endpoint) =
+            distinct_holder_fetch_fixture(81, cid, vec![holder], invoker.clone()).await;
+        let bytes = b"carrier provider bytes";
+        for limit in [bytes.len(), bytes.len() - 1] {
+            let reply = provider
+                .send_raw(&serde_json::json!({
+                    "op": "fetch", "cid": cid, "whole_max_bytes": limit
+                }))
+                .await
+                .unwrap();
+            let mut requests = invoker.requests.lock().await;
+            assert_eq!(requests.len(), 1);
+            let sent = requests.pop().unwrap();
+            assert_eq!(sent["peer_did"], did);
+            assert_eq!(sent["request"]["local_only"], true);
+            assert_eq!(sent["request"]["whole_max_bytes"], limit);
+            if limit == bytes.len() {
+                assert_eq!(reply["status"], "ok", "{reply}");
+                assert_eq!(
+                    reply["data"]["data"],
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                );
+            } else {
+                assert_eq!(reply["status"], "error", "{reply}");
+                assert_eq!(reply["code"], CARRIER_FETCH_FAILED_CODE, "{reply}");
+                assert!(reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("holder returned 22 bytes for a bounded read"));
+            }
+        }
+        endpoint.close().await;
     }
 
     #[cfg(unix)]
@@ -19214,7 +19209,7 @@ pub(crate) mod tests {
             &request,
             &transport,
             peer,
-            Some(&holder_key),
+            Some(&(&holder_key).into()),
         )
         .await
         .unwrap();
@@ -19249,7 +19244,7 @@ pub(crate) mod tests {
                 &unsigned_request,
                 &transport,
                 peer,
-                Some(&holder_key),
+                Some(&(&holder_key).into()),
             )
             .await
             .unwrap();
@@ -19378,6 +19373,11 @@ pub(crate) mod tests {
                     self.pinned.lock().unwrap().insert(cid);
                     serde_json::json!({ "status": "ok", "data": {} })
                 }
+                Some("cat") if self.added.lock().unwrap().contains_key(&cid) => {
+                    let added = self.added.lock().unwrap();
+                    let data = base64::engine::general_purpose::STANDARD.encode(&added[&cid]);
+                    serde_json::json!({ "status": "ok", "data": { "data": data } })
+                }
                 Some("pin_status") => serde_json::json!({ "status": "ok", "data": {
                     "pinned": self.pinned.lock().unwrap().contains(&cid) ||
                         (request["include_indirect"] == true && self.wrapped.lock().unwrap().as_ref() == Some(&cid))
@@ -19386,6 +19386,21 @@ pub(crate) mod tests {
                     "message": "receiver fixture" }),
             })
         }
+    }
+
+    /// Ann, a person of the receiving Home at `data_dir`.
+    pub(crate) fn for_ann(data_dir: &std::path::Path) -> crate::content::ComesFor<'_> {
+        crate::content::ComesFor {
+            data_dir,
+            principal_id: "person:local:ann",
+        }
+    }
+
+    /// Who of Ann and somebody else may read the file on the Home at `data_dir`.
+    #[cfg(unix)]
+    fn ann_and_others_read(data_dir: &std::path::Path, cid: &str) -> [Option<bool>; 2] {
+        ["person:local:ann", "person:local:bo"]
+            .map(|person| crate::library::may_read_here(data_dir, cid, person))
     }
 
     /// Makes `registry` a receiving Home: real Content over [`ReceiverIpfs`].
@@ -19465,6 +19480,7 @@ pub(crate) mod tests {
 
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &holder.did,
             &cid,
             "notes.bin",
@@ -19486,6 +19502,11 @@ pub(crate) mod tests {
         assert_eq!(receiver.added.lock().unwrap().get(&cid), Some(&bytes));
         assert!(receiver.pinned.lock().unwrap().contains(&cid));
         assert!(crate::content::content_pinned_here(&fixture.local_registry, &cid).await);
+        assert_eq!(
+            ann_and_others_read(fixture._local_dir.path(), &cid),
+            [Some(true), Some(false)],
+            "it is here for Ann alone"
+        );
         shutdown_test_carrier_node(holder.node).await;
         shutdown_test_carrier_node(fixture.remote_node).await;
         shutdown_test_carrier_node(fixture.local_node).await;
@@ -19509,6 +19530,7 @@ pub(crate) mod tests {
 
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &holder.did,
             &cid,
             "notes.bin",
@@ -19521,6 +19543,11 @@ pub(crate) mod tests {
         assert!(receiver.pinned.lock().unwrap().is_empty());
         assert!(!receiver.added.lock().unwrap().contains_key(&cid));
         assert!(!crate::content::content_pinned_here(&fixture.local_registry, &cid).await);
+        // What did not come leaves no note, so Home refuses it to nobody.
+        assert_eq!(
+            ann_and_others_read(fixture._local_dir.path(), &cid),
+            [Some(true); 2]
+        );
         shutdown_test_carrier_node(holder.node).await;
         shutdown_test_carrier_node(fixture.remote_node).await;
         shutdown_test_carrier_node(fixture.local_node).await;
@@ -19539,6 +19566,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &fixture.remote_did,
             &cid,
             "notes.bin",
@@ -19573,6 +19601,7 @@ pub(crate) mod tests {
 
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &fixture.remote_did,
             &cid,
             "notes.bin",
@@ -19609,6 +19638,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &holder.did,
             &cid,
             "notes.bin",
@@ -19624,6 +19654,11 @@ pub(crate) mod tests {
             "the answer wait ends at 1 s: {elapsed:?}"
         );
         assert!(receiver.added.lock().unwrap().is_empty());
+        // What did not come leaves no note, so Home refuses it to nobody.
+        assert_eq!(
+            ann_and_others_read(fixture._local_dir.path(), &cid),
+            [Some(true); 2]
+        );
         shutdown_test_carrier_node(holder.node).await;
         shutdown_test_carrier_node(fixture.remote_node).await;
         shutdown_test_carrier_node(fixture.local_node).await;
@@ -19664,6 +19699,7 @@ pub(crate) mod tests {
 
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &holder.did,
             &cid,
             "slow.bin",
@@ -19714,6 +19750,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &holder.did,
             &cid,
             "slow.bin",
@@ -19745,6 +19782,7 @@ pub(crate) mod tests {
 
         let got = crate::content::get_shared_content_from_peer(
             &fixture.local_registry,
+            for_ann(fixture._local_dir.path()),
             &fixture.remote_did,
             &cid,
             "notes.bin",
@@ -19781,7 +19819,7 @@ pub(crate) mod tests {
             endpoint,
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did),
         )));
         {
@@ -19824,6 +19862,63 @@ pub(crate) mod tests {
         use elastos_common::durable_file::stop_after;
         assert!(stop_after(2, || forget_local_holder_announcement(dir.path(), one)).is_none());
         assert_eq!(load_local_holder_announcements(dir.path()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn startup_announcement_uses_the_pin_after_the_relay_wait() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let pinned = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        registry
+            .register_sub_provider(
+                "ipfs",
+                Arc::new(SwitchPinIpfs {
+                    pinned: pinned.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::derive_did(&[79; 32]);
+        let node = start_isolated_carrier_node_with_registry(
+            &key,
+            &did,
+            home.path().to_owned(),
+            Some(Arc::downgrade(&registry)),
+        )
+        .await
+        .unwrap();
+        let topic = content_availability_topic_name(FIXTURE_CID);
+        {
+            let mut state = node.gossip_state.lock().await;
+            state.insert_detached_topic_for_test(&topic);
+            state
+                .buffers
+                .lock()
+                .await
+                .insert(topic.clone(), test_topic_buffer([], 0));
+        }
+        let provider = CarrierAvailabilityProvider::with_provider_registry(
+            node.gossip_state.clone(),
+            Arc::downgrade(&registry),
+        );
+        let request = serde_json::json!({"cid": FIXTURE_CID, "requirements": {"max_replicas": 1}});
+        tokio::time::pause();
+        start_relay_wait(&node.endpoint);
+        let mut announce = std::pin::pin!(provider.announce(&request, true));
+        assert!(futures_util::poll!(&mut announce).is_pending());
+        pinned.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(announce.await.unwrap()["status"], "ok");
+        tokio::time::resume();
+        {
+            let state = node.gossip_state.lock().await;
+            let buffers = state.buffers.lock().await;
+            let message = buffers[&topic].messages.back().unwrap();
+            let signed: serde_json::Value = serde_json::from_str(&message.content).unwrap();
+            assert_eq!(signed["payload"]["local"]["replicas"], 0);
+            assert!(signed["payload"].get("fetch").is_none());
+        }
+        node.shutdown().await;
     }
 
     #[tokio::test]
@@ -21206,7 +21301,7 @@ pub(crate) mod tests {
                 endpoint.clone(),
                 gossip,
                 memory_lookup,
-                Some(local_sk),
+                Some(local_sk.into()),
                 Some(local_did),
             )));
             let now = now_secs();
@@ -21342,7 +21437,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did),
         )));
         let topic = content_availability_topic_name(cid);
@@ -22272,7 +22367,7 @@ pub(crate) mod tests {
         .expect_err("failing carrier invocation must stay bounded");
 
         let rendered = err.to_string();
-        assert!(rendered.starts_with("Carrier provider invocation failed:"));
+        assert!(rendered.starts_with("Remote service request failed:"));
         assert!(rendered.contains("ticket[0] connect failed"));
         assert!(!rendered.contains("127.0.0.1"));
         assert!(!rendered.contains("localhost"));
@@ -22702,7 +22797,7 @@ pub(crate) mod tests {
         let (signing_key, _) = elastos_identity::derive_did(&[47u8; 32]);
         let proof = carrier_peer_attestation_test_proof();
         let request = carrier_peer_attestation_exchange_request(
-            &signing_key,
+            &(&signing_key).into(),
             "bafyattest",
             "elastos://carrier/content/test/availability",
             "did:key:zLocal",
@@ -22817,7 +22912,7 @@ pub(crate) mod tests {
         let (signing_key, _) = elastos_identity::derive_did(&[47u8; 32]);
         let proof = carrier_peer_attestation_test_proof();
         let request = carrier_peer_attestation_exchange_request(
-            &signing_key,
+            &(&signing_key).into(),
             "bafyattest",
             "elastos://carrier/content/test/availability",
             "did:key:zLocal",
@@ -22893,7 +22988,7 @@ pub(crate) mod tests {
         let (signing_key, _) = elastos_identity::derive_did(&[47u8; 32]);
         let proof = carrier_peer_attestation_test_proof();
         let request = carrier_peer_attestation_exchange_request(
-            &signing_key,
+            &(&signing_key).into(),
             "bafyattest",
             "elastos://carrier/content/test/availability",
             "did:key:zLocal",
@@ -23108,7 +23203,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23200,7 +23295,7 @@ pub(crate) mod tests {
         assert!(requests.iter().any(|request| request["op"] == "ensure"));
     }
 
-    /// MEMBER-COPIES (lead ruling 2026-11-16): a pool listing's placement
+    /// MEMBER-COPIES: a pool listing's placement
     /// targets every member of the pool but this node, not the shortfall's
     /// one; a peer outside the pool is not asked.
     #[tokio::test]
@@ -23233,7 +23328,7 @@ pub(crate) mod tests {
                     endpoint.clone(),
                     gossip,
                     memory_lookup,
-                    Some(local_sk),
+                    Some(local_sk.into()),
                     Some(local_did.clone()),
                 )));
                 {
@@ -23336,7 +23431,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23436,7 +23531,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23537,7 +23632,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23644,7 +23739,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23726,7 +23821,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23817,7 +23912,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -23912,7 +24007,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -24025,7 +24120,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did),
         )));
         {
@@ -24108,7 +24203,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup.clone(),
-            Some(elastos_identity::derive_did(&[65u8; 32]).0),
+            Some(elastos_identity::derive_did(&[65u8; 32]).0.into()),
             Some(local_did.clone()),
         )));
         {
@@ -24156,7 +24251,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             restarted_gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -24212,7 +24307,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -24292,7 +24387,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -24403,7 +24498,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did),
         )));
         {
@@ -24622,7 +24717,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did),
         )));
         {
@@ -25007,6 +25102,48 @@ pub(crate) mod tests {
         serve_publisher_answer(200, document).await
     }
 
+    /// The bootstrap answer waits until the test releases it, so a concurrent
+    /// sources.json write can land during the lookup.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn serve_publisher_bootstrap_held(
+        document: serde_json::Value,
+        arrived: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    ) -> ((String, String, String), tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/.well-known/elastos/carrier-bootstrap.json",
+            axum::routing::get({
+                let document = document.clone();
+                move || {
+                    let document = document.clone();
+                    let arrived = arrived.clone();
+                    let release = release.clone();
+                    async move {
+                        arrived.notify_one();
+                        release.notified().await;
+                        axum::Json(document)
+                    }
+                }
+            }),
+        );
+        let (acceptor, pem, pin) = web_gateway_policy::tests::tls_fixture();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_config(acceptor.config().clone());
+        let server = axum_server::from_tcp_rustls(listener.into_std().unwrap(), tls).unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                server.serve(app.into_make_service()),
+            )
+            .await;
+        });
+        (
+            (format!("https://localhost:{}", addr.port()), pem, pin),
+            handle,
+        )
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn serve_publisher_answer(
         status: u16,
@@ -25158,6 +25295,139 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn bus2_ticketless_fetch_reports_an_unlisted_gateway() -> Result<()> {
+        let cid = raw_bytes_cid(b"carrier provider bytes");
+        let (provider, invoker, _registry, dir) = availability_provider_with_announced_holders(
+            48,
+            &cid,
+            &[],
+            MockCarrierProviderPlaneInvoker::default(),
+        )
+        .await;
+        let home = dir.path();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.upsert_source(serde_json::from_value(serde_json::json!({
+            "name":"Test", "gateways":["https://publisher.example"],
+            "publisher_node_id":iroh::SecretKey::from_bytes(&[46; 32]).public().to_string()
+        }))?);
+        crate::sources::save_trusted_sources(home, &sources)?;
+        let request = serde_json::json!({"op":"fetch","cid":cid,"known_holders_only":true});
+        let response = provider.send_raw(&request).await?;
+        assert_eq!(response["code"], CARRIER_FETCH_NO_HOLDER_CODE);
+        assert!(invoker.requests.lock().await.is_empty());
+        let refused = crate::carrier_www::recent_refusals(home);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, "publisher.example");
+        assert_eq!(
+            refused[0].1,
+            crate::carrier_www::WwwRefusal::PolicyUnavailable
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn bus2_fetch_uses_the_first_ticket_even_when_another_read_saves_it() -> Result<()> {
+        let cid = raw_bytes_cid(b"carrier provider bytes");
+        let request = serde_json::json!({"op":"fetch","cid":cid,"known_holders_only":true});
+        for fail_save in [false, true] {
+            let (provider, invoker, _registry, dir) = availability_provider_with_announced_holders(
+                48,
+                &cid,
+                &[],
+                MockCarrierProviderPlaneInvoker::default(),
+            )
+            .await;
+            let home = dir.path();
+            let mut source = web1_publisher(home).await;
+            let ticket = std::mem::take(&mut source.connect_ticket);
+            if fail_save {
+                // The installed writer refuses a relative path on the next save.
+                source.install_path = "relative".into();
+            }
+            let mut sources = crate::sources::TrustedSourcesConfig::empty();
+            sources.upsert_source(source);
+            crate::sources::save_trusted_sources(home, &sources)?;
+            crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
+            let (log, guard) = crate::setup::release_closure_tests::captured_warnings();
+            // Both reads reach the HTTPS lookup before this runtime serves either.
+            let (one, two) = tokio::join!(provider.send_raw(&request), provider.send_raw(&request));
+            drop(guard);
+            for response in [one?, two?] {
+                assert_eq!(response["status"], "ok", "{response}");
+            }
+            let calls = invoker.requests.lock().await;
+            assert_eq!(calls.len(), 2);
+            for call in calls.iter() {
+                assert_eq!(call["ticket"], ticket);
+                assert_eq!(call["peer_did"], ticket_holder_did(&ticket).unwrap());
+            }
+            let stored = load_trusted_sources(home)?;
+            assert_eq!(
+                stored.sources[0].connect_ticket,
+                if fail_save { "" } else { &ticket }
+            );
+            let warnings = String::from_utf8(log.lock().unwrap().clone())?;
+            assert_eq!(
+                warnings.contains("Home could not save the new publisher address"),
+                fail_save
+            );
+            assert!(!warnings.contains(&ticket));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn bus2_content_read_gets_the_first_publisher_ticket() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let mut source = web1_publisher(home).await;
+        let ticket = std::mem::take(&mut source.connect_ticket);
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.upsert_source(source);
+        crate::sources::save_trusted_sources(home, &sources)?;
+        crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
+        let mut checked = HashSet::new();
+        let candidate = first_publisher_ticket(home, &mut checked).await.unwrap();
+        assert_eq!(candidate.connect_ticket, ticket);
+        assert_eq!(Some(candidate.node_did), ticket_holder_did(&ticket));
+        assert_eq!(
+            load_trusted_sources(home)?.sources[0].connect_ticket,
+            ticket
+        );
+        assert!(first_publisher_ticket(home, &mut checked).await.is_none());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn bus2_failed_ticket_save_warns_and_keeps_the_current_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let mut source = web1_publisher(home).await;
+        let (_, holder, stale, live) = holder_tickets_for_secret([46; 32]);
+        source.connect_ticket.clone_from(&stale);
+        // The first save creates the file. A relative install path then stops
+        // the installed writer on the next save.
+        source.install_path = "relative".into();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.upsert_source(source);
+        crate::sources::save_trusted_sources(home, &sources)?;
+        crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
+        let (log, guard) = crate::setup::release_closure_tests::captured_warnings();
+        let refreshed = refresh_trusted_source_replica_ticket(home, &holder, &stale).await;
+        drop(guard);
+        assert!(matches!(refreshed, TrustedSourceBootstrapRefresh::Fresh(id) if id == live));
+        assert_eq!(load_trusted_sources(home)?.sources[0].connect_ticket, stale);
+        let warnings = String::from_utf8(log.lock().unwrap().clone())?;
+        assert!(warnings.contains("Home could not save the new publisher address"));
+        assert!(!warnings.contains(&live));
+        Ok(())
+    }
+
     /// A read that failed on the way stays retryable when the owner allowed no
     /// gateway to refresh from. Only a list that was changed is a refusal.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -25183,6 +25453,70 @@ pub(crate) mod tests {
         assert!(matches!(refresh().await, Current));
         std::fs::write(home.join("carrier/web-gateway-policy.sig.json"), b"{}")?;
         assert!(matches!(refresh().await, Rejected));
+        Ok(())
+    }
+
+    /// A channel change saved while the ticket lookup is in flight must stay.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_channel_change_during_ticket_refresh_is_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let (key, _, stale, live) = holder_tickets_for_secret([46; 32]);
+        let node = iroh::SecretKey::from_bytes(&key.to_bytes())
+            .public()
+            .to_string();
+        let document =
+            publisher_bootstrap_document(&live, &node, "publisher", "elastos.carrier.bootstrap/v1");
+        let arrived = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let ((origin, pem, pin), _server) =
+            serve_publisher_bootstrap_held(document, arrived.clone(), release.clone()).await;
+        std::fs::write(home.join("fixture-ca.pem"), pem)?;
+        let did = public_key_to_did(&node.parse().unwrap())?;
+        web_gateway_policy::tests::write_config(
+            home,
+            &format!(
+                "[[carrier.web_gateway.allowlist]]\norigin='{origin}'\ngateway_did='{did}'\nspki_sha256_pins='{pin}'"
+            ),
+        );
+        crate::carrier_www::set_policy(home, true, Some(vec!["localhost".into()]))?;
+        let source: TrustedSource = serde_json::from_value(serde_json::json!({
+            "name":"Test publisher",
+            "publisher_node_id": node,
+            "connect_ticket": stale,
+            "channel": "stable",
+            "gateways": [origin]
+        }))?;
+        let holder = trusted_source_replica_did(&source).unwrap();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.sources.push(source);
+        crate::sources::save_trusted_sources(home, &sources)?;
+        let refresh = tokio::spawn({
+            let home = home.to_path_buf();
+            let holder = holder.clone();
+            let stale = stale.clone();
+            async move { refresh_trusted_source_replica_ticket(&home, &holder, &stale).await }
+        });
+        arrived.notified().await;
+        crate::sources::switch_source_channel(
+            home,
+            Some("Test publisher"),
+            "canary",
+            |_, channel| format!("elastos://source/{channel}"),
+        )?;
+        release.notify_one();
+        assert!(matches!(
+            refresh.await?,
+            TrustedSourceBootstrapRefresh::Fresh(_)
+        ));
+        let stored = load_trusted_sources(home)?;
+        let source = stored.source_named(Some("Test publisher")).unwrap();
+        assert_eq!(
+            source.channel, "canary",
+            "a channel change during ticket refresh was overwritten"
+        );
+        assert_eq!(source.connect_ticket, live);
         Ok(())
     }
 
@@ -25380,7 +25714,7 @@ pub(crate) mod tests {
             endpoint.clone(),
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did.clone()),
         )));
         {
@@ -26099,7 +26433,7 @@ pub(crate) mod tests {
             endpoint,
             gossip,
             memory_lookup,
-            Some(local_sk),
+            Some(local_sk.into()),
             Some(local_did),
         )));
         let messages = holders.iter().map(|(seed, ticket)| {
@@ -26339,6 +26673,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn busy_holder_leaves_shared_get_retryable() {
+        let home = tempfile::tempdir().unwrap();
         let registry = ProviderRegistry::new();
         let invoker = ScriptedHolderInvoker::default();
         invoker
@@ -26349,6 +26684,7 @@ pub(crate) mod tests {
         registry.set_carrier_invoker(Arc::new(invoker)).await;
         let result = crate::content::get_shared_content_from_peer(
             &registry,
+            for_ann(home.path()),
             "peer",
             &raw_bytes_cid(b"shared"),
             "File: 🌎",
@@ -27051,12 +27387,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// Makes the Home at `dir` a node that serves a release (a seed).
+    pub(crate) fn serve_as_seed(dir: &std::path::Path) {
+        std::fs::create_dir_all(elastos_common::localhost::publisher_root_path(dir)).unwrap();
+        std::fs::write(publisher_install_script_path(dir), b"#!/bin/sh\n").unwrap();
+    }
+
+    /// A person who offers an app has its archive there. Whoever asks for one of
+    /// their files is still nobody they chose.
+    #[test]
+    fn a_home_that_offers_an_app_is_no_trusted_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = publisher_artifacts_path(dir.path());
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(artifacts.join("app-0.tar.gz"), b"an app").unwrap();
+        assert!(!is_trusted_source_runtime(dir.path()));
+    }
+
     #[test]
     fn test_publisher_install_script_marks_trusted_source_runtime() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(elastos_common::localhost::publisher_root_path(dir.path()))
-            .unwrap();
-        std::fs::write(publisher_install_script_path(dir.path()), b"#!/bin/sh\n").unwrap();
+        serve_as_seed(dir.path());
 
         assert!(
             is_trusted_source_runtime(dir.path()),
@@ -27127,6 +27478,8 @@ pub(crate) mod tests {
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
                 module: None,
+                #[cfg(unix)]
+                same_computer: None,
             },
             Some(carrier_bind),
             &[],
@@ -27152,6 +27505,8 @@ pub(crate) mod tests {
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
                 module: None,
+                #[cfg(unix)]
+                same_computer: None,
             },
             Some(carrier_bind),
             &[],
@@ -27200,6 +27555,8 @@ pub(crate) mod tests {
                 // Tests stay off LAN discovery (fixed keys).
                 lan_discovery: false,
                 module: None,
+                #[cfg(unix)]
+                same_computer: None,
             },
             Some("127.0.0.1:0".parse().unwrap()),
             &[hub_id],
@@ -30290,6 +30647,7 @@ pub(crate) mod tests {
                 data_dir,
                 provider_registry: None,
                 transport: &transport,
+                readable: false,
                 hooks: &hooks,
             },
         );

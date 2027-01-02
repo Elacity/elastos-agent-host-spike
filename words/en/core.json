@@ -1,0 +1,13 @@
+{
+  "core.new_capability_signing_key_generated_all": "New capability signing key generated. All previously issued tokens are invalid.",
+  "core.signing_key_changed_reload_before_rotating": "Signing key changed. Reload before rotating.",
+  "core.signing_key_rotated_reason_reason_epoch": "Signing key rotated (reason: {reason}). Epoch advanced {old_epoch} → {new_epoch}. All prior tokens invalidated.",
+  "core.this_homes_permission_key_what_error_path": "This Home's permission key {what}: {error} ({path}). Home does not run without a saved key. Check that the folder is writable and has free space. If the file is damaged, move it away while Home is stopped: Home then makes a new key, and every earlier permission ends.",
+  "core.this_platform_cannot_safely_replace_the": "This platform cannot safely replace the capability key or epoch.",
+  "core.the_saved_permission_state_is_newer_than_the": "The saved permission state is newer than the state of this process. It was left as it is.",
+  "core.invalid_capability_epoch_keep_home_stopped": "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home.",
+  "core.fetched_content_is_not_a_capsule_bundle_with": "Fetched content is not a capsule bundle with capsule.json and validated entrypoint. Raw fetched WASM launch is no longer supported on this path.",
+  "core.fetched_capsule_bundle_is_missing_capsule": "Fetched capsule bundle is missing capsule.json; fetched launch requires a real bundle manifest.",
+  "core.runtime_model_run_binding_unavailable": "Runtime model run binding unavailable",
+  "core.many_questions_of_this_app_wait_in_inbox": "Many questions of this app wait in Inbox already. Answer some of them, then try again."
+}

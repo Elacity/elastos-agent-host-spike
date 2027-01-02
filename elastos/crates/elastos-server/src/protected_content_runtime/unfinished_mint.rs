@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 /// Resume found no recorded terms to run from: the attempt stopped before its
 /// terms were recorded, so only the creator can supply them.
 pub(crate) const RUNTIME_CUSTODY_CREATOR_NOTHING_TO_RESUME_MESSAGE: &str =
-    "This file has no recorded terms to resume from. Enter its terms and protect it again";
+    say!("server.this_file_has_no_recorded_terms_to_resume");
 
 /// What the Wallet says about the one transaction a creator attempt raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +37,8 @@ pub(crate) enum RuntimeCustodyCreatorEffectProgress {
     /// The approval expired or was declined, and nothing was ever signed; or
     /// what was signed can never be mined, because its number is used.
     ClosedWithoutTransaction,
-    /// Local handoff authority ended; the wallet may have sent a transaction.
+    /// Local handoff authority ended, or the Wallet let go of the request after
+    /// its time; the wallet may have sent a transaction.
     HandoffExpired,
     /// Something was signed or sent; it may already be on chain.
     Sent,
@@ -73,7 +74,8 @@ pub(crate) enum RuntimeCustodyUnfinishedMintStage {
     ApprovalInConnector,
     /// The approval ended, and no transaction came or can come of it.
     ApprovalClosed,
-    /// The external handoff ended; Start over keeps its record in the archive.
+    /// The external handoff ended, or the Wallet holds nothing of it any more;
+    /// Start over keeps its record in the archive.
     ApprovalHandoffExpired,
     /// Signed or sent, no receipt yet.
     TransactionSent,
@@ -420,9 +422,7 @@ pub(crate) struct RuntimeCustodyCreatorAttemptArchived;
 
 impl std::fmt::Display for RuntimeCustodyCreatorAttemptArchived {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "The earlier unfinished attempt to protect this file was set aside; protecting it again starts a new one",
-        )
+        formatter.write_str(say!("server.the_earlier_unfinished_attempt_to_protect"))
     }
 }
 
@@ -548,7 +548,7 @@ pub(crate) fn archive_runtime_custody_attempt(
     });
     let archive_dir = data_dir
         .join(super::PROTECTED_CONTENT_ROOT)
-        .join(format!("runtime-mint-set-aside-{}", utc_date_stamp(now)));
+        .join(format!("{SET_ASIDE_PREFIX}{}", utc_date_stamp(now)));
     let archived = match journal.archive_current_attempt(
         principal_id,
         object_uri,
@@ -577,6 +577,83 @@ pub(crate) fn archive_runtime_custody_attempt(
         "runtime custody creator mint: archived an unfinished attempt"
     );
     Ok(Some(archived))
+}
+
+const SET_ASIDE_PREFIX: &str = "runtime-mint-set-aside-";
+/// Far more than one note takes: it repeats the terms of one journal record,
+/// and the journal keeps that below 64 KiB.
+pub(crate) const MAX_SET_ASIDE_NOTE_BYTES: u64 = 256 * 1024;
+
+/// An attempt to publish a file that was set aside after Wallet was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetAsidePublication {
+    pub(crate) effect_id: String,
+    /// Another wallet had it when it was set aside, and nobody knew whether it
+    /// was sent.
+    pub(crate) nobody_knows: bool,
+}
+
+/// The attempts to publish this file that were set aside, without those that
+/// the chain refused for good or that can never land. A note that cannot be
+/// read, or is too long to be one, can be about this file, so it counts as one
+/// of which nobody knows.
+pub(crate) fn set_aside_publications(
+    data_dir: &Path,
+    object_uri: &str,
+) -> Vec<SetAsidePublication> {
+    use std::io::{Error, ErrorKind, Read, Result};
+    let inside = |folder: &Path| -> Vec<Result<PathBuf>> {
+        match std::fs::read_dir(folder) {
+            Ok(entries) => entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect(),
+            Err(error) => vec![Err(error)],
+        }
+    };
+    let of_a_day = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().starts_with(SET_ASIDE_PREFIX)
+    };
+    let read = |attempt: Result<PathBuf>| -> Result<Value> {
+        let file = std::fs::File::open(attempt?.join("archive.json"))?;
+        let mut note = Vec::new();
+        file.take(MAX_SET_ASIDE_NOTE_BYTES + 1)
+            .read_to_end(&mut note)?;
+        if note.len() as u64 > MAX_SET_ASIDE_NOTE_BYTES {
+            return Err(Error::other("the note is too long"));
+        }
+        Ok(serde_json::from_slice(&note)?)
+    };
+    inside(&data_dir.join(super::PROTECTED_CONTENT_ROOT))
+        .into_iter()
+        .filter(|day| day.as_ref().map_or(true, of_a_day))
+        .flat_map(|day| day.map_or_else(|error| vec![Err(error)], |day| inside(&day)))
+        .filter_map(|attempt| match read(attempt) {
+            Ok(note) => {
+                let sent = &note["chain"]["transaction"];
+                let over = sent == "reverted" || sent == "cannot_land";
+                let effect_id = note["chain"]["effect_id"].as_str()?;
+                (note["object_uri"] == object_uri && !over).then(|| SetAsidePublication {
+                    effect_id: effect_id.to_string(),
+                    nobody_knows: sent == "unknown",
+                })
+            }
+            // An attempt goes on only after its note is on the disk, so one
+            // without a note was not set aside.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a note of a publication that was set aside is unreadable");
+                Some(SetAsidePublication {
+                    effect_id: String::new(),
+                    nobody_knows: true,
+                })
+            }
+        })
+        .collect()
 }
 
 /// Wire identity of the note filed beside an archived attempt.
@@ -638,6 +715,10 @@ pub(crate) enum RuntimeCustodyAttemptConflictReason {
     /// The attempt's approval went to an external connector, which may sign
     /// and send without the Wallet knowing. Never declined, never set aside.
     ApprovalInConnector,
+    /// An external connector got the approval, and then its time ran out or its
+    /// owner said that it was not sent; or its time ran out and the Wallet holds
+    /// nothing of it any more. The connector may have sent it.
+    ApprovalHandoffExpired,
     /// The attempt settled and its listing file cannot be read, so whether it
     /// is a live listing cannot be told; it is kept as it is.
     ListingUnreadable,
@@ -711,6 +792,17 @@ impl RuntimeCustodyAttemptConflict {
         })
     }
 
+    /// The refusal of an attempt that nothing here can finish: another wallet
+    /// got its approval, and nobody knows whether it was sent.
+    pub(crate) const fn handoff_expired() -> Self {
+        Self {
+            reason: RuntimeCustodyAttemptConflictReason::ApprovalHandoffExpired,
+            can_start_over: true,
+            approval: None,
+            media_failure: None,
+        }
+    }
+
     /// The refusal of an attempt whose media preparation failed, with the
     /// provider's reason when it gave one.
     pub(crate) fn media_preparation_failed(
@@ -768,6 +860,7 @@ impl RuntimeCustodyAttemptConflict {
                 | RuntimeCustodyAttemptConflictReason::AuthorityChanged
                 | RuntimeCustodyAttemptConflictReason::DispatchUncertain
                 | RuntimeCustodyAttemptConflictReason::CustodyTermEnded
+                | RuntimeCustodyAttemptConflictReason::ApprovalHandoffExpired
                 | RuntimeCustodyAttemptConflictReason::TransactionReverted
                 | RuntimeCustodyAttemptConflictReason::TransactionCannotLand
                 | RuntimeCustodyAttemptConflictReason::MediaPreparationFailed
@@ -797,6 +890,7 @@ impl RuntimeCustodyAttemptConflict {
                 RuntimeCustodyAttemptConflictReason::CustodyTermEnded => "custody_term_ended",
                 RuntimeCustodyAttemptConflictReason::ApprovalOpen => "approval_open",
                 RuntimeCustodyAttemptConflictReason::ApprovalInConnector => "approval_in_connector",
+                RuntimeCustodyAttemptConflictReason::ApprovalHandoffExpired => "approval_handoff_expired",
                 RuntimeCustodyAttemptConflictReason::ListingUnreadable => "listing_unreadable",
                 RuntimeCustodyAttemptConflictReason::TransactionReverted => "transaction_reverted",
                 RuntimeCustodyAttemptConflictReason::TransactionCannotLand => "transaction_cannot_land",
@@ -832,18 +926,17 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
             Some(RuntimeCustodyApprovalConflict::InConnector(connector)) => {
                 return write!(
                     formatter,
-                    "The earlier approval for this file went to {connector}. Runtime cannot tell whether it was signed there, so that attempt is kept. Resume it to finish."
+                    say!("server.the_earlier_approval_for_this_file_went_to"),
+                    connector = connector
                 );
             }
             Some(RuntimeCustodyApprovalConflict::WalletUnreachable) => {
-                return formatter.write_str(
-                    "Wallet could not be reached to confirm the earlier approval for this file. Resume it to continue, or try again once Wallet is available.",
-                );
+                return formatter
+                    .write_str(say!("server.wallet_could_not_be_reached_to_confirm_the"));
             }
             Some(RuntimeCustodyApprovalConflict::NotOnRecord) => {
-                return formatter.write_str(
-                    "The earlier approval for this file is not on record here, so it cannot be confirmed closed. Resume it to continue.",
-                );
+                return formatter
+                    .write_str(say!("server.the_earlier_approval_for_this_file_is_not_on"));
             }
             Some(RuntimeCustodyApprovalConflict::StillOpen) | None => {}
         }
@@ -861,34 +954,37 @@ impl std::fmt::Display for RuntimeCustodyAttemptConflict {
                 super::RUNTIME_CUSTODY_MINT_RECONCILIATION_REQUIRED_MESSAGE
             }
             RuntimeCustodyAttemptConflictReason::ApprovalOpen => {
-                "An earlier approval for this file is still open in Wallet. Decline it there, then try again."
+                say!("server.an_earlier_approval_for_this_file_is_still")
             }
             RuntimeCustodyAttemptConflictReason::ApprovalInConnector => {
-                "The earlier approval for this file went to an external wallet. Runtime cannot tell whether it was signed there, so that attempt is kept. Resume it to finish."
+                say!("server.the_earlier_approval_for_this_file_went_to_an")
+            }
+            RuntimeCustodyAttemptConflictReason::ApprovalHandoffExpired => {
+                super::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE
             }
             RuntimeCustodyAttemptConflictReason::TransactionReverted => {
-                "The chain finalized the failed transaction. Start over to mint this file again."
+                say!("server.the_chain_finalized_the_failed_transaction")
             }
             RuntimeCustodyAttemptConflictReason::TransactionCannotLand => {
-                "The earlier transaction can no longer land because its wallet nonce was already used. Start over to mint this file again."
+                say!("server.the_earlier_transaction_can_no_longer_land")
             }
             RuntimeCustodyAttemptConflictReason::ListingUnreadable => {
-                "This file's listing could not be read, so its earlier attempt is kept as it is"
+                say!("server.this_files_listing_could_not_be_read_so_its")
             }
             RuntimeCustodyAttemptConflictReason::HolderUpdateRequired => {
-                "This attempt is saved. Ask the pool operator to update the custody Home software for share handoff. Then choose Resume."
+                say!("server.this_attempt_is_saved_ask_the_pool_operator")
             }
             RuntimeCustodyAttemptConflictReason::RemoteSealSharesPending => {
-                "Remote sealing requires a key share receipt from every custody Home in this pool before Wallet approval. Ask the pool operator to check the missing confirmations, then choose Resume."
+                say!("server.remote_sealing_requires_a_key_share_receipt")
             }
             RuntimeCustodyAttemptConflictReason::CustodySaved => {
-                "This attempt is saved. Choose Resume to continue when your custody Homes are ready."
+                say!("server.this_attempt_is_saved_choose_resume_to")
             }
             RuntimeCustodyAttemptConflictReason::CustodyStagingUnavailable => {
-                "This attempt is saved. Its encrypted files are unavailable on this Home. Restore the files before you choose Resume."
+                say!("server.this_attempt_is_saved_its_encrypted_files_are")
             }
             RuntimeCustodyAttemptConflictReason::CustodyTermEnded => {
-                "The custody term for this attempt ended. Choose Start over to mint this file with a current pool."
+                say!("server.the_custody_term_for_this_attempt_ended")
             }
             RuntimeCustodyAttemptConflictReason::MediaPreparationFailed => {
                 "Runtime custody media preparation failed"

@@ -1,32 +1,52 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAssistantFrameReadiness } from "../capsules/home-gui/browser/home-agent-message-contract.js";
-import { openInstalledApp, openInstalledAssistant } from "./ci-installed-home-navigation.mjs";
+import { openInstalledApp, openInstalledAssistant, readyInstalledDesktop } from "./ci-installed-home-navigation.mjs";
 import { publicJourneyFailure } from "./ci-installed-home-failure.mjs";
 
 // A visible desktop can precede the signed summary. That summary can put the
 // setup sheet over the dock, and the mounted app can still be loading.
+// Every control has a name on the New Desktop and one on the earlier desktop.
+const LATER = '#setup-sheet-close, [data-id="wish.around"]';
+const CONTROLS = { marketplace: ['.taskbar-item[data-target="marketplace"]', "dock.app.marketplace"],
+  assistant: ["#assistant-toggle", "dock.assistant"] };
 function launch(target, blocked) {
   const calls = [];
   let sheet = false, opened = false, handler;
   const duringClick = ["late", "stuck", "reopened"].includes(blocked);
   const timeout = (message = "fixture deadline") => { throw Object.assign(new Error(message), { name: "TimeoutError" }); };
+  // An older Home draws the screen of the app in a frame. home-desk-journeys-smoke.mjs has the parts of today's page.
+  const drawn = `https://home.invalid/apps/home/gui/screen.html?app=${blocked === "other" ? "wallet" : target}&run=one`;
+  const seen = (name, stuck) => ({ first() { return this; }, waitFor: async ({ timeout: limit }) => {
+    assert(limit > 0 && limit <= 500);
+    if (stuck) timeout();
+    calls.push(name);
+  } });
   const frame = {
     waitForURL: async (match, options) => {
-      assert(match(new URL(`https://home.invalid/apps/${target}/`)));
+      assert(!match(new URL("about:blank")), "nothing is loaded yet");
+      assert(match(new URL(drawn)));
       assert(options.timeout > 0 && options.timeout <= 500);
       calls.push("route");
     },
-    locator,
+    url: () => drawn,
+    locator: selector => {
+      assert.equal(selector, 'html[data-screen="shown"]');
+      return seen("shown", blocked === "undrawn");
+    },
+    getByRole: (role, { name }) => {
+      assert(role === "textbox" && name.test("Your question") && name.test("Your next question"));
+      return seen("room", blocked === "room");
+    },
   };
   function locator(selector) {
     return {
       selector,
       last() { return this; },
-      isVisible: async () => selector === "#setup-sheet" ? sheet : opened,
+      first() { return this; },
+      isVisible: async () => selector === LATER ? sheet : opened,
       click: async ({ timeout: limit }) => {
         assert(limit > 0 && limit <= 500);
-        if (selector === "#setup-sheet-close") {
+        if (selector === LATER) {
           calls.push("dismiss");
           if (blocked === "stuck") {
             assert(limit <= 250);
@@ -34,6 +54,8 @@ function launch(target, blocked) {
           }
           sheet = blocked === "reopened";
         } else {
+          const [earlier, now] = CONTROLS[target];
+          assert([`${earlier}, [data-id="${now}"]`, "open-assistant"].includes(selector), selector);
           if (duringClick) {
             sheet = true;
             await handler?.();
@@ -50,25 +72,22 @@ function launch(target, blocked) {
           calls.push("summary");
           sheet = !duringClick;
           if (blocked === "shell" || (blocked === "reset" && selector.includes(":not([data-stage-reset])"))) timeout();
-        } else if (selector === "#setup-sheet") {
+        } else if (selector === LATER && state === "visible") {
+          if (blocked === "no question") timeout();
+          calls.push("asked");
+          sheet = true;
+        } else if (selector === LATER) {
           assert.equal(state, "hidden");
           assert.equal(sheet, false);
           calls.push("hidden");
           if (blocked === "sheet") timeout();
         } else if (selector === "#desktop") {
           assert.equal(state, "visible");
-        } else if (selector === '#agent-harness.is-visible[aria-hidden="false"]') {
-          const readiness = createAssistantFrameReadiness();
-          const docId = "a".repeat(32);
-          readiness.receive({ type: "home-agent:hello", docId });
-          const change = readiness.receive({ type: "home-agent:ready", docId: blocked === "room" ? "b".repeat(32) : docId });
-          if (change !== "show") timeout();
-          calls.push("room");
         } else {
           if (!opened) timeout();
           if (selector.includes("data-frame-visible")) {
             assert.match(selector, /window-active/);
-            assert(selector.includes('data-frame-visible-cause="load"'));
+            assert(selector.includes('data-frame-visible-cause="load"') && selector.includes('[data-ready="true"] .window-frame'));
             if (blocked === "window") timeout();
             calls.push("window");
           }
@@ -77,10 +96,12 @@ function launch(target, blocked) {
       elementHandle: async () => ({ contentFrame: async () => frame }),
     };
   }
+  const desktop = { locator };
   const page = {
-    frameLocator: () => ({ locator }),
+    locator: () => ({ first() { return this; }, waitFor: async ({ timeout: limit }) => assert(limit > 0 && limit <= 500), count: async () => 0 }),
+    mainFrame: () => desktop,
     addLocatorHandler: async (sheet, callback, options) => {
-      assert.equal(sheet.selector, "#setup-sheet");
+      assert.equal(sheet.selector, LATER);
       assert.equal(options.times, 1);
       handler = callback;
     },
@@ -106,18 +127,37 @@ for (const target of ["marketplace", "assistant"]) {
     const app = launch(target);
     const result = await app.open().catch(error => error.name);
     assert.deepEqual(app.calls, ["summary", "dismiss", "hidden", "launch",
-      ...(target === "assistant" ? ["route", "room"] : ["window", "route"])]);
+      ...(target === "assistant" ? ["route", "shown", "room"] : ["window", "route", "shown"])]);
     assert.equal(result, app.frame);
   });
 }
 
-test("a covered dock, an unrevealed window or a stale Assistant never passes", async () => {
-  for (const blocked of ["shell", "reset", "sheet", "window", "room"]) {
+test("a new Home's desktop is ready only once its first question has come and is away", async () => {
+  // "late": the question is not there yet when the desktop is.
+  const ready = (mode, isNew) => {
+    const app = launch("marketplace", mode);
+    return [app, readyInstalledDesktop(app.page, () => 500, { isNew })];
+  };
+  const [asked, done] = ready("late", true);
+  await done;
+  assert.deepEqual(asked.calls, ["summary", "asked", "dismiss", "hidden"]);
+  await assert.rejects(ready("no question", true)[1], { name: "TimeoutError" });
+  const [known, back] = ready("late", false);
+  await back;
+  assert.deepEqual(known.calls, ["summary"], "a person who has answered is not asked again");
+});
+
+test("a covered dock, an unrevealed window, a screen that is not drawn or a room without its field never passes", async () => {
+  for (const blocked of ["shell", "reset", "sheet", "window", "undrawn", "room"]) {
     const app = launch(blocked === "room" ? "assistant" : "marketplace", blocked);
     await assert.rejects(app.open, { name: "TimeoutError", message: "fixture deadline" });
     assert.equal(app.calls.filter(call => call === "launch").length, ["shell", "reset", "sheet"].includes(blocked) ? 0 : 1);
     assert(!app.calls.includes("covered"));
   }
+});
+
+test("a window that shows another app is not Marketplace", async () => {
+  await assert.rejects(launch("marketplace", "other").open, { code: "ERR_ASSERTION", message: /the window shows Marketplace/ });
 });
 
 test("Marketplace reports a blocked Assistant click separately from a stale room", async () => {
@@ -187,6 +227,8 @@ test("a slow summary spends the same budget as the dock and frame", async t => {
   t.mock.method(performance, "now", () => now);
   const app = launch("marketplace");
   const opening = app.open();
+  opening.catch(() => {});
+  while (!app.calls.length) await Promise.resolve();
   now = 501;
   await assert.rejects(opening, { name: "TimeoutError", message: "Installed Home launch deadline expired" });
   assert.deepEqual(app.calls, ["summary"]);

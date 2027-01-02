@@ -32,7 +32,7 @@ async fn audit_j1_f3_a_placement_short_of_its_members_is_queued_for_repair() {
         endpoint.clone(),
         gossip,
         memory_lookup,
-        Some(local_sk),
+        Some(local_sk.into()),
         Some(local_did.clone()),
     )));
     {

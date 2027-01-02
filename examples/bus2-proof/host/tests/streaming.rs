@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use bus2_host::elastos::bus::types::InvokeRequest;
+use bus2_host::elastos::core::types::InvokeRequest;
 use bus2_host::objects::start_read;
 use bus2_host::{
     run_resident, BusError, Ending, Event, HostState, Limits, Outcome, StubObject, Ticker,

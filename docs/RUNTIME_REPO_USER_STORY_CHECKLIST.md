@@ -102,10 +102,10 @@ the target role and artifact hashes without committing operator details.
 | Surface | Required installed evidence |
 | --- | --- |
 | Home and auth | Home loads; existing principal and passkey still work; expected windows restore once; sign-out control is visible for a signed-in Home GUI. |
-| Wallet | Existing accounts remain; address copy works; MetaMask and UniSat open without replacing Wallet; one authorized request creates exactly one Inbox item and one terminal result. |
+| Wallet | Existing accounts remain; address copy works; MetaMask and UniSat connect inside Wallet through Home's own page; one authorized request creates exactly one Inbox item and one terminal result. |
 | Recovery | Status and export/import surfaces render without mutation. Any actual recovery operation requires a separate, explicit test plan. |
-| Documents and Library | Open existing content, create or save one local object, and reopen it through the normal Runtime path. |
-| Runtime-backed GBA | Launch the portable demo or full installed uCity profile; video, input, audio, save, reload, and terminal cleanup work without a 401 or 500. |
+| Documents and Library | Open existing content, create or save one local object, and reopen it through the normal Runtime path. Open a personal EPUB, CBZ and GLB from Library. Each file opens directly in Media Viewer. |
+| Runtime-backed GBA | Start Nonogram Advance from a new Home. Check video, input and sound. Save a state, close the game and load the state after an update. Check that the game closes cleanly and each request succeeds. |
 | Browser | One explicit open produces one visible session with decoded video, input, audio after user gesture, navigation through Runtime-only networking, refresh continuity, terminal close, and one explicit reopen. No automatic replacement or residual ownership remains. |
 | Browser Wallet | The injected provider is visible. One account or transaction request creates exactly one matching Inbox request before signing or broadcast, and its terminal result reaches the page once. |
 

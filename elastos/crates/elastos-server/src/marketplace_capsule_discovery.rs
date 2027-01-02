@@ -37,30 +37,80 @@ pub(crate) struct Listing {
     pub name: String,
     pub version: String,
     pub description: Option<String>,
-    /// The app's interface, as its manifest names it: each package, or one whole contract.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Small signed PNG previews. Home exposes only a reference on the screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<(String, String)>,
+    /// Each interface package that the app uses, as its manifest names it.
     pub wit_interfaces: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bus_contract: Option<String>,
     pub asks: Vec<ManifestAsk>,
+    /// This is a service for apps and not an app. A Home that does not know
+    /// services does not read such a notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<crate::outside_services::Service>,
+    /// This is a WebSpace and not an app. A Home that does not know them does
+    /// not read such a notice either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webspace: Option<crate::built_webspaces::offer::Offer>,
     /// The item that opens a paid app, as its manifest names it. An offer
     /// without it is for a free app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessPolicy>,
 }
+/// Only small raster images can be shown before an app is installed.
+pub(crate) fn screenshot(encoded: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    // How every PNG begins, up to its size.
+    const PNG: [u8; 16] = [
+        0x89, b'P', b'N', b'G', 13, 10, 0x1a, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    if !bytes.starts_with(&PNG) {
+        return None;
+    }
+    for size in [bytes.get(16..20)?, bytes.get(20..24)?] {
+        if !(1..=2048).contains(&u32::from_be_bytes(size.try_into().ok()?)) {
+            return None;
+        }
+    }
+    // Check the entire file without inflating pictures from incoming notices.
+    let mut chunks = &bytes[8..];
+    let mut pixels = false;
+    loop {
+        let size = u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?) as usize;
+        let (chunk, rest) = chunks.get(4..)?.split_at_checked(size.checked_add(4)?)?;
+        let (checksum, tail) = rest.split_at_checked(4)?;
+        let mut crc = flate2::Crc::new();
+        crc.update(chunk);
+        if checksum != crc.sum().to_be_bytes() {
+            return None;
+        }
+        match &chunk[..4] {
+            b"IDAT" if size > 0 => pixels = true,
+            b"IEND" if pixels && size == 0 && tail.is_empty() => break,
+            b"IEND" => return None,
+            _ => {}
+        }
+        chunks = tail;
+    }
+    Some(bytes)
+}
+
 impl Listing {
-    /// Only an interface that this Home has, and only one way to name it.
+    /// An app, a service and a WebSpace of one publisher can have the same name.
+    /// None of them is a newer notice of another.
+    fn is_about_the_same(&self, other: &Self) -> bool {
+        let kind = |it: &Self| (it.service.is_some(), it.webspace.is_some());
+        self.name == other.name && kind(self) == kind(other)
+    }
+    /// Only interfaces that this Home has, all in one form: what the app's own
+    /// manifest may name.
     fn names_its_interface(&self) -> bool {
         let named = &self.wit_interfaces;
-        match self.bus_contract.as_deref() {
-            Some(whole) => whole == elastos_common::ELASTOS_BUS_V2_CONTRACT && named.is_empty(),
-            None => {
-                named.contains_key("elastos:core@0.1")
-                    && named.iter().all(|(id, digest)| {
-                        elastos_common::wit_interface_sha256(id).as_ref() == Some(digest)
-                    })
-            }
-        }
+        named.contains_key("elastos:core@0.1") && elastos_common::form_of(named).is_ok()
     }
     pub fn trusted(&self, rows: &[elastos_runtime::bootstrap::TrustedPublisher]) -> bool {
         let (did, fp) = (&self.publisher_did, &self.publisher_fingerprint);
@@ -72,16 +122,20 @@ impl Listing {
         v["announcement"] = json!(announcement);
         v["trust_state"] = json!(if trusted { "trusted" } else { "untrusted" });
         v["install_state"] = json!("available");
-        v["human_asks"] = json!(summarize_app_asks(&self.name, &self.asks).render());
+        v["human_asks"] = json!(match (&self.service, &self.webspace) {
+            (Some(service), _) => service.words().join("\n"),
+            (None, Some(webspace)) => webspace.words().join("\n"),
+            (None, None) => summarize_app_asks(&self.name, &self.asks).render(),
+        });
         v
     }
 }
 pub(crate) fn sign_capsule_announcement(
-    key: &publisher_key::PublisherKey,
+    key: &impl crypto::DomainSigner,
     payload: Listing,
 ) -> Result<CapsuleAnnouncementV1> {
     let bytes = serde_json::to_vec(&json!(payload))?;
-    let (signature, _) = crypto::domain_separated_sign(key.signing_key(), DOMAIN, &bytes);
+    let (signature, _) = crypto::sign_in_domain(key, DOMAIN, &bytes)?;
     let signed = CapsuleAnnouncementV1 { payload, signature };
     verify_capsule_announcement(&signed)?;
     Ok(signed)
@@ -93,8 +147,8 @@ pub(crate) fn offer_for_test(key: &publisher_key::PublisherKey) -> CapsuleAnnoun
         "publisher_fingerprint":key.fingerprint(), "holder_did":key.did(), "published_at":now_ts(),
         "bundle_cid":crate::bundle_admission::tests::CID_A, "detached_signature":"sample",
         "name":"notes", "version":"1", "description":"Notes", "asks":[],
-        "bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT});
-    sign_capsule_announcement(key, serde_json::from_value(row).unwrap()).unwrap()
+        "wit_interfaces":elastos_common::app_interfaces()});
+    sign_capsule_announcement(key.signing_key(), serde_json::from_value(row).unwrap()).unwrap()
 }
 /// An offer of a program that does not look at what it signs.
 #[cfg(test)]
@@ -125,17 +179,20 @@ pub fn verify_capsule_announcement(n: &CapsuleAnnouncementV1) -> Result<()> {
 }
 /// Sign one of this Home's own notices again with today's date.
 pub(crate) fn renew_notice(
-    key: &publisher_key::PublisherKey,
+    key: &impl crypto::DomainSigner,
     n: CapsuleAnnouncementV1,
 ) -> Result<CapsuleAnnouncementV1> {
     verify_notice(&n)?;
-    ensure!(n.payload.publisher_did == key.did(), "invalid_announcement");
+    ensure!(
+        n.payload.publisher_did == key.signer_did(),
+        "invalid_announcement"
+    );
     let mut payload = n.payload;
     payload.published_at = now_ts();
     sign_capsule_announcement(key, payload)
 }
 /// Everything about a notice except its age.
-fn verify_notice(n: &CapsuleAnnouncementV1) -> Result<()> {
+pub(crate) fn verify_notice(n: &CapsuleAnnouncementV1) -> Result<()> {
     let p = &n.payload;
     let key = crypto::decode_did_key(&p.publisher_did)
         .map_err(|_| anyhow::anyhow!("invalid_announcement"))?;
@@ -146,10 +203,28 @@ fn verify_notice(n: &CapsuleAnnouncementV1) -> Result<()> {
             && p.version.len() <= 64
             && p.description.as_ref().is_none_or(|d| d.len() <= 4096)
             && serde_json::to_vec(n)?.len() <= 65536
+            && p.screenshots.len() <= 3
+            && p.screenshots.iter().map(String::len).sum::<usize>() <= 32768
+            && p.screenshots
+                .iter()
+                .all(|image| screenshot(image).is_some())
+            && p.dependencies.len() < crate::bundle_admission::CLOSURE_MAX_MEMBERS
+            && p.dependencies
+                .iter()
+                .all(|(name, cid)| crate::bundle_admission::plain_app_name(name)
+                    && cid.parse::<LabCid>().is_ok())
             && p.names_its_interface()
             && p.publisher_fingerprint == publisher_key::fingerprint(&key)
             && crate::carrier::did_to_public_key(&p.holder_did).is_some()
-            && p.bundle_cid.parse::<LabCid>().is_ok(),
+            && p.bundle_cid.parse::<LabCid>().is_ok()
+            && p.service.as_ref().is_none_or(|service| {
+                let same = (&service.word, &service.version) == (&p.name, &p.version);
+                same && p.asks.is_empty() && service.is_plausible(&p.publisher_did)
+            })
+            && p.webspace.as_ref().is_none_or(|webspace| {
+                let only = p.service.is_none() && p.access.is_none() && p.asks.is_empty();
+                only && webspace.is_plausible(&p.name, &p.version)
+            }),
         "invalid_announcement"
     );
     let bytes = serde_json::to_vec(&json!(p))?;
@@ -224,7 +299,7 @@ impl MarketplaceCapsuleDiscovery {
         for old in &mut self.0 {
             if old.payload.publisher_did == p.publisher_did {
                 count += 1;
-                if old.payload.name == p.name {
+                if old.payload.is_about_the_same(p) {
                     let prior = old.payload.published_at;
                     ensure!(prior < p.published_at, "stale_announcement");
                     *old = n;
@@ -259,8 +334,8 @@ fn marketplace_limits_signed_discovery() -> Result<()> {
             "publisher_fingerprint":key.fingerprint(), "holder_did":key.did(), "published_at":now_ts(),
             "bundle_cid":crate::bundle_admission::tests::CID_A, "detached_signature":"sample",
             "name":format!("notes-{i}"), "version":"1", "description":"Notes: 📝", "asks":[],
-            "bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT}))?;
-        let notice = sign_capsule_announcement(&key, row)?;
+            "wit_interfaces":elastos_common::app_interfaces()}))?;
+        let notice = sign_capsule_announcement(key.signing_key(), row)?;
         Ok(serde_json::to_string(&notice)?)
     };
     let first = signed(0)?;
@@ -273,7 +348,7 @@ fn marketplace_limits_signed_discovery() -> Result<()> {
     // A publisher's clock may run ahead. A day-old notice is renewed, not lost.
     let mut early = cache.0[0].clone().payload;
     early.published_at = now_ts() + 60;
-    let early = serde_json::to_string(&sign_capsule_announcement(&key, early)?)?;
+    let early = serde_json::to_string(&sign_capsule_announcement(key.signing_key(), early)?)?;
     MarketplaceCapsuleDiscovery::default().receive(&early)?;
     let mut old = cache.0[0].clone().payload;
     old.published_at = now_ts() - 86400;
@@ -284,10 +359,10 @@ fn marketplace_limits_signed_discovery() -> Result<()> {
         signature,
     };
     assert_eq!(code(verify_capsule_announcement(&old)), "offer_ended");
-    verify_capsule_announcement(&renew_notice(&key, old.clone())?)?;
+    verify_capsule_announcement(&renew_notice(key.signing_key(), old.clone())?)?;
     let other = tempfile::tempdir()?;
     let other = publisher_key::open_publisher_key(other.path())?;
-    assert!(renew_notice(&other, old).is_err());
+    assert!(renew_notice(other.signing_key(), old).is_err());
     assert_eq!(code(cache.receive(&ninth)), "discovery_full");
     let mut other = cache.0[0].clone();
     other.payload.publisher_did = "other".into();
@@ -320,6 +395,34 @@ fn marketplace_limits_signed_discovery() -> Result<()> {
     Ok(())
 }
 
+/// A publisher has an app and a WebSpace of one name. Each keeps its own notice.
+#[cfg(all(test, unix))]
+#[test]
+fn an_app_and_a_webspace_of_one_name_do_not_replace_each_other() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let key = publisher_key::open_publisher_key(home.path())?;
+    let app = offer_for_test(&key).payload;
+    let mut space = app.clone();
+    space.version = "1.0.0".into();
+    space.published_at += 1;
+    space.webspace = Some(serde_json::from_value(json!({"about": {
+        "schema": "elastos.webspace/v1", "name": app.name, "title": "Notes",
+        "about": "Keeps notes.", "everybody": ["read"],
+        "places": [{"name": "shelf", "kind": "folder", "title": "Shelf", "rules": ""}]}}))?);
+    let mut found = MarketplaceCapsuleDiscovery::default();
+    for one in [&app, &space] {
+        let signed = sign_capsule_announcement(key.signing_key(), one.clone())?;
+        found.receive(&serde_json::to_string(&signed)?)?;
+    }
+    let kinds: Vec<_> = found
+        .entries()
+        .iter()
+        .map(|n| n.payload.webspace.is_some())
+        .collect();
+    assert_eq!(kinds, [false, true]);
+    Ok(())
+}
+
 /// An offer names its app as an app may be named, so Marketplace shows no other.
 #[cfg(all(test, unix))]
 #[test]
@@ -331,8 +434,8 @@ fn an_offer_has_a_name_that_an_app_may_have() -> Result<()> {
             "publisher_fingerprint":key.fingerprint(), "holder_did":key.did(), "published_at":now_ts(),
             "bundle_cid":crate::bundle_admission::tests::CID_A, "detached_signature":"sample",
             "name":name, "version":"1", "description":null, "asks":[],
-            "bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT}))?;
-        sign_capsule_announcement(&key, listing)
+            "wit_interfaces":elastos_common::app_interfaces()}))?;
+        sign_capsule_announcement(key.signing_key(), listing)
     };
     offer("notes.2_a-b")?;
     for name in ["Notes, the best one", "notes\n", "-notes", &"n".repeat(65)] {

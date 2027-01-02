@@ -46,11 +46,11 @@ second dispatch path.
 
 | Resource | Operations and input | Result/ownership |
 | --- | --- | --- |
-| `elastos://browser/page` | Open with `BrowserOpenRequest`: URL, optional reason, selected Engine/Exit IDs, Browser instance, viewport, the time zone and languages of the person's device, display mode, isolation guarantee, and async preference. Navigate and input use the exact acquired page. | Open result, pending open handle, page status, and terminal outcome. Runtime derives principal, session, profile and provider route from authority. |
-| `elastos://browser/display` | Attach to an acquired page; signaling uses `BrowserWebrtcSignalRequest` with display attachment, offer/answer/candidate/end-of-candidates, channel and bounded signaling data. | A page-bound `elastos.browser.display-session/v1`; WebRTC product media and authorized input. |
-| `elastos://browser/exit` | Select an admitted Exit offer for the next launch. Current open input carries `remote_exit_id`; omission selects the local Exit policy. | The launch lifecycle records the exact Exit identity. Net validates destination policy and Exit owns stream execution. |
-| `elastos://browser/profile` | Inspect the projected profile facts and explicitly reset an idle profile. | Principal-owned profile state, separate from package and page lifetime. Reset requires the owning authority and closed pages. |
-| `elastos://browser/wallet-bridge` | Request a website operation through the current page's origin and Runtime authority. | Wallet/Inbox owns account and signing approval. Browser receives the permitted outcome. |
+| `localhost://browser/page` | Open with `BrowserOpenRequest`: URL, optional reason, selected Engine/Exit IDs, Browser instance, viewport, the time zone and languages of the person's device, display mode, isolation guarantee, and async preference. Navigate and input use the exact acquired page. | Open result, pending open handle, page status, and terminal outcome. Runtime derives principal, session, profile and provider route from authority. |
+| `localhost://browser/display` | Attach to an acquired page; signaling uses `BrowserWebrtcSignalRequest` with display attachment, offer/answer/candidate/end-of-candidates, channel and bounded signaling data. | A page-bound `elastos.browser.display-session/v1`; WebRTC product media and authorized input. |
+| `localhost://browser/exit` | Select an admitted Exit offer for the next launch. Current open input carries `remote_exit_id`; omission selects the local Exit policy. | The launch lifecycle records the exact Exit identity. Net validates destination policy and Exit owns stream execution. |
+| `localhost://browser/profile` | Inspect the projected profile facts and explicitly reset an idle profile. | Principal-owned profile state, separate from package and page lifetime. Reset requires the owning authority and closed pages. |
+| `localhost://browser/wallet-bridge` | Request a website operation through the current page's origin and Runtime authority. | Wallet/Inbox owns account and signing approval. Browser receives the permitted outcome. |
 | Runtime session/open ownership | Observe pending open; heartbeat an acquired page; close with `BrowserPageCloseRequest`, exact cleanup ID and Browser instance. | Runtime owns acquisition, renewal, cancellation settlement, close, and orphan cleanup. |
 
 An operator request cannot contain a principal, provider route, profile disk
@@ -93,6 +93,48 @@ Runtime sends that descriptor only to its selected Engine adapter. Public
 profile projection keeps the authorized resource identity and protection facts.
 Remote profile migration requires its own granted transfer and compatible
 format; sending a local filesystem path to an arbitrary peer is not migration.
+
+## Tabs and downloads
+
+One Engine session can hold up to 20 tabs in one Chromium window. The person sees
+the tab in front, and input, inspection and page status go to that tab. A session
+has its single page until Home sends the input event `{"type":"tabs","command":"on"}`.
+An Engine without tabs answers `accepted: false`, and Home goes on with one page.
+This is a capability of the Engine, so protocol 2.1 stays as it is.
+
+| Input event | Fields | Effect |
+| --- | --- | --- |
+| `tabs` `on` | | One window with tabs replaces the start window. New pages of websites become tabs |
+| `tabs` `new` | `url?` | A tab in front. The answer names it in `tab` |
+| `tabs` `show`, `close` | `tab` | The last tab leaves an empty one, also when its website closes it |
+| `tabs` `navigate`, `back`, `forward`, `reload`, `stop` | `tab?`, `url` | Returns at once; `tabs` in the page status says how far it is |
+| `tabs` `refuse_file` | `request_id` | Turns down a website's wish for a file |
+| `file_upload` | `request_id`, `file_name`, `mime_type`, `content_base64` | Gives the website the file that it asked for |
+| `file_part` | the fields of `file_upload`, `from`, `size` | One part of such a file, in their order. The last one gives the website the whole file, as `file_upload` does |
+| `tabs` `seen` | | Clears `notice` |
+| `download` `read` | `id`, `from`, `max` (at most 512 KiB) | One part of a complete download, as base64 |
+| `download` `drop` | `id` | Ends the download and deletes its bytes |
+
+A refusal is `accepted: false` with a stable `code`; the session goes on. With tabs,
+the page status has `tabs` (`elastos.browser.tabs/v1`): the tab in front, each tab's
+address, title, loading and failure state, the downloads and a notice. An address
+always comes from Chromium. Every tab has the time zone and the languages that came
+with the request to open the page. Without them a website sees those of the machine
+that Browser runs on. One gap is known: a window that a website opens itself writes
+numbers and dates in the language of that machine. A download has at most 100 MiB, all together 300 MiB,
+and stays in the guest until Home has read it. Closing the session deletes it.
+
+A website's wish for a file stands in `file_chooser` of the page status, for the tab
+in front. The Engine gives it a `request_id` that no other tab and no other session
+has (`file-chooser:` and at most 32 small letters or digits), and the `address` of the
+page at that moment, or of the part of the page that asked. The address begins with
+`http://` or `https://`; it is null when nobody can name the one that asks. The wish
+ends with the document that asked. A file or a refusal with any other `request_id`
+than the one in front is refused. Home gives a file whole to the Engine of this
+computer. To another computer a message has at most 256 KiB, so a file above 180 KiB
+goes there in parts of 128 KiB. An Engine without `file_part` answers the first one
+with `accepted: false`, and the person reads which files it takes. Home shows only a wish with a proper `request_id`
+and `address`. Any other gets no file, and the person reads why.
 
 ## Engine capability discovery and selection
 

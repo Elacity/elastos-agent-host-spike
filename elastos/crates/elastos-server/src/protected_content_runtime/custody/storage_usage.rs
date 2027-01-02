@@ -1,6 +1,6 @@
 use super::*;
 
-/// Plan B POOL-MINT: the one host storage account (Anders #388): the bytes
+/// Plan B POOL-MINT: the one host storage account (#388): the bytes
 /// of other parties' custody data this host keeps, across every pool it
 /// serves: every root's share store, the shares a stopped pool's set-aside
 /// root still retains (`pools/*.stopped-*`, PM-F3), the copies of its

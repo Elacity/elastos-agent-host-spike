@@ -878,6 +878,67 @@ fn test_market_catalog_expands_exponent_prices() {
     assert_eq!(items[0].access_state, "price_unavailable");
 }
 
+/// A short text can name a number with a billion digits. It is no price, and
+/// Home does not write it out. The largest price of a chain still reads.
+#[test]
+fn test_market_catalog_writes_out_no_endless_price() {
+    let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    let read = |price: &str, listed: bool| {
+        let mut row = json!({
+            "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
+            "hexTokenID": "0x7", "paymentToken": usdc
+        });
+        if listed {
+            let one = json!({ "price": price, "quantity": 1, "payToken": usdc });
+            row["operative"] = json!({ "access": { "listings": [one] } });
+        } else {
+            row["price"] = json!(price);
+        }
+        let payload = json!({ "data": { "result": { "data": [row] } } });
+        market_catalog_from_payload(&payload, &[(usdc.to_string(), 6u8)])
+            .unwrap()
+            .remove(0)
+    };
+    // The small ones come first, so a Home without the bound fails there.
+    for price in [
+        "1e79",
+        "1e100",
+        "1e1000000000",
+        "1e-1000000000",
+        "1e2147483647",
+        "1e-2147483648",
+    ] {
+        for listed in [true, false] {
+            let item = read(price, listed);
+            assert_eq!(item.price, "", "{price} {listed}");
+            assert_eq!(item.access_state, "price_unavailable", "{price} {listed}");
+        }
+    }
+    assert_eq!(
+        read("1.157e77", true).price,
+        format!("1157{}", "0".repeat(74))
+    );
+}
+
+/// A page is as long as it was asked for, whatever the index sends.
+#[test]
+fn test_directory_takes_no_more_rows_than_it_asked_for() {
+    let rows = |field: &str, count: u32| {
+        let row = |number: u32| json!({ field: format!("0x{number:040x}"), "hexTokenID": "0x7" });
+        let rows: Vec<_> = (1..=count).map(row).collect();
+        json!({ "data": { "result": { "data": rows } } })
+    };
+    let page = MARKET_CATALOG_PAGE_LIMIT;
+    let items = market_catalog_from_payload(&rows("contractAddress", page + 1), &[]).unwrap();
+    assert_eq!(items.len(), page as usize);
+    let page = MARKET_CHANNELS_PAGE_LIMIT;
+    let channels = market_channels_from_directory_payload(&rows("address", page + 1)).unwrap();
+    assert_eq!(channels.len(), page as usize);
+    let page = CREATOR_CHANNELS_PAGE_LIMIT;
+    let channels = creator_channels_from_directory_payload(&rows("address", page + 1)).unwrap();
+    assert_eq!(channels.len(), page as usize);
+}
+
 /// An item is something to buy until this Home holds a listing for it, and
 /// the join that decides is made on the names the chain uses.
 #[test]
@@ -960,6 +1021,31 @@ fn stab_04_the_catalog_join_names_the_kind_of_a_held_mint() {
     assert_eq!(items[0].content_kind, "media");
     let serialized = serde_json::to_value(&items[0]).unwrap();
     assert_eq!(serialized["contentKind"], "media", "{serialized}");
+    // Somebody else here can buy it under that mint, and that goes by the
+    // terms of its listing. The row names them, whatever the index says.
+    let mut theirs = vec![held(&record.package.token_id), held("0x9")];
+    theirs[0].price = "77".to_string();
+    theirs[1].price = "77".to_string();
+    mark_held_market_catalog_items(
+        &data_dir,
+        "person:local:stab-04-buyer",
+        Some(record.package.chain_namespace.as_str()),
+        &mut theirs,
+    );
+    let row = &theirs[0];
+    assert_eq!(
+        (&row.mint_id, row.access_state.as_str()),
+        (&record.package.mint_id, "available")
+    );
+    assert_eq!(
+        (&*row.price, &row.pay_token, &row.seller_address),
+        (
+            "5",
+            &record.package.pay_token,
+            &record.package.seller_address
+        )
+    );
+    assert_eq!(theirs[1].price, "77");
     // An item this Home holds nothing for names no kind at all.
     assert!(items[1].content_kind.is_empty());
     let serialized = serde_json::to_string(&items[1]).unwrap();
@@ -1054,6 +1140,35 @@ fn test_only_one_place_reads_a_graphql_answer() {
     );
 }
 
+/// `gateway_catalog_service` is not compiled on every system. A test that
+/// calls it, and the function that only it calls, are left out with it, or
+/// Home and its tests do not compile there.
+#[test]
+fn test_what_needs_the_catalog_service_is_compiled_only_with_it() {
+    let gate = r#"#[cfg(any(target_os = "macos", target_os = "linux"))]"#;
+    let other = r#"#[cfg(any(target_os = "linux", target_os = "macos"))]"#;
+    let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    let mut files = vec![api.join("gateway_marketplace_directory.rs")];
+    let tests = std::fs::read_dir(api.join("gateway_tests")).unwrap();
+    files.extend(tests.map(|entry| entry.unwrap().path()));
+    files.retain(|path| path.extension().is_some_and(|kind| kind == "rs"));
+    let mut found = 0;
+    for path in files {
+        let source = std::fs::read_to_string(&path).unwrap();
+        // One piece for each function, with what stands above it.
+        for item in source.split("\n}\n") {
+            if item.contains("gateway_catalog_service::")
+                || item.contains("fn market_purchases_without_a_copy(")
+            {
+                found += 1;
+                let gated = item.contains(gate) || item.contains(other);
+                assert!(gated, "{}: {item}", path.display());
+            }
+        }
+    }
+    assert!(found > 5, "only {found} callers were found");
+}
+
 /// The index states a price in two different scales, and they must not be
 /// treated as one.
 ///
@@ -1099,6 +1214,51 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
     let items = market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc).unwrap();
     assert_eq!(items[0].price, "");
     assert_eq!(items[0].access_state, "price_unavailable");
+}
+
+/// A card is about an offer that stands: the first seller with a copy left,
+/// and a price in the coin that it was named in.
+#[test]
+fn test_market_catalog_takes_one_live_listing_with_its_own_coin() {
+    let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    let eth = "0x0000000000000000000000000000000000000000";
+    let coins = vec![(usdc.to_string(), 6u8), (eth.to_string(), 18u8)];
+    let (first, second) = (
+        "0x00000000000000000000000000000000000000a1",
+        "0x00000000000000000000000000000000000000a2",
+    );
+    let read = |listings: serde_json::Value| {
+        let payload = json!({ "data": { "result": { "data": [{
+            "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
+            "hexTokenID": "0x7",
+            "paymentToken": eth,
+            "price": 0.5,
+            "operative": { "access": { "listings": listings } }
+        }] } } });
+        market_catalog_from_payload(&payload, &coins)
+            .unwrap()
+            .remove(0)
+    };
+    let sold_out = json!({ "seller": first, "price": 200000, "quantity": 0, "payToken": usdc });
+    let live = json!({ "seller": second, "price": 300000, "quantity": 3, "payToken": usdc });
+    let item = read(json!([sold_out.clone(), live]));
+    assert_eq!((item.quantity, &*item.seller_address), (3, second));
+    assert_eq!((&*item.price, &*item.pay_token), ("300000", usdc));
+    // Nobody has one left, and the card says that.
+    let item = read(json!([sold_out]));
+    assert_eq!((item.quantity, &*item.seller_address), (0, first));
+    assert_eq!((&*item.price, &*item.pay_token), ("200000", usdc));
+
+    // A price or a coin that cannot be read: both come from the headline.
+    let headline = ("500000000000000000", eth);
+    for (price, coin) in [
+        (json!(0.2), json!(usdc)),
+        (json!(200000), serde_json::Value::Null),
+    ] {
+        let one = json!({ "seller": first, "price": price, "quantity": 1, "payToken": coin });
+        let item = read(json!([one]));
+        assert_eq!((&*item.price, &*item.pay_token), headline, "{one}");
+    }
 }
 
 /// What the directory test server does with one accepted connection.
@@ -1345,6 +1505,103 @@ async fn test_directory_retries_once_after_a_transport_error() {
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+/// Explore is empty for as long as the index needs. A page that only opens
+/// again gets the last list for five minutes, by the clock and by the time that
+/// Home counts itself; whoever refreshes is answered by the index.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_a_page_that_opens_again_gets_the_kept_market() {
+    let env = super::listing_object::ListingEnv::new(
+        super::listing_object::ListingChainFixture {
+            mint_source_unavailable: true,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+    let dir = env.state.data_dir.clone();
+    MARKET_DIRECTORY
+        .store_policy(&dir, "principal-directory-test", 1)
+        .unwrap();
+    let index = MARKET_DIRECTORY.endpoint();
+    let read = async |path: &str| {
+        let request = test_browser_request("localhost:61180", "null")
+            .uri(path)
+            .header("x-elastos-home-token", &env.token)
+            .body(Body::empty());
+        let answer = env.app.clone().oneshot(request.unwrap()).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        serde_json::from_slice::<serde_json::Value>(&body.unwrap()).unwrap()
+    };
+    let host = url::Url::parse(&index)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_owned();
+    let allow = |host: &str| {
+        crate::carrier_www::set_policy(&dir, true, Some(vec![host.into()])).unwrap();
+    };
+    allow(&host);
+    let now = now_ts();
+    let ledger = "0x1431cf1924654df027d9d7184a9e721b42a10ce4";
+    let row = json!({ "contractAddress": ledger, "hexTokenID": "0x7" });
+    let row = json!({ "data": { "result": { "data": [row] } } });
+    let one = market_catalog_from_payload(&row, &[]).unwrap();
+    keep_market_catalog(&dir, &[], &index, DirectoryRead::now(now - 60), &one);
+    let kept = |now| kept_market_catalog(&dir, &[], &index, now);
+    let coin = [("0xc0".to_string(), 6)];
+    assert!(kept(now + 240).is_some());
+    assert!(kept(now + 241).is_none(), "older than five minutes");
+    assert!(kept(now - 61).is_none(), "the clock was put back");
+    assert!(kept_market_catalog(&dir, &coin, &index, now).is_none());
+    assert!(kept_market_catalog(&dir, &[], "https://other.example", now).is_none());
+    let old = DirectoryRead {
+        as_of: now,
+        at: std::time::Instant::now() - std::time::Duration::from_secs(302),
+    };
+    assert!(!old.is_recent(now), "the clock stood still");
+
+    let answer = read("/api/apps/marketplace/items?kept=1").await;
+    assert_eq!(answer["items"][0]["ledger"], ledger, "{answer}");
+    assert_eq!(answer["asOf"], now - 60);
+    // The page counts on from here, so its list does not get five minutes more.
+    let age = answer["ageSecs"].as_u64().unwrap_or_default();
+    assert!((60..120).contains(&age), "{answer}");
+    // Home's service gives an app the same, and only what it asks for.
+    let who = &env.authority;
+    let person = HomeLaunchTokenContext::for_test(
+        who.principal_id.clone(),
+        who.session_id.clone(),
+        Some(who.proof_binding_id.clone()),
+        who.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    let service =
+        |asked| super::gateway_catalog_service::answer(&env.state, &person, "items", asked, None);
+    let told = service(json!({"kept": true})).await.unwrap();
+    assert_eq!(told["items"][0]["ledger"], ledger, "{told}");
+    let age = told["age"].as_u64().unwrap_or_default();
+    assert!((60..120).contains(&age), "{told}");
+    // The owner took the address of the index away. A new read fails before it
+    // leaves, and nobody sees what an earlier one brought.
+    allow("other.example");
+    assert!(kept(now).is_none(), "the address is not allowed any more");
+    let answer = read("/api/apps/marketplace/items?kept=1").await;
+    assert_eq!(answer["items"], json!([]), "{answer}");
+    let answer = read("/api/apps/marketplace/items").await;
+    assert_eq!(answer["unavailable"], true, "{answer}");
+    let told = service(json!({})).await;
+    assert!(told.is_err() || told.unwrap()["items"] == json!([]));
+    // A read that failed took nothing away.
+    allow(&host);
+    assert!(kept(now).is_some());
+    // A read that began earlier and ends later does not replace it.
+    keep_market_catalog(&dir, &[], &index, old, &[]);
+    assert_eq!(kept(now).unwrap().1.len(), 1);
+    std::fs::remove_file(MARKET_DIRECTORY.policy_path(&dir).unwrap()).unwrap();
+    assert!(kept(now).is_none(), "the approval is gone");
+}
+
 /// R49: two transport failures in a row are the catalog's existing
 /// unavailable answer -- no items, a note, and no approval asked for -- and
 /// never a third request. A connection refused is a transport error too.
@@ -1404,6 +1661,42 @@ async fn test_directory_does_not_retry_an_http_error_status() {
         assert!(error.to_string().contains(&status.to_string()), "{error}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+/// Home reads an answer from outside only up to a bound, a good one and an
+/// error alike, and says so instead of showing half a list.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_page_reads_end_at_a_bound() {
+    let padded = |body: &str, length: usize| -> &'static str {
+        let filled = body.to_owned() + &" ".repeat(length - body.len());
+        Box::leak(filled.into_boxed_str())
+    };
+    let dir = approved_market_directory();
+    let limits = OnchainDirectoryTimeouts::DEFAULT;
+    let most = OUTSIDE_ANSWER_MAX_BYTES;
+    for (status, length, said) in [
+        (200, most, None),
+        (200, most + 1, Some("more than Home reads")),
+        (503, most + 1, Some("503")),
+    ] {
+        let body = padded(DIRECTORY_CATALOG_ANSWER, length);
+        let (index, _) = spawn_directory_server(vec![DirectoryReply::Answer(status, body)]).await;
+        let read = fetch_market_catalog_at(dir.path(), &[], &index, limits).await;
+        let quote = padded(r#"{"bitcoin":{"usd":67800.12}}"#, length);
+        let (prices, _) = spawn_directory_server(vec![DirectoryReply::Answer(status, quote)]).await;
+        let quotes = fetch_wallet_prices_at(dir.path(), 1, &prices).await;
+        let ends = [read.map(drop), quotes.map(drop)];
+        for end in ends.map(|end| end.err().map(|error| error.to_string())) {
+            match said {
+                None => assert_eq!(end, None, "{status} {length}"),
+                Some(said) => {
+                    let end = end.expect("this answer is refused");
+                    assert!(end.contains(said) && end.len() < 1_000, "{status}: {end}");
+                }
+            }
+        }
     }
 }
 

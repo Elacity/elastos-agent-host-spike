@@ -10,6 +10,7 @@ import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA } from "../capsules/home/browser/re
 import { resolve } from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
+import { spoken } from "./words.mjs";
 
 // Import the new dependency itself; the existing passkey VM exercises the full auth file.
 const previousDocument = globalThis.document;
@@ -25,7 +26,7 @@ if (previousWindow === undefined) delete globalThis.window;
 else globalThis.window = previousWindow;
 
 const authFile = new URL("../capsules/home/browser/shell-auth.js", import.meta.url).href;
-const source = readFileSync(new URL(authFile), "utf8")
+const source = spoken(readFileSync(new URL(authFile), "utf8"))
   .replace(/^import "\.\/yes-no-sheet\.js[^"]*";\n/m, "")
   .replace(/^import\s*\{[\s\S]*?\}\s*from\s*"[^"]+";\n/gm, "")
   .replace(/export /g, "");
@@ -39,6 +40,8 @@ function stagedKit(kind, hasProfile) {
     principal_id: "fixture", localhost_root: "localhost://fixture", bytes: 64_000_000,
     sha256: "a".repeat(64), filename: "a".repeat(64) + ".json", capability: "c".repeat(64) };
 }
+// What a person reads when an answer of Home did not come.
+const SILENT = /Home is not responding\. If it is not running/;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 // The check of a kit's bytes ends on another thread, so this waits for the button.
@@ -122,6 +125,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
       setHomeAuthorityToken(value) {authorityToken=value||"";}, getHomeAuthorityToken() {return authorityToken;}, clearHomeAuthorityToken() {authorityToken="";},
       async openHomeKeysForRecovery() { requests.push({ path: "home-keys" }); },
       homeLockStatus: () => context.fetchJson("/api/auth/home/lock-status"),
+      homeLockKnown() {}, onHomeLock() {},
       async fetchJson(path, options = {}) {
         requests.push({ path, options });
         if (path.startsWith("/api/auth/owner-recovery/")) {
@@ -248,7 +252,7 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   f.afterBegin(() => { home.element("#home-unlock-name").value = "Changed after begin"; });
   home.element("#home-unlock-primary").emit("click");
   await settle(home);
-  assert.match(home.element("#home-unlock-status").textContent, /response lost/);
+  assert.match(home.element("#home-unlock-status").textContent, SILENT);
   assert.equal(f.creates(), 1);
   const saved = f.values.get(key);
   const completion = f.requests.find(endedSetup).options.body;
@@ -295,7 +299,7 @@ async function guestBeginsAnew(f) {
   const home = f.reload(), before = f.requests.filter(beganSetup).length;
   await home.show();
   assert.equal(home.element("#home-unlock-title").textContent, "Create guest account");
-  assert.match(home.element("#home-unlock-status").textContent, /create a new guest account\. Ask an admin .* import your Recovery Kit in System\.$/);
+  assert.match(home.element("#home-unlock-status").textContent, /create a new guest account\. Ask an admin .* import your Recovery Kit in This Home\.$/);
   assert.equal(home.element("#home-unlock-primary").textContent, "Continue");
   assert.equal(home.element("#home-unlock-secondary").textContent, "Back to sign in");
   assert.equal(home.element("#home-recovery-kit").hidden, true);
@@ -375,7 +379,7 @@ for (const guest of [false, true]) for (const status of [undefined, 403, 500]) {
   const f = fixture({ guest }), home = f.reload();
   await home.show(); await home.choose();
   f.afterBegin(() => { const error = Error("begin reply unavailable"); error.status = status; throw error; });
-  await assert.rejects(home.api.runPasskeyCreate(), /begin reply unavailable/);
+  await assert.rejects(home.api.runPasskeyCreate(), status ? /begin reply unavailable/ : SILENT);
   const pending = JSON.parse(f.values.get(key));
   const beforeRetryWrites = f.writes.length;
   f.advance(600000); f.afterBegin(() => {}); f.response("ok");
@@ -407,7 +411,7 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   f.advance(2 * back);
   let home = f.reload();
   await home.show(); await home.choose();
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   const until = JSON.parse(f.values.get(key)).expires_at;
   f.advance(-back);
   if (guest && purpose === "recover") { await guestBeginsAnew(f); continue; }
@@ -415,7 +419,7 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   assert.equal(home.element("#home-unlock-title").textContent, "Resume setup",
     `the clock went back before a reload: ${home.element("#home-unlock-status").textContent}`);
   if (purpose === "recover") await home.selectKit();
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   assert(JSON.parse(f.values.get(key)).expires_at < until, "the clock made the saved attempt last longer");
   f.response("ok");
   if (purpose === "recover") await home.selectKit();
@@ -440,7 +444,7 @@ for (const raw of ["{", "x".repeat(65537), JSON.stringify({ schema: key, home_to
 {
   const f = fixture(), home = f.reload();
   await home.show(); await home.choose();
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   const saved = f.values.get(key);
   f.advance(12 * 60 * 60 * 1000 + 1);
   const next = f.reload(); await next.show();
@@ -471,14 +475,14 @@ for (const guest of [false, true]) for (const [name, reason] of [["NotAllowedErr
   assert.equal(pending.response, null);
   assert.equal(f.requests.filter(endedSetup).length, 0);
   f.afterCreate(() => {});
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   assert.equal(f.creates(), 2);
   assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1);
 }
 {
   const f = fixture(), home = f.reload();
   await home.show(); await home.choose();
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   const pending = JSON.parse(f.values.get(key));
   pending.response = null;
   f.values.set(key, JSON.stringify(pending));
@@ -502,7 +506,7 @@ for (const guest of [false, true]) for (const [name, reason] of [["NotAllowedErr
 for (const field of ["ceremony", "id", "rawId", "clientDataJson", "attestationObject", "name", "c1-start", "c1-end", "extra", "transports", "attachment"]) {
   const f = fixture(), home = f.reload();
   await home.show(); await home.choose();
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   const pending = JSON.parse(f.values.get(key));
   if (field === "transports") pending.response.response.transports = Array(9).fill("hybrid");
   else if (field === "attachment") pending.response.authenticatorAttachment = "x".repeat(65);
@@ -555,7 +559,7 @@ for (const stage of ["before-begin", "after-create"]) {
   assert.equal(f.creates(), stage === "before-begin" ? 0 : 1);
   assert.equal(f.requests.filter(endedSetup).length, 0);
   f.setWriteFailure(false); f.afterCreate(() => {});
-  await assert.rejects(home.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(home.api.runPasskeyCreate(), SILENT);
   assert.equal(f.creates(), 1);
 }
 {
@@ -667,7 +671,7 @@ for (const stage of ["before-begin", "after-create"]) {
   await home.show(); await home.choose();
   f.afterCreate(() => { const error = Error("Passkey cancelled"); error.name = "NotAllowedError"; throw error; });
   await assert.rejects(home.api.runPasskeyCreate(), /Passkey check was cancelled/);
-  assert.equal(home.element("#home-unlock-primary").textContent, "Choose Recovery Kit");
+  assert.equal(home.element("#home-unlock-primary").textContent, "Continue with passkey", "the chosen kit stays");
   assert.equal(f.requests.filter(r => r.path === "/api/auth/recovery/full-import").length, 0);
   assert.equal(home.opened(), null);
 }
@@ -773,7 +777,7 @@ for (const outcome of ["accepted", "rejected", "password", "staged plain", "stag
 }
 
 // Execute the host's actual boot and unlock callback with effects recorded.
-const hostSource = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
+const hostSource = spoken(readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8"));
 const section = (text, start, end) => {
   const a = text.indexOf(start), b = text.indexOf(end, a);
   assert.ok(a >= 0 && b > a);
@@ -782,7 +786,7 @@ const section = (text, start, end) => {
 {
   const f = fixture({ purpose: "recover" }), page = f.reload();
   await page.show(); await page.choose();
-  await assert.rejects(page.api.runPasskeyCreate(), /response lost/);
+  await assert.rejects(page.api.runPasskeyCreate(), SILENT);
   const pending = f.values.get(key);
   const calls = [];
   let unlock, currentAccount = "different-signed-in-account";
@@ -797,7 +801,7 @@ const section = (text, start, end) => {
       assert.equal(path, "/api/apps/home/runtime/ensure"); calls.push("ensure");
     },
     hideHomeUnlock() { calls.push("hide"); }, startShellTimers() {}, startHomeCliMintWatch() {},
-    async offerHomeKeys() {},
+    async offerHomeKeys() {}, async openAskedSettings() {},
     homeHostLocked: false, homeShellRootMounted: () => true, showShellHostRecovery() {},
     renewHomeLockAbort() {}, homeLockSignal: () => undefined,
     enterHostAuthGate() {}, currentSignedProfileDisplayName: () => "", hideHostBootMask() {},
@@ -837,7 +841,7 @@ const section = (text, start, end) => {
     { target: "system", options: { query: { settings: "security", recovery: "import" } } });
 }
 {
-  const systemSource = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+  const systemSource = spoken(readFileSync(new URL("../capsules/home/browser/settings/system.js", import.meta.url), "utf8"));
   const focused = [];
   const context = vm.createContext({ requestedSettingsActionFocused: false, requestedSettingsTab: "security",
     readQueryParam: () => "import", readText: value => value,
@@ -887,13 +891,17 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
     await page.route("**/*", async route => {
       const url = new URL(route.request().url());
       assert.equal(url.origin, "https://home-enrollment.test");
-      if (url.pathname === "/apps/home-gui/wallpaper.webp") {
-        return route.fulfill({ contentType: "image/webp", body: readFileSync(new URL("../capsules/home-gui/browser/wallpaper.webp", import.meta.url)) });
+      if (url.pathname === "/apps/home/gui/wallpaper.webp") {
+        return route.fulfill({ contentType: "image/webp", body: readFileSync(new URL("../capsules/home/browser/gui/wallpaper.webp", import.meta.url)) });
       }
       if (url.pathname === "/api/auth/passkey/status") {
         assert.equal(route.request().method(), "GET");
         statusRequests.push(url.pathname);
         return route.fulfill({ json: { registered, guest_registration_enabled: false } });
+      }
+      // The page asks these two while its files are on their way. Nobody is signed in yet.
+      if (["POST /api/auth/sessions/refresh", "GET /api/apps/home/summary"].includes(`${route.request().method()} ${url.pathname}`)) {
+        return route.fulfill({ status: 401, json: { error: "no session" } });
       }
       if (url.pathname === "/api/auth/home/lock-status") {
         assert.equal(route.request().method(), "GET");
@@ -991,11 +999,7 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
           name: "fixture.reference.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(ref)),
         });
         const note = page.locator("#home-unlock-status");
-        if (kind === "bundle" && !hasProfile) {
-          await note.filter({ hasText: "Choose a newer kit that includes your Profile." }).waitFor();
-          assert(await page.getByRole("button", { name: "Choose Recovery Kit", exact: true }).isVisible());
-          continue;
-        }
+        // The owner's Profile is still on this Home, so an old kit without one is enough here.
         await note.filter({ hasText: kind === "package" ? "Enter its password" : "recover this account" }).waitFor();
         assert((await note.textContent()).includes("Local archive reference selected."));
         assert(!(await note.textContent()).includes(ref.capability));

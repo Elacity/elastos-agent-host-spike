@@ -129,7 +129,7 @@ def stage(args):
     built = args.runtime.resolve()
     provider = args.provider.resolve()
     did = args.did.resolve()
-    shell_bin = args.shell.resolve()
+    worker_bin = args.worker.resolve()
     wasm_src = args.wasm.resolve()
     manifest_src = args.manifest.resolve()
     home.mkdir(parents=True, exist_ok=True)
@@ -151,7 +151,7 @@ def stage(args):
 
     provider_dest = install_bin(provider, "localhost-provider")
     did_dest = install_bin(did, "did-provider")
-    shell_dest = install_bin(shell_bin, "shell")
+    worker_dest = install_bin(worker_bin, "elastos-component-worker")
 
     model_dest = install_bin(args.model_provider.resolve(), "model-provider") if args.model_provider else None
     if model_dest:
@@ -161,7 +161,7 @@ def stage(args):
         chmod(data / "providers", 0o700)
         chmod(model_root, 0o700)
         config = {"offers": [{
-            "id": "model:hosted-f574ed93bde0d6ba918744f8261a6d28", "title": "Sparks DeepSeek", "operation": "text.generate",
+            "id": "model:hosted-f574ed93bde0d6ba918744f8261a6d28", "title": "Fixture text model", "operation": "text.generate",
             "input_modalities": ["text/plain"], "output_modalities": ["text/plain"], "enabled": True,
             "policy": {"concurrency_limit": 1, "input_bytes_limit": 32768,
                        "inline_output_bytes_limit": 65536, "event_bytes_limit": 32768,
@@ -169,8 +169,8 @@ def stage(args):
                        "cancel_settlement_timeout_ms": 15000},
             "adapter": {"kind": "open_ai_compatible_text", "api_url": model_url,
                         "model": "deepseek-v4.1-flash", "hosted": {
-                            "backend_provider_label": "Sparks", "selection_mode": "pinned",
-                            "privacy_policy_ref": "operator://sparks", "terms_ref": "operator://sparks",
+                            "backend_provider_label": "Fixture provider", "selection_mode": "pinned",
+                            "privacy_policy_ref": "operator://fixture", "terms_ref": "operator://fixture",
                             "upstream_routing_fallback_assertion": "operator_asserted_disabled"}}
         }]}
         fixtures = {"openrouter_models_url": origin + "/v1/models",
@@ -212,7 +212,7 @@ def stage(args):
         wasm_size = (capsule / "agent-host.component.wasm").stat().st_size
         provider_hash = sha256(provider_dest)
         did_hash = sha256(did_dest)
-        shell_hash = sha256(shell_dest)
+        worker_hash = sha256(worker_dest)
 
         def file_component(name, digest, size, description, provides=None):
             entry = {
@@ -259,9 +259,9 @@ def stage(args):
                     "did-provider", did_hash, did_dest.stat().st_size,
                     "DID provider required by the managed Home runtime", "elastos://did/*",
                 ),
-                "shell": file_component(
-                    "shell", shell_hash, shell_dest.stat().st_size,
-                    "Shell binary required by the managed Home runtime",
+                "elastos-component-worker": file_component(
+                    "elastos-component-worker", worker_hash, worker_dest.stat().st_size,
+                    "Component worker for the installed apps",
                 ),
                 "agent-host": {
                     "version": "0.1.0",
@@ -279,7 +279,6 @@ def stage(args):
                 "home": ui_component("home"),
                 "system": ui_component("system"),
                 "inbox": ui_component("inbox"),
-                "home-gui": ui_component("home-gui"),
             },
             "capsules": {
                 "agent-host": {
@@ -351,7 +350,7 @@ def stage(args):
             "runtime_sha256": sha256(runtime),
             "provider_sha256": provider_hash,
             "did_sha256": did_hash,
-            "shell_sha256": shell_hash,
+            "worker_sha256": worker_hash,
             "wasm_sha256": wasm_hash,
             "capsule_dir": str(capsule),
             "bundle_cid": cid,
@@ -388,7 +387,7 @@ def main():
     parser.add_argument("--model-provider", type=Path)
     parser.add_argument("--model-url")
     parser.add_argument("--did", type=Path, required=True)
-    parser.add_argument("--shell", type=Path, required=True)
+    parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--wasm", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./lib/home-desk-pretended.mjs";
 
 const moduleVersion = "home-sixth-1";
 const requests = [];
@@ -365,9 +366,9 @@ globalThis.fetch = async (url, init = {}) => {
         : undefined,
       active_shell: {
         schema: "elastos.home.active-shell/v1",
-        active: "home-gui",
+        active: "home-desk",
         candidates: reconnectSummary
-          ? [{ name: "home-gui", launchable: true, title: "Home GUI" }]
+          ? [{ name: "home-desk", launchable: true, title: "Home GUI" }]
           : [],
       },
       runtime: { version: runtimeVersion },
@@ -418,7 +419,7 @@ globalThis.fetch = async (url, init = {}) => {
       attach_kind: "iframe",
       route: target === "system"
         ? "/apps/system/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=surviving-system-token"
-        : "/apps/home-gui/#home_token=surviving-shell-token",
+        : "/apps/home/gui/#home_token=surviving-shell-token",
     });
   }
   if (String(url).startsWith("/api/apps/home/events?")) {
@@ -766,7 +767,7 @@ signedSummary = true;
 activeShellFrame.contentWindow = {
   postMessage(message, origin) { shellMessages.push({ message, origin }); },
 };
-const shellRoute = "/apps/home-gui/#home_token=surviving-shell-token";
+const shellRoute = "/apps/home/gui/#home_token=surviving-shell-token";
 shellState.activeShellRootTarget = "home-gui";
 shellState.activeShellRootRoute = shellRoute;
 activeShellRoot.dataset.target = "home-gui";
@@ -905,6 +906,8 @@ AbortSignal.any = nativeAbortAny;
 const reconnectDeadlines = requestDeadlines.slice(reconnectDeadlineStart);
 assert(reconnectDeadlines.length > 0 && reconnectDeadlines.every(delay => delay === 10_000),
   "Home reconnect requests lost their finite deadline", reconnectDeadlines);
+// The sign-in page still asks Home how to sign in. That question has its own end.
+await waitUntil(() => elementForSelector("#home-unlock-primary").disabled === false, "the sign-in page did not get its answer");
 assert(requestDeadlineTimers.size === 0, "closed event channel retained request deadlines");
 assert(
   fakeIdsPassedToClearImmediate.length === 0,

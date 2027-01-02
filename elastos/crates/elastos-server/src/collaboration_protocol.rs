@@ -14,11 +14,10 @@ use elastos_common::collaboration_protocol::{
     MAX_COLLABORATION_PAYLOAD_BYTES, MAX_COLLABORATION_PAYLOAD_TYPE_BYTES,
     MAX_COLLABORATION_SERVICE_BYTES,
 };
-use elastos_runtime::signature::SigningKey;
 
 use crate::crypto::{
-    decode_did_key, domain_separated_sign, encode_signing_key_did,
-    verify_domain_separated_signature, verify_signed_json_envelope_against_dids,
+    decode_did_key, sign_in_domain, verify_domain_separated_signature,
+    verify_signed_json_envelope_against_dids, DomainSigner,
 };
 
 pub(crate) const COLLABORATION_TRANSPORT_FRAME_SCHEMA_V1: &str =
@@ -115,24 +114,24 @@ pub(crate) fn authenticated_carrier_source_endpoint(
 }
 
 pub(crate) fn sign_collaboration_transport_frame(
-    signing_key: &SigningKey,
+    signing_key: &impl DomainSigner,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
     validate_transport_envelope_bytes(envelope_bytes)?;
     let payload = CollaborationTransportFramePayload {
         schema: COLLABORATION_TRANSPORT_FRAME_SCHEMA_V1.to_string(),
-        source_endpoint_did: encode_signing_key_did(signing_key),
+        source_endpoint_did: signing_key.signer_did(),
         envelope: std::str::from_utf8(envelope_bytes)
             .context("collaboration transport frame envelope is not UTF-8")?
             .to_string(),
     };
     let canonical_payload = serde_json::to_string(&payload)
         .context("collaboration transport frame is not canonical")?;
-    let (signature, signer_did) = domain_separated_sign(
+    let (signature, signer_did) = sign_in_domain(
         signing_key,
         COLLABORATION_TRANSPORT_FRAME_SIGNATURE_DOMAIN_V1,
         canonical_payload.as_bytes(),
-    );
+    )?;
     let frame = SignedCollaborationTransportFrame {
         payload,
         signature,
@@ -534,6 +533,7 @@ mod tests {
         VerifiedCollaborationNetworkProfile, COLLABORATION_NETWORK_PROFILE_SCHEMA,
         COLLABORATION_NETWORK_PROFILE_SIGNATURE_DOMAIN,
     };
+    use crate::crypto::encode_signing_key_did;
     use elastos_common::collaboration_protocol::{
         canonical_collaboration_acceptance_receipt_bytes, canonical_collaboration_message_bytes,
         CollaborationRecipient, SignedCollaborationAcceptanceReceipt,

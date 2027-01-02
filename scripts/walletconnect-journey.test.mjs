@@ -8,17 +8,18 @@ import {importProductSmokePlaywright,productSmokeLaunchOptions} from './product-
 import {afterBrowserSignal} from './lib/browser-smoke-ready.mjs';
 import {walletConnectRelayFixture} from './lib/walletconnect-relay-fixture.mjs';
 import {walletConnectMessages as messages} from '../capsules/wallet-walletconnect/browser/walletconnect-client.mjs';
-const permissionText = 'Allow WalletConnect to use the internet?';
-const turnedOff = 'Internet access for WalletConnect is off.';
+import { spoken } from "./words.mjs";
+const permissionText = 'Allow WalletConnect web access?';
+const turnedOff = 'Web access for WalletConnect is off.';
 // API and passkey responses are fixtures. All app markup, scripts, CSS and SDK are real.
 test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{timeout:240000},async t=>{
   let permissionPosts=0,holdApprovalList=false,releaseApprovalList,approvalListHeld,holdConnectionStatus=false,releaseConnectionStatus,connectionStatusHeld,drawnApprovals;
   let status='off',requestId=0,issuedAt=Math.floor(Date.now()/1000),passkeys=0,failSummary=false,keys={},verified=0,completions=0,approvalRequests=[];
   const consent=()=>({status,request:['requested','granted'].includes(status)?{id:String(requestId),issued_at:issuedAt,text:'Fixture consent'}:null});
   const actions=[];
-  const notification=()=>({id:'walletconnect-internet:permission',source_app:'wallet-walletconnect',kind:status==='requested'?'walletconnect_internet_request':'walletconnect_internet_decision',title:'WalletConnect internet access',body:status==='requested'
-    ? readFileSync('elastos/crates/elastos-server/src/api/gateway_walletconnect.rs','utf8').match(/const CONSENT: &str = "([^"]+)"/)[1]
-    : status==='granted'?'WalletConnect can use the internet.':'Internet access for WalletConnect is off.',read:status!=='requested',created_at:Math.floor(Date.now()/1000),severity:status==='requested'?'attention':'info',action_ref:['requested','granted'].includes(status)?{action_id:`walletconnect-internet-${status==='requested'?'allow':'turn-off'}:${requestId}`} : null});
+  const notification=()=>({id:'walletconnect-internet:permission',source_app:'wallet-walletconnect',kind:status==='requested'?'walletconnect_internet_request':'walletconnect_internet_decision',title:'WalletConnect web access',body:status==='requested'
+    ? spoken(readFileSync('elastos/crates/elastos-server/src/api/gateway_walletconnect.rs','utf8')).match(/const CONSENT: &str = "([^"]+)"/)[1]
+    : status==='granted'?'WalletConnect can use the internet.':'Web access for WalletConnect is off.',read:status!=='requested',created_at:Math.floor(Date.now()/1000),severity:status==='requested'?'attention':'info',action_ref:['requested','granted'].includes(status)?{action_id:`walletconnect-internet-${status==='requested'?'allow':'turn-off'}:${requestId}`} : null});
   const server=http.createServer(async(req,res)=>{
     const url=new URL(req.url,'http://localhost');const path=url.pathname;
     const json=(value,code=200)=>{res.writeHead(code,{'content-type':'application/json'});res.end(JSON.stringify(value));};
@@ -41,7 +42,7 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
       if(path==='/api/apps/inbox/actions'){let body='';for await(const chunk of req)body+=chunk;const action=JSON.parse(body);actions.push(action);if(action.action_id.includes('-deny:'))status='refused';else if(action.action_id.includes('-allow:'))status='granted';else if(action.action_id.includes('-turn-off:'))status='revoked';json({});return;}
       if(path.startsWith('/api/')){json({});return;}
       const match=path.match(/^\/apps\/(wallet-walletconnect|inbox|home)\/(.*)$/);
-      if(match){const root=resolve('capsules',match[1],match[1]==='wallet-walletconnect'&&match[2].startsWith('vendor/')?'':'browser');const file=resolve(root,match[2]||'index.html');assert.ok(!relative(root,file).startsWith('..'));res.setHeader('content-type',({'.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.html':'text/html','.woff2':'font/woff2'})[extname(file)]||'application/octet-stream');res.end(process.env.WALLETCONNECT_SOURCE_REF?execFileSync('git',['show',`${process.env.WALLETCONNECT_SOURCE_REF}:${relative(process.cwd(),file)}`],{maxBuffer:4*1024*1024}):readFileSync(file));return;}
+      if(match){const root=resolve(match[1]==='inbox'?'scripts/fixtures/former-pages':'capsules',match[1],match[1]==='wallet-walletconnect'&&match[2].startsWith('vendor/')?'':'browser');const file=resolve(root,match[2]||'index.html');assert.ok(!relative(root,file).startsWith('..'));res.setHeader('content-type',({'.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.html':'text/html','.woff2':'font/woff2'})[extname(file)]||'application/octet-stream');res.end(process.env.WALLETCONNECT_SOURCE_REF?execFileSync('git',['show',`${process.env.WALLETCONNECT_SOURCE_REF}:${relative(process.cwd(),file)}`],{maxBuffer:4*1024*1024}):readFileSync(file));return;}
       res.writeHead(404).end();
     }catch(error){res.writeHead(500).end(error.message);}
   });
@@ -170,13 +171,13 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     // Until the new page is there, a press still lands in the old one.
     const inboxFrame=page.frames().find(frame=>frame.url().includes('/apps/inbox/'));
     await Promise.all([inboxFrame.waitForNavigation({waitUntil:'load'}),page.evaluate(()=>{inbox.style.display='block';inbox.contentWindow.location.reload();})]);
-    const turnOff=inbox.locator('#entry-detail').getByRole('button',{name:'Turn off internet access',exact:true});await turnOff.click();
+    const turnOff=inbox.locator('#entry-detail').getByRole('button',{name:'Turn off web access',exact:true});await turnOff.click();
     const dialog=inbox.locator('#walletconnect-internet-confirm');await dialog.waitFor();
     assert.equal(await dialog.locator(':focus').textContent(),'Cancel');
     const before=passkeys;
     for(const value of ['dark','light']){await theme(value);await shot(`r5-r14-confirm-${value}`);}
     await dialog.getByRole('button',{name:'Cancel',exact:true}).click();assert.equal(passkeys,before);
-    await turnOff.click();await dialog.getByRole('button',{name:'Turn off internet access',exact:true}).click();
+    await turnOff.click();await dialog.getByRole('button',{name:'Turn off web access',exact:true}).click();
     await wallet.locator('[data-focus=outcome]').filter({hasText:turnedOff}).waitFor({timeout:10000});
     assert.equal(await wallet.locator('[role=dialog]').count(),0);assert.equal(passkeys,before+1);
     await inbox.locator('#entry-detail').getByRole('button',{name:'Allow',exact:true}).waitFor();
@@ -488,7 +489,7 @@ for (const ending of ['decline','expiry','cancel','disconnect']) for (const retu
   });
 }
 
-// Round 18 replays the installed Home's replies, including its stale-revision 500.
+// Replay the installed Home's replies, including its stale-revision 500.
 // The page, window module, client, adapter and pinned SDK are production code.
 for (const journey of ['A','B']) test(`round18 ${journey}: the open window recovers after Allow`, {timeout:90000}, async t => {
   let status='granted', revision=journey==='A'?11:12, keys={}, requestId='installed-request', polls=0;
@@ -496,7 +497,7 @@ for (const journey of ['A','B']) test(`round18 ${journey}: the open window recov
   const consent=()=>({status,request:['requested','granted'].includes(status)?{
     id:requestId,issued_at:Math.floor(Date.now()/1000),resource:'elastos://wallet/walletconnect/internet',
     text:status==='granted'?'Stop WalletConnect relay access on this computer.':
-      readFileSync('elastos/crates/elastos-server/src/api/gateway_walletconnect.rs','utf8').match(/const CONSENT: &str = "([^"]+)"/)[1],
+      spoken(readFileSync('elastos/crates/elastos-server/src/api/gateway_walletconnect.rs','utf8')).match(/const CONSENT: &str = "([^"]+)"/)[1],
   }:null});
   const server=http.createServer(async(req,res)=>{
     const path=new URL(req.url,'http://fixture').pathname;
@@ -551,7 +552,7 @@ for (const journey of ['A','B']) test(`round18 ${journey}: the open window recov
       assert.deepEqual(await page.evaluate(()=>({target:openedTargets[0].target,query:openedTargets[0].query})),{target:'inbox',query:{notification_id:'walletconnect-internet:permission'}});
       assert.equal(status,'revoked','opening Inbox carries no grant');
       status='refused';await nextPoll();
-      await t.test('refusal gives a true sentence and a working next step',async()=>assert.equal(await text(),'Internet access for WalletConnect is off.'));
+      await t.test('refusal gives a true sentence and a working next step',async()=>assert.equal(await text(),'Web access for WalletConnect is off.'));
     } else {
       status='revoked';revision++;keys={};await wallet.locator('[data-focus=outcome]').filter({hasText:turnedOff}).waitFor({timeout:10000});
       assert.equal(await wallet.locator('[role=dialog]').count(),0,'Turn Off removes the QR');

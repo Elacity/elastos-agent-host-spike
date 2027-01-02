@@ -1,0 +1,2 @@
+delta = 8
+reason = "CapabilityManager::stands_now tells without waiting whether a grant is still neither withdrawn nor expired, and says no while the list of withdrawn grants is written. Only the manager holds that list, and can_still_validate also refuses a grant for one call that was used."

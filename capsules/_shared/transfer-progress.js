@@ -1,3 +1,4 @@
+import "./words.js";
 import { formatBytes, formatBytesOf } from "./byte-format.js?v=download-progress-20261112";
 
 // Completion comes from the true byte counts, independent of display precision.
@@ -6,7 +7,7 @@ function transferPercent(completed, total) {
 }
 
 // Native progress supplies keyboard-independent, screen-reader progress semantics.
-export function createTransferProgress(completed, total, label = "Download progress", doc = document) {
+export function createTransferProgress(completed, total, label = say("shared.download_progress"), doc = document) {
   const root = doc.createElement("div");
   root.className = "transfer-progress";
   const bar = doc.createElement("progress");
@@ -21,7 +22,7 @@ export function createTransferProgress(completed, total, label = "Download progr
     detail.textContent = `${formatBytesOf(done, total)} · ${percent}%`;
     bar.setAttribute("aria-valuetext", detail.textContent);
   } else {
-    detail.textContent = done > 0 ? `${formatBytes(done)} received · Size unknown` : "Size unknown";
+    detail.textContent = done > 0 ? say("shared.done_received_size_unknown", { done: formatBytes(done) }) : say("shared.size_unknown");
     bar.setAttribute("aria-valuetext", detail.textContent);
   }
   root.append(bar, detail);
@@ -30,7 +31,7 @@ export function createTransferProgress(completed, total, label = "Download progr
 
 // Keep this region outside a consumer's replaced rows. Announce five-percent
 // milestones; the visible numbers and native bar can update more often.
-export function announceTransferProgress(host, completed, total, label = "Download") {
+export function announceTransferProgress(host, completed, total, label = say("shared.download")) {
   if (!host) return;
   let live = host.querySelector(":scope > .transfer-announcement");
   if (!live) {
@@ -48,5 +49,5 @@ export function announceTransferProgress(host, completed, total, label = "Downlo
   live.dataset.progressKey = key;
   live.textContent = completed == null ? "" : known
     ? `${label}: ${formatBytesOf(completed, total)}, ${percent}%.`
-    : `${label} in progress. Total size is unknown.`;
+    : say("shared.label_in_progress_total_size_is_unknown", { label });
 }

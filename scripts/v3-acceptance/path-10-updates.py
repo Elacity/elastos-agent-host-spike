@@ -27,7 +27,6 @@ the first update is approved at the desk and the next one with the phone (script
 the first card are the published release's own. E2E-5 has a row for that, so that a look that fails, or that nobody took,
 does not hide behind UPG-1."""
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -41,8 +40,9 @@ import time
 from pathlib import Path
 
 import people_app
+import system_app
 from v3home import (PERSON, PERSON_PORT, ROOT, Case, NoResult, Outside, listeners, no_root, one_line, port_is_free,
-                    said, script, sha, table_of_processes)
+                    said, script, sha, table_of_processes, with_git)
 
 SAFE, WORK = Path(os.environ["V3_SAFE"]), Path(os.environ["V3_WORK"])
 REAL = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
@@ -87,10 +87,8 @@ def outside(kind, why, command, env, seconds=1200):
 
 def environment():
     """What the harness needs: git's record of this source, and a browser for tests."""
-    env = dict(os.environ, HOME=str(REAL))
+    env = with_git(dict(os.environ, HOME=str(REAL)))
     env.pop("ELASTOS_UPDATE_HOP_TARGET_VERSION", None)
-    if os.environ.get("V3_GIT_DIR"):
-        env.update(GIT_DIR=os.environ["V3_GIT_DIR"], GIT_WORK_TREE=str(ROOT))
     env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(REAL / ("Library/Caches" if sys.platform == "darwin" else ".cache")
                                                    / "ms-playwright"))
     node = shutil.which("node") or shutil.which("node", path=f"{REAL}/.local/bin:/opt/homebrew/bin")
@@ -122,6 +120,9 @@ def without_machines():
 
 def published(env):
     """The published 2.0.2, by its signed hashes, and the file that names it."""
+    version = HOP.cli_previous_pin(STABLE)["version"]
+    if HOP.cli_engine_recovery_needed(HOP.cli_host_platform(), version) and not HOP.cli_engine_archive(env):
+        raise Outside("service", "the pinned Linux engine is unavailable; set V3_ENGINE_ARCHIVE")
     previous = WORK / "previous"
     outside("service", "the published release is not in this machine's cache and could not be fetched",
             [sys.executable, ROOT / "scripts/update-hop-compare.py", "fetch-previous-release",
@@ -154,10 +155,22 @@ def support(case, env):
     manifest["external"]["kubo"] = json.loads((ROOT / "components.json").read_text())["external"]["kubo"]
     # These are apps of their own in this source. The stamp below compares their programs with those beside their source.
     (home.data / "components.json").write_text(json.dumps(manifest))
+    stamps, sources = script("stamp-source-home-capsule-metadata"), {}
     for name in HOP.CLI_SEALED_CAPSULES:
-        people_app.lay_out(home, name)
-        program = f"capsules/{name}/{name}.component.wasm"
-        shutil.copy2(home.data / program, ROOT / program)
+        source = ROOT / "capsules" / {**stamps.SEALED_APPS, "chat-room": "chat-room/app"}.get(name, name)
+        if name == system_app.NAME:
+            system_app.lay_out(home)
+        else:
+            shutil.rmtree(home.data / "capsules" / name, ignore_errors=True)  # the page of an earlier release
+            people_app.lay_out(home, name, source)
+        if name == "gba-emulator":
+            for notice in ("UPSTREAM.md", "MPL-2.0.txt"):
+                shutil.copy2(source / "engine" / notice, home.data / "capsules" / name / notice)
+        if name == "chat-room":  # the page for guests comes along
+            shutil.copytree(source / "guest", home.data / "capsules" / name / "guest")
+        shutil.copy2(home.data / f"capsules/{name}/{name}.component.wasm", source)
+        if source != ROOT / "capsules" / name:
+            sources[name] = source
     manifest = json.loads((home.data / "components.json").read_text())
     for name in HOP.CLI_WEB_CAPSULES:
         if not (home.data / "capsules" / name).exists():
@@ -165,24 +178,20 @@ def support(case, env):
                             ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
             manifest["external"][name] = json.loads((ROOT / "components.json").read_text())["external"][name]
     (home.data / "components.json").write_text(json.dumps(manifest))
-    script("stamp-source-home-capsule-metadata").stamp_component_capsules(
-        home.data / "components.json", home.data, ROOT, platform, HOP.CLI_WEB_CAPSULES)
+    stamps.stamp_component_capsules(
+        home.data / "components.json", home.data, ROOT, platform, HOP.CLI_WEB_CAPSULES, sources)
     return home.data
 
 
-@contextlib.contextmanager
-def the_port():
-    """Every Home of this path is one that a person started, so it needs the person's port, also in a quick run."""
-    with (SAFE / "port-8090.lock").open("a") as turn:
-        if not PERSON:  # else run.py has it for this path
-            fcntl.flock(turn, fcntl.LOCK_EX)
-        if not port_is_free(PERSON_PORT):
-            rows = table_of_processes()
-            names = [rows.get(pid, (0, "a program of another user"))[1] for pid in listeners(PERSON_PORT)]
-            if not names or any(mark in name for name in names for mark in ("home --browser", "__update-controller")):
-                raise NoResult(f"port {PERSON_PORT} is not free: {names or 'nobody says who has it'}")
-            raise Outside("port", f"port {PERSON_PORT} is not free: {names}")
-        yield
+def need_the_port():
+    """Every Home of this path is one that a person started, so it needs the person's port, also in a quick run. run.py
+    has waited for this path's turn on this machine, before the path's time began."""
+    if not port_is_free(PERSON_PORT):
+        rows = table_of_processes()
+        names = [rows.get(pid, (0, "a program of another user"))[1] for pid in listeners(PERSON_PORT)]
+        if not names or any(mark in name for name in names for mark in ("home --browser", "__update-controller")):
+            raise NoResult(f"port {PERSON_PORT} is not free: {names or 'nobody says who has it'}")
+        raise Outside("port", f"port {PERSON_PORT} is not free: {names}")
 
 
 class Strangers(threading.Thread):
@@ -244,24 +253,39 @@ def looked(results, sizes):
             [f"{look} on a {size}" for look in LOOKS for size in sizes if size not in looks.get(look, {})])
 
 
+def check_apps(result):
+    for name in HOP.CLI_SEALED_CAPSULES:
+        assert f"capsules/{name}/{name}.component.wasm" in result["candidate_support"], \
+            f"the update did not include sealed {name}"
+    for file in ("nonogram.gba", "LICENSE", "ATTRIBUTION.md"):
+        assert f"capsules/gba-nonogram/{file}" in result["candidate_support"], f"the update lacks Nonogram's {file}"
+    assert not any(path.startswith("capsules/gba-ucity/") for path in result["candidate_support"])
+
+
 def seen(case, made):
     """What the person saw, step by step, at a desk and with a phone. The pictures go to the runner's private folder."""
     from journey import Journey  # only now: it changes which pages a Home of these tests gets
     # What lay outside Home for UPG-1 did so for the looks of the same journey.
-    outside = re.match(r"\[(\w+)\] (.*)", case.rows["UPG-1"][1]) if case.rows["UPG-1"][0] == "NO RESULT" else None
+    state, reason = case.rows["UPG-1"]
+    outside = re.match(r"\[(\w+)\] (.*)", reason) if state == "NO RESULT" else None
     if made is None or not (RESULTS / "result.json").is_file():
         raise Outside(*outside.groups()) if outside else NoResult("there was no update to look at")
-    used(case, made)
+    result = used(case, made)
     way, folder = Journey(case, "E2E-5", sizes=("desk", "phone")), RESULTS / "home-system"
     for picture in folder.glob("seen-*.png"):
         shutil.copy2(picture, way.screens)
     looks, wrong, late = looked(RESULTS, way.sizes)
-    if outside and (wrong or late):
+    if outside:
         raise Outside(*outside.groups())
     for look, step in LOOKS.items():
         for size, how in looks.get(look, {}).items():
             way.tell(step, "PASS" if how is True else "FAIL", "as it should" if how is True else how, size)
     assert not wrong, f"the person did not see what they should: {'; '.join(wrong)}"
+    assert state != "FAIL", f"the update from 2.0.2 failed: {reason}"
+    if state != "PASS":
+        raise NoResult(f"the update from 2.0.2 was not proven: {reason}")
+    assert result["old"]["version"] == "2.0.2", "E2E-5 did not start from 2.0.2"
+    check_apps(result)
     if late:
         raise NoResult(f"the update journey ended before these looks: {', '.join(late)}")
     return way
@@ -292,6 +316,12 @@ def journey(case, version, made, env, start=published, check="UPG-1"):
             raise NoResult(f"{words[0]}: {one_line(done.stderr or done.stdout)}")
         return json.loads(done.stdout)
 
+    size, limit = made["new"].stat().st_size, 200 * 1024 * 1024
+    if size > limit:
+        said = f"the program has {size} bytes, and the updaters that people have refuse a file of more than {limit}"
+        if os.environ.get("V3_BUILD") != "shipped":
+            raise NoResult(said + "; what a release ships may be smaller")
+        raise AssertionError(said)
     later = ["--system-runtime", made["next"], "--never-ready-runtime", made["never-ready"]]
     step("build-ci-hop", inputs, "--next-runtime", made["new"], *later, "--previous", previous, *local,
          *(["--shipped"] if os.environ.get("V3_BUILD") == "shipped" else []))
@@ -304,8 +334,9 @@ def journey(case, version, made, env, start=published, check="UPG-1"):
     env.update(ELASTOS_CI_FIXTURE_MANIFEST_SHA256=fixture["manifest_sha256"], ELASTOS_CI_REQUIRE_REAL_RUNTIME="1",
                ELASTOS_CI_FIXTURE_SCOPE="ci-rehearsal" if IN_CI else "local-rehearsal")
     before = [word.format(**env) for word in without_machines()]
+    need_the_port()
     # Other tests of this user may start older Homes, which clean up in the shared folder. The name stays short: sockets.
-    with the_port(), tempfile.TemporaryDirectory(prefix="upg1-") as own, timed("the journey itself"):
+    with tempfile.TemporaryDirectory(prefix="upg1-") as own, timed("the journey itself"):
         env["ELASTOS_UPDATE_HOP_TMPDIR"] = own
         with (WORK / "starts").open("a") as starts:
             starts.write(f"{check}\t{'home' if PERSON else 'gateway'}\thop\tevery Home of this path is started as a person does, but the contact's\n")
@@ -324,13 +355,22 @@ def journey(case, version, made, env, start=published, check="UPG-1"):
                 if run.poll() is None:
                     run.terminate()
                     run.wait(60)
-    for file in ("cli-system.stderr", "home-system.stderr"):  # the browser's words, for the runner's private file
+    # The words of the browser, and of the old release's own command, for the runner's private file.
+    for file in ("cli-system.stderr", "home-system.stderr", "cli-interrupt.stdout", "cli-interrupt.stderr"):
         with contextlib.suppress(OSError):
             print(f"{file}: {one_line((results / file).read_text(errors='replace'), 2500)}", file=sys.stderr)
+    if run.returncode:  # and the last ones of each start of a Home: the one that did not come up says why
+        for file in sorted(results.glob("*.stderr")):
+            if re.search(r"home-start$|-home$|-restored$", file.stem) and file.stat().st_size:
+                print(f"{file.name}: {one_line(file.read_text(errors='replace')[-1500:], 1500)}", file=sys.stderr)
     for log in sorted((results / "homes").rglob("update-controller/runtime.log")):  # which input changed during a page check
-        told = [line for line in log.read_text(errors="replace").splitlines() if "app page" in line]
+        lines = log.read_text(errors="replace").splitlines()
+        told = [line for line in lines if "app page" in line]
         print(f"{log.relative_to(results / 'homes').parts[0]}: {len(told)} page checks met a change", *map(one_line, told[-20:]),
               sep="\n", file=sys.stderr)
+        if run.returncode:  # what Home itself wrote down as wrong, for the runner's private file
+            wrong = [line for line in lines if re.search(r"\b(WARN|ERROR)\b|panicked at", line)]
+            print(*(f"  its log: {one_line(line, 400)}" for line in wrong[-25:]), sep="\n", file=sys.stderr)
     lines = (root / "hop.log").read_text(errors="replace").splitlines()
     said_last = one_line("\n".join([line for line in lines if line.startswith("update hop failed")] or lines[-10:]), 1500)
     said_last += page_test_said(results)
@@ -350,6 +390,7 @@ def journey(case, version, made, env, start=published, check="UPG-1"):
 def nothing_lost(result, version, broken=("never_ready_first", "never_ready")):
     """What the journey from this start proved, in words. `broken`: whose updaters met a release that never becomes ready."""
     home = result["paths"]["m1-install"]["checks"]["initial-home"]
+    check_apps(result)
     kept = home["user_data_zero_loss"]
     assert {"rollback", "cutover", "next", "undo"} <= set(kept), f"the data was compared only at {sorted(kept)}"
     assert all(home[name] for name in broken), "Home did not come back by itself from each broken release"

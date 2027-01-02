@@ -189,7 +189,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // The current model wrappers delegate to spawn_model_checked. Keep the retired
+        // The shared model wrapper delegates to spawn_model_checked. Keep the retired
         // command rows at zero: a direct Command builder makes them fail. The
         // checked OS launch sites retain their own rows below and above.
         row(
@@ -229,7 +229,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // C2 round 2 (6448d2257) moved Command::new(launcher) out of
+        // The launcher moves Command::new(launcher) out of
         // macos_command into macos_sandbox_command. Both the single-root
         // start and the path-allow start call that function. It clears the
         // environment and runs /usr/bin/sandbox-exec. It does not check the
@@ -243,7 +243,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // C2 round 2 (6448d2257) moved .spawn() out of macos_start into
+        // The launcher moves .spawn() out of macos_start into
         // macos_launch. macos_start still checks the storage directory and
         // builds the Seatbelt command. macos_launch sets the child's
         // descriptors and spawns that command. The spawn does not check the
@@ -301,6 +301,44 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // The key keeper is the running elastos program itself too.
+        row(
+            "elastos-server/src/key_keeper/home.rs",
+            "begin",
+            "command",
+            "the running elastos program as key keeper; no capsule bytes",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // The photo reader is the running elastos program too, by the same path.
+        row(
+            "elastos-server/src/photo_reader.rs",
+            "start",
+            "command",
+            "the running elastos program as photo reader; no capsule bytes",
+            "none",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/key_keeper/home.rs",
+            "begin",
+            "spawn()",
+            "the running elastos program as key keeper; no capsule bytes",
+            "none",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/photo_reader.rs",
+            "start",
+            "spawn()",
+            "the running elastos program as photo reader; no capsule bytes",
+            "none",
+            "P2-8",
+            1,
+        ),
         // The re-execed elastos watcher installs its own Seatbelt profile and
         // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
         // CheckedExecutable copy built by macos_start. watch itself does not
@@ -351,8 +389,62 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/connection_module_file.rs",
+            "signed_by",
+            "command",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/computer_sleep.rs",
+            "ask_macos",
+            "command",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/computer_sleep.rs",
+            "caffeinate",
+            "command",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/computer_sleep.rs",
+            "systemd_inhibit",
+            "command",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/computer_sleep.rs",
+            "until_the_line_is_cut",
+            "command",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/computer_sleep.rs",
+            "start",
+            "spawn()",
+            "host process",
+            "fixed OS-tool: absolute path, no search",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/api/viewer_gateway.rs",
-            "viewer_content",
+            "read_bound_content",
             "browser capsule admission",
             "viewer content",
             "CID+DID+closure",
@@ -366,6 +458,16 @@ fn rows() -> Vec<Row> {
             "viewer content storage",
             "CID+DID+closure",
             "P2-2",
+            1,
+        ),
+        // `elastos service build` runs cargo from PATH, as the app build does.
+        row(
+            "elastos-server/src/service_kit.rs",
+            "build",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
             1,
         ),
         // `elastos build-capsule` runs cargo from PATH without byte admission.
@@ -408,10 +510,13 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // A build of a program in C asks for clang and rustc from PATH, and runs
+        // clang and that rustc's rust-lld. c.lock compares what they made with an
+        // earlier build; nothing admits the programs themselves.
         row(
-            "elastos-server/src/carrier.rs",
-            "start_carrier_node_with_network",
-            "spawn()",
+            "elastos-server/src/c_apps.rs",
+            "plain_command",
+            "command",
             "host process",
             "none",
             "P2-8",
@@ -447,12 +552,22 @@ fn rows() -> Vec<Row> {
         // Scaffold hints probe rustc and rustup from PATH without byte admission.
         row(
             "elastos-server/src/init.rs",
-            "init_component_capsule_in",
+            "print_component_steps",
             "command",
             "host process",
             "none",
             "P2-8",
             2,
+        ),
+        // The Home of a person in a household, from its own signed release.
+        row(
+            "elastos-server/src/household.rs",
+            "program",
+            "command",
+            "host process",
+            "checksum",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-server/src/chat_cmd.rs",
@@ -894,6 +1009,7 @@ fn rows() -> Vec<Row> {
         // other boxed programs have their own rows. The native resolver and
         // checked_native_provider_with_data_dir require signed rows. Capsule
         // members also check closure. Media is a host-only release row.
+        // Linux and macOS share one confined model launch.
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
@@ -901,7 +1017,7 @@ fn rows() -> Vec<Row> {
             "native provider; closure for capsule members",
             "CID+DID",
             "CORE-1 S7",
-            2,
+            1,
         ),
         row(
             "elastos-server/src/server_infra.rs",
@@ -982,7 +1098,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/server_infra.rs",
-            "start_did_provider",
+            "spawn_did_provider",
             confined_spawn.clone(),
             "native provider",
             "CID+DID+closure",
@@ -991,7 +1107,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/server_infra.rs",
-            "start_wallet_provider",
+            "spawn_wallet_provider",
             confined_spawn,
             "native provider",
             "CID+DID+closure",
@@ -1209,6 +1325,33 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/first_update.rs",
+            "start_keeper",
+            "command",
+            "host process",
+            "checksum",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/first_update.rs",
+            "start_keeper",
+            "spawn()",
+            "host process",
+            "checksum",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/update_controller/beside.rs",
+            "finish_cut_update",
+            "command",
+            "host process",
+            "checksum",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/update_controller.rs",
             "exec_controller",
             "command",
@@ -1374,6 +1517,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("folder start", ".run_signer("),
             ("Home install", "ensure_capsule_component_for_home_launch("),
             ("browser capsule admission", "admit_browser_capsule_folder("),
+            ("browser capsule admission", "admit_browser_capsule_page("),
             ("release capsule", "verify_installed_release_capsule("),
             ("native release start", "admit_installed_native_component("),
             ("component install", "download_component("),
@@ -1554,11 +1698,6 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_command",
             "prepared.configure_command(&mut command)",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Self::spawn_model_checked(binary, config).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -2021,6 +2160,8 @@ fn binds() -> Vec<Bind> {
                 } else {
                     "launch_pins_from_release("
                 }
+            } else if row.function == "serve_browser_capsule_asset" {
+                "admit_browser_capsule_page("
             } else if row.call == "browser capsule admission" {
                 "admit_browser_capsule_folder("
             } else if row.file == "elastos-server/src/supervisor.rs" {
@@ -2313,6 +2454,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             bind.needle.as_str(),
             "verify_installed_release_capsule("
                 | "admit_browser_capsule_folder("
+                | "admit_browser_capsule_page("
                 | "judge_installed_closure("
                 | "admit_capsule("
                 | "admit_installed_native_component("
@@ -2692,6 +2834,7 @@ fn check_vm_helper_admission(sources: &BTreeMap<String, String>) {
         (vm, "start", 1, 1, 1),
         (vm, "stop", 1, 1, 1),
         (linux, "create_rootfs_overlay", 1, 1, 1),
+        (linux, "setup_check", 1, 1, 0),
         (linux, "start", 1, 0, 0),
         (linux, "command", 0, 1, 1),
         (linux, "check_backend", 1, 1, 0),
@@ -2809,12 +2952,15 @@ fn mit_core_names_no_product_rights_adapter() {
     let files = [
         "elastos-server/src/runtime.rs",
         "elastos-server/src/bundle_admission.rs",
+        "elastos-server/src/bundle_admission/resources.rs",
         "elastos-server/src/component.rs",
         "elastos-server/src/access_gate.rs",
         "elastos-server/src/api/gateway_provider_proxy.rs",
         "elastos-compute/src/providers/component.rs",
         "elastos-compute/src/providers/component/access.rs",
+        "elastos-compute/src/providers/component/messages.rs",
         "elastos-common/src/manifest.rs",
+        "elastos-common/src/pinned_manifest.rs",
         "elastos-common/src/access_proof.rs",
     ];
     let mut hits = Vec::new();
@@ -2884,6 +3030,7 @@ fn programs_of_the_system_are_named_by_their_full_path() {
         ("elastos-server/src/init.rs", "rustup"),
         ("elastos-server/src/publish.rs", "bash"),
         ("elastos-server/src/publish.rs", "python3"),
+        ("elastos-server/src/service_kit.rs", "cargo"),
     ]);
     assert_eq!(named, expected);
 }

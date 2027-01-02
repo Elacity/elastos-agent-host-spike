@@ -28,13 +28,15 @@ fn offered_help(lines: Vec<String>, snapshot: &HomeSnapshot) -> Vec<String> {
 fn people_actions(snapshot: &HomeSnapshot) -> Vec<PeopleAction> {
     let mut actions = Vec::new();
     for contact in &snapshot.people.contacts {
-        let name = people_contact_display_name(contact, "Person");
-        if people_contact_conversation(contact).is_some() && !contact.contact_id.trim().is_empty()
-        {
+        let name = people_contact_display_name(contact, say!("terminal.person"));
+        if people_contact_conversation(contact).is_some() && !contact.contact_id.trim().is_empty() {
             actions.push(PeopleAction {
                 id: format!("people-message:{}", contact.contact_id),
-                label: format!("Chat with {name}"),
-                description: format!("Open Chat for {name} through the Runtime People route."),
+                label: format!(say!("terminal.chat_with_name"), name = name),
+                description: format!(
+                    say!("terminal.open_chat_for_name_through_the_runtime_people"),
+                    name = name
+                ),
                 command: format!("people message {}", contact.contact_id),
                 ready: true,
                 reason: None,
@@ -43,8 +45,8 @@ fn people_actions(snapshot: &HomeSnapshot) -> Vec<PeopleAction> {
         if !contact.contact_id.trim().is_empty() {
             actions.push(PeopleAction {
                 id: format!("people-remove-contact:{}", contact.contact_id),
-                label: format!("Remove {name}"),
-                description: "Remove this person from People through the Runtime People route."
+                label: format!(say!("terminal.remove_name"), name = name),
+                description: say!("terminal.remove_this_person_from_people_through_the")
                     .to_string(),
                 command: format!("people remove {}", contact.contact_id),
                 ready: true,
@@ -69,27 +71,40 @@ fn system_actions(snapshot: &HomeSnapshot) -> Vec<SystemAction> {
     ]
 }
 
+const DESKTOP_SWITCH: &str = "shell-switch:home-desk";
+
+fn desktop_launchable(snapshot: &HomeSnapshot) -> bool {
+    active_shell_candidate_launchable(snapshot, "home-desk")
+        || active_shell_candidate_launchable(snapshot, "home-gui")
+}
+
 fn shell_switch_home_gui_action(snapshot: &HomeSnapshot) -> SystemAction {
     let active = active_shell_label(snapshot);
     let mode = snapshot.session.mode.trim();
-    let (ready, reason) = if active == "home-gui" {
-        (false, Some("Desktop is already active".to_string()))
+    let (ready, reason) = if matches!(active.as_str(), "home-desk" | "home-gui" | "home") {
+        (
+            false,
+            Some(say!("terminal.desktop_is_already_active").to_string()),
+        )
     } else if mode != "browser_pty" {
         (
             false,
             Some("native terminal has no browser root shell to switch".to_string()),
         )
-    } else if !active_shell_candidate_launchable(snapshot, "home-gui") {
-        (false, Some("Desktop is not available".to_string()))
+    } else if !desktop_launchable(snapshot) {
+        (
+            false,
+            Some(say!("terminal.desktop_is_not_available").to_string()),
+        )
     } else {
         (true, None)
     };
 
     SystemAction {
-        id: "shell-switch:home-gui".to_string(),
-        label: "Return to Home Desktop".to_string(),
-        description: "Switch the active Home shell back to the graphical desktop.".to_string(),
-        command: "system shell home-gui".to_string(),
+        id: DESKTOP_SWITCH.to_string(),
+        label: say!("terminal.return_to_home_desktop").to_string(),
+        description: say!("terminal.switch_the_active_home_shell_back_to_the").to_string(),
+        command: "system shell home-desk".to_string(),
         ready,
         reason,
     }
@@ -99,11 +114,12 @@ fn sign_out_action(snapshot: &HomeSnapshot) -> SystemAction {
     let browser_session = snapshot.session.mode.trim() == "browser_pty";
     SystemAction {
         id: "auth-sign-out".to_string(),
-        label: "Sign out".to_string(),
-        description: "End this browser Home session.".to_string(),
+        label: say!("terminal.sign_out").to_string(),
+        description: say!("terminal.end_this_browser_home_session").to_string(),
         command: "signout".to_string(),
         ready: browser_session,
-        reason: (!browser_session).then(|| "Use exit to close native Home CLI".to_string()),
+        reason: (!browser_session)
+            .then(|| say!("terminal.use_exit_to_close_native_home_cli").to_string()),
     }
 }
 
@@ -185,11 +201,11 @@ fn people_contact_display_name(contact: &PeopleContactStatus, fallback: &str) ->
         .map(|profile| profile.display_name.as_str())
         .unwrap_or("")
         .trim();
-    if !display_name.is_empty() && display_name != "ElastOS user" {
+    if !display_name.is_empty() && display_name != say!("terminal.elastos_user") {
         return display_name.to_string();
     }
     let direct = contact.display_name.trim();
-    if !direct.is_empty() && direct != "ElastOS user" {
+    if !direct.is_empty() && direct != say!("terminal.elastos_user") {
         return direct.to_string();
     }
     profile
@@ -278,23 +294,26 @@ fn inbox_review_handoff_action(
         return None;
     }
     let ready = snapshot.session.mode.trim() == "browser_pty"
-        && active_shell_candidate_launchable(snapshot, "home-gui")
+        && desktop_launchable(snapshot)
         && snapshot
             .targets
             .iter()
             .any(|target| target.target == INBOX_TARGET_ID && target.target_kind == "app");
     Some(ActionInfo {
         id: format!("{INBOX_NOTIFICATION_HANDOFF_ACTION_PREFIX}{notification_id}"),
-        label: "Open Inbox on Desktop".to_string(),
-        description: "Open Inbox on the Home Desktop to review this pending request.".to_string(),
+        label: say!("terminal.open_inbox_on_desktop").to_string(),
+        description: say!("terminal.open_inbox_on_the_home_desktop_to_review_this").to_string(),
         command: "home: open Inbox".to_string(),
         ready,
-        reason: (!ready).then(|| "Open Inbox on the Desktop to answer this.".to_string()),
+        reason: (!ready)
+            .then(|| say!("terminal.open_inbox_on_the_desktop_to_answer_this").to_string()),
     })
 }
 
 fn notification_action_uses_inbox_review(action_id: &str) -> bool {
     [
+        "app-update-load:",
+        "app-update-approve:",
         "contact-accept-request:",
         "wallet-approve-request:",
         "wallet-review-request:",
@@ -372,18 +391,18 @@ fn home_action_state(action: &ActionInfo) -> &'static str {
 
 fn home_action_summary(action: &ActionInfo) -> &str {
     match action.id.as_str() {
-        "room-approve" => "Approve the next pending Chat web guest request",
-        "room-deny" => "Deny the next pending Chat web guest request",
-        "room-revoke-all" => "Disconnect active Chat web guest sessions",
+        "room-approve" => say!("terminal.approve_the_next_pending_chat_web_guest"),
+        "room-deny" => say!("terminal.deny_the_next_pending_chat_web_guest_request"),
+        "room-revoke-all" => say!("terminal.disconnect_active_chat_web_guest_sessions"),
         _ => action.description.as_str(),
     }
 }
 
 fn action_display_label(action: &ActionInfo) -> &str {
     match action.id.as_str() {
-        "room-approve" => "Approve access",
-        "room-deny" => "Deny access",
-        "room-revoke-all" => "Disconnect browsers",
+        "room-approve" => say!("terminal.approve_access"),
+        "room-deny" => say!("terminal.deny_access"),
+        "room-revoke-all" => say!("terminal.disconnect_browsers"),
         _ => action.label.as_str(),
     }
 }
@@ -399,31 +418,26 @@ fn alerts_lines(snapshot: &HomeSnapshot, width: usize, notice: Option<&str>) -> 
         alerts.push(notice.clone());
     }
     if snapshot.did.is_none() {
-        alerts.push(
-            "Identity is not initialized yet. Run elastos setup to create the local DID."
-                .to_string(),
-        );
+        alerts.push(say!("terminal.identity_is_not_initialized_yet_run_elastos").to_string());
     }
     for entry in snapshot.notifications.entries.iter().take(3) {
         alerts.push(entry.body.clone());
     }
     if snapshot.notifications.entries.len() > 3 {
         alerts.push(format!(
-            "{} more inbox notification(s) waiting.",
-            snapshot.notifications.entries.len() - 3
+            say!("terminal.entries_more_inbox_notification_s_waiting"),
+            entries = snapshot.notifications.entries.len() - 3
         ));
     }
     if snapshot.room.active_session_count > 0 {
         alerts.push(format!(
-            "Chat has {} active web guest session(s): {}.",
-            snapshot.room.active_session_count,
-            format_room_participants(&snapshot.room.active_participants)
+            say!("terminal.chat_has_active_session_count_active_web"),
+            active_session_count = snapshot.room.active_session_count,
+            active_participants = format_room_participants(&snapshot.room.active_participants)
         ));
     }
     if snapshot.source.is_none() {
-        alerts.push(
-            "No trusted release source is configured yet, so update flows stay manual.".to_string(),
-        );
+        alerts.push(say!("terminal.no_trusted_release_source_is_configured_yet").to_string());
     }
     alerts
         .into_iter()
@@ -437,10 +451,10 @@ fn home_next_step(snapshot: &HomeSnapshot, notice: Option<&str>) -> Option<Strin
         return None;
     }
     if snapshot.did.is_none() {
-        return Some("Run `elastos setup` to create the local DID.".to_string());
+        return Some(say!("terminal.run_elastos_setup_to_create_the_local_did").to_string());
     }
     if snapshot.notifications.attention_count > 0 || !snapshot.notifications.entries.is_empty() {
-        return Some("Open Inbox to handle the waiting item.".to_string());
+        return Some(say!("terminal.open_inbox_to_handle_the_waiting_item").to_string());
     }
     if let Some(action) = first_blocked_home_action(snapshot) {
         return Some(format!(
@@ -450,17 +464,16 @@ fn home_next_step(snapshot: &HomeSnapshot, notice: Option<&str>) -> Option<Strin
         ));
     }
     if snapshot.room.active_session_count > 0 {
-        return Some(
-            "Use Disconnect browsers when the shared Chat session should end.".to_string(),
-        );
+        return Some(say!("terminal.use_disconnect_browsers_when_the_shared_chat").to_string());
     }
     if quick_launch_action_indices(snapshot).is_empty() {
-        let people = if has_people(snapshot) { "People, " } else { "" };
-        return Some(format!(
-            "Use Tab to choose Inbox, {people}Apps, or System."
-        ));
+        return Some(if has_people(snapshot) {
+            say!("terminal.use_tab_to_choose_inbox_people_apps_or_system").to_string()
+        } else {
+            say!("terminal.use_tab_to_choose_inbox_apps_or_system").to_string()
+        });
     }
-    Some("Press Enter for the selected action, or Tab to choose another area.".to_string())
+    Some(say!("terminal.press_enter_for_the_selected_action_or_tab_to").to_string())
 }
 
 fn first_blocked_home_action(snapshot: &HomeSnapshot) -> Option<&ActionInfo> {
@@ -492,8 +505,9 @@ fn format_room_participants(participants: &[RoomParticipantStatus]) -> String {
         .take(3)
         .map(|participant| {
             format!(
-                "{} on {}",
-                participant.display_name, participant.device_label
+                say!("terminal.display_name_on_device_label"),
+                display_name = participant.display_name,
+                device_label = participant.device_label
             )
         })
         .collect::<Vec<_>>()
@@ -522,34 +536,48 @@ fn system_runtime_summary_label(snapshot: &HomeSnapshot) -> &'static str {
 fn should_render_notice(notice: &str) -> bool {
     let trimmed = notice.trim();
     !trimmed.is_empty()
-        && trimmed != "Home is live. Launch an app and you return here automatically when it exits."
-        && trimmed != "Snapshot refreshed from live local state."
+        && trimmed != say!("terminal.home_is_live_launch_an_app_and_you_return")
+        && trimmed != say!("terminal.snapshot_refreshed_from_live_local_state")
         && !trimmed.starts_with("Returned home from ")
 }
 
 fn space_detail_lines(root: &RootStatus, width: usize) -> Vec<String> {
     let mut details = vec![
-        format!("Group      {}", root_group_name(&root.name)),
-        format!("Kind       {}", root.kind),
-        format!("URI        {}", root.uri),
-        format!("Exists     {}", if root.exists { "yes" } else { "no" }),
+        format!(
+            say!("terminal.group_name"),
+            name = root_group_name(&root.name)
+        ),
+        format!(say!("terminal.kind_kind"), kind = root.kind),
+        format!(say!("terminal.uri_uri"), uri = root.uri),
+        format!(
+            say!("terminal.exists_exists"),
+            exists = if root.exists { "yes" } else { "no" }
+        ),
     ];
     if let Some(path) = &root.path {
-        details.push(format!("Path       {}", path));
+        details.push(format!(say!("terminal.path_path"), path = path));
     }
-    details.extend(wrap_with_label("Meaning", &root.description, width));
-    details.extend(wrap_with_label("Example", &root.example, width));
+    details.extend(wrap_with_label(
+        say!("terminal.meaning"),
+        &root.description,
+        width,
+    ));
+    details.extend(wrap_with_label(
+        say!("terminal.example"),
+        &root.example,
+        width,
+    ));
     match root.name.as_str() {
-        "Local" => {
+        say!("terminal.local") => {
             details.extend(wrap_with_label(
-                "Commands",
-                "Use Local for temporary working state, session roots, and transient data.",
+                say!("terminal.commands"),
+                say!("terminal.use_local_for_temporary_working_state_session"),
                 width,
             ));
         }
         "WebSpaces" => {
             details.extend(wrap_with_label(
-                "Commands",
+                say!("terminal.commands"),
                 "elastos webspace ... resolves named monikers into dynamic typed handles.",
                 width,
             ));
@@ -575,7 +603,7 @@ fn app_entries(snapshot: &HomeSnapshot) -> Vec<AppEntry> {
                 label: canonical_target_title(&target.target, &target.title),
                 category: app_target_category(&target),
                 description: if target.description.trim().is_empty() {
-                    format!("Home target {}", target.target)
+                    format!(say!("terminal.home_target_target"), target = target.target)
                 } else {
                     target.description.clone()
                 },
@@ -648,9 +676,9 @@ fn app_target_state(
 
 fn app_target_category(target: &HomeTargetStatus) -> &'static str {
     if target.target_kind == "object" {
-        "Library"
+        say!("terminal.library")
     } else {
-        "Apps"
+        say!("terminal.apps")
     }
 }
 
@@ -659,9 +687,9 @@ fn app_target_command(target: &HomeTargetStatus, action: Option<&ActionInfo>) ->
         return action.command.clone();
     }
     match target.target.as_str() {
-        PEOPLE_TARGET_ID => "Use the People tab in Home CLI.".to_string(),
-        "system" => "Use the System tab in Home CLI.".to_string(),
-        _ => "Open from Desktop, or use an explicit approved Home action.".to_string(),
+        PEOPLE_TARGET_ID => say!("terminal.use_the_people_tab_in_home_cli").to_string(),
+        "system" => say!("terminal.use_the_system_tab_in_home_cli").to_string(),
+        _ => say!("terminal.open_from_desktop_or_use_an_explicit_approved").to_string(),
     }
 }
 
@@ -723,7 +751,7 @@ fn room_control_entries(snapshot: &HomeSnapshot) -> Vec<AppEntry> {
             name: "chat-room".to_string(),
             action_id: Some(action.id.clone()),
             label: action.label.clone(),
-            category: "Communication",
+            category: say!("terminal.communication"),
             description: action.description.clone(),
             command: action.command.clone(),
             state: if action.ready {
@@ -745,47 +773,68 @@ fn chat_room_app_detail_lines(
     width: usize,
 ) -> Vec<String> {
     let mut details = vec![
-        format!("Surface    {}", entry.name),
-        format!("State      {}", entry.state),
-        format!("Category   {}", entry.category),
+        format!(say!("terminal.surface_name"), name = entry.name),
+        format!(say!("terminal.state_state"), state = entry.state),
+        format!(
+            say!("terminal.category_category"),
+            category = entry.category
+        ),
     ];
-    details.extend(wrap_with_label("What it does", &entry.description, width));
+    details.extend(wrap_with_label(
+        say!("terminal.what_it_does"),
+        &entry.description,
+        width,
+    ));
 
     if !snapshot.room.title.is_empty() {
-        details.push(format!("Title      {}", snapshot.room.title));
+        details.push(format!(
+            say!("terminal.title_title"),
+            title = snapshot.room.title
+        ));
     }
     if !snapshot.room.room_slug.is_empty() {
-        details.push(format!("Channel    {}", snapshot.room.room_slug));
+        details.push(format!(
+            say!("terminal.channel_room_slug"),
+            room_slug = snapshot.room.room_slug
+        ));
     }
     if let Some(role) = snapshot.room.local_runtime_role.as_deref() {
-        details.push(format!("Access     {}", conversation_role_label(role)));
+        details.push(format!(
+            say!("terminal.access_role"),
+            role = conversation_role_label(role)
+        ));
     } else {
-        details.push("Access     this device is not connected to this conversation".to_string());
+        details.push(say!("terminal.access_this_device_is_not_connected_to_this").to_string());
     }
     details.push(format!(
-        "People     {} trusted - {} admins - {} active",
-        snapshot.room.member_count, snapshot.room.admin_count, snapshot.room.active_member_count
+        say!("terminal.people_member_count_trusted_admin_count"),
+        member_count = snapshot.room.member_count,
+        admin_count = snapshot.room.admin_count,
+        active_member_count = snapshot.room.active_member_count
     ));
-    details.push(format!("Key epoch  {}", snapshot.room.current_key_epoch));
     details.push(format!(
-        "Web guests {}",
-        if snapshot.room.allow_guest_invites {
+        say!("terminal.key_epoch_current_key_epoch"),
+        current_key_epoch = snapshot.room.current_key_epoch
+    ));
+    details.push(format!(
+        say!("terminal.web_guests_allow_guest_invites"),
+        allow_guest_invites = if snapshot.room.allow_guest_invites {
             "public join requests enabled"
         } else {
             "public join requests disabled"
         }
     ));
     details.push(format!(
-        "ElastOS    {}",
-        if snapshot.room.allow_member_invites {
+        say!("terminal.elastos_allow_member_invites"),
+        allow_member_invites = if snapshot.room.allow_member_invites {
             "user invites enabled"
         } else {
             "user invites disabled"
         }
     ));
     details.push(format!(
-        "Approvals  {}",
-        if snapshot.room.allow_members_to_host_guests {
+        say!("terminal.approvals_allow_members_to_host_guests"),
+        allow_members_to_host_guests = if snapshot.room.allow_members_to_host_guests {
             "trusted users may approve web guests"
         } else {
             "conversation managers approve web guests"
@@ -793,83 +842,85 @@ fn chat_room_app_detail_lines(
     ));
     if let Some(url) = snapshot.room.canonical_hosted_guest_url.as_deref() {
         details.push(format!(
-            "Public URL {}",
-            truncate(url, width.saturating_sub(12).max(28))
+            say!("terminal.public_url_width"),
+            width = truncate(url, width.saturating_sub(12).max(28))
         ));
     }
     if let Some(url) = snapshot.room.ephemeral_hosted_guest_url.as_deref() {
         details.push(format!(
-            "Quick URL  {}",
-            truncate(url, width.saturating_sub(12).max(28))
+            say!("terminal.quick_url_width"),
+            width = truncate(url, width.saturating_sub(12).max(28))
         ));
     }
     if snapshot.room.pending_invite_count > 0 {
         details.push(format!(
-            "Invites    {} pending",
-            snapshot.room.pending_invite_count
+            say!("terminal.invites_pending_invite_count_pending"),
+            pending_invite_count = snapshot.room.pending_invite_count
         ));
     } else {
-        details.push("Invites    no ElastOS user invites pending".to_string());
+        details.push(say!("terminal.invites_no_elastos_user_invites_pending").to_string());
     }
     if snapshot.room.member_count == 0 {
-        details.push("People     no trusted ElastOS users yet".to_string());
+        details.push(say!("terminal.people_no_trusted_elastos_users_yet").to_string());
     } else {
         details.push(format!(
-            "People     {} trusted participant(s)",
-            snapshot.room.member_count
+            say!("terminal.people_member_count_trusted_participant_s"),
+            member_count = snapshot.room.member_count
         ));
     }
 
     if !snapshot.room.browser_access_allowed {
         if let Some(reason) = snapshot.room.browser_access_block_reason.as_deref() {
-            details.extend(wrap_with_label("Web link", reason, width));
+            details.extend(wrap_with_label(say!("terminal.web_link"), reason, width));
         } else {
-            details.push("Web link   access blocked on this device".to_string());
+            details.push(say!("terminal.web_link_access_blocked_on_this_device").to_string());
         }
     } else {
-        details.push("Web link   access allowed from this device".to_string());
+        details.push(say!("terminal.web_link_access_allowed_from_this_device").to_string());
     }
 
     if snapshot.room.pending_requests.is_empty() {
-        details.push("Pending    no web guest join requests".to_string());
+        details.push(say!("terminal.pending_no_web_guest_join_requests").to_string());
     } else {
         details.push(format!(
-            "Pending    {} web guest request(s)",
-            snapshot.room.pending_requests.len()
+            say!("terminal.pending_pending_requests_web_guest_request_s"),
+            pending_requests = snapshot.room.pending_requests.len()
         ));
         for request in snapshot.room.pending_requests.iter().take(3) {
             details.push(format!(
-                "Request    {} on {}",
-                request.display_name, request.device_label
+                say!("terminal.request_display_name_on_device_label"),
+                display_name = request.display_name,
+                device_label = request.device_label
             ));
         }
     }
 
     if snapshot.room.active_sessions.is_empty() {
-        details.push("Web guests no active web guest sessions".to_string());
+        details.push(say!("terminal.web_guests_no_active_web_guest_sessions").to_string());
     } else {
         details.push(format!(
-            "Web guests {} active session(s)",
-            snapshot.room.active_sessions.len()
+            say!("terminal.web_guests_active_sessions_active_session_s"),
+            active_sessions = snapshot.room.active_sessions.len()
         ));
         for session in snapshot.room.active_sessions.iter().take(3) {
             details.push(format!(
-                "Web guest  {} on {}",
-                session.display_name, session.device_label
+                say!("terminal.web_guest_display_name_on_device_label"),
+                display_name = session.display_name,
+                device_label = session.device_label
             ));
         }
     }
 
     let available_controls = room_control_entries(snapshot);
     if available_controls.is_empty() {
-        details.push("Control    No conversation actions are waiting right now.".to_string());
+        details.push(say!("terminal.control_no_conversation_actions_are_waiting").to_string());
     } else {
         details.push(format!(
-            "Control    {} targeted conversation action(s) are available below this entry in Apps.",
-            available_controls.len()
+            say!("terminal.control_available_controls_targeted"),
+            available_controls = available_controls.len()
         ));
         for control in available_controls.iter().take(3) {
-            details.push(format!("Next       {}", control.label));
+            details.push(format!(say!("terminal.next_label"), label = control.label));
         }
     }
     details

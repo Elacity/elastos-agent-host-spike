@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
-const chatRoot = join(repoRoot, "capsules/chat-room/browser");
+const chatRoot = join(repoRoot, "scripts/fixtures/former-pages/chat-room/browser");
 const indexSource = readFileSync(join(chatRoot, "index.html"), "utf8").replace(
   /<script type="module" src="\.\/chat-room\.js"><\/script>/,
   "",
@@ -35,7 +35,7 @@ const server = createServer((request, response) => {
     send(response, 200, "text/html; charset=utf-8", indexSource);
     return;
   }
-  if (["/chat-access.js", "/chat-emoji.js", "/chat-chrome.js"].includes(url.pathname)) {
+  if (["/words.js", "/chat-access.js", "/chat-emoji.js", "/chat-chrome.js", "/chat-find.js"].includes(url.pathname)) {
     send(response, 200, "text/javascript; charset=utf-8", readFileSync(join(chatRoot, url.pathname.slice(1))));
     return;
   }

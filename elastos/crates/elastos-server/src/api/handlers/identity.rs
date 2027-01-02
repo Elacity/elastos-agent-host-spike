@@ -20,6 +20,8 @@ use elastos_runtime::primitives::audit::AuditLog;
 use elastos_runtime::primitives::time::SecureTimestamp;
 use elastos_runtime::session::{Session, SessionRegistry};
 
+use crate::auth::setup_lifecycle::make_room_to_sign_in;
+
 /// Shared state for identity endpoints
 #[derive(Clone)]
 pub struct IdentityState {
@@ -372,7 +374,14 @@ pub async fn authenticate_complete(
     let rp =
         derive_rp(&headers).map_err(|e| error_response(StatusCode::FORBIDDEN, &e.to_string()))?;
     let mut manager = state.manager.lock().await;
-    match manager.complete_authentication(&session.token, &response, &rp.id, &rp.origin) {
+    let proven = manager.complete_authentication_with(
+        &session.token,
+        &response,
+        &rp.id,
+        &rp.origin,
+        |passkey| make_room_to_sign_in(&state.data_dir, passkey, &rp.origin),
+    );
+    match proven {
         Ok(outcome) => {
             let user_id = outcome.user_id.clone();
             let grant = match issue_passkey_session_grant_for_authentication(&state, &outcome) {

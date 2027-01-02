@@ -87,6 +87,32 @@ pub(super) fn format_size(bytes: u64) -> String {
     crate::update::format_bytes(usize::try_from(bytes).unwrap_or(usize::MAX))
 }
 
+/// The setup summary line names every byte setup downloads, Browser's included.
+pub(super) fn components_summary(
+    selected: usize,
+    to_install: usize,
+    component_bytes: u64,
+    browser_bytes: u64,
+) -> String {
+    let size = match (component_bytes, browser_bytes) {
+        (0, 0) => String::new(),
+        (bytes, 0) => format!(" ({})", format_size(bytes)),
+        (0, browser) => format!(" ({} for Browser)", format_size(browser)),
+        (bytes, browser) => format!(
+            " ({} to download: {} for Home, {} for Browser)",
+            format_size(bytes.saturating_add(browser)),
+            format_size(bytes),
+            format_size(browser)
+        ),
+    };
+    format!(
+        say!("cli.components_selected_selected_to_install_to"),
+        selected = selected,
+        to_install = to_install,
+        size = size
+    )
+}
+
 fn fit(name: &str, width: usize) -> String {
     if name.chars().count() <= width || width == 0 {
         return name.to_string();

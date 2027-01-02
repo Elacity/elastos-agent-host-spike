@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test, { after, before, describe } from "node:test";
 import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { spoken } from "./words.mjs";
 
 // Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
 const CASE = { timeout: 60_000 };
@@ -36,6 +37,8 @@ async function openPage(t, browser, home, device = {}) {
       if (home.statusHeld) return;
       return route.fulfill(home.statusError ? { status: 503, body: home.statusError } : { json: status() });
     }
+    // This computer has no key store. home-key-store.test.mjs has the ones that do.
+    if (pathname === "/api/auth/home/key-store") return route.fulfill({ status: 404, body: "" });
     if (pathname.startsWith("/api/auth/home/")) {
       const action = pathname.split("/").pop(), { passphrase, without_recovery_kit, recovery_kit_saved } = request.postDataJSON();
       assert.equal(request.headers()["x-elastos-home-token"], "fixture.home");
@@ -84,7 +87,7 @@ async function saysHowHomeOpensAgain(view) {
 // Both systems hide this folder, and a locked Home opens no page that shows it.
 // The page names the usual place; `elastos security unlock` prints the real one.
 test("whoever is told to rename the data folder reads where it is", () => {
-  const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const read = path => spoken(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
   const [, mac, linux] = read("docs/INSTALL.md").match(/^\| Data directory \| `([^`]+)` \| `([^`]+)`/m);
   const silent = ["capsules/home/browser/index.html", "capsules/home/browser/shell-auth.js",
     "elastos/crates/elastos-server/src/api/home_lock_gateway.rs", "elastos/crates/elastos-server/src/security_cmd.rs",
@@ -313,7 +316,7 @@ describe("Home keys: setup, unlock and who is asked", { concurrency: 4 }, () => 
   test("a locked Home shows only the unlock prompt", CASE, async (t) => {
     const home = { ...fresh, locked: true, kek_backend: "passphrase-argon2id" }, view = await openPage(t, browser, home);
     await view.button("Unlock Home").waitFor();
-    assert.equal(await view.page.locator("#active-shell-frame").getAttribute("src"), null);
+    assert.equal(await view.page.locator("#home-desktop > *").count(), 0, "a desktop stands on a locked Home");
     assert.equal(await view.dialog.getByLabel("Type it again").isVisible(), false);
     // What to do about a lost passphrase is behind its own line.
     const lost = view.dialog.getByText("Nobody can reset it, not even us. Stop Home and give its data folder (usually ~/Library/Application Support/elastos on a Mac, ~/.local/share/elastos on Linux) and the program ~/.local/bin/elastos other names. Then run the install command again and choose “I already have a Home” with your Recovery Kit.");
@@ -757,7 +760,7 @@ describe("a locked Home and somebody who can unlock it elsewhere", () => {
       await page.evaluate(([key, saved]) => sessionStorage.setItem(key, saved), [key, JSON.stringify({ schema: key,
         created_at: now, expires_at: now + 12 * 60 * 60 * 1000, intent: { purpose: "recover" }, ...attempt })]);
       await page.reload();
-      await page.getByText(`To bring your old account back, sign in if you have a passkey for this Home. If not, ${guests ? "" : "ask an admin to allow new guest accounts, then "}create a new guest account. Ask an admin to make that account an admin too. Then import your Recovery Kit in System.`, { exact: true })
+      await page.getByText(`To bring your old account back, sign in if you have a passkey for this Home. If not, ${guests ? "" : "ask an admin to allow new guest accounts, then "}create a new guest account. Ask an admin to make that account an admin too. Then import your Recovery Kit in This Home.`, { exact: true })
         .filter({ visible: true }).waitFor();
       assert.equal(await page.locator("#home-recovery-kit").isVisible(), false, "Home refuses a kit from a guest");
       assert.equal(await page.getByRole("button", { name: /Choose Recovery Kit|Resume/ }).count(), 0);

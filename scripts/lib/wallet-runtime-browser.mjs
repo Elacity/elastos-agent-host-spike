@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { extname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "../product-smoke-browser.mjs";
+import { pageFolder } from "./app-page-folder.mjs";
 
 export const packets = JSON.parse(await readFile(new URL("../fixtures/wallet-connector-v2-messages.json", import.meta.url)));
 const root = process.env.WALLET_RUNTIME_SOURCE ? pathToFileURL(`${process.env.WALLET_RUNTIME_SOURCE}/`) : new URL("../../", import.meta.url);
@@ -74,7 +75,7 @@ export async function runtimeView(t, app, state = {}) {
         if (input?.action === "request") {
           if (state.cleanup) return plain("Finish clearing the previous WalletConnect session in Inbox first.", 500);
           if (!["requested", "granted"].includes(state.permission)) {
-            if (state.guest) return plain("Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow internet access in Inbox.", 500);
+            if (state.guest) return plain("Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow web access in Inbox.", 500);
             state.question = "consent:new";
             state.issuedAt = Math.floor(Date.now() / 1000);
             state.permission = "requested";
@@ -105,7 +106,7 @@ export async function runtimeView(t, app, state = {}) {
           state.permission = "revoked";
           state.cleanup = false;
           state.entries = [permissionEntry("revoked", state.question)];
-          message = "Internet access for WalletConnect is off.";
+          message = "Web access for WalletConnect is off.";
         } else if (input.action_id?.startsWith("wallet-reject-request:")) {
           const id = `wallet-approval-request:${input.action_id.slice("wallet-reject-request:".length)}`;
           if (!state.entries.some(e => e.id === id)) return json({ error:"request unavailable" }, 404);
@@ -148,7 +149,7 @@ export async function runtimeView(t, app, state = {}) {
     const match = url.pathname.match(/^\/apps\/([^/]+)\/(.*)$/);
     if (!match || match[2].split("/").includes("..")) return route.abort();
     try {
-      const file = new URL(`capsules/${match[1]}/browser/${match[2]}`, root);
+      const file = new URL(`${pageFolder(match[1])}/${match[2]}`, root);
       await route.fulfill({ body: await readFile(file), headers:cors, contentType: types[extname(file.pathname)] || "application/octet-stream" });
     } catch { errors.push(`Missing fixture asset: ${url.pathname}`); await route.fulfill({ status: 404, body: "missing fixture asset" }); }
   });
@@ -173,7 +174,7 @@ export async function runtimeView(t, app, state = {}) {
     if (app === "inbox") await frame.locator("#refresh:enabled").waitFor();
     await mkdir(process.env.WALLET_RUNTIME_SCREENS, { recursive: true });
     const files = {};
-    const directory = new URL(`capsules/${app}/browser/`, root);
+    const directory = new URL(`${pageFolder(app)}/`, root);
     for (const file of await readdir(directory, { recursive: true, withFileTypes: true })) {
       if (!file.isFile()) continue;
       const path = `${file.parentPath}/${file.name}`;
@@ -216,8 +217,8 @@ export async function runtimeView(t, app, state = {}) {
 export function permissionEntry(status, id = "consent:current") {
   const asked = status === "requested";
   return { id: "walletconnect-internet:permission", source_app: "wallet-walletconnect", kind: `walletconnect_internet_${asked ? "request" : "decision"}`,
-    title: "WalletConnect internet access", body: asked ? consentText : status === "granted" ? "WalletConnect can use the internet."
-      : status === "cleanup" ? "Internet access for WalletConnect is off. Choose Finish disconnecting to remove the saved connection." : "Internet access for WalletConnect is off.",
+    title: "WalletConnect web access", body: asked ? consentText : status === "granted" ? "WalletConnect can use the internet."
+      : status === "cleanup" ? "Web access for WalletConnect is off. Choose Finish disconnecting to remove the saved connection." : "Web access for WalletConnect is off.",
     severity: asked ? "attention" : "info", read: !asked, created_at: Math.floor(Date.now() / 1000),
     action_ref: asked ? { app: "inbox", action_id: `walletconnect-internet-allow:${id}` }
       : ["granted", "cleanup"].includes(status) ? { app: "inbox", action_id: `walletconnect-internet-turn-off:${id}` } : null };

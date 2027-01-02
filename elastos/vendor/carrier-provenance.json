@@ -9,7 +9,7 @@
       "Cargo.lock": "ab4d8f0db0d94390b89ef32ea983bc084862210447e8c5ad3988425651b969fe",
       "Cargo.toml": "77fc8d78b3c831256652924b39b36a27ff96aa37b4f16d8576aa16da39937d8b",
       "Cargo.toml.orig": "7332547b189a84a4990cb16575ee9f97da4f938484d8ecf92ae92376752b00ee",
-      "ELASTOS-PATCH.md": "d2a0ba7d3f75897f96c79ebd90329b035e1491dda1d78afc0c35a0de581b5a39",
+      "ELASTOS-PATCH.md": "f1ddc9189579aa94e80cab428d790e1db072e135e70212dc32995fe2d5ea77b2",
       "LICENSE-BSD3": "bcaa9acadee6c20991d4b5eb56e226191411a3f6ceb92587b272f2ef0221ed71",
       "README.md": "0aea4713e7f6a2b1bdab8985f833100b71e810ac90f41b25b7ed85cfe6e95dec",
       "build.rs": "da039420c41e8e7931646bc4dbb1606187468c97039d84063e74d437466a2d7f",
@@ -28,7 +28,7 @@
       "src/main.rs": "28fa6ef23f8c1a9151f7a02e6977ef2d85c8538f700d9b2d7d724b5e0f92e1ae",
       "src/ping_tracker.rs": "7a8216985afdf1e60780b70356563c497b3014d2c184d90a7c18714fe79db8a6",
       "src/protos/common.rs": "60df8d490d301b75f9fe8d51ea9839ecedc900fe7fc140a967bc014d41a1c87d",
-      "src/protos/handshake.rs": "fae68739f3cd9bc8683abb6f769298a93cea4bf53029886b4720858e1ea53913",
+      "src/protos/handshake.rs": "ee214a92af2f3d2ea8564b62a07088d7fba5379eb57ddaa67237776a2aa5af43",
       "src/protos/relay.rs": "bc98e9f332dc5fdc3b3ad4abb1cfdc1778452fbe597eaf517d3d4e409f27804a",
       "src/protos/streams.rs": "cb426bd98b3fe1f9168f5660f39d097294715a7bada901d7dbd64d42eabc38df",
       "src/protos.rs": "b7934f89079056848578bf6e0ee5bd4c93fb84792731dc19d7dcc46f560805e1",
@@ -106,6 +106,27 @@
       "tests/e2e.rs": "2c3ef4bb00dd3c39abd098fc53d34a2b8bed3ec62a8e5cef488c540acf61eb11",
       "tests/paper.rs": "5b56dad66e21597cef3c7b7e644014fa92f6585b27ff25b7b246569dafa41609",
       "tests/sim.rs": "ab2f69c48013f20e26feffe0619016b29c1ac01d3c8b6d5c86081949a80c9b6a"
+    }
+  },
+  {
+    "name": "iroh-base",
+    "version": "1.4.1",
+    "registry_checksum": "43b72366b16001af3a51574233df88ca6d62da0215807549a769e7de887da803",
+    "files": {
+      ".cargo/config.toml": "8e815001de31ecf32304fb1e6d95b8f4c1a6d68cc4f79cf6513a7ee6b9377f84",
+      "CHANGELOG.md": "36242833a96816c9311ebbfbf43eab6792f27c33891aa888c3f04f2ac58ae06e",
+      "Cargo.lock": "6eabfb6421d1bba99da4d876014e268b1f5077e1540369e3878e55e8a6153889",
+      "Cargo.toml": "4c64389679fca540640bd8769b7f1ea9a2884b5ab9e7f400ad72350b5e8904eb",
+      "Cargo.toml.orig": "6b48b9fba88c02b0cc98111f79220e18ac28437c99d2f89f1f77cc91a2c258da",
+      "ELASTOS-PATCH.md": "98980266d66c4803ff723197ec2aeab7df743ffd4b0ee4ea236a9a28f06a3a0b",
+      "LICENSE-APACHE": "7986218ec4ea89de3511a843ae27fea2584a525036c220ff7b26589179f07888",
+      "LICENSE-MIT": "33616ec4c88b6e00de66e6c06f1a55d80bb32a9d7939f3aa83d28e673a1adcae",
+      "README.md": "212ff0aef1ca5f40d1920b39636aa754eed83f8158e2ad1adadfaec2f82be55c",
+      "release.toml": "16da7e342bb10774c1dd69c9f4f0a0af3dbdfaf29480d810586aeda41e90cdcb",
+      "src/endpoint_addr.rs": "ad84dc582592f417492cec158d198cbdc50385f77f7e86b12b99484b55d29e11",
+      "src/key.rs": "5b5f95df3a8b2b37c77f2c829a16bb2a45a7101b4d6d5db7d552b45d10f13e23",
+      "src/lib.rs": "f79e9d1469a7185fd01cb78bcb11c690e87663fd82980630785e8800ff1c6e02",
+      "src/relay_url.rs": "004db5b994340de59561eecea53d80cca571f69bcc3d09973e0b8bcfea988cae"
     }
   }
 ]

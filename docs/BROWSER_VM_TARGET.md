@@ -665,8 +665,7 @@ target runtimes separate from the review checkout and explicit test data dir.
 ## Cross-Platform Substrate
 
 Linux launches the same target through crosvm/KVM. macOS launches the same
-target through Apple Virtualization.framework, using the `elastos-vz` lessons
-from `sash/local-test-v030`.
+target through Apple Virtualization.framework with the `elastos-vz` adapter.
 
 The host substrate launcher is responsible for mapping the VM-local control and
 media surfaces back to Runtime-scoped Browser routes. VM WebRTC must report

@@ -22,21 +22,26 @@ git_env_spec = importlib.util.spec_from_file_location("fixture_git_env", Path(__
 fixture_git = importlib.util.module_from_spec(git_env_spec)
 git_env_spec.loader.exec_module(fixture_git)
 SOURCE = Path(__file__).resolve().parent.parent
+glibc_spec = importlib.util.spec_from_file_location("glibc_programs", Path(__file__).with_name("verify-glibc-runtime-test.py"))
+glibc_programs = importlib.util.module_from_spec(glibc_spec)
+glibc_spec.loader.exec_module(glibc_programs)
 # A synthetic platform-scoped helper exercises omission and lock admission.
 LINUX_ONLY = {"linux-fixture-helper"}
 APPS = [
-    "home-cli", "home-gui", "home", "system", "wallet-metamask", "wallet-unisat",
+    "home-cli", "home-desk", "home", "system",
     "wallet-walletconnect", "wallet", "browser", "documents", "helper", "library", "marketplace",
-    "archive-manager", "inbox", "services", "people", "gba-emulator", "gba-ucity",
-    "gba-nonogram", "chat-room", "assistant", "creator", "custody", "elacity-player",
-    "elacity-reader",
+    "archive-manager", "file-viewer", "inbox", "people", "gba-emulator",
+    "gba-nonogram", "chat-room", "assistant", "agent-host", "creator", "custody", "elacity-player",
+    "elacity-reader", "media-viewer",
 ]
 MOCK_CARGO = r'''#!/usr/bin/env python3
-import json, os, pathlib, struct, sys
+import gzip, json, os, pathlib, struct, sys
 args = sys.argv[1:]
 with open(os.environ["MOCK_LOG"], "a") as log:
     log.write(json.dumps({"cwd": str(pathlib.Path.cwd()), "args": args,
                           "target_dir": os.environ.get("CARGO_TARGET_DIR"),
+                          "direct_line": os.environ.get("ELASTOS_DIRECT_LINE_LIBRARY"),
+                          "worker": os.environ.get("ELASTOS_PREVIEW_WORKER"),
                           "carrier_relay": {key: os.environ.get(key) for key in
                               ("ELASTOS_RELEASE_RELAY_URL", "ELASTOS_RELEASE_RELAY_SPKI_SHA256")}}) + "\n")
 if args == ["--version"]:
@@ -54,15 +59,33 @@ else:
     target = args[args.index("--target") + 1] if "--target" in args else ""
     output = cargo_target_dir / (f"{target}/release/{name}" if target else f"release/{name}")
     output.parent.mkdir(parents=True, exist_ok=True)
+    if args[-1] == "elastos-direct-line":
+        end = "so" if "linux" in target else "dylib"
+        output.with_name("libelastos_direct_line." + end).write_bytes(b"elastos.direct-line/v1/ of this source")
+        sys.exit()
     header = bytearray(64)
-    if target.endswith("linux-musl"):
+    if target.endswith("linux-gnu"):
+        header = bytearray.fromhex(os.environ["MOCK_GLIBC_PROGRAM"])
+    elif target.endswith("linux-musl"):
         header[:7] = b"\x7fELF\x02\x01\x01"
         struct.pack_into("<HH", header, 16, 2, 62 if target.startswith("x86_64") else 183)
     else:
         header[:4] = b"\xcf\xfa\xed\xfe"
         struct.pack_into("<I", header, 4, 0x100000C)
         struct.pack_into("<I", header, 12, 2)
+    if name == "elastos-component-worker":
+        header += b"preview worker\x00" + target.encode()
+    if name == "elastos" and os.environ.get("ELASTOS_PREVIEW_WORKER"):
+        worker = pathlib.Path(os.environ["ELASTOS_PREVIEW_WORKER"])
+        assert worker == output.with_name("elastos-component-worker") and worker.stat().st_size > 0
+        if not os.environ.get("MOCK_NO_WORKER"):
+            header += gzip.compress(worker.read_bytes(), mtime=0) * int(os.environ.get("MOCK_WORKERS", "1"))
+            header += worker.read_bytes() * int(os.environ.get("MOCK_UNPACKED", "0"))
+    if name == "elastos" and os.environ.get("ELASTOS_DIRECT_LINE_LIBRARY") and not os.environ.get("MOCK_NO_MODULE"):
+        header += pathlib.Path(os.environ["ELASTOS_DIRECT_LINE_LIBRARY"]).read_bytes()
     output.write_bytes(bytes(header) + os.environ["ELASTOS_RELEASE_VERSION"].encode())
+    if name == "elastos" and os.environ.get("MOCK_RUNTIME_SIZE"):
+        os.truncate(output, int(os.environ["MOCK_RUNTIME_SIZE"]))
     output.chmod(0o755)
     if name == "elastos" and os.environ.get("MOCK_CID_IMAGE"):
         # The fake native producer emits a runnable CLI until fetch completes,
@@ -196,6 +219,8 @@ class PrepareWorkerTest(unittest.TestCase):
             "release-upstream-assets.py", "release-upstream-input.py", "browser-host-release.py",
             "verify-linux-engine.py", "stage-walletconnect-release.mjs",
             "browser-vm-image-inputs.py", "browser-image-cid-input.py", "build-release-components.sh",
+            "build-glibc-runtime.sh", "verify-glibc-runtime.py", "verify-linux-arm64-package.py",
+            "app-size.py",
         ):
             (scripts / name).write_bytes((SOURCE / "scripts" / name).read_bytes())
             (scripts / name).chmod(0o755)
@@ -209,9 +234,10 @@ class PrepareWorkerTest(unittest.TestCase):
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes((SOURCE / name).read_bytes())
-        common = self.repo / "elastos/crates/elastos-common/src/lib.rs"
-        common.parent.mkdir(parents=True, exist_ok=True)
-        common.write_bytes((SOURCE / "elastos/crates/elastos-common/src/lib.rs").read_bytes())
+        for name in ("elastos/crates/elastos-common/src/lib.rs", "elastos/perf-budgets.json"):
+            common = self.repo / name
+            common.parent.mkdir(parents=True, exist_ok=True)
+            common.write_bytes((SOURCE / name).read_bytes())
         # The synthetic builder keeps source pins real to exercise archive admission.
         (scripts / "media-tools-build.py").write_text(MOCK_MEDIA_BUILD)
         # Fake binaries cannot establish static linking; only this audit is stubbed.
@@ -223,7 +249,7 @@ class PrepareWorkerTest(unittest.TestCase):
             r"SUPPORT_BINARY_ASSETS=\((.*?)\n\)", publisher, re.S).group(1).split()))
         external = {}
         for name in self.native:
-            directory = "elastos/crates" if name == "elastos-component-worker" else "capsules"
+            directory = "elastos/crates" if name in ("elastos-component-worker", "elastos-home-icon") else "capsules"
             capsule = self.repo / directory / name
             capsule.mkdir(parents=True)
             (capsule / "Cargo.toml").write_text(f'[package]\nname="{name}"\nversion="0.1.0"\n')
@@ -234,14 +260,6 @@ class PrepareWorkerTest(unittest.TestCase):
             if name not in LINUX_ONLY:
                 platforms["darwin-arm64"] = {"strategy": "source-build"}
             external[name] = {"install_path": f"bin/{name}", "platforms": platforms}
-            if name == "shell":
-                manifest_text = json.dumps(
-                    {"name": name, "role": "shell", "type": "microvm",
-                     "entrypoint": "rootfs.ext4"})
-                (capsule / "capsule.json").write_text(manifest_text)
-                reviewed = self.repo / "elastos/capsules/shell/capsule.json"
-                reviewed.parent.mkdir(parents=True, exist_ok=True)
-                reviewed.write_text(manifest_text)
             if name == "media-provider":
                 external[name]["provider_runtime"] = {}
                 external[name]["capsule_metadata"] = {
@@ -255,6 +273,12 @@ class PrepareWorkerTest(unittest.TestCase):
                     (capsule / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
         for name in APPS:
             capsule = self.repo / "capsules" / name
+            if name in ("wallet", "people"):
+                capsule = self.repo / "capsules/_next" / name
+            elif name == "chat-room":
+                capsule = capsule / "app"
+            elif name in ("browser", "inbox", "library", "marketplace", "assistant", "wallet-walletconnect"):
+                capsule = capsule / "sealed"
             (capsule / "browser").mkdir(parents=True)
             (capsule / "browser/index.html").write_text(f"tracked-{name}")
             (capsule / "capsule.json").write_text(json.dumps({
@@ -311,8 +335,11 @@ class PrepareWorkerTest(unittest.TestCase):
             strategy="source-build", cid="bafy-stale-fixture", url="https://example.invalid/stale-fixture")
         self.amd64_engine = self.root / "llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
         header[18:20] = (62).to_bytes(2, "little")
+        specification = importlib.util.spec_from_file_location("engine", SOURCE / "scripts/verify-linux-engine.py")
+        engine = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(engine)
         with tarfile.open(self.amd64_engine, "w:gz") as archive:
-            for name in ("llama-server", "libllama.so"):
+            for name in ("llama-server", "libllama.so", *(f"libggml-cpu-{kind}.so" for kind in sorted(engine.PROCESSORS["amd64"]))):
                 member = tarfile.TarInfo(f"llama-b10516/{name}")
                 member.mode = 0o755
                 member.size = len(header)
@@ -376,7 +403,8 @@ class PrepareWorkerTest(unittest.TestCase):
                 b"\x01\x55\x12\x20" + hashlib.sha256(data).digest()).decode().lower().rstrip("=")}
         (self.repo / "components.json").write_text(json.dumps({
             "schema": "elastos.components/v1", "external": external, **pins,
-            "profiles": {"home": {"components": ["home", "shell", "media-tools", "media-provider"]},
+            "profiles": {"home": {"components": ["home", "elastos-component-worker", "media-tools", "media-provider",
+                                                 "media-viewer", "gba-emulator", "gba-nonogram"]},
                          "browser-host": host_profile}}))
         (self.repo / "elastos").mkdir(exist_ok=True)
         (self.repo / "elastos/Cargo.toml").write_text("[workspace]\n")
@@ -386,7 +414,9 @@ class PrepareWorkerTest(unittest.TestCase):
         mock.mkdir()
         (mock / "cargo").write_text(MOCK_CARGO)
         (mock / "rustup").write_text(
-            '#!/bin/sh\nprintf "aarch64-apple-darwin\\nx86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n"\n')
+            '#!/bin/sh\nprintf "aarch64-apple-darwin\\nx86_64-unknown-linux-musl\\naarch64-unknown-linux-musl\\n'
+            'x86_64-unknown-linux-gnu\\naarch64-unknown-linux-gnu\\n"\n')
+        (mock / "getconf").write_text('#!/bin/sh\n[ "$*" = GNU_LIBC_VERSION ] && echo "${MOCK_GLIBC:-glibc 2.35}"\n')
         (mock / "rustc").write_text(
             '#!/bin/sh\n'
             'if [ "$1" = "-vV" ]; then\n'
@@ -427,6 +457,8 @@ class PrepareWorkerTest(unittest.TestCase):
             "sdk_package": "@walletconnect/ethereum-provider", "sdk_version": "2.23.9",
             "sdk_sha256": hashlib.sha256(wc_sdk).hexdigest(),
         }))
+        # The stand-in of the general fixture is a page, which carries its adapter itself.
+        shutil.copytree(wc_vendor, wc_vendor.parent / "sealed/vendor")
         self.commit("fixture", init=True)
         (self.repo / "capsules/home/browser/secret.txt").write_text("ignored private input")
 
@@ -442,6 +474,18 @@ class PrepareWorkerTest(unittest.TestCase):
                     env={**self.env, "MOCK_OS": host, "MOCK_ARCH": arch})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 manifest = json.loads((output / "components.json").read_text())
+                home = manifest["profiles"]["home"]["components"]
+                self.assertNotIn("gba-ucity", home)
+                media_bytes = 0
+                for name in ("media-viewer", "gba-emulator", "gba-nonogram"):
+                    self.assertEqual(home.count(name), 1)
+                    row = manifest["external"][name]["platforms"]["*"]
+                    archive = (output / "artifacts" / row["release_path"]).read_bytes()
+                    self.assertGreater(len(archive), 0)
+                    media_bytes += len(archive)
+                    self.assertEqual(row["size"], len(archive))
+                    self.assertEqual(row["checksum"], "sha256:" + hashlib.sha256(archive).hexdigest())
+                self.assertIn(f"Home downloads {media_bytes} bytes", result.stdout)
                 for name in manifest["profiles"]["browser-host"]["components"]:
                     component = manifest["external"][name]
                     info = component["platforms"].get(setup)
@@ -650,9 +694,11 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertEqual(current["build_command"][-2:], ["--reuse-support", "<input>"])
         calls = [json.loads(line) for line in (self.root / "cargo.log").read_text().splitlines()]
         builds = [entry for entry in calls if entry["args"][0] == "build"]
-        self.assertEqual(len(builds), 1)
-        self.assertIn("elastos-server", builds[0]["args"])
-        self.assertEqual(builds[0]["args"][-2:], ["--bin", "elastos"])
+        # The Mac's Runtime brings Direct line, so that module is built anew with it, just before.
+        self.assertEqual([build["args"][3:] for build in builds],
+                         [["-p", "elastos-direct-line"],
+                          ["-p", "elastos-component-worker", "--bin", "elastos-component-worker"],
+                          ["-p", "elastos-server", "--bin", "elastos"]])
         self.assertFalse((self.root / "media.log").exists())
         verified = self.command("python3", "scripts/release-platform-input.py", "verify", str(m2))
         self.assertEqual(verified.returncode, 0, verified.stderr)
@@ -709,7 +755,8 @@ class PrepareWorkerTest(unittest.TestCase):
             self.assertEqual((m2 / name).read_bytes(), (m1 / name).read_bytes(), name)
         calls = [json.loads(line) for line in (self.root / "cargo.log").read_text().splitlines()]
         builds = [entry for entry in calls if entry["args"][0] == "build"]
-        self.assertEqual(len(builds), 1)
+        self.assertEqual([job["args"][-1] for job in builds], ["elastos-component-worker", "elastos"])
+        self.assertTrue(builds[1]["worker"].endswith("/aarch64-unknown-linux-musl/release/elastos-component-worker"))
         locations = [entry["args"][-1] for entry in calls if entry["args"][0] == "locate-project"]
         self.assertEqual(locations, ["elastos/Cargo.toml"])
         self.assertFalse((self.root / "media.log").exists())
@@ -798,12 +845,14 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertEqual(set(receipt["omitted_platform_components"]), LINUX_ONLY)
         manifest = json.loads((output / "components.json").read_text())
         self.assertEqual(manifest["capsules"], {})
-        shell = manifest["external"]["shell"]
-        self.assertNotIn("capsule_metadata", shell)
-        self.assertEqual(shell["platforms"]["darwin-arm64"]["install_path"], "bin/shell")
+        self.assertNotIn("shell", manifest["external"])
+        self.assertFalse((output / "artifacts/shell-darwin-arm64").exists())
+        worker = manifest["external"]["elastos-component-worker"]
+        self.assertNotIn("capsule_metadata", worker)
+        self.assertEqual(worker["platforms"]["darwin-arm64"]["install_path"], "bin/elastos-component-worker")
         self.assertFalse((output / "artifacts/shell-capsule-metadata.tar.gz").exists())
         for info in (manifest["external"]["home"]["platforms"]["*"],
-                     shell["platforms"]["darwin-arm64"],
+                     worker["platforms"]["darwin-arm64"],
                      manifest["external"]["media-provider"]["capsule_metadata"]["platforms"]["*"]):
             self.assertNotIn("cid", info)
             self.assertNotIn("url", info)
@@ -824,7 +873,10 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = [json.loads(line) for line in (self.root / "cargo.log").read_text().splitlines()]
         builds = [entry for entry in commands if entry["args"][0] == "build"]
-        self.assertEqual(len(builds), 3 + len(self.native) - len(LINUX_ONLY))
+        self.assertEqual([build["args"][-1] for build in builds[:3]],
+                         ["elastos-direct-line", "elastos-component-worker", "elastos"])
+        self.assertTrue(builds[2]["worker"].endswith("/release/elastos-component-worker"))
+        self.assertEqual(len(builds), 5 + len(self.native) - len(LINUX_ONLY))
         for build in builds:
             self.assertIn("--locked", build["args"])
             self.assertNotIn("--target", build["args"])
@@ -842,6 +894,8 @@ class PrepareWorkerTest(unittest.TestCase):
         output, result = self.prepare(env={**self.env, "ELASTOS_WALLETCONNECT_PROJECT_FILE": str(project)})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with tarfile.open(output / "artifacts/wallet-walletconnect.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("wallet-walletconnect/browser/index.html").read(),
+                             b"tracked-wallet-walletconnect")
             sdk = archive.extractfile("wallet-walletconnect/vendor/reown-appkit.js").read()
             config = json.loads(archive.extractfile("wallet-walletconnect/vendor/connector.json").read())
             self.assertEqual(archive.getmember("wallet-walletconnect/vendor/connector.json").mode & 0o777, 0o600)
@@ -849,6 +903,44 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertEqual(config["sdk_sha256"], hashlib.sha256(sdk).hexdigest())
         result = self.command("python3", "scripts/release-platform-input.py", "verify", str(output))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_sealed_walletconnect_adds_the_project_to_the_one_shared_build(self):
+        app = self.repo / "capsules/wallet-walletconnect"
+        sealed = app / "sealed"
+        # The earlier page stays in the tree beside it, and the release leaves it there.
+        sealed.rename(self.root / "stand-in")
+        shutil.move(self.root / "stand-in/browser", app / "browser")
+        shutil.move(self.root / "stand-in/capsule.json", app / "capsule.json")
+        sealed.mkdir()
+        source = SOURCE / "capsules/wallet-walletconnect/sealed"
+        shutil.copyfile(source / "capsule.json", sealed / "capsule.json")
+        shutil.copytree(source / "icons", sealed / "icons")
+        compiler = self.repo / "scripts/build-component-capsule.sh"
+        compiler.write_text('#!/bin/sh\nprintf "%s" "$MOCK_ARCH" > "$1/wallet-walletconnect.component.wasm"\n')
+        compiler.chmod(0o755)
+        with (self.repo / ".gitignore").open("a") as excluded:
+            excluded.write("*.component.wasm\n")
+        self.commit("sealed connector fixture")
+        apps = self.root / "compiled"
+        build = {**self.env, "MOCK_ARCH": "x86_64"}
+        del build["ELASTOS_WALLETCONNECT_PROJECT_FILE"]
+        result = self.command("/bin/bash", "scripts/build-release-components.sh", "0.7.1", str(apps), env=build)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = self.root / "prepared"
+        result = self.command("/bin/bash", "scripts/prepare-release-platform.sh", "--version", "0.7.1",
+                              "--output", str(output), "--components", str(apps), env={**self.env, "MOCK_ARCH": "arm64"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with tarfile.open(output / "artifacts/wallet-walletconnect.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("wallet-walletconnect/wallet-walletconnect.component.wasm").read(),
+                             b"x86_64")
+            self.assertFalse(any(p.startswith("wallet-walletconnect/browser/") or p.endswith(".js")
+                                 for p in archive.getnames()))
+            config = archive.getmember("wallet-walletconnect/vendor/connector.json")
+            self.assertEqual(config.mode & 0o777, 0o600)
+            saved = json.loads(archive.extractfile(config).read())
+            self.assertEqual(saved["project_id"], "fixture-project-id")
+            sdk = (app / "vendor/reown-appkit.js").read_bytes()
+            self.assertEqual(saved["sdk_sha256"], hashlib.sha256(sdk).hexdigest())
 
     def without_walletconnect_number(self, root):
         """The same input as packed without the project number, with matching hashes everywhere."""
@@ -939,7 +1031,7 @@ class PrepareWorkerTest(unittest.TestCase):
         source = (SOURCE / "scripts/setup-source-home.sh").read_text()
         step = "if " + source.split("\ninstall_app_capsules\nif ", 1)[1].split("\nfi\n", 1)[0] + "\nfi\n"
         home = self.root / "source-home/capsules/wallet-walletconnect"
-        shutil.copytree(self.repo / "capsules/wallet-walletconnect", home)
+        shutil.copytree(self.repo / "capsules/wallet-walletconnect/sealed", home)
         # This Home already has a number of its own, which Home reads first, so WalletConnect stays.
         own = self.root / "source-home/ElastOS/SystemServices/WalletConnect/config.json"
         own.parent.mkdir(parents=True)
@@ -1052,7 +1144,7 @@ class PrepareWorkerTest(unittest.TestCase):
         source = (SOURCE / "scripts/setup-source-home.sh").read_text()
         names = ("cargo_target_root_for_manifest", "cargo_built_binary_path", "capsule_entrypoint",
                  "capsule_runtime_abi", "is_runtime_projection_capsule", "is_content_data_capsule",
-                 "copy_capsule_tree", "install_app_capsules")
+                 "app_source_dir", "copy_capsule_tree", "install_app_capsules")
         functions = "\n".join(name + "() {" + source.split(name + "() {", 1)[1]
                               .split("\n}\n", 1)[0] + "\n}\n" for name in names)
         built = self.root / "built/release/home-cli"
@@ -1106,17 +1198,16 @@ class PrepareWorkerTest(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "missing built Home CLI renderer"):
                         scope["write_capsule_archive"]("home-cli", self.repo / "capsules/home-cli")
 
-    def test_source_frontdoor_opts_in_and_proves_shell_start(self):
+    def test_source_frontdoor_proves_start_without_shell(self):
         source = (SOURCE / "scripts/home-frontdoor-smoke.sh").read_text()
-        stage = source.index('"$ROOT/elastos/target/release/shell" "$SOURCE_RUNTIME_DATA_DIR/bin/shell"')
         opt_in = source.index('printf \'dev_mode = true\\n\' > "$SOURCE_RUNTIME_DATA_DIR/config.toml"')
-        # P2-8 (#1802): the source Home serves its installed, signed Runtime, not the debug build.
+        # The source Home serves its installed, signed Runtime, not the debug build.
         start = source.index('"$SOURCE_RUNTIME_DATA_DIR/bin/elastos" serve --addr')
         check = source.index("grep -Fq 'Spawned shell capsule' \"$SOURCE_RUNTIME_LOG\"")
-        self.assertLess(stage, start)
+        self.assertNotIn("elastos/target/release/shell", source)
         self.assertLess(opt_in, start)
         self.assertGreater(check, start)
-        self.assertIn('source shell capsule did not start', source)
+        self.assertIn('source Home still uses the retired helper', source)
 
     def test_development_manifests_bind_the_managed_media_archive(self):
         archive = self.root / "media-tools.tar.gz"
@@ -1219,6 +1310,23 @@ class PrepareWorkerTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('Prepared Linux engine archive is missing', result.stderr)
 
+    def test_linux_preparation_refuses_an_engine_without_the_library_of_one_processor(self):
+        source = (SOURCE / "scripts/prepare-release-platform.sh").read_text()
+        marker = 'if [[ "$SETUP_PLATFORM" == linux-*'
+        block = marker + source.rsplit(marker, 1)[1].split('\npython3 scripts/release-platform-input.py record', 1)[0]
+        artifacts = self.root / "processors/artifacts"
+        artifacts.mkdir(parents=True)
+        env = {**self.env, "MOCK_OS": "Linux", "MOCK_ARCH": "x86_64", "SETUP_PLATFORM": "linux-amd64", "STAGING": str(artifacts.parent)}
+        for missing in (None, "haswell"):
+            with tarfile.open(self.amd64_engine) as whole, \
+                 tarfile.open(artifacts / "llama-server-linux-amd64.tar.gz", "w:gz") as archive:
+                for member in whole:
+                    if member.name != f"llama-b10516/libggml-cpu-{missing}.so":
+                        archive.addfile(member, whole.extractfile(member))
+            result = self.command("/bin/bash", "-e", "-c", block, env=env)
+            self.assertEqual(result.returncode == 0, missing is None, result.stderr)
+        self.assertIn("differ from the list: haswell", result.stderr)
+
     def test_demo_rejects_old_input_and_overlays_selected_platform(self):
         source = (SOURCE / "scripts/home-demo-local.sh").read_text()
         body = source.split('    "$SETUP_PLATFORM" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
@@ -1227,7 +1335,7 @@ class PrepareWorkerTest(unittest.TestCase):
         native_info = {"release_path": "home-cli-linux-amd64.tar.gz", "extract_path": "home-cli"}
         installed.write_text(json.dumps({"external": {
             "home-cli": {"platforms": {"*": {"release_path": "home-cli.tar.gz"}}},
-            "shell": {"platforms": {"*": {"checksum": "sha256:published-shell"}}},
+            "elastos-component-worker": {"platforms": {"*": {"checksum": "sha256:published-worker"}}},
         }}))
         command = ["python3", "-", str(self.repo / "components.json"), str(installed), str(output), "linux-amd64"]
         result = subprocess.run(command, input=body, text=True, capture_output=True, env=self.env)
@@ -1246,8 +1354,8 @@ class PrepareWorkerTest(unittest.TestCase):
         result = subprocess.run(command, input=body, text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         prepared = json.loads(output.read_text())
-        self.assertEqual(prepared["external"]["shell"]["platforms"]["linux-amd64"],
-                         {"checksum": "sha256:published-shell"})
+        self.assertEqual(prepared["external"]["elastos-component-worker"]["platforms"]["linux-amd64"],
+                         {"checksum": "sha256:published-worker"})
         self.assertEqual(prepared["external"]["home-cli"]["platforms"]["linux-amd64"], native_info)
 
     def test_linux_missing_locks_stops_before_build(self):
@@ -1258,6 +1366,180 @@ class PrepareWorkerTest(unittest.TestCase):
         self.assertFalse(output.exists())
         calls = [json.loads(line)["args"][0] for line in (self.root / "cargo.log").read_text().splitlines()]
         self.assertNotIn("build", calls)
+
+    def linux_env(self, platform, **extra):
+        # A build has one toolchain; the fake one names itself the same way every time.
+        return {**self.env, "MOCK_OS": "Linux", "MOCK_ARCH": platform.partition("-")[0],
+                "MOCK_GLIBC_PROGRAM": glibc_programs.glibc_program(platform).hex(), **extra}
+
+    def build_glibc(self, platform, name="glibc", version="0.7.1", **extra):
+        output = self.root / name
+        result = self.command("/bin/bash", "scripts/build-glibc-runtime.sh", "--version", version,
+                              "--output", str(output), env=self.linux_env(platform, **extra))
+        self.assertEqual(list(self.root.glob(".glibc-runtime.*")), [], "temporary sibling leaked")
+        return output, result
+
+    def prepare_linux(self, name, platform, *options, version="0.7.1", **extra):
+        output = self.root / name
+        result = self.command("/bin/bash", "scripts/prepare-release-platform.sh", "--version", version,
+                              "--output", str(output), *options, env=self.linux_env(platform, **extra))
+        self.assertEqual(list(self.root.glob(".release-platform.*")), [], "temporary sibling leaked")
+        return output, result
+
+    def test_a_linux_release_input_has_both_runtimes_and_a_new_version_its_own(self):
+        for name in LINUX_ONLY:
+            (self.repo / "capsules" / name / "Cargo.lock").write_text("version = 4\n")
+        self.commit("reviewed fixture locks")
+        for platform, target in (("x86_64-linux", "x86_64-unknown-linux-gnu"), ("aarch64-linux", "aarch64-unknown-linux-gnu")):
+            with self.subTest(platform=platform):
+                name = f"artifacts/elastos-{platform}-glibc"
+                self.clear_build_logs()
+                built, result = self.build_glibc(platform, "glibc-N-" + platform)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                module, worker, build = [json.loads(line) for line in (self.root / "cargo.log").read_text().splitlines()
+                                 if json.loads(line)["args"][0] == "build"]
+                self.assertEqual(module["args"], ["build", "--locked", "--release", "--target", target,
+                                                  "-p", "elastos-direct-line"])
+                self.assertEqual(worker["args"], ["build", "--locked", "--release", "--target", target,
+                                                  "-p", "elastos-component-worker", "--bin", "elastos-component-worker"])
+                self.assertTrue(build["worker"].endswith(f"/{target}/release/elastos-component-worker"))
+                self.assertEqual(build["args"], ["build", "--locked", "--release", "--target", target,
+                                                 "-p", "elastos-server", "--bin", "elastos"])
+                self.assertTrue(build["direct_line"].endswith(f"/{target}/release/libelastos_direct_line.so"))
+                self.assertIn(b"elastos.direct-line/v1/", (built / Path(name).name).read_bytes())
+                output, result = self.prepare_linux("both-" + platform, platform, "--glibc-runtime", str(built))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("No --glibc-runtime", result.stdout + result.stderr)
+                self.assertEqual((output / name).read_bytes(), (built / Path(name).name).read_bytes())
+                # The static Runtime cannot load the module, so it does not carry it.
+                self.assertNotIn(b"elastos.direct-line/v1/", (output / f"artifacts/elastos-{platform}").read_bytes())
+                receipt = json.loads((output / "platform-input.json").read_text())
+                self.assertEqual(receipt["files"][name]["sha256"], hashlib.sha256((output / name).read_bytes()).hexdigest())
+                self.assertEqual(receipt["build_command"][-2:], ["--glibc-runtime", "<input>"])
+                # The next version is built from the same source with the support of this one.
+                newer, result = self.build_glibc(platform, "glibc-N1-" + platform, version="0.7.2")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                after, result = self.prepare_linux("next-" + platform, platform, "--glibc-runtime", str(newer),
+                                                   "--reuse-support", str(output), version="0.7.2")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((after / name).read_bytes().endswith(b"0.7.2"))
+                self.assertTrue((output / name).read_bytes().endswith(b"0.7.1"))
+                # Without a second Runtime the input is the one of before, and the operator is told.
+                alone, result = self.prepare_linux("alone-" + platform, platform, "--reuse-support", str(output), version="0.7.2")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("No --glibc-runtime", result.stdout + result.stderr)
+                self.assertFalse((alone / name).exists())
+
+    def test_runtime_without_its_preview_worker_is_refused(self):
+        for name in LINUX_ONLY:
+            (self.repo / "capsules" / name / "Cargo.lock").write_text("version = 4\n")
+        self.commit("reviewed fixture locks")
+        for output, result in (
+                self.prepare("mac", env={**self.env, "MOCK_NO_WORKER": "1"}),
+                self.prepare_linux("musl", "x86_64-linux", MOCK_NO_WORKER="1"),
+                self.build_glibc("x86_64-linux", MOCK_NO_WORKER="1")):
+            with self.subTest(platform=output.name):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("does not bring the preview worker", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_a_runtime_that_the_updaters_of_people_refuse_is_no_release(self):
+        """2.0.2 fetches no file over its limit. Whoever has it could never update to such a release."""
+        common = (Path(__file__).parents[1] / "elastos/crates/elastos-common/src/lib.rs").read_text()
+        self.assertIn("pub const MAX_WHOLE_CONTENT_BYTES: usize = 200 * 1024 * 1024;", common)
+        limit = 200 * 1024 * 1024
+        output, result = self.prepare("just-fits", env={**self.env, "MOCK_RUNTIME_SIZE": str(limit)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((output / "artifacts/elastos-aarch64-darwin").stat().st_size, limit)
+        output, result = self.prepare("too-large", env={**self.env, "MOCK_RUNTIME_SIZE": str(limit + 1)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no Home could update to it", result.stderr)
+        self.assertFalse(output.exists())
+        output, result = self.build_glibc("x86_64-linux", "glibc-too-large", MOCK_RUNTIME_SIZE=str(limit + 1))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no Home could update to it", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_runtime_brings_the_preview_worker_once(self):
+        # It lies there packed: unpacked it takes 13 MB of the 200 MiB that the updaters of 2.0.2 fetch.
+        for name, mock, said in (("worker-twice", {"MOCK_WORKERS": "2"}, "brings the preview worker twice"),
+                                 ("worker-unpacked-too", {"MOCK_UNPACKED": "1"}, "brings the preview worker twice"),
+                                 ("worker-unpacked", {"MOCK_WORKERS": "0", "MOCK_UNPACKED": "1"}, "does not bring")):
+            with self.subTest(name):
+                output, result = self.prepare(name, env={**self.env, **mock})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(said, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_a_runtime_that_can_load_modules_brings_direct_line_or_is_refused(self):
+        output, result = self.prepare("mac-with-it")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(b"elastos.direct-line/v1/", (output / "artifacts/elastos-aarch64-darwin").read_bytes())
+        output, result = self.prepare("mac-without-it", env={**self.env, "MOCK_NO_MODULE": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not bring the Direct line module", result.stderr)
+        self.assertFalse(output.exists())
+        output, result = self.build_glibc("x86_64-linux", "glibc-without-it", MOCK_NO_MODULE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not bring the Direct line module", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_second_runtime_of_another_release_is_refused_before_a_build(self):
+        platform = "x86_64-linux"
+        built, result = self.build_glibc(platform)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.clear_build_logs()
+        def refused(name, reason, *options, **extra):
+            output, result = self.prepare_linux(name, platform, *options, **extra)
+            self.assertNotEqual(result.returncode, 0, name)
+            self.assertIn(reason, result.stderr)
+            self.assertFalse(output.exists())
+            calls = (self.root / "cargo.log").read_text() if (self.root / "cargo.log").exists() else ""
+            self.assertNotIn('"build"', calls)
+        for name in LINUX_ONLY:
+            (self.repo / "capsules" / name / "Cargo.lock").write_text("version = 4\n")
+        refused("dirty", "Source checkout must be clean", "--glibc-runtime", str(built))
+        self.commit("a later commit")
+        refused("other-source", "differs from this release input: source", "--glibc-runtime", str(built))
+        built, result = self.build_glibc(platform, "again")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.clear_build_logs()
+        refused("other-version", "differs from this release input: version", "--glibc-runtime", str(built), version="0.7.2")
+        refused("other-relay", "differs from this release input: carrier_relay", "--glibc-runtime", str(built),
+                RELEASE_CARRIER_RELAY_URL="https://meeting.fixture:4433/")
+        refused("missing", "the second Runtime needs exactly", "--glibc-runtime", str(self.root / "absent"))
+        output, result = self.prepare_linux("mac", platform, "--glibc-runtime", str(built), MOCK_OS="Darwin", MOCK_ARCH="arm64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Only Linux has a second Runtime", result.stderr)
+
+    def test_the_second_runtime_is_built_only_on_its_own_baseline_from_clean_source(self):
+        for name, reason, extra in (
+                ("newer", "on a system with glibc 2.35 (this one has glibc 2.39)", {"MOCK_GLIBC": "glibc 2.39"}),
+                ("older", "on a system with glibc 2.35 (this one has glibc 2.31)", {"MOCK_GLIBC": "glibc 2.31"}),
+                ("mac", "is built on Linux", {"MOCK_OS": "Darwin", "MOCK_ARCH": "arm64"})):
+            with self.subTest(name=name):
+                output, result = self.build_glibc("x86_64-linux", name, **extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse((self.root / "cargo.log").exists())
+        for name, reason, extra in (
+                ("static", "elastos-x86_64-linux-glibc", {"MOCK_GLIBC_PROGRAM": "7f454c46020101" + "00" * 57}),
+                ("too new", "requires GLIBC_2.38", {"MOCK_GLIBC_PROGRAM": glibc_programs.glibc_program(versions=("GLIBC_2.38",)).hex()}),
+                ("no compiler", "", {"FAIL_BUILD": "1"})):
+            with self.subTest(name=name):
+                output, result = self.build_glibc("x86_64-linux", name, **extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(output.exists())
+        output, result = self.build_glibc("x86_64-linux", "relay", RELEASE_CARRIER_RELAY_URL="https://meeting.fixture:4433/")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads((output / "glibc-runtime.json").read_text())["carrier_relay"],
+                         {"origin": "https://meeting.fixture:4433/", "spki_sha256": ["ab" * 32]})
+        (self.repo / "components.json").write_text("dirty")
+        output, result = self.build_glibc("x86_64-linux", "dirty")
+        self.assertIn("Source checkout must be clean", result.stderr)
+        self.assertFalse(output.exists())
 
     def test_dirty_source_and_existing_symlink_refuse_before_build(self):
         (self.repo / "components.json").write_text("dirty")
@@ -1299,6 +1581,7 @@ class PrepareWorkerTest(unittest.TestCase):
         publisher = (SOURCE / "scripts/publish-release.sh").read_text()
         packed = re.search(r"^UNIVERSAL_APPS=\((.*?)\n\)", publisher, re.S | re.M).group(1).split()
         self.assertEqual(sorted(packed), sorted(universal))
+        self.assertEqual(sorted(name for name in APPS if name != "home-cli"), sorted(packed))
         self.assertLess({"documents", "helper"}, universal)
 
     def test_a_compiled_app_is_built_once_for_all_systems(self):
@@ -1380,14 +1663,14 @@ class PrepareWorkerTest(unittest.TestCase):
             output, result = self.prepare(platform, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((output / f"artifacts/elastos-{platform}").is_file())
-            worker = "elastos-component-worker"
-            artifact = output / "artifacts" / f"{worker}-{setup_platform}"
-            self.assertTrue(artifact.is_file(), artifact)
             components = json.loads((output / "components.json").read_bytes())
-            info = components["external"][worker]["platforms"][setup_platform]
-            self.assertEqual(info["install_path"], f"bin/{worker}")
-            self.assertEqual(info["release_path"], artifact.name)
-            self.assertEqual(info["checksum"], "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest())
+            for worker in ("elastos-component-worker", "elastos-home-icon"):
+                artifact = output / "artifacts" / f"{worker}-{setup_platform}"
+                self.assertTrue(artifact.is_file(), artifact)
+                info = components["external"][worker]["platforms"][setup_platform]
+                self.assertEqual(info["install_path"], f"bin/{worker}")
+                self.assertEqual(info["release_path"], artifact.name)
+                self.assertEqual(info["checksum"], "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest())
             self.assert_media_archive(output, platform, setup_platform)
             if platform == "aarch64-linux":
                 prepared = json.loads((output / "components.json").read_bytes())

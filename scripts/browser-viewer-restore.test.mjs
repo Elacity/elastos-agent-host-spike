@@ -8,7 +8,8 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import { createBrowserFrameFence } from '../capsules/browser/browser/browser-resize.js';
 import { runtimePageOwner, sameRuntimePageOwner } from '../capsules/browser/browser/browser-page-cleanup.js';
-const source = readFileSync(new URL('../capsules/browser/browser/browser.js', import.meta.url), 'utf8');
+import { spoken } from "./words.mjs";
+const source = spoken(readFileSync(new URL('../capsules/browser/browser/browser.js', import.meta.url), 'utf8'));
 function declaration(name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   const end = source.slice(start).search(/\n\}(?=\n|$)/);
@@ -131,7 +132,7 @@ test('unload attach posts the current generation with keepalive and skips Home c
 });
 
 test('boot attach uses the generation hex when no pending request exists', () => {
-  const boot = readFileSync(new URL('../capsules/browser/browser/browser-restore-boot.js', import.meta.url), 'utf8');
+  const boot = spoken(readFileSync(new URL('../capsules/browser/browser/browser-restore-boot.js', import.meta.url), 'utf8'));
   assert.match(boot, /generation\.slice\("display:"\.length\)/);
   assert.match(boot, /function waitForReadyAttach/);
   assert.match(boot, /pending\.state === "ready"/);
@@ -785,7 +786,7 @@ function bootContext(summaries, harness = {}) {
     },
   };
   context.window = context;
-  vm.runInContext(readFileSync(new URL('../capsules/browser/browser/browser-restore-boot.js', import.meta.url), 'utf8'), vm.createContext(context));
+  vm.runInContext(spoken(readFileSync(new URL('../capsules/browser/browser/browser-restore-boot.js', import.meta.url), 'utf8')), vm.createContext(context));
   return { context, posts };
 }
 

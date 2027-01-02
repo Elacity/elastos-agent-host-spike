@@ -1,0 +1,198 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "people",
+  "version": "0.4.0",
+  "description": "Manage profile details and contacts, block people, and view signed online presence",
+  "author": "elastos",
+  "role": "app",
+  "window_policy": "single",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
+  "entrypoint": "people.component.wasm",
+  "icon": "icons",
+  "asks": [
+    { "resource": "elastos://home/contacts", "actions": ["read", "write"] },
+    { "resource": "elastos://home/profile", "actions": ["read", "write"] }
+  ],
+  "interfaces": [
+    {
+      "id": "elastos.people.contacts",
+      "version": "0.7.0",
+      "description": "Manage profile and contacts, block people, and read signed online presence",
+      "methods": [
+        {
+          "id": "people.summary",
+          "description": "Read one page of contacts, public listings and request counts. The profile is read separately. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://people",
+          "operation": "read",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "show": {"type": "string", "enum": ["everybody", "contacts", "blocked"]},
+              "find": {"type": "string", "description": "Up to 200 bytes."},
+              "from": {"type": "integer", "minimum": 0},
+              "max": {"type": ["integer", "null"], "minimum": 0, "maximum": 200}
+            },
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "total": {"type": "integer", "minimum": 0},
+              "found": {"type": "integer", "minimum": 0},
+              "contacts": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "status": {"type": "string"},
+                    "can_message": {"type": "boolean"},
+                    "online": {"type": "boolean"},
+                    "conversation": {"type": "string"}
+                  },
+                  "required": ["id", "name", "status", "can_message"]
+                }
+              },
+              "nearby": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "handle": {"type": ["string", "null"]},
+                    "status": {"type": "string"},
+                    "last_seen_at": {"type": "integer", "minimum": 0}
+                  },
+                  "required": ["id", "name", "handle", "status", "last_seen_at"]
+                }
+              },
+              "requests": {"type": "integer", "minimum": 0},
+              "at": {"type": "string"},
+              "asking": {"type": "array", "items": {"type": "object"}},
+              "blocked": {"type": "integer", "minimum": 0},
+              "connected": {"type": "integer", "minimum": 0}
+            },
+            "required": ["total", "found", "contacts", "nearby", "requests", "at"]
+          }
+        },
+        {
+          "id": "profile.update",
+          "description": "Save your display name. People you connect with can see it. This is free. It deletes nothing.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://people/profile",
+          "operation": "update",
+          "input_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}, "name": {"type": "string"}},
+            "required": ["message", "name"]
+          }
+        },
+        {
+          "id": "presence.read",
+          "description": "Read one page of people who are visible now. No charge, sharing or deletion.",
+          "risk": "read",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "localhost://people/presence",
+          "operation": "read",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "show": {"type": "string", "enum": ["everybody", "contacts", "blocked"]},
+              "find": {"type": "string", "description": "Up to 200 bytes."},
+              "from": {"type": "integer", "minimum": 0},
+              "max": {"type": ["integer", "null"], "minimum": 0, "maximum": 200}
+            },
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "at": {"type": "string"},
+              "total": {"type": "integer", "minimum": 0},
+              "found": {"type": "integer", "minimum": 0},
+              "nearby": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "handle": {"type": ["string", "null"]},
+                    "status": {"type": "string"},
+                    "last_seen_at": {"type": "integer", "minimum": 0}
+                  },
+                  "required": ["id", "name", "handle", "status", "last_seen_at"]
+                }
+              }
+            },
+            "required": ["at", "total", "found", "nearby"]
+          }
+        },
+        {
+          "id": "contacts.remove",
+          "description": "Remove this contact from your list. Home tells the other person when it syncs. This is free.",
+          "risk": "write",
+          "approval": "user",
+          "audit": "event",
+          "resource": "localhost://people/contacts",
+          "operation": "remove",
+          "input_schema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"]
+          }
+        },
+        {
+          "id": "contacts.block",
+          "description": "Block this person on this Home. Use the separate unblock action to undo the change. No charge, sharing or deletion.",
+          "risk": "write",
+          "approval": "user",
+          "audit": "event",
+          "resource": "localhost://people/contacts",
+          "operation": "block",
+          "input_schema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"]
+          }
+        }
+      ]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "gpu": false
+  },
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  }
+}

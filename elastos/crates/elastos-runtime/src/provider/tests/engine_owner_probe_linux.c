@@ -122,9 +122,8 @@ static int number(char *out,int n,unsigned long value) {
     while(count) out[n++]=digits[--count];
     return n;
 }
-/* Report getcwd and prlimit64(0, RLIMIT_CORE, NULL, &old). The frozen engine
- * filter may refuse either call with EACCES; the Rust parent then proves the
- * values through /proc/<pid>/cwd and /proc/<pid>/limits instead. */
+/* Report getcwd and prlimit64(0, RLIMIT_CORE, NULL, &old). The Rust parent also
+ * proves the values through /proc/<pid>/cwd and /proc/<pid>/limits. */
 static void process_limits(char **cwd_out, unsigned long *soft, unsigned long *hard) {
     long got = raw(GETCWD, (long)cwd_buf, (long)sizeof cwd_buf, 0, 0);
     *cwd_out = got > 0 ? cwd_buf : (char *)"";

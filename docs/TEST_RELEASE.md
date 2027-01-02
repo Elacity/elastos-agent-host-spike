@@ -30,14 +30,19 @@ in words before it downloads anything, and Home shows no way to such a part:
 | `browser` | Browser | no Browser, and Wallet does not speak of sites in it |
 | `models` | AI models that run on this computer | Assistant leads to the online ones, in System > Models; Marketplace has no Models |
 | `paid-content` | paid content, which is off in every Home whose owner did not turn it on | Marketplace has no note about it and no empty Content |
-| `updates` | a look for new versions | System > About gives the install command |
+| `updates` | a look for new versions | This Home > About gives the install command |
 | `walletconnect` | WalletConnect, when the release was made with a stand-in for its project number | Wallet does not offer it, nor a wallet on a phone, and System > Accounts does not offer it to sign in |
 
 The official release has no such line, and there everything stands as before. A Home that moves to the official release
 has all of it. `elastos-server/src/release_left_out.rs` is the one place that reads the line.
 A page shows such a part only after Home has said that it is there, so nothing flashes up while a page opens.
 
-A name is chosen at sign-up. The place to change it later is People, so a test Home has none.
+By default, a test Home leaves out People, where you can change your name.
+
+For a test of connection modules, use `scripts/test-release.py pack --connections`. This includes People and
+shows **Choose the connection** in System. The official Community room stays separate. For each Linux input,
+give `scripts/prepare-release-platform.sh` the matching `--glibc-runtime` folder from `scripts/build-glibc-runtime.sh`.
+The installer selects that program on compatible computers. The static program supports only the built-in connection.
 
 Files, Wallet, apps, online AI with a key of one's own, and agents do not need a server. An agent needs a model that its
 owner chose: add an online one in System > Models, open Assistant, choose it there and allow it in Inbox. Until then the

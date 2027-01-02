@@ -23,9 +23,9 @@ function gate() {
   return { asked: asked.promise, open: opened.resolve, async pass() { asked.resolve(); await opened.promise; } };
 }
 
-test("a switch of Appearance waits until System knows how it stands", { timeout: 60_000 }, async (t) => {
+test("Language waits for the saved choice from Home", { timeout: 60_000 }, async (t) => {
   const first = gate(), saved = [];
-  let record = makeAppearanceRecord({ dock_auto_hide: false, sounds: false });
+  let record = makeAppearanceRecord({ language: "en" });
   const { page, system, errors, failures } = await openSystem(t, { settings: "personalization", async answer({ request, response, url }) {
     if (url.pathname === "/api/apps/system/summary") {
       await first.pass();
@@ -43,27 +43,29 @@ test("a switch of Appearance waits until System knows how it stands", { timeout:
     return false;
   } });
   await first.asked;
-  const dock = system.locator("#dock-autohide");
-  await dock.waitFor();
+  const language = system.locator("#language-choice");
+  await language.waitFor();
+  assert.equal(await language.isDisabled(), true);
   // A press before Home has answered, as a person does on a slow computer.
-  await dock.evaluate((node) => { node.focus(); node.click(); });
+  await language.evaluate((node) => { node.focus(); node.click(); });
   first.open();
-  await system.getByRole("radio", { name: "Dark" }).and(system.locator("[aria-checked='true']")).waitFor();
-  assert.equal(await dock.isChecked(), false, "the switch says what Home has");
+  await system.locator("#language-choice:enabled").waitFor();
+  assert.equal(await language.inputValue(), "en", "the choice says what Home has");
   assert.deepEqual(saved, []);
   await assert.doesNotReject(Promise.all([
     page.waitForResponse((answer) => answer.url().endsWith("/api/apps/system/appearance/preferences")),
-    dock.evaluate((node) => node.click()),
+    language.selectOption("de"),
   ]));
-  assert.deepEqual(saved, [{ dock_auto_hide: true }]);
-  await system.locator("#dock-autohide:enabled").waitFor({ state: "attached" });
-  assert.equal(await dock.isChecked(), true);
+  assert.deepEqual(saved, [{ language: "de" }]);
+  await system.locator("#language-choice:enabled").waitFor({ state: "attached" });
+  assert.equal(await language.inputValue(), "de");
+  assert.equal(await system.locator("html").getAttribute("lang"), "de");
   assert.deepEqual([errors, failures], [[], []]);
 });
 
-test("an older look at Home does not undo a contrast that was just saved", { timeout: 60_000 }, async (t) => {
+test("an older look at Home does not undo a language choice that was just saved", { timeout: 60_000 }, async (t) => {
   const look = gate();
-  let record = makeAppearanceRecord({ background_overlay_enabled: true }), looks = 0;
+  let record = makeAppearanceRecord({ language: "de" }), looks = 0;
   const { page, system, errors, failures } = await openSystem(t, { settings: "personalization", async answer({ request, response, url }) {
     if (url.pathname === "/api/apps/system/summary") {
       // What this look says is from before the save, and it comes after it.
@@ -72,29 +74,30 @@ test("an older look at Home does not undo a contrast that was just saved", { tim
       jsonResponse(response, before);
       return true;
     }
-    if (url.pathname === "/api/apps/system/appearance/background-overlay") {
+    if (url.pathname === "/api/apps/system/appearance/preferences") {
       let body = "";
       for await (const part of request) body += part;
-      const { enabled, opacity } = JSON.parse(body);
-      // Home gives these saves no number of their own.
-      record = { ...record, background_overlay_enabled: enabled, background_overlay_opacity: opacity };
+      assert.deepEqual(JSON.parse(body), { language: "en" });
+      // Keep the revision equal so only the order of the read and save can settle it.
+      record = { ...record, language: "en" };
       jsonResponse(response, record);
       return true;
     }
     return false;
   } });
-  const overlay = system.locator("#background-overlay");
-  await system.locator("#background-overlay:enabled").waitFor({ state: "attached" });
+  const language = system.locator("#language-choice:enabled");
+  await language.waitFor();
+  assert.equal(await language.inputValue(), "de");
   // Where updates are set up, System looks at Home again and again.
   await look.asked;
-  await overlay.evaluate((node) => node.click());
-  await system.getByText("Saved.", { exact: true }).waitFor();
-  await overlay.evaluate((node) => node.blur());
+  await language.selectOption("en");
+  await system.locator('html[lang="en"] #language-choice:enabled').waitFor();
+  await language.blur();
   const settled = page.waitForResponse((answer) => answer.url().endsWith("/api/apps/system/summary"));
   look.open();
   await settled;
   await page.waitForTimeout(300);
-  assert.equal(await overlay.isChecked(), false, "it stays as it was saved");
+  assert.equal(await language.inputValue(), "en", "it stays as it was saved");
   assert.equal(await system.locator("#runtime-update-status").textContent(), "Update checks are unavailable on this Home.", "and the rest of the look is shown");
   assert.deepEqual([errors, failures], [[], []]);
 });

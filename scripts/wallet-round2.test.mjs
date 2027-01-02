@@ -103,7 +103,7 @@ for(const engine of ['chromium','webkit'])test(`W2 ${engine} ordinary signature 
 for(const engine of ['chromium','webkit'])test(`W2 ${engine} boot wait has a working Cancel before the connector module loads`,windowTestOptions(engine,30000),async()=>{
   const f=await browserFixture(engine);
   try{
-    for(const kind of ['metamask','unisat','walletconnect']){
+    for(const kind of ['walletconnect']){
       await f.page.route(`**/wallet-${kind}.js*`,route=>route.abort());
       await f.page.evaluate(kind=>{
         globalThis.loadingMessages=[];

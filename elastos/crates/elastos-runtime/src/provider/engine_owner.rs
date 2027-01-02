@@ -1,12 +1,14 @@
 //! Runtime owns each engine generation from admission through the single reap.
 use super::{
-    bridge::ProviderConfig, child, engine_graphics, engine_plan, helper_plan::pipe,
-    local_model_broker, os_entry, rights, rights_table::RuntimeProviderId, CheckedExecutable,
+    bridge::ProviderConfig, checked_executable::digest_of, child, engine_graphics, engine_plan,
+    helper_plan::pipe, local_model_broker, os_entry, rights, rights_table::RuntimeProviderId,
+    CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{EngineHost, LocalLlamaFault, Offer, StartRefusal},
+    local_engine::{admit_file, engine_args, EngineHost, LocalLlamaFault, Offer, StartRefusal},
     ProviderAuthority,
 };
+use std::ffi::CString;
 use std::{
     collections::BTreeMap,
     fs,
@@ -18,7 +20,6 @@ use std::{
     sync::{atomic::AtomicUsize, Arc},
     time::Duration,
 };
-use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -44,6 +45,7 @@ enum Request {
     Ensure(Arc<Offer>, EnsureReply),
     Release(Option<String>, oneshot::Sender<Result<(), String>>),
     Reconcile(Vec<(String, String)>, oneshot::Sender<Result<(), String>>),
+    MayRest(String, oneshot::Sender<bool>),
     ProviderExited,
     Isolation(oneshot::Sender<Option<engine_plan::NetworkIsolation>>),
 }
@@ -82,6 +84,15 @@ fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
 }
 
 impl Running {
+    fn payload_gone(&self) -> bool {
+        let (pid, birth) = self.child.payload_generation;
+        match local_model_broker::process_birth(pid) {
+            Some(current) => current != birth,
+            // macOS can hide the birth while the engine still releases its memory.
+            None => elastos_common::process_identity::process_is_absent(pid),
+        }
+    }
+
     fn defer_stop_check(&mut self) {
         self.retry_at = Some(Instant::now() + self.retry_delay);
         self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(5));
@@ -104,8 +115,7 @@ impl Running {
                 Err(oneshot::error::TryRecvError::Empty) => return Ok(false),
             }
         }
-        let generation = self.child.payload_generation;
-        if local_model_broker::process_birth(generation.0) == Some(generation.1) {
+        if !self.payload_gone() {
             return Ok(false);
         }
         remove_engine_socket(&self.socket)?;
@@ -138,15 +148,12 @@ impl Running {
                 .then_some(())
                 .ok_or_else(|| "engine release refused: cleanup pending".into());
         };
-        let generation = self.child.payload_generation;
-        let socket = self.socket.clone();
         // Watcher completion and payload death are separate events. Record the
         // successful reap before later cleanup can fail, then wait for both.
         loop {
-            let gone = local_model_broker::process_birth(generation.0) != Some(generation.1);
-            if gone && self.reaped {
+            if self.reaped && self.payload_gone() {
                 self.stop_deadline = None;
-                remove_engine_socket(&socket)?;
+                remove_engine_socket(&self.socket)?;
                 return Ok(());
             }
             let escalate = self.escalate_at;
@@ -432,6 +439,12 @@ impl EngineOwner {
         // Isolation is handled after the actor takes the held making.
         let _ = self.network_isolation().await;
     }
+    pub(super) async fn may_rest(&self, id: String) -> bool {
+        let (reply, receive) = oneshot::channel();
+        let sent = self.requests.send(Request::MayRest(id, reply)).await;
+        sent.is_ok() && receive.await == Ok(true)
+    }
+
     pub(super) async fn release(&self, socket: Option<&str>) -> Result<(), String> {
         let id = match socket {
             Some(socket) => Some(self.assigned(socket).await?.id.clone()),
@@ -448,17 +461,6 @@ impl EngineOwner {
     }
 }
 
-fn engine_args(offer: &Offer, socket: &Path, virtual_mac: bool) -> Result<Vec<CString>, String> {
-    offer
-        .settings
-        .launch_arguments(virtual_mac, &offer.weight.path, socket, &offer.alias)
-        .iter()
-        .map(|arg| {
-            CString::new(arg.as_bytes())
-                .map_err(|_| "engine start refused: invalid argv".to_string())
-        })
-        .collect()
-}
 fn classify_start_refusal(refusal: String) -> StartRefusal {
     #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
     for (prefix, apparmor) in [
@@ -517,7 +519,10 @@ pub(super) fn staged_libraries(
                 index
             }
         };
-        staged.entries.push((name.clone(), index));
+        // Checked like every library, and then kept from an engine that could not run it.
+        if elastos_common::local_engine::processor::runs_here(name) {
+            staged.entries.push((name.clone(), index));
+        }
     }
     Ok(staged)
 }
@@ -589,19 +594,14 @@ fn launch(
 ) -> Result<Running, StartRefusal> {
     rights::admit_engine(authority)?;
     let _engine = offer.engine.held_cancellable(cancelled)?;
-    let mut weight = offer.weight.held_cancellable(cancelled)?;
+    let mut weight = (offer.weight).held_cancellable_by(cancelled, digest_of)?;
     let _receipt = offer.receipt.held_cancellable(cancelled)?;
     let staged = staged_libraries(&offer, cancelled)?;
-    elastos_common::local_engine::admit_file(
-        &mut weight,
-        offer.settings.context_size,
-        offer.settings.parallel,
-        host.memory,
-    )
-    .map_err(StartRefusal::from)?;
+    let virtual_mac = (host.virtual_mac)();
+    admit_file(&mut weight, &offer.settings, virtual_mac, host.memory)?;
     let bind_owner = engine_bind_dir()?;
     let socket = engine_plan::socket_path(&bind_owner.2)?;
-    let args = engine_args(&offer, &socket, (host.virtual_mac)())?;
+    let args = engine_args(&offer, &socket, virtual_mac)?;
     let mut graphics = engine_graphics::for_start(&offer, host);
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("engine ensure refused: launch cancelled".into());
@@ -674,13 +674,14 @@ fn drain_output(fd: OwnedFd) -> Result<(), String> {
 #[derive(Debug, PartialEq, Eq)]
 enum Probe {
     Ready,
+    NoSocket,
     BusyTimeout,
     Unhealthy,
 }
 
 async fn ready(socket: PathBuf, generation: Generation, alias: String) -> Probe {
     let Ok(mut stream) = UnixStream::connect(socket).await else {
-        return Probe::Unhealthy;
+        return Probe::NoSocket;
     };
     if !local_model_broker::matches_generation(&stream, generation) {
         return Probe::Unhealthy;
@@ -707,7 +708,18 @@ async fn health_check(check: impl std::future::Future<Output = Probe>) -> Probe 
 }
 
 const MAX_DEFERRED_ENSURES: usize = 68;
+/// A start and its bounded retries share one place in this window.
+const LAUNCHES: (usize, Duration) = (3, Duration::from_secs(10));
 const UNUSED_BEFORE_MAKING: Duration = Duration::from_secs(2);
+
+#[cfg(all(test, target_os = "macos"))]
+use tests::{observe_start, observe_window};
+
+#[cfg(not(all(test, target_os = "macos")))]
+fn observe_start(_: &Running) {}
+
+#[cfg(not(all(test, target_os = "macos")))]
+fn observe_window(_: &std::collections::VecDeque<Instant>) {}
 
 #[cfg(all(test, target_os = "macos"))]
 static HELD_MAKING: std::sync::Mutex<Option<(usize, Arc<engine_graphics::Making>)>> =
@@ -778,12 +790,13 @@ async fn actor(
     let mut waiters: Vec<EnsureReply> = Vec::new();
     let mut revoked = false;
     let mut committed: Option<Vec<(String, String)>> = None;
-    let mut launches = std::collections::VecDeque::new();
+    let mut launches: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
+    // The last start came to nothing by itself. Nobody stopped it.
+    let mut broken = false;
     let mut pressure_check = Instant::now();
     let mut launching: Option<Launch> = None;
     let mut releases: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
-    let mut deferred: std::collections::VecDeque<(Arc<Offer>, EnsureReply)> =
-        std::collections::VecDeque::new();
+    let mut deferred = std::collections::VecDeque::<(Arc<Offer>, EnsureReply)>::new();
     let mut ticks = tokio::time::interval(Duration::from_millis(25));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Probe> + Send>>> =
@@ -799,22 +812,30 @@ async fn actor(
     let mut making: Option<Arc<engine_graphics::Making>> = None;
     // After the release of everything, or the provider's end, nothing starts by itself.
     let mut resting = false;
+    let mut retry_by: Option<(Arc<Offer>, Instant)> = None;
+    let mut startup = elastos_common::local_engine::Startup::default();
+    // A Mac still compiles graphics code after a bad copy disables the cache.
+    let compiles = (host.graphics)().is_some();
     let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
+        // Only the offer that owns the original deadline can use its remaining time.
+        let retry_index = retry_by
+            .as_ref()
+            .and_then(|(old, _)| deferred.iter().position(|(o, _)| Arc::ptr_eq(old, o)));
+        retry_by.take_if(|_| !stop_active && launching.is_none() && retry_index.is_none());
         if stop_active {
             health = None;
         }
         if health.is_none() {
             if let Some(r) = running.as_ref().filter(|r| !r.ready && !r.closing) {
-                let (socket, generation, alias) = (
-                    r.socket.clone(),
-                    r.child.payload_generation,
-                    r.offer.alias.clone(),
-                );
-                health = Some(Box::pin(health_check(ready(socket, generation, alias))));
+                let generation = r.child.payload_generation;
+                let check = ready(r.socket.clone(), generation, r.offer.alias.clone());
+                health = Some(Box::pin(health_check(check)));
             }
         }
-        let launch_pending = launching.is_some();
+        let too_soon =
+            running.is_none() && launches.len() >= LAUNCHES.0 && launches[0].elapsed() < LAUNCHES.1;
+        let launch_pending = launching.is_some() || (too_soon && retry_index.is_none());
         tokio::select! {
             result = async {
                 match running.as_mut().filter(|_| stop_active) {
@@ -829,9 +850,15 @@ async fn actor(
                     health = None;
                 }
                 for reply in stop_replies.drain(..) { let _ = reply.send(result.clone()); }
+                // The next question could not use the slot because the old stop failed.
+                let result = result.map_err(|refusal| StartRefusal {
+                    refusal,
+                    fault: Some(LocalLlamaFault::StopUnconfirmed),
+                });
                 waiters.retain(|reply| !reply.is_closed());
                 deferred.retain(|(_, reply)| !reply.is_closed());
                 let switched = switching.take();
+                if result.is_err() || waiters.is_empty() { retry_by = None; }
                 match (&result, requeue.take()) {
                     (Ok(()), Some(offer)) => {
                         for reply in waiters.drain(..) {
@@ -841,7 +868,7 @@ async fn actor(
                     }
                     _ => {
                         let refusal = match &result {
-                            Err(reason) => StartRefusal::from(reason.clone()),
+                            Err(reason) => reason.clone(),
                             Ok(()) if timed_out => StartRefusal::from(LocalLlamaFault::Timeout),
                             Ok(()) if switched.is_some() => StartRefusal::from("engine ensure refused: switched generation"),
                             Ok(()) => StartRefusal::from("engine ensure refused: engine stopped"),
@@ -852,7 +879,7 @@ async fn actor(
                 match (switched, result) {
                     // The Ensure that asked for the switch is next in line.
                     (Some(next), Ok(())) => deferred.push_front(next),
-                    (Some((_, reply)), Err(reason)) => { let _ = reply.send(Err(reason.into())); }
+                    (Some((_, reply)), Err(reason)) => { let _ = reply.send(Err(reason)); }
                     _ => {}
                 }
             }
@@ -862,7 +889,8 @@ async fn actor(
                     None => std::future::pending().await,
                 }
             } => {
-                let (_, _, cancelled) = launching.take().unwrap();
+                let (offer, _, cancelled) = launching.take().unwrap();
+                let retry = retry_by.take_if(|(old, _)| Arc::ptr_eq(old, &offer));
                 let result = result.unwrap_or_else(|_| Err("engine ensure refused: launch worker failed".into()));
                 if cancelled.load(std::sync::atomic::Ordering::Acquire) || revoked || waiters.iter().all(|r| r.is_closed()) {
                     match result {
@@ -877,8 +905,17 @@ async fn actor(
                     for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: launch cancelled".into())); }
                 } else {
                     match result {
-                        Ok(child) => { running = Some(child); }
+                        Ok(mut child) => {
+                            // The retry shares the original start deadline.
+                            let retry_with_copy = retry.is_some() && child.graphics.is_some();
+                            if let Some((_, by)) = retry { child.deadline = by; }
+                            let limit = compiles.then(|| child.deadline.saturating_duration_since(Instant::now()));
+                            startup.begin(limit, retry_with_copy);
+                            observe_start(&child);
+                            running = Some(child);
+                        }
                         Err(reason) => {
+                            broken = true;
                             tracing::warn!(refusal = %reason.refusal, "local model engine start refused");
                             for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone())); }
                         }
@@ -892,6 +929,9 @@ async fn actor(
                 }
             } => {
                 health = None;
+                let stalled = running.as_ref().is_some_and(|r| {
+                    startup.retry(r.deadline.saturating_duration_since(Instant::now()), healthy != Probe::NoSocket)
+                });
                 if healthy == Probe::Ready || (healthy == Probe::BusyTimeout && running.as_ref().is_some_and(|r| r.retry_unhealthy && r.child.process.exit_watch().borrow().is_none() && local_model_broker::process_birth(r.child.payload_generation.0) == Some(r.child.payload_generation.1))) {
                     if let Some(r) = running.as_mut() {
                         let warm = r.retry_unhealthy;
@@ -902,8 +942,9 @@ async fn actor(
                         for reply in waiters.drain(..) { delivered |= reply.send(Ok((r.socket.clone(), r.child.payload_generation))).is_ok(); }
                         if !delivered && !warm { r.begin_stop(); stop_active = true; }
                     }
-                } else if let Some(r) = running.as_mut().filter(|r| r.retry_unhealthy) {
-                    // A stopped warm engine's waiters start again; a failed stop refuses them.
+                } else if let Some(r) = running.as_mut().filter(|r| r.retry_unhealthy || stalled) {
+                    // Reuse the same waiters only after the previous engine has stopped.
+                    if stalled { retry_by = Some((r.offer.clone(), r.deadline)); }
                     requeue = Some(r.offer.clone());
                     r.begin_stop();
                     stop_active = true;
@@ -915,7 +956,7 @@ async fn actor(
 
             request = async {
                 if !launch_pending && !stop_active {
-                    if let Some((offer, reply)) = deferred.pop_front() { return Some(Request::Ensure(offer, reply)); }
+                    if let Some((offer, reply)) = deferred.remove(retry_index.unwrap_or(0)) { return Some(Request::Ensure(offer, reply)); }
                 }
                 requests.recv().await
             } => match request {
@@ -986,10 +1027,20 @@ async fn actor(
                     }
                     if running.is_none() {
                         (unmade, resting) = (None, false);
-                        let now = Instant::now();
-                        while launches.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(10)) { launches.pop_front(); }
-                        if launches.len() >= 3 { let _ = reply.send(Err("engine ensure refused: launch rate exceeded".into())); continue; }
-                        launches.push_back(now);
+                        if retry_index.is_none() {
+                            let now = Instant::now();
+                            while launches.front().is_some_and(|at| now.duration_since(*at) >= LAUNCHES.1) { launches.pop_front(); }
+                            if launches.len() >= LAUNCHES.0 {
+                                // An engine that fails is not tried without end. After quick stops the next start only waits for its turn.
+                                if broken || deferred.len() >= MAX_DEFERRED_ENSURES { let _ = reply.send(Err("engine ensure refused: launch rate exceeded".into())); }
+                                else { deferred.push_back((offer, reply)); }
+                                observe_window(&launches);
+                                continue;
+                            }
+                            launches.push_back(now);
+                        }
+                        // Stop can end this attempt before readiness. Only its own failure counts.
+                        broken = false;
                         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let worker_cancelled = cancelled.clone();
                         let worker_offer = offer.clone();
@@ -1032,6 +1083,13 @@ async fn actor(
                         answer_making(reply, ended, &mut stop_replies);
                     } else { let _ = reply.send(ended); }
                 }
+                Some(Request::MayRest(id, reply)) => {
+                    let keep = running.as_ref().is_some_and(|r| {
+                        r.ready && !r.closing && r.offer.id == id
+                            && elastos_common::local_engine::may_keep_model(&r.offer.base, (host.memory)())
+                    });
+                    let _ = reply.send(keep);
+                }
                 Some(Request::Isolation(reply)) => {
                     plant_held_making(&mut making, &active);
                     let _ = reply.send(running.as_ref().map(|r| r.child.network));
@@ -1067,14 +1125,17 @@ async fn actor(
                     let failed = r.child.process.exit_watch().borrow().is_some();
                     let abandoned = !r.ready && !r.retry_unhealthy && waiters.is_empty();
                     let expired = !r.ready && !r.retry_unhealthy && Instant::now() >= r.deadline;
+                    let hung = !abandoned && startup.hung(r.deadline.saturating_duration_since(Instant::now()));
                     let pressure = !failed && !r.closing && r.ready && waiters.is_empty() && active.load(std::sync::atomic::Ordering::Acquire) == 0 && Instant::now() >= pressure_check && { pressure_check = Instant::now() + Duration::from_secs(1); (host.memory)().is_ok_and(|memory| memory.pressure == elastos_common::local_engine::MemoryPressure::Critical) };
-                    if failed || abandoned || expired || pressure {
+                    if failed || abandoned || expired || pressure || hung {
+                        broken |= (failed || expired) && !r.ready && !r.retry_unhealthy;
                         // An engine that ends or hangs while it starts with kept graphics code starts again without.
-                        let spoiled = (failed || expired) && !r.ready && !r.retry_unhealthy && r.graphics.is_some();
+                        let spoiled = (failed || expired || hung) && !r.ready && !r.retry_unhealthy && r.graphics.is_some();
                         if spoiled { engine_graphics::forget(&r.offer, host); host.graphics = || None; }
-                        let retry = (failed && r.retry_unhealthy || spoiled) && !abandoned && !r.closing && !waiters.is_empty();
+                        let retry = (failed && r.retry_unhealthy || spoiled) && !expired && !abandoned && !r.closing && !waiters.is_empty();
+                        if retry && spoiled { retry_by = Some((r.offer.clone(), r.deadline)); }
                         requeue = retry.then(|| r.offer.clone());
-                        if expired && !failed && !abandoned && !spoiled { r.timed_out = true; }
+                        if expired && !failed && !abandoned { r.timed_out = true; }
                         r.begin_stop();
                         stop_active = true;
                     }

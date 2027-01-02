@@ -13,7 +13,8 @@ export function isTopQuestion(prompt, page) {
 
 /** Tab goes round the buttons of a question. Behind them it would reach what the question covers. */
 export function keepTab(event, prompt) {
-  if (event?.key !== "Tab") return;
+  // elastos-keyboard.js has brought it round already.
+  if (event?.key !== "Tab" || event.defaultPrevented) return;
   event.preventDefault();
   const buttons = [...prompt.querySelectorAll("button")].filter((button) => !button.disabled && !button.closest("[hidden]"));
   const at = buttons.indexOf(prompt.ownerDocument.activeElement);

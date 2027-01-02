@@ -6,6 +6,22 @@ use elastos_common::browser_protocol::{
 };
 use sha2::Sha256;
 
+/// Keep the first tool refusal for this selection. A later check could see a
+/// different file, and the compatibility code has no place for a tool name.
+#[derive(Default)]
+pub(in crate::api::gateway) struct EngineHostCheck {
+    pub(super) read: crate::setup::BrowserToolsRead,
+    pub(super) refused: OnceLock<crate::setup::BrowserToolRefused>,
+}
+
+impl EngineHostCheck {
+    fn remember(&self, error: &anyhow::Error) {
+        if let Some(tool) = error.downcast_ref::<crate::setup::BrowserToolRefused>() {
+            let _ = self.refused.set(tool.clone());
+        }
+    }
+}
+
 pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     registry: &ProviderRegistry,
     data_dir: &FsPath,
@@ -13,9 +29,12 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     requested_adapter: Option<&str>,
     display_mode: BrowserDisplayMode,
     guarantee_level: BrowserGuaranteeLevel,
+    check: &EngineHostCheck,
 ) -> Result<(String, Option<crate::setup::VerifiedBrowserImage>), BrowserCompatibilityError> {
     let platform = crate::setup::detect_platform();
-    let refused = |_| {
+    let tools_read = &check.read;
+    let refused = |error: anyhow::Error| {
+        check.remember(&error);
         if crate::setup::browser_available(&platform) {
             BrowserCompatibilityError::EngineNotReady {
                 reason: BrowserEngineReadinessReason::ArtifactInvalid,
@@ -27,7 +46,7 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     };
     // The readiness question already makes the host programs run, and an image
     // can take minutes to arrive before it.
-    crate::setup::admit_browser_host_use(data_dir)
+    crate::setup::admit_browser_host_use(data_dir, tools_read)
         .await
         .map_err(refused)?;
     let adapter_id = resolve_browser_engine_adapter_with_preparation(
@@ -44,11 +63,13 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
                     data_dir,
                 ));
             image.await?;
-            crate::setup::admit_browser_host_use(data_dir).await
+            crate::setup::admit_browser_host_use(data_dir, tools_read)
+                .await
+                .inspect_err(|error| check.remember(error))
         },
     )
     .await?;
-    crate::setup::admit_browser_host_use(data_dir)
+    crate::setup::admit_browser_host_use(data_dir, tools_read)
         .await
         .map_err(refused)?;
     let seed =
@@ -114,6 +135,12 @@ where
     for adapter in candidates {
         if adapter.engine == "chromium_microvm" && adapter.backing_substrate == "local_microvm" {
             if let Err(error) = prepare_image().await {
+                // The image is ready. A host tool failure stops every local probe.
+                if error.is::<crate::setup::BrowserToolRefused>() {
+                    return Err(BrowserCompatibilityError::EngineNotReady {
+                        reason: BrowserEngineReadinessReason::ArtifactInvalid,
+                    });
+                }
                 tracing::warn!(adapter_id = %adapter.id, error = %error,
                     "Browser local Engine image preparation failed");
                 unavailable_reason = if error
@@ -180,7 +207,7 @@ async fn browser_engine_runtime_image_path(
     // Inventory capability strings alone do not bind a provider to Runtime's
     // image layout. Match the configured first-party host launcher as well.
     if registry
-        .registration_for_uri("elastos://browser-engine/status")
+        .registration_for_uri("localhost://browser-engine/status")
         .await
         .is_none_or(|registration| registration.provider != "capsule-provider")
     {
@@ -295,14 +322,20 @@ fn browser_engine_config_uses_runtime_image(
         .all(|(key, file)| path_matches(&env[*key], &format!("browser-vm/image-set/{file}"))))
 }
 
+pub(super) fn browser_provider_name(service: &str) -> String {
+    let prefix = elastos_common::localhost::canonical_provider_resource_prefix(service);
+    format!("{prefix}://{service}/*")
+}
+
 pub(in crate::api::gateway) async fn browser_engine_summary(
     registry: Option<&Arc<ProviderRegistry>>,
     principal_id: &str,
 ) -> serde_json::Value {
+    let provider = browser_provider_name("browser-engine");
     let unavailable = || {
         serde_json::json!({
             "status": "unavailable",
-            "provider": "elastos://browser-engine/*",
+            "provider": provider,
             "mode": "not_configured",
             "required": "native/webview or microVM Browser Engine Adapter",
             "stream_session_schema": "elastos.exit.stream-session/v1",
@@ -312,7 +345,7 @@ pub(in crate::api::gateway) async fn browser_engine_summary(
             "byte_transport": "not_attached",
             "direct_network": false,
             "wallet_injection": false,
-            "reason": "Browser Engine Adapter is not installed. This surface can request Runtime networking, but it cannot render arbitrary sites inside ElastOS yet."
+            "reason": say!("server.browser_engine_adapter_is_not_installed_this")
         })
     };
     let Some(registry) = registry else {
@@ -332,19 +365,18 @@ pub(in crate::api::gateway) async fn browser_engine_summary(
             let data = provider_response_data(&value).unwrap_or(value);
             if authority_false_proof_missing(&data, "direct_network") {
                 return invalid_provider_summary(
-                    "elastos://browser-engine/*",
-                    "Browser Engine Adapter status omitted direct_network=false proof.",
+                    &provider,
+                    say!("server.browser_engine_adapter_status_omitted_direct"),
                 );
             }
             if authority_false_proof_missing(&data, "wallet_injection") {
                 return invalid_provider_summary(
-                    "elastos://browser-engine/*",
-                    "Browser Engine Adapter status omitted wallet_injection=false proof.",
+                    &provider,
+                    say!("server.browser_engine_adapter_status_omitted_wallet"),
                 );
             }
             if let Err(error) = BrowserEngineInventory::from_status(&data) {
-                let mut summary =
-                    invalid_provider_summary("elastos://browser-engine/*", &error.to_string());
+                let mut summary = invalid_provider_summary(&provider, &error.to_string());
                 summary["code"] = serde_json::to_value(error)
                     .expect("Browser compatibility error serializes")["code"]
                     .clone();
@@ -353,7 +385,7 @@ pub(in crate::api::gateway) async fn browser_engine_summary(
             serde_json::json!({
                 "protocol_version": BROWSER_ENGINE_PROTOCOL_VERSION,
                 "status": data.get("status").cloned().unwrap_or_else(|| serde_json::json!("unavailable")),
-                "provider": "elastos://browser-engine/*",
+                "provider": provider,
                 "mode": data.get("provider").cloned().unwrap_or_else(|| serde_json::json!("browser-engine-adapter")),
                 "operations": data.get("operations").cloned().unwrap_or_else(|| serde_json::json!(["status", "launch", "attach_stream", "close_page"])),
                 "adapter_count": data.get("adapter_count").cloned().unwrap_or_else(|| serde_json::json!(0)),
@@ -369,9 +401,9 @@ pub(in crate::api::gateway) async fn browser_engine_summary(
                 "direct_network": false,
                 "wallet_injection": false,
                 "reason": if data.get("status").and_then(|entry| entry.as_str()) == Some("configured") {
-                    serde_json::json!("Browser Engine Adapter contract is configured; page rendering still requires attached stream byte transport.")
+                    serde_json::json!(say!("server.browser_engine_adapter_contract_is_configured"))
                 } else {
-                    serde_json::json!("Browser Engine Adapter provider is installed but no engine adapter is configured.")
+                    serde_json::json!(say!("server.browser_engine_adapter_provider_is_installed"))
                 }
             })
         }
@@ -433,6 +465,7 @@ pub(in crate::api::gateway) async fn browser_net_summary(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> serde_json::Value {
+    let provider = browser_provider_name("net");
     let registry = state.provider_registry.as_ref();
     let principal_id = context.principal_id();
     let contact_names = super::super::gateway_home_system::browser_exit_contact_names(
@@ -445,11 +478,11 @@ pub(in crate::api::gateway) async fn browser_net_summary(
     let Some(registry) = registry else {
         return serde_json::json!({
             "status": "fail_closed",
-            "provider": "elastos://net/*",
+            "provider": provider,
             "operations": ["resolve", "connect", "stream", "http"],
             "direct_network": false,
             "exit_provider": exit_provider,
-            "reason": "No Runtime Net provider is configured for this browser capsule."
+            "reason": say!("server.no_runtime_net_provider_is_configured_for")
         });
     };
     match registry
@@ -467,34 +500,34 @@ pub(in crate::api::gateway) async fn browser_net_summary(
             if authority_false_proof_missing(&data, "direct_network") {
                 return serde_json::json!({
                     "status": "invalid_provider_status",
-                    "provider": "elastos://net/*",
+                    "provider": provider,
                     "operations": ["resolve", "connect", "stream", "http"],
                     "direct_network": false,
                     "exit_provider": exit_provider,
-                    "reason": "Runtime Net provider status omitted direct_network=false proof."
+                    "reason": say!("server.runtime_net_provider_status_omitted_direct")
                 });
             }
             serde_json::json!({
                 "status": data.get("status").cloned().unwrap_or_else(|| serde_json::json!("fail_closed")),
-                "provider": "elastos://net/*",
+                "provider": provider,
                 "operations": data.get("operations").cloned().unwrap_or_else(|| serde_json::json!(["resolve", "connect", "stream", "http"])),
                 "direct_network": false,
                 "exit_count": data.get("exit_count").cloned().unwrap_or_else(|| serde_json::json!(0)),
                 "exit_provider": exit_provider,
-                "reason": "Runtime Net provider is installed; egress remains unavailable until an Exit Provider backend is configured."
+                "reason": say!("server.runtime_net_provider_is_installed_egress")
             })
         }
         Ok(value) => serde_json::json!({
             "status": "fail_closed",
-            "provider": "elastos://net/*",
+            "provider": provider,
             "operations": ["resolve", "connect", "stream", "http"],
             "direct_network": false,
             "exit_provider": exit_provider,
-            "reason": value.get("message").and_then(|entry| entry.as_str()).unwrap_or("Runtime Net provider returned an error.")
+            "reason": value.get("message").and_then(|entry| entry.as_str()).unwrap_or(say!("server.runtime_net_provider_returned_an_error"))
         }),
         Err(err) => serde_json::json!({
             "status": "fail_closed",
-            "provider": "elastos://net/*",
+            "provider": provider,
             "operations": ["resolve", "connect", "stream", "http"],
             "direct_network": false,
             "exit_provider": exit_provider,
@@ -508,6 +541,7 @@ async fn browser_exit_summary(
     principal_id: &str,
     contact_names: &BTreeMap<String, String>,
 ) -> serde_json::Value {
+    let provider = browser_provider_name("exit");
     let Some(registry) = registry else {
         return serde_json::Value::Null;
     };
@@ -526,16 +560,16 @@ async fn browser_exit_summary(
             if authority_false_proof_missing(&data, "direct_network") {
                 return serde_json::json!({
                     "status": "invalid_provider_status",
-                    "provider": "elastos://exit/*",
+                    "provider": provider,
                     "operations": ["quote", "open_stream", "close_stream", "http_fetch"],
                     "direct_network": false,
                     "backend_count": 0,
-                    "reason": "Browser Exit provider status omitted direct_network=false proof."
+                    "reason": say!("server.browser_exit_provider_status_omitted_direct")
                 });
             }
             serde_json::json!({
                 "status": data.get("status").cloned().unwrap_or_else(|| serde_json::json!("fail_closed")),
-                "provider": "elastos://exit/*",
+                "provider": provider,
                 "operations": data.get("operations").cloned().unwrap_or_else(|| serde_json::json!(["quote", "open_stream", "close_stream", "http_fetch"])),
                 "direct_network": false,
                 "backend_count": data.get("backend_count").cloned().unwrap_or_else(|| serde_json::json!(0)),
@@ -891,12 +925,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn image_acquisition_matches_the_complete_source_home_generator() {
-        use std::io::Write;
+        use elastos_common::test_process::TestCommand as _;
         use std::process::{Command, Stdio};
 
         let node = Command::new("node")
             .args(["-p", "process.execPath"])
-            .output()
+            .test_output()
             .unwrap();
         assert!(node.status.success());
         let node = String::from_utf8(node.stdout).unwrap();
@@ -952,16 +986,9 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(
-                    include_str!("../../../../../scripts/browser-source-home-config.mjs")
-                        .as_bytes(),
-                )
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
+            let script = include_str!("../../../../../scripts/browser-source-home-config.mjs");
+            let input = script.as_bytes().to_vec();
+            let output = elastos_common::test_process::finish(&mut child, Some(input)).unwrap();
             assert!(
                 output.status.success(),
                 "{platform} {options:?}: {}",
@@ -1004,6 +1031,7 @@ mod tests {
                 Some("other"),
                 BrowserDisplayMode::WebrtcRemoteDisplay,
                 BrowserGuaranteeLevel::MechanismMicrovm,
+                &Default::default(),
             )
             .await
         };
@@ -1237,6 +1265,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_tool_after_image_preparation_stops_before_the_probe() {
+        let (registry, calls) = image_registry(
+            "capsule-provider",
+            vec![image_adapter("local", "local_microvm", true)],
+            Duration::ZERO,
+        )
+        .await;
+        let check = EngineHostCheck::default();
+        let error = resolve_browser_engine_adapter_with_preparation(
+            &registry,
+            "person:test",
+            Some("local"),
+            BrowserDisplayMode::WebrtcRemoteDisplay,
+            BrowserGuaranteeLevel::MechanismMicrovm,
+            || async {
+                let tool =
+                    crate::setup::BrowserToolRefused::changed_for_test("python3", "lib/os.py");
+                Err(tool.into()).inspect_err(|error| check.remember(error))
+            },
+        )
+        .await
+        .unwrap_err();
+        let tool = check.refused.into_inner().unwrap();
+        let body = BrowserOpenFailure::own_engine(tool.into()).status_value();
+        assert_eq!(body["code"], "browser_host_setup_required");
+        assert!(body["message"].as_str().unwrap().contains("python3"));
+        assert_eq!(*calls.lock().unwrap(), ["status"]);
+        assert_eq!(
+            error,
+            BrowserCompatibilityError::EngineNotReady {
+                reason: BrowserEngineReadinessReason::ArtifactInvalid
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn invalid_local_image_reports_artifact_invalid_before_probe() {
         let (registry, calls) = image_registry(
             "capsule-provider",
@@ -1349,13 +1413,13 @@ mod tests {
                     }
                 }]
             }),
-            &BTreeMap::from([("did:key:z6Mktest".into(), "Sasha".into())]),
+            &BTreeMap::from([("did:key:z6Mktest".into(), "Sample contact".into())]),
         );
         let exits = visible
             .as_array()
             .expect("remote exits should stay an array");
         assert_eq!(exits.len(), 1);
-        assert_eq!(exits[0]["contact_name"], "Sasha");
+        assert_eq!(exits[0]["contact_name"], "Sample contact");
         let exit = exits[0].as_object().expect("exit should stay an object");
         assert!(!exit.contains_key("peer_did"));
         assert!(!exit.contains_key("connect_ticket"));
@@ -1432,6 +1496,14 @@ fn store_remote_engine_summary(key: String, fingerprint: String, value: serde_js
                 value,
             },
         );
+    }
+}
+
+fn remote_offer_readiness(reply: &serde_json::Value) -> serde_json::Value {
+    if reply["status"] == "error" && reply["code"] == "browser_tool_refused" {
+        serde_json::json!({"state":"unavailable","reason":"artifact_invalid"})
+    } else {
+        reply["readiness"].clone()
     }
 }
 
@@ -1520,7 +1592,7 @@ pub(in crate::api::gateway) async fn browser_remote_engine_summary(
                 }
                 visible["adapters"] = data["adapters"].clone();
                 visible["capacity_available"] = data["capacity_available"].clone();
-                visible["readiness"] = readiness["readiness"].clone();
+                visible["readiness"] = remote_offer_readiness(&readiness);
             }
         }
         offers.push(visible);
@@ -1533,6 +1605,17 @@ pub(in crate::api::gateway) async fn browser_remote_engine_summary(
 #[cfg(test)]
 mod remote_engine_summary_cache_tests {
     use super::*;
+
+    #[test]
+    fn remote_offer_reports_invalid_artifacts_when_a_tool_is_refused() {
+        let reply =
+            crate::setup::BrowserToolRefused::changed_for_test("python3", "part").remote_reply();
+        let data = provider_response_data(&reply).unwrap();
+        assert_eq!(
+            remote_offer_readiness(&data),
+            serde_json::json!({"state":"unavailable","reason":"artifact_invalid"})
+        );
+    }
 
     #[test]
     fn grant_fingerprint_changes_when_offer_identity_changes() {

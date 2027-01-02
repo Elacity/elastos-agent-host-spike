@@ -18,7 +18,7 @@ window.homeFirstAnswers = new Map([
   ["/api/auth/sessions/refresh", "POST"],
   ["/api/apps/home/summary", "GET"],
 ].map(([url, method]) => {
-  const answer = fetch(url, { method, headers: { "content-type": "application/json" } });
+  const answer = fetch(url, { method, headers: { "content-type": "application/json", "x-elastos-home-desktop": "home-desk" } });
   answer.catch(() => {}); // whoever takes it hears of it
   return [url, answer];
 }));
@@ -50,11 +50,8 @@ window.homeFirstAnswers = new Map([
       show(details);
       try { sessionStorage.setItem(NOTE, JSON.stringify({ ...details, at: Date.now() })); } catch (_error) {}
     },
-    // Until the picture is on the screen, so that no black page follows.
+    // The greeting has its own background colours while the wallpaper loads.
     async painted() {
-      const landscape = new Image();
-      landscape.src = "/apps/home-gui/wallpaper.webp";
-      await landscape.decode().catch(() => {});
       if (!document.hidden) await new Promise((next) => { requestAnimationFrame(() => requestAnimationFrame(next)); });
     },
     end() {

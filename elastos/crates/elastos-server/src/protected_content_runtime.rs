@@ -18,6 +18,8 @@ pub(crate) mod tests;
 mod unfinished_mint;
 
 pub(crate) use creator_finality_watcher::*;
+#[cfg(all(test, feature = "passphrase-unlock"))]
+pub(crate) use creator_recovery_escrow::tests::a_backup_goes_out_as_it_came;
 pub(crate) use creator_recovery_escrow::{
     creator_kit_coverage_status_async, creator_recovery_wraps_are_here,
     export_creator_recovery_wraps_with_budget, preflight_creator_recovery_wraps,
@@ -50,7 +52,6 @@ use crate::custody_surface::{
     OP_CUSTODY_SIGN_POOL_STATEMENT, OP_CUSTODY_STATUS, TARGET_CUSTODY,
 };
 use base64::Engine as _;
-use ed25519_dalek::Signer as _;
 use elastos_protected_content_contracts::{
     validate_custody_epoch_against_pool_at, CanonicalContract, ContentAccessIdV1,
     CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIssuerKeyV1, Digest32,
@@ -128,21 +129,11 @@ use sha2::Digest as _;
 /// `config.toml` key for `elastos config set`. Home reads this same constant.
 pub const ENABLED_CONFIG_KEY: &str = "protected_content";
 
-/// Protected content (Creator, Custody, Elacity Player, Elacity Reader, Protect
-/// and List, Marketplace Media) ships after 0.8.0 (#91). It stays off, and Home
-/// hides those surfaces and refuses protected publishing, unless the host sets
-/// `elastos config set protected_content true`.
-pub fn protected_content_enabled(data_dir: &Path) -> bool {
-    protected_content_enabled_in(read_home_config(data_dir).as_ref())
-}
-
-/// `protected_content` in a config snapshot; off when absent.
-pub(crate) fn protected_content_enabled_in(config: Option<&toml::Table>) -> bool {
-    config
-        .and_then(|config| config.get(ENABLED_CONFIG_KEY))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false)
-}
+// Protected content (Creator, Custody, Elacity Player, Elacity Reader, Protect
+// and List, Marketplace Media).
+mod setting;
+pub use setting::protected_content_enabled;
+pub(crate) use setting::{protected_content_enabled_in, unreadable_config_hides_items};
 
 #[cfg(test)]
 mod enabled_config_key {
@@ -213,15 +204,15 @@ impl std::fmt::Display for RuntimeCustodyUnresolved {
 impl std::error::Error for RuntimeCustodyUnresolved {}
 
 pub(crate) const RUNTIME_CUSTODY_UNRESOLVED_MESSAGE: &str =
-    "This item's hosting pool cannot be reached from this Home yet. Add the hosting pool in Custody.";
+    say!("server.this_items_hosting_pool_cannot_be_reached");
 
 pub(crate) const RUNTIME_CUSTODY_POOL_CONTENT_UNAVAILABLE_MESSAGE: &str =
-    "This file isn't available from its hosting pool right now. Try again later.";
+    say!("server.this_file_isnt_available_from_its_hosting");
 
 /// Plan B T4.4: the item's pool resolves, but none of its nodes can serve
 /// this Home now. Not resumable; the viewer offers Retry (S4-Q16).
 pub(crate) const RUNTIME_CUSTODY_NO_ELIGIBLE_SERVER_MESSAGE: &str =
-    "No custody Home in this item's hosting pool can open it now. Try again later.";
+    say!("server.no_custody_home_in_this_items_hosting_pool");
 
 /// No reachable pool member Home supported stateless session ops.
 pub(crate) const RUNTIME_CUSTODY_POOL_NEEDS_UPDATE_MESSAGE: &str =
@@ -295,11 +286,14 @@ mod listing;
 mod listing_chain_verify;
 mod media_tool_start;
 mod mint_staging;
-#[cfg(all(test, unix))]
-pub(crate) use self::media_tool_start::runnable_media_tool_for_test;
 pub(crate) use self::media_tool_start::{
-    MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES, MEDIA_TOOL_CHECK_TIMEOUT_MS,
+    media_tool_gave_no_answer, MEDIA_TOOL_CHECK_MAX_OUTPUT_BYTES, MEDIA_TOOL_CHECK_TIMEOUT_MS,
 };
+#[cfg(all(test, unix))]
+pub(crate) use self::media_tool_start::{runnable_media_tool_for_test, LATE_MEDIA_TOOLS};
+mod profile;
+use profile::load_runtime_custody_profile;
+pub(crate) use profile::load_runtime_custody_profile_did;
 mod publish_engine;
 mod viewer;
 mod viewer_lifecycle;
@@ -460,8 +454,12 @@ pub(crate) fn own_custody_node_keys(data_dir: &Path) -> anyhow::Result<Vec<NodeP
 pub fn derive_protected_content_runtime_issuer(
     device_key: &[u8; 32],
 ) -> anyhow::Result<RuntimeOperationIssuerKeyV1> {
-    let (runtime_signing_key, _) = elastos_identity::derive_did(device_key);
-    RuntimeOperationIssuerKeyV1::new(runtime_signing_key.verifying_key().to_bytes())
+    runtime_operation_issuer(&elastos_identity::derive_did(device_key).1)
+}
+
+/// The issuer behind this Home's public name.
+pub fn runtime_operation_issuer(did: &str) -> anyhow::Result<RuntimeOperationIssuerKeyV1> {
+    RuntimeOperationIssuerKeyV1::new(elastos_identity::decode_did_key(did)?.to_bytes())
         .map_err(|_| anyhow::anyhow!("active Runtime operation issuer is invalid"))
 }
 
@@ -487,9 +485,9 @@ pub fn chain_plane_runtime_issuer(data_dir: &Path) -> anyhow::Result<RuntimeOper
             "runtime_issuer_unavailable: provisioned custody state requires product-bundle"
         );
     }
-    let device_key = elastos_identity::load_or_create_device_key(data_dir)
+    let did = elastos_identity::runtime_did(data_dir)
         .map_err(|_| anyhow::anyhow!("chain-provider host identity is unavailable"))?;
-    derive_protected_content_runtime_issuer(&device_key)
+    runtime_operation_issuer(&did)
 }
 
 pub(crate) fn protected_content_root(data_dir: &Path) -> PathBuf {
@@ -586,6 +584,8 @@ fn read_owner_only_protected_content_config_bytes(
     label: &str,
     error_fn: fn(String) -> anyhow::Error,
 ) -> anyhow::Result<Vec<u8>> {
+    // A setup from before that was stopped can have left it with two names.
+    let _ = elastos_common::durable_file::remove_second_name(path);
     let mut options = fs::OpenOptions::new();
     options.read(true).custom_flags(libc::O_NOFOLLOW);
     let mut file = options
@@ -868,13 +868,13 @@ fn record_runtime_pool_mint(
     draft: &RuntimeMintDraft,
     descriptor: &SignedPoolDescriptorAnyV1,
     rights_policy: &RightsPolicyBodyV1,
-    device_key: &elastos_runtime::signature::SigningKey,
+    device_key: &impl crate::crypto::DomainSigner,
     local_request_id: Option<Digest32>,
 ) -> anyhow::Result<elastos_protected_content_contracts::SignedPoolMintShareAnyV1> {
     use elastos_protected_content_contracts::{
         PoolMintShareStatementV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV1,
     };
-    let issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())?;
+    let issuer = RuntimeOperationIssuerKeyV1::new(device_key.public_key())?;
     anyhow::ensure!(
         rights_policy.policy_identity()? == *draft.policy(),
         "pool mint rights policy changed"
@@ -910,13 +910,10 @@ fn record_runtime_pool_mint(
             }
         }
         if legacy {
-            let (stored_key, _) =
-                crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("missing Home signer for legacy custody mint")
-                    })?;
+            let stored_key = elastos_identity::existing_runtime_signer(data_dir)
+                .map_err(|error| error.context("missing Home signer for legacy custody mint"))?;
             anyhow::ensure!(
-                stored_key.verifying_key() == device_key.verifying_key(),
+                crate::crypto::DomainSigner::public_key(&stored_key) == device_key.public_key(),
                 "legacy custody mint signer differs"
             );
             anyhow::ensure!(
@@ -934,8 +931,8 @@ fn record_runtime_pool_mint(
                 draft.key_envelope().clone(),
                 draft.content_access_id(),
             )?;
-            let signature = device_key.sign(&statement.canonical_bytes()?);
-            SignedPoolMintShareV1::new(statement, signature.to_bytes().to_vec())?.into()
+            let signature = device_key.sign_statement(&statement.canonical_bytes()?)?;
+            SignedPoolMintShareV1::new(statement, signature.to_vec())?.into()
         } else {
             let key = device_key.clone();
             elastos_protected_content_runtime::sign_pool_mint_share(
@@ -945,7 +942,7 @@ fn record_runtime_pool_mint(
                 rights_policy.chain_id(),
                 *rights_policy.contract_address().as_bytes(),
                 issuer,
-                &move |bytes| key.sign(bytes).to_bytes(),
+                &move |bytes| key.sign_statement_or_zeros(bytes),
             )?
         }
     };
@@ -1719,8 +1716,7 @@ impl RuntimeCustodyMintPoolNodeRefused {
 impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.code == "provisioning_refused" {
-            return formatter
-                .write_str("A hosting pool node declined the key share for this file.");
+            return formatter.write_str(say!("server.a_hosting_pool_node_declined_the_key_share"));
         }
         let why = if self.code == crate::host_trust::HOST_STORAGE_FULL {
             "its host storage is full"
@@ -1729,7 +1725,8 @@ impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
         };
         write!(
             formatter,
-            "Runtime custody mint failed: a node in this item's pool refused the key share because {why}"
+            say!("server.runtime_custody_mint_failed_a_node_in_this"),
+            why = why
         )
     }
 }
@@ -1743,7 +1740,7 @@ pub(crate) fn runtime_custody_mint_failed(
 ) -> anyhow::Error {
     match diagnostics.mint_share_refusal() {
         Some(code) => anyhow::Error::new(RuntimeCustodyMintPoolNodeRefused { code, pool_did }),
-        None => anyhow::anyhow!("Runtime custody mint failed"),
+        None => anyhow::anyhow!(say!("server.runtime_custody_mint_failed")),
     }
 }
 
@@ -1988,6 +1985,18 @@ impl RuntimeCustodyListingOrigin {
     /// terms anyone offered. Such a listing is never bought, shared or listed.
     pub(crate) const fn is_granted(&self) -> bool {
         matches!(self, Self::Granted { .. })
+    }
+
+    /// Whether this listing only records what one person here holds. Nobody
+    /// published it, so its seller and price are no offer to anyone else.
+    pub(crate) const fn is_held_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::Asset {
+                source_listing: None,
+                ..
+            } | Self::Granted { .. }
+        )
     }
 }
 
@@ -2384,21 +2393,6 @@ pub(crate) fn parse_mint_id_hex(value: &str) -> anyhow::Result<Digest32> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("Runtime custody mint identity is invalid"))?;
     Ok(Digest32::new(bytes))
-}
-
-pub(crate) fn load_runtime_custody_profile_did(
-    data_dir: &Path,
-    principal_id: &str,
-) -> anyhow::Result<String> {
-    let localhost_root = crate::auth::principal_stored_localhost_root(Some(data_dir), principal_id)
-        .map_err(|_| release_unavailable_missing!()())?;
-    let profile = crate::collaboration_profile_authority::load_profile_authority(
-        data_dir,
-        principal_id,
-        &localhost_root,
-    )?
-    .ok_or_else(release_unavailable_missing!())?;
-    Ok(profile.document().profile_did.clone())
 }
 
 /// Content kind discriminant on the viewer open response.

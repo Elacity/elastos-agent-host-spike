@@ -485,20 +485,17 @@ impl LocalProvider {
 
         self.validate_token(token, "write", path)?;
         let resolved = self.resolve_mutation_path(path, true)?;
-        // Makes the folders on the way that are missing. A write that does not
-        // append leaves the file whole or as it was, also after a power cut.
+        // Makes the folders on the way that are missing. A write leaves the file
+        // whole or as it was, and is on the disk before the answer. Only a power
+        // cut during an append can leave a part of what was not answered yet.
         let held = HeldName::hold_making_folders(&self.base_path, self.below_base(&resolved))?;
 
         if let Some(ref key) = self.encryption_key {
             if Self::is_plaintext_path(path) {
-                if !append {
-                    held.replace_whole(content)?;
-                    return Ok(content.len() as u64);
+                match append {
+                    true => held.append(content)?,
+                    false => held.replace_whole(content)?,
                 }
-                let mut file = held.open_to_write(true)?;
-
-                file.write_all(content)?;
-                file.flush()?;
                 return Ok(content.len() as u64);
             }
 
@@ -522,16 +519,11 @@ impl LocalProvider {
             return Ok(content.len() as u64);
         }
 
-        if !append {
-            held.replace_whole(content)?;
-            return Ok(content.len() as u64);
-        }
         // No encryption: write directly
-        let mut file = held.open_to_write(true)?;
-
-        file.write_all(content)?;
-        file.flush()?;
-
+        match append {
+            true => held.append(content)?,
+            false => held.replace_whole(content)?,
+        }
         Ok(content.len() as u64)
     }
 
@@ -2023,6 +2015,81 @@ mod tests {
 
         let content = fs::read_to_string(dir.path().join("test.txt")).unwrap();
         assert_eq!(content, "hello world appended");
+    }
+
+    /// The disk takes only a part of what an app adds to its file. The app hears
+    /// that, and none of it stays. The limit holds for a whole process, so this
+    /// runs in one of its own.
+    #[cfg(unix)]
+    #[test]
+    fn what_an_app_adds_on_a_full_disk_is_not_there_in_part() {
+        const CHILD: &str = "ELASTOS_TEST_SMALL_FILES_ONLY";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "what_an_app_adds_on_a_full_disk_is_not_there_in_part";
+            let limited = "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\"";
+            let run = std::process::Command::new("sh")
+                .args(["-c", limited])
+                .arg(std::env::current_exe().unwrap())
+                .args([name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        for (key, place) in [(String::new(), "Local"), ("11".repeat(32), "Public")] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = ProviderConfig {
+                base_path: dir.path().to_string_lossy().to_string(),
+                allowed_paths: vec!["*".to_string()],
+                read_only: false,
+                encryption_key: key,
+                extra: serde_json::Value::Null,
+            };
+            let provider = LocalProvider::new(config).unwrap();
+            let name = format!("{place}/list.txt");
+            let add = |text: &[u8]| provider.write_file(&name, "token", text, true);
+            add(b"one\n").unwrap();
+            add(&[b'x'; 5_000]).unwrap_err();
+            let text = || fs::read(dir.path().join(&name)).unwrap();
+            assert_eq!(text(), b"one\n", "{place}");
+            add(b"two\n").unwrap();
+            assert_eq!(text(), b"one\ntwo\n", "{place}");
+        }
+    }
+
+    /// The same in a Home that encrypts, where Public stays plain, and for a file
+    /// that is not there yet.
+    #[cfg(unix)]
+    #[test]
+    fn adding_to_a_file_keeps_its_rights_and_respects_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        for (key, place) in [(String::new(), "Local"), ("11".repeat(32), "Public")] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = ProviderConfig {
+                base_path: dir.path().to_string_lossy().to_string(),
+                allowed_paths: vec!["*".to_string()],
+                read_only: false,
+                encryption_key: key,
+                extra: serde_json::Value::Null,
+            };
+            let provider = LocalProvider::new(config).unwrap();
+            let name = format!("{place}/list.txt");
+            let add = |text: &[u8]| provider.write_file(&name, "token", text, true);
+            let path = dir.path().join(&name);
+            let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(add(b"one\n").unwrap(), 4);
+            mode(0o640);
+            add(b"two\n").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"one\ntwo\n", "{place}");
+            let now = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, 0o640, "{place}");
+            mode(0o440);
+            assert!(add(b"three\n").is_err(), "{place}");
+            assert_eq!(fs::read(&path).unwrap(), b"one\ntwo\n", "{place}");
+            assert_eq!(fs::read_dir(dir.path().join(place)).unwrap().count(), 1);
+        }
     }
 
     #[test]

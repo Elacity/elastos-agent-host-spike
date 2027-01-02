@@ -13,7 +13,7 @@ fi
 
 echo "[gba-demo] verify the portable, lazy capsule engine"
 "$node_bin" "$ROOT/scripts/normalize-gba-engine-imports.mjs"
-"$node_bin" --check "$ROOT/capsules/gba-emulator/browser/emulator.js"
+"$node_bin" --check "$ROOT/examples/gba-viewer/page/browser/emulator.js"
 "$node_bin" "$ROOT/scripts/gba-projection-smoke.mjs"
 if [[ -n "${ELASTOS_GBA_HOME_TOKEN:-}" ]]; then
     "$node_bin" "$ROOT/scripts/gba-live-smoke.mjs"
@@ -25,8 +25,8 @@ echo "[gba-demo] verify Runtime ROM, Library, save, and authorization routes"
     cargo test -p elastos-server gateway_tests::gba -- --nocapture
 )
 
-test -s "$ROOT/capsules/gba-emulator/browser/mgba.js"
-test -s "$ROOT/capsules/gba-emulator/browser/mgba.wasm"
+test -s "$ROOT/examples/gba-viewer/page/browser/mgba.js"
+test -s "$ROOT/examples/gba-viewer/page/browser/mgba.wasm"
 test ! -e "$ROOT/capsules/gba-engine-provider"
 
 echo "[gba-demo] OK portable capsule"

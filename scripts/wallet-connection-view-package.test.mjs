@@ -7,12 +7,12 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { walletViewAssets, validateWalletViewAssets } from './check-product-data.mjs';
 
-test('real release staging and archives carry identical shared view bytes in all four capsules', () => {
+test('real release staging and archives carry identical shared view bytes in both capsules', () => {
   validateWalletViewAssets(resolve('.'));
   const temporary=temporaryDirectory('wallet-view-package-'),scratch=temporary.path;
   const hashes={};
   try{
-    for(const name of ['wallet-metamask','wallet-unisat','wallet-walletconnect','home']){
+    for(const name of ['wallet-walletconnect','home']){
       // Source the real release functions, including all their helpers. No publisher runs.
       const result=spawnSync('bash',['-c','source scripts/publish-release.sh\nstage_wasm_capsule "$1" "capsules/$1" "$2/stage/$1"\ncreate_capsule_tar "$2/$1.tar.gz" "$2/stage" "$1"','wallet-view-package',name,scratch],{encoding:'utf8',timeout:30000});
       assert.equal(result.status,0,result.stderr);
@@ -36,18 +36,18 @@ test('real release staging and archives carry identical shared view bytes in all
 
 // The window owners refresh their generated copies at integration. This separate
 // staging proof uses the exact canonical bytes and keeps the repository gate above strict.
-test('canonical shared assets survive real staging and archives for connectors and Home',()=>{
+test('canonical shared assets survive real staging and archives for WalletConnect and Home',()=>{
   const temporary=temporaryDirectory('wallet-view-canonical-package-'),scratch=temporary.path,hashes={};
   try{
     const fixture=join(scratch,'fixture');mkdirSync(join(fixture,'capsules/_shared'),{recursive:true});
     for(const asset of walletViewAssets)cpSync(`capsules/_shared/${asset}`,join(fixture,'capsules/_shared',asset));
-    for(const name of ['wallet-metamask','wallet-unisat','wallet-walletconnect','home']){
+    for(const name of ['wallet-walletconnect','home']){
       const dir=join(fixture,'capsules',name);mkdirSync(dir,{recursive:true});
       cpSync(`capsules/${name}/capsule.json`,join(dir,'capsule.json'));cpSync(`capsules/${name}/browser`,join(dir,'browser'),{recursive:true});
       for(const asset of walletViewAssets)if(name!=='home'||!['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset))cpSync(`capsules/_shared/${asset}`,join(dir,'browser',asset));
     }
     validateWalletViewAssets(fixture);
-    for(const name of ['wallet-metamask','wallet-unisat','wallet-walletconnect','home']){
+    for(const name of ['wallet-walletconnect','home']){
       const result=spawnSync('bash',['-c','source scripts/publish-release.sh\nstage_wasm_capsule "$1" "$2/capsules/$1" "$3/stage/$1"\ncreate_capsule_tar "$3/$1.tar.gz" "$3/stage" "$1"','wallet-view-canonical',name,fixture,scratch],{encoding:'utf8',timeout:30000});
       assert.equal(result.status,0,result.stderr);hashes[name]={};
       for(const asset of walletViewAssets){

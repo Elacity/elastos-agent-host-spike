@@ -10,15 +10,17 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-from v3home import PERSON, ROOT, NoResult, said, sha, table_of_processes
+from v3home import PERSON, ROOT, NoResult, Outside, no_root, said, sha, table_of_processes
 
 # In the release list of a Home, but nothing in a running Home starts it.
 NOT_STARTED = {"shell": "no process of Home starts it", "operator-drive-adapter": "no process of Home starts it",
                "site-provider": "a command for a website starts it", "tunnel-provider": "so does a public gateway",
                "availability-provider": "only with a setting that a person's start does not pass on",
+               "elastos-home-icon": "the person starts it, and it starts Home",
                "browser-vz-engine-supervisor": "only Browser does, and path 2 changes it there"}
 # In the shipped list, but not in a Home of these tests, because this repository does not build it.
 NOT_HERE = {"llama-server": "path 14 starts the shipped one", "media-tools": "the two programs in it are changed below",
@@ -42,9 +44,12 @@ def from_archive(home, name):
     return "extract_path" in row["platforms"][home.platform_key()]
 
 
-def executable(pid, command):
-    """The file that this process runs, or None when it has ended. Linux can start a program from an open file, so its
-    command says nothing; only for a process that nobody may look at, the first word of the command has to do."""
+CLOSED = object()  # a process that nobody of its own user may look at
+
+
+def executable(pid):
+    """The file that this process runs, or None when it has ended. Linux can start a program from an open file, and a program
+    can write any words there, so its command says nothing."""
     if sys.platform == "darwin":
         library, place = ctypes.CDLL("/usr/lib/libproc.dylib"), ctypes.create_string_buffer(4096)
         return Path(os.fsdecode(place.value)) if library.proc_pidpath(pid, place, 4096) > 0 else None
@@ -52,33 +57,44 @@ def executable(pid, command):
     try:
         os.readlink(file)
     except PermissionError:
-        return Path(command.split(" ")[0])
+        return CLOSED
     except OSError:
         return None
     return file
 
 
+def as_root_sees(pid):
+    """The digest of what this process runs, or None. The part of Home that keeps the keys and the helper that opens protected
+    content let nobody of their own user look at them. What they say of themselves proves nothing, so root reads it."""
+    if no_root():
+        raise Outside("tool", "only root may see which program a helper runs that is closed to its own user, and this user is not root "
+                              "without a password")
+    done = subprocess.run([*(["sudo", "-n"] if os.getuid() else []), "sha256sum", f"/proc/{pid}/exe"], capture_output=True, text=True)
+    return done.stdout.split(" ")[0] if done.returncode == 0 else None
+
+
 def running(home, digests):
     """[(name, process, whether the process that runs apps started it)] for what this Home started. The name is the
-    program's in the list, "elastos", or else its whole command. A program is known by its content."""
+    program's in the list, "elastos", or that of a stranger with its whole command. A program is known by its content, and
+    a stranger may call itself "elastos"."""
     rows, found = table_of_processes(), []
     names = {digest: name for name, digest in digests.items()}
     names[home.installed()] = "elastos"
     for name in digests:  # also a changed one
         names.setdefault(sha(home.data / "bin" / name), name)
     for pid, command in home.children():
-        file = executable(pid, command)
+        file = executable(pid)
         if file is None:
             continue  # it has ended
         try:
-            name = names.get(sha(file))
+            name = names.get(as_root_sees(pid) if file is CLOSED else sha(file))
         except OSError:
             name = None
         above, apps = pid, False
         while above in rows:
             above, words = rows[above]
             apps = apps or " serve " in rows.get(above, (0, ""))[1]
-        found.append((name or command, pid, apps))
+        found.append((name or f"a stranger: {command}", pid, apps))
     return found
 
 
@@ -197,7 +213,7 @@ def prove(home, add_app, changed_file, person_start_refused, refusal, tool_refus
             # A person's start compares every part of the list, also one that nothing starts, but not what came in an
             # archive. There Home starts, and its own check has to refuse the program.
             if PERSON and not from_archive(home, name):
-                person_start_refused(home, name, unnamed=True)
+                person_start_refused(home, name, not_fetched=True)
                 continue
             home.start()
             told = home.until(lambda: re.search(refusal(name), since.words()), 5 if name in NOT_STARTED else 120)
@@ -240,7 +256,13 @@ def prove(home, add_app, changed_file, person_start_refused, refusal, tool_refus
     # The same Home with the signed files starts every one of them again, so each refusal was about the change.
     home.start()
     assert open_app(), "the app does not open after the files were put back"
-    again = names(False), names(True)
-    assert again == (first, second), f"after the files were put back Home starts {again}, not {(first, second)}"
+    again = []
+
+    def the_same():
+        """Beside them a worker of Home can compile an app ahead for a moment. It ends by itself."""
+        again[:] = [names(False), names(True)]
+        return again == [first, second]
+    home.until(the_same)
+    assert again == [first, second], f"after the files were put back Home starts {again}, not {(first, second)}"
     home.stop()
     return first | second, sorted(set(digests) - first - second)

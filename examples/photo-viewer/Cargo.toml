@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The capsule kit's guest crate: the Bus calls, refusals, reads, URI check
-# and image header checks, and the Bus v1 WIT glue.
+# and image header checks, and the core package bindings.
 capsule-kit-guest = { path = "../capsule-kit/guest", features = ["wit"] }
 serde_json = "1.0.151"
 

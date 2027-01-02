@@ -9,7 +9,10 @@ fn origin(headers: &HeaderMap) -> anyhow::Result<String> {
 }
 // Only the trusted Home/System caller can use its opaque capsule origin for
 // management. Signed-out authentication keeps the same-origin front door.
-fn management_origin(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<String> {
+pub(super) fn management_origin(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> anyhow::Result<String> {
     if headers.get("origin").and_then(|v| v.to_str().ok()) == Some("null") {
         actor(state, headers)?;
         let mut admitted = headers.clone();
@@ -33,6 +36,10 @@ fn actor(
         now_ts(),
     )?;
     Ok((launch, grant))
+}
+/// The session of the Home or System that asks.
+pub(super) fn session(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<String> {
+    Ok(actor(state, headers)?.1.session_id)
 }
 pub(super) fn approval_for_launch(
     state: &GatewayState,
@@ -58,15 +65,19 @@ enum LockFailure {
 impl std::fmt::Display for LockFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (action, error) = match self {
-            Self::Removed(error) => ("The wallet method was removed.", error),
-            Self::Cancelled(error) => ("Wallet sign-in was cancelled.", error),
+            Self::Removed(error) => (say!("server.the_wallet_method_was_removed"), error),
+            Self::Cancelled(error) => (say!("server.wallet_sign_in_was_cancelled"), error),
         };
         #[cfg(unix)]
         if let Some(detail) = error.downcast_ref::<crate::wallet_key_custody::LockFailure>() {
             return write!(f, "{action} {}.", detail.to_string().trim_end_matches('.'));
         }
         let _ = error;
-        write!(f, "{action} Home could not finish the lock.")
+        write!(
+            f,
+            say!("server.action_home_could_not_finish_the_lock"),
+            action = action
+        )
     }
 }
 impl std::error::Error for LockFailure {}
@@ -285,6 +296,12 @@ pub(super) async fn signin_complete(
     .await;
     match result {
         Ok((grant, home_token, system_token)) => {
+            // Nobody unlocks a Home that opens by itself. What waited for its
+            // owner goes on when they sign in, with a wallet too.
+            #[cfg(unix)]
+            if crate::HomeKeyVault::is_unlocked(&state.data_dir) {
+                provision_deferred_default_evm_wallet(&state, &grant.session_id).await;
+            }
             let mut response = response(Ok(
                 json!({"schema":auth::SCHEMA,"principal_id":grant.principal_id,"proof_binding_id":grant.proof_binding_id,"session_id":grant.session_id,"principal_did":grant.principal_did,"expires_at":grant.expires_at,"app_token":home_token,"home_token":home_token,"system_token":system_token}),
             ));
@@ -309,7 +326,8 @@ pub(super) async fn select(
     headers: HeaderMap,
     Json(input): Json<Select>,
 ) -> Response {
-    response(management_origin(&state, &headers).and_then(|o| {
+    let address = input.address.clone();
+    let result = management_origin(&state, &headers).and_then(|o| {
         auth::select(
             &home_launch_auth_data_dir(&state.data_dir),
             &input.ceremony_id,
@@ -318,7 +336,11 @@ pub(super) async fn select(
             input.address,
             input.chain_id,
         )
-    }))
+    });
+    if let Ok(result) = &result {
+        gateway_walletconnect::selected(&state, result, address, input.chain_id).await;
+    }
+    response(result)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

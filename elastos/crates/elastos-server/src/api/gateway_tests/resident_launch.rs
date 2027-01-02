@@ -128,14 +128,27 @@ pub(in crate::api) fn approve(root: &Path, approved: bool) {
 
 /// The Home's first person, signed in with a passkey.
 pub(in crate::api) fn signed_in_owner(root: &Path) -> HomeLaunchTokenContext {
-    let owner = passkey_authority(root);
+    context_of(passkey_authority(root))
+}
+
+pub(in crate::api) fn signed_in_guest(root: &Path) -> HomeLaunchTokenContext {
+    let role = crate::auth::RuntimePrincipalRole::Guest;
+    context_of(passkey_authority_with_name_role(root, None, role))
+}
+
+fn context_of(person: TestPasskeyAuthority) -> HomeLaunchTokenContext {
     HomeLaunchTokenContext::for_test(
-        owner.principal_id,
-        owner.session_id,
-        Some(owner.proof_binding_id),
-        owner.grant_id,
+        person.principal_id,
+        person.session_id,
+        Some(person.proof_binding_id),
+        person.grant_id,
         crate::auth::PrincipalKind::Human,
     )
+}
+
+/// An app of the release, as far as Home looks whether it is there.
+pub(in crate::api) fn release_app(root: &Path, name: &str) {
+    super::write_test_capsule_manifest(root, name);
 }
 
 pub(in crate::api) async fn stager(root: &Path) -> Runtime {
@@ -163,7 +176,12 @@ pub(in crate::api) async fn stage(stager: &Runtime, root: &Path, name: &str, v2:
     stage_app(stager, root, manifest, bytes).await
 }
 
-async fn stage_app(stager: &Runtime, root: &Path, manifest: String, bytes: Vec<u8>) -> String {
+pub(super) async fn stage_app(
+    stager: &Runtime,
+    root: &Path,
+    manifest: String,
+    bytes: Vec<u8>,
+) -> String {
     let source = tempfile::tempdir().unwrap();
     std::fs::write(source.path().join("capsule.json"), manifest).unwrap();
     std::fs::write(source.path().join("app.component.wasm"), bytes).unwrap();
@@ -176,6 +194,86 @@ async fn stage_app(stager: &Runtime, root: &Path, manifest: String, bytes: Vec<u
         .await
         .unwrap();
     cid
+}
+
+/// Home does nothing more for an app that its owner removed or its publisher
+/// withdrew, also when no Runtime says that its copies have stopped. An app of
+/// another publisher with the same name is another app.
+#[tokio::test]
+async fn home_lets_go_of_a_removed_and_of_a_withdrawn_app_at_once() {
+    use crate::api::home_door::{app_removed, goes_on, host, record_launch};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let owner = signed_in_owner(dir);
+    approve(dir, true);
+    let stager = stager(dir).await;
+    let mut cids = Vec::new();
+    for name in ["chat", "notes"] {
+        cids.push(stage(&stager, dir, name, true).await);
+    }
+    let _home = host(dir, Arc::new(ProviderRegistry::new()));
+    let listed = || {
+        let record = crate::app_install::InstalledAppRecord {
+            publisher_did: did(&key(139).verifying_key()),
+            app_name: "chat".into(),
+            active_cid: cids[0].clone(),
+            active_version: "0.1.0".into(),
+            wit_interfaces: None,
+            access: None,
+            approved_asks: Vec::new(),
+            previous_cid: None,
+            pending_update: None,
+            declined_cid: None,
+            publisher_ticket: None,
+            install_number: 0,
+            updated_at: 1,
+        };
+        crate::app_install::list_app_for_test(dir, record).unwrap()
+    };
+    let removal = listed();
+    for (name, cid) in ["chat", "notes"].into_iter().zip(&cids) {
+        record_launch(dir, &format!("run-{name}"), cid, &owner);
+    }
+    let open = || {
+        let mut names = ["chat", "notes"].to_vec();
+        names.retain(|name| {
+            let cid = &cids[usize::from(*name == "notes")];
+            goes_on(dir, &format!("run-{name}"), (name, Some(cid)), &owner)
+        });
+        names
+    };
+    app_removed(dir, "did:key:another", "chat");
+    assert_eq!(open(), ["chat", "notes"]);
+    // On a full disk the stop of its copies may have to save something too, so it
+    // finds the room that Home kept. A stop that fails all the same removes nothing.
+    let coords = crate::runtime_control::home_runtime_coord_path(dir);
+    std::fs::write(&coords, "{}").unwrap();
+    let reserve = crate::disk_reserve::tests::kept(dir);
+    let full = crate::disk_reserve::tests::full(dir);
+    let failed = gateway_home_runtime::remove_home_app(dir, removal.clone()).await;
+    assert!(failed.is_err() && !reserve.exists());
+    drop(full);
+    std::fs::remove_file(&coords).unwrap();
+    assert_eq!(open(), ["chat", "notes"]);
+    // The list of apps is saved there too.
+    let reserve = crate::disk_reserve::tests::kept(dir);
+    let full = crate::disk_reserve::tests::full(dir);
+    let removed = gateway_home_runtime::remove_home_app(dir, removal).await;
+    assert!(removed.unwrap());
+    assert!(!reserve.exists());
+    drop(full);
+    assert_eq!(open(), ["notes"]);
+    // With room again the next removal keeps some for the next full disk.
+    let again = gateway_home_runtime::remove_home_app(dir, listed()).await;
+    assert!(again.unwrap() && reserve.exists());
+
+    // The Runtime that runs the other one cannot be reached.
+    let coords = crate::runtime_control::home_runtime_coord_path(dir);
+    std::fs::write(&coords, "{}").unwrap();
+    let notice = crate::bundle_start_tests::withdrawal(&key(139), &cids[1]);
+    let told = crate::api::gateway::record_home_revocations(dir, &[notice]).await;
+    assert!(told.is_err());
+    assert!(open().is_empty());
 }
 
 // Exercise the documented curl headers against the real gateway admission path.
@@ -321,11 +419,11 @@ fn asks_for(right: &str) -> Vec<u8> {
             // Home takes a program's own calls only by the interface's names.
             .replace(
                 "(import \"host\" ",
-                "(import \"elastos:bus/capabilities@2.0.0\" ",
+                "(import \"elastos:core/capabilities@0.1.0\" ",
             )
             .replace(
                 "(with \"host\" ",
-                "(with \"elastos:bus/capabilities@2.0.0\" ",
+                "(with \"elastos:core/capabilities@0.1.0\" ",
             ),
     )
     .unwrap()
@@ -397,6 +495,236 @@ async fn an_app_can_ask_a_person_without_a_profile_for_their_conversations() {
     let answered = app.clone().oneshot(request).await.unwrap();
     assert_eq!(answered.status(), StatusCode::OK);
     assert!(cards().await.is_empty(), "the question is answered");
+}
+
+/// One app asks for one folder. The person's yes lasts in the form that lasts:
+/// the next run of the app is not asked about, the page "Who may do what" shows
+/// one line, and one press there brings the question back. Two processes, as in
+/// an installed Home.
+#[tokio::test]
+async fn a_yes_that_lasts_is_asked_once_and_ends_with_one_press() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let owner = passkey_authority(root);
+    let inbox = app_token_for_authority(root, INBOX_CAPSULE_ID, &owner);
+    let system = app_token_for_authority(root, SYSTEM_CAPSULE_ID, &owner);
+    approve(root, false);
+    std::fs::write(
+        root.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
+    let (_child, coords, stager) = two_process_home(root).await;
+    let right = "localhost://Users/self/Cooking/*";
+    let asks = json!([{"resource": right, "actions": ["read"]}]);
+    let manifest = v2_manifest("recipes", asks.clone());
+    let cid = stage_app(&stager, root, manifest, asks_for(right)).await;
+    crate::app_install::list_app_for_test(
+        root,
+        crate::app_install::InstalledAppRecord {
+            publisher_did: did(&key(139).verifying_key()),
+            app_name: "recipes".into(),
+            active_cid: cid.clone(),
+            active_version: "0.1.0".into(),
+            wit_interfaces: None,
+            access: None,
+            approved_asks: serde_json::from_value(asks).unwrap(),
+            previous_cid: None,
+            pending_update: None,
+            declined_cid: None,
+            publisher_ticket: None,
+            install_number: 0,
+            updated_at: 1,
+        },
+    )
+    .unwrap();
+    let app = gateway_router(test_state(root));
+    let send = async |method: &str, path: &str, token: &str, body: Option<Value>| {
+        let request = test_browser_request("localhost:61180", "null")
+            .method(method)
+            .uri(path)
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX);
+        let text = String::from_utf8(bytes.await.unwrap().to_vec()).unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    };
+    let open = async || {
+        let opened = "/api/apps/home/launch/resident";
+        let (status, launched) =
+            post_gateway(&app, opened, Some(&owner.home_token), &cid, false).await;
+        assert_eq!(status, StatusCode::OK, "{launched}");
+        let launched: Value = serde_json::from_str(&launched).unwrap();
+        launched["id"].as_str().unwrap().to_owned()
+    };
+    // The page asks for the app that is on screen, and Home's page alone may.
+    let question = async |id: &str| -> Value {
+        let path = format!("/api/apps/home/frame/question?app={id}");
+        let headers = documented_owner_request(&owner.home_token);
+        let request = headers.uri(path).body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX);
+        let mut answer: Value = serde_json::from_slice(&bytes.await.unwrap()).unwrap();
+        answer["question"].take()
+    };
+    // The next question of the app. A run that has its answer ends by itself,
+    // and opening the app then starts another one, which asks again.
+    let asked_after = async |before: &str| {
+        let waiting = async {
+            loop {
+                let asked = question(&open().await).await;
+                if !asked.is_null() && asked["id"] != before {
+                    break asked;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the app asks")
+    };
+    let answer = async |id: &str, answer: &str| {
+        let request = documented_owner_request(&owner.home_token)
+            .method("POST")
+            .uri("/api/apps/home/frame/answer")
+            .body(Body::from(json!({"id": id, "answer": answer}).to_string()))
+            .unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX);
+        (
+            status,
+            String::from_utf8(bytes.await.unwrap().to_vec()).unwrap(),
+        )
+    };
+    let labels = |question: &Value| -> Vec<String> {
+        let answers = question["answers"].as_array().unwrap().iter();
+        answers
+            .map(|answer| answer["label"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Today's form: the answers of today, and none that lasts.
+    let today = asked_after("").await;
+    assert_eq!(
+        labels(&today),
+        ["Until the app ends", "Only this time", "No"],
+        "{today}"
+    );
+    assert_eq!(
+        today["title"],
+        json!(["Let ", {"name": "recipes"}, " open your ", {"name": "Cooking"}, " folder?"])
+    );
+    let request = today["id"].as_str().unwrap();
+    let (status, why) = answer(request, "always").await;
+    assert_ne!(status, StatusCode::OK, "{why}");
+    assert!(
+        why.contains("This answer does not fit this request."),
+        "{why}"
+    );
+    let someone_else = question("another-app").await;
+    assert!(someone_else.is_null(), "{someone_else}");
+    let (status, why) = answer(request, "no").await;
+    assert_eq!(status, StatusCode::OK, "{why}");
+    let (status, rights) = send("GET", "/api/apps/system/rights", &system, None).await;
+    assert_eq!(status, StatusCode::OK, "{rights}");
+    assert_eq!(rights["lasts"], "app_run");
+    assert_eq!(rights["refused"], json!([]), "today a no is not kept");
+
+    // That answers last needs the owner's passkey.
+    let longer = json!({"lasts": "until_taken_back"});
+    let path = "/api/apps/system/rights/lasts";
+    let (status, why) = send("POST", path, &system, Some(longer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    crate::app_answers::set_lasts(root, crate::app_answers::Lasts::UntilTakenBack, now_ts())
+        .unwrap();
+
+    let lasting = asked_after(request).await;
+    assert_eq!(
+        labels(&lasting),
+        ["Always, for this folder", "Only this time", "No"]
+    );
+    let (status, summary) = send("GET", "/api/apps/inbox/summary", &inbox, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = summary["notifications"]["entries"].as_array().unwrap();
+    let card = entries
+        .iter()
+        .find(|entry| entry["kind"] == "capability_request")
+        .expect("Inbox shows the same request");
+    let request = lasting["id"].as_str().unwrap();
+    assert_eq!(
+        card["answers"][0],
+        json!({"action_id": format!("capability-always-request:{request}"),
+               "label": "Always, for this folder"})
+    );
+    let (status, why) = answer(request, "always").await;
+    assert_eq!(status, StatusCode::OK, "{why}");
+
+    let line = async || -> Value {
+        let (_, mut rights) = send("GET", "/api/apps/system/rights", &system, None).await;
+        assert_eq!(rights["unread"], json!([]), "{rights}");
+        let row = rights["rows"].get_mut(0).map(Value::take);
+        row.unwrap_or_default()
+    };
+    let row = line().await;
+    assert_eq!(row["name"], "recipes", "{row}");
+    assert_eq!(
+        row["rights"][0]["says"],
+        json!(["Opens your ", {"name": "Cooking"}, " folder."])
+    );
+    assert_eq!(row["rights"][0]["until"], "taken_back");
+    // Two more runs come and go, and nobody is asked.
+    let mut runs = std::collections::BTreeSet::new();
+    let unasked = async {
+        while runs.len() < 3 {
+            let run = open().await;
+            let asked = question(&run).await;
+            assert!(asked.is_null(), "{asked}");
+            runs.insert(run);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), unasked)
+        .await
+        .expect("each run ends with its answer");
+
+    // One press takes it back, and the app has to ask again.
+    let id = row["id"].as_str().unwrap();
+    let path = "/api/apps/system/rights/take-back";
+    let (status, rights) = send("POST", path, &system, Some(json!({"id": id}))).await;
+    assert_eq!(status, StatusCode::OK, "{rights}");
+    assert_eq!(rights["rows"], json!([]), "{rights}");
+    let again = asked_after(request).await;
+    let request = again["id"].as_str().unwrap();
+    let (status, why) = answer(request, "no").await;
+    assert_eq!(status, StatusCode::OK, "{why}");
+
+    // This no counts, and the person can change it.
+    let (_, rights) = send("GET", "/api/apps/system/rights", &system, None).await;
+    let no = rights["refused"][0]["id"].as_str().unwrap();
+    let path = "/api/apps/system/rights/allow";
+    let (status, rights) = send("POST", path, &system, Some(json!({"id": no}))).await;
+    assert_eq!(status, StatusCode::OK, "{rights}");
+    assert_eq!(rights["refused"], json!([]));
+    assert_eq!(rights["rows"][0]["name"], "recipes");
+
+    // The end of every permission is the end of this answer too.
+    let shell = crate::runtime_control::attach_shell_to_runtime(&coords);
+    let ended = reqwest::Client::new()
+        .post(format!("{}/api/capability/revoke-all", coords.api_url))
+        .bearer_auth(shell.await.unwrap())
+        .json(&json!({}));
+    assert_eq!(ended.send().await.unwrap().status(), StatusCode::OK);
+    let ended = line().await;
+    assert!(ended.is_null(), "{ended}");
 }
 
 /// From the signed-in person who opens two apps, through the process that runs
@@ -742,7 +1070,9 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     let v1_refusal = direct(v1.clone(), Some(v1_grant), Some(shell.clone())).await;
     assert_eq!(v1_refusal.0, StatusCode::BAD_REQUEST);
     assert!(
-        v1_refusal.1.contains("resident bundle start requires"),
+        v1_refusal
+            .1
+            .contains("a resident bundle start needs the interfaces of the app"),
         "{}",
         v1_refusal.1
     );

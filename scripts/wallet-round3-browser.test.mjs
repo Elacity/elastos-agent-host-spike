@@ -31,87 +31,36 @@ for(const width of [1280,390])test(`round3 pointer Choose survives a focus refre
   await system.locator('[data-wallet-method]').filter({hasText:'MetaMask'}).waitFor();assert.equal(f.state.methods.length,1);await shot(page,`added-${width}`);
  }finally{await context.close();await browser.close();await f.close();}
 });
-for(const width of [1280,390])test(`round3 title identity status and text focus at ${width}`,async()=>{
- const browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
- try{
-  for(const stage of ['request-extension','request-done','request-cancelled']){
-   const f=await extensionFixture(browser,'metamask',{stateTimeout:15000,saved:true,requests:true,pictures:false});
-   try{
-    await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('request-waiting');
-    await f.frame.waitForFunction(()=>window.__windowReadsFinished>0);
-    await f.frame.evaluate(()=>document.fonts.ready);
-    if(stage!=='request-done')await f.top.evaluate(()=>testState.mode='pending');
-    // Resizing and focus refresh can move the control between pointer down and up.
-    await f.action('send-request').press('Enter');
-    await f.top.waitForFunction(()=>testState.effects.length===1,null,{timeout:15000});
-    if(stage==='request-cancelled'){await f.state('request-extension');await f.action('stop-waiting').press('Enter');}
-    await f.state(stage);
-    // Outcome text can receive programmatic focus for screen-reader status.
-    // Cancelled requests can also focus the working Close control.
-    if(stage==='request-cancelled')await f.frame.locator('.connection-status').focus();
-    const result=await f.frame.locator('main').evaluate(root=>{const h=root.querySelector('.connection-identity h2'),identity=root.querySelector('.connection-request-account'),status=root.querySelector('.connection-status');return {title:h.getBoundingClientRect().top,identity:identity.getBoundingClientRect().top,status:status.getBoundingClientRect().top,focused:status===document.activeElement,outline:getComputedStyle(status).outlineStyle};});
-    assert(result.title<result.identity&&result.identity<result.status,JSON.stringify(result));
-    const site=await f.frame.locator('.connection-site-row').innerText();assert.match(site,/^[^/]+ in Browser$/);assert.doesNotMatch(await f.frame.locator('main').innerText(),/Requesting app|Site in Browser:/);
-    const waiting=await f.frame.locator('.connection-status,.connection-notice').allTextContents();assert(waiting.join(' ').split(/[.!?](?: |$)/).filter(x=>x.trim()).length<=2);if(stage!=='request-extension'){assert.equal(result.focused,true);assert.equal(result.outline,'none');}
-    if(stage==='request-cancelled'){await f.top.evaluate(()=>{window.round5Navigation=[];addEventListener('message',event=>{if(event.data?.type==='home:open-target')round5Navigation.push(event.data);});});await f.action('open-wallet').click();await f.top.waitForFunction(()=>round5Navigation.some(message=>message.target==='wallet'));const navigation=await f.top.evaluate(()=>round5Navigation);assert.equal(navigation.at(-1)?.target,'wallet');}
-    assert.equal(await f.action('close-window').count()>0||stage==='request-extension',true);await shot(f.top,`${stage}-${width}`);
-   }finally{await f.close();}
-  }
- }finally{await browser.close();}
-});
-for(const width of [1280,390])test(`round3 Home bounds content size hints and can shrink connector windows at ${width}`,async()=>{
- const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});
- try{
-  await page.goto(f.origin+'/apps/home-gui/');
-  const result=await page.evaluate(async()=>{
-   const {shellState}=await import('/apps/home-gui/shell-core.js?v=home-20261101d');const {fitHomeGuiWalletWindow}=await import('/apps/home-gui/home-gui.js?v=home-20261110a');
-   const node=document.createElement('section');node.className='window window-active';Object.assign(node.style,{width:'480px',height:'560px',left:'50px',top:'60px'});node.innerHTML='<div class="window-head"><span class="window-head-title">MetaMask</span></div><div class="window-body window-body-frame"><iframe class="window-frame is-ready" title="MetaMask"></iframe></div>';node.querySelector('iframe').dataset.route='/apps/wallet-metamask/#home_token=connector';node.querySelector('iframe').src='/apps/wallet-metamask/?home_origin='+encodeURIComponent(location.origin)+'#home_token=connector';document.body.append(node);shellState.windows.set('connector',{id:'connector',node,targetId:'wallet-metamask',kind:'browser'});
-   window.walletFitHints=[];addEventListener('message',event=>{if(event.source===node.querySelector('iframe').contentWindow&&event.data?.type==='home:wallet-content-size'&&event.data.homeToken==='connector'){walletFitHints.push(event.data);fitHomeGuiWalletWindow('connector',event.data.width,event.data.height);}});
-   const bad=fitHomeGuiWalletWindow('connector',480,100000),foreign=fitHomeGuiWalletWindow('wrong',480,300),ok=fitHomeGuiWalletWindow('connector',480,250);return {bad,foreign,ok,height:parseFloat(node.style.height)};
-  });
-  assert.deepEqual([result.bad,result.foreign,result.ok],[false,false,true]);assert(result.height<560);await page.frameLocator('iframe[title=MetaMask]').locator('main').waitFor();await page.waitForFunction(()=>walletFitHints.length>0);const hint=await page.evaluate(()=>walletFitHints.at(-1));assert(hint.height>=100&&hint.height<1000);await shot(page,`content-window-${width}`);
- }finally{await browser.close();await f.close();}
-});
-
-for(const width of [1280,390])for(const mount of ['connection-root','wallet-window'])test(`round3 QR stays readable while ${mount} fits its window at ${width}`,{timeout:15000},async()=>{
- const qrData=fixtureView(states.find(row=>row.window==='walletconnect'&&row.stage==='qr-shown')).qrData;
- const f=await signinFixture(),browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});const page=await browser.newPage({viewport:{width,height:900}});page.setDefaultTimeout(5000);
- await page.route('**/qr-fit?*',route=>route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/apps/wallet-walletconnect/elastos-ui.css"><link rel="stylesheet" href="/apps/wallet-walletconnect/wallet-connection-view.css"><body class="el-app" style="margin:0"><div id="${mount}"></div><script type="module">import '/apps/wallet-walletconnect/wallet-connection-loading.mjs';import {connectionView,mountConnection} from '/apps/wallet-walletconnect/wallet-connection-view.mjs';mountConnection(document.getElementById('${mount}'),connectionView(${JSON.stringify({window:'walletconnect',stage:'qr-shown',qrData,supportedActions:['copy-link','cancel','close-window']})}));</script>`}));
- try{
-  await page.goto(f.origin+'/apps/home-gui/');await page.evaluate(async()=>{const {shellState}=await import('/apps/home-gui/shell-core.js?v=home-20261101d');const {fitHomeGuiWalletWindow}=await import('/apps/home-gui/home-gui.js?v=home-20261110a');const node=document.createElement('section');node.className='window window-active';node.style.cssText='width:480px;height:560px;left:50px;top:60px';node.innerHTML='<div class="window-head"><span class="window-head-title">WalletConnect</span></div><div class="window-body window-body-frame"><iframe class="window-frame is-ready" title="QR"></iframe></div>';const frame=node.querySelector('iframe');frame.dataset.route='/apps/wallet-walletconnect/#home_token=qr-fit';document.body.append(node);shellState.windows.set('qr-fit',{id:'qr-fit',node,targetId:'wallet-walletconnect',kind:'browser'});window.fitHints=[];addEventListener('message',event=>{if(event.source===frame.contentWindow&&event.data?.type==='home:wallet-content-size'){fitHints.push(event.data);fitHomeGuiWalletWindow('qr-fit',event.data.width,event.data.height);}});frame.src='/qr-fit?home_origin='+encodeURIComponent(location.origin)+'#home_token=qr-fit';});
-  const frame=page.frameLocator('iframe[title=QR]');await frame.locator('.connection-qr').waitFor({state:'attached'});await page.waitForFunction(()=>fitHints.length>0);await page.waitForFunction(()=>{const qr=document.querySelector('iframe[title=QR]')?.contentDocument?.querySelector('.connection-qr')?.getBoundingClientRect();return qr?.width>=152&&qr.height>=152;});const qr=await frame.locator('.connection-qr').boundingBox();assert(qr.width>=152&&qr.height>=152,JSON.stringify(qr));await frame.getByRole('button',{name:'Cancel',exact:true}).waitFor();await shot(page,`qr-content-fit-${mount}-${width}`);
- }finally{await browser.close();await f.close();}
-});
-
-import {fixture as extensionFixture} from './lib/wallet-extension-window-fixture.mjs';
+import {fixture as extensionFixture} from './lib/wallet-home-question-fixture.mjs';
 for(const engine of ['chromium','webkit'])test(`round3 locked UniSat request keeps its consumed action in ${engine}`,windowTestOptions(engine,30000),async()=>{
- const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});const f=await extensionFixture(browser,'unisat',{stateTimeout:15000,saved:true,requests:true,pictures:false});
- try{await f.state('request-waiting');await f.top.evaluate(()=>testState.requestError={method:'signMessage',message:'Wallet is locked'});await f.action('send-request').click();await f.state('request-wallet-error');assert.equal(await f.action('connect').count(),0);assert.equal(await f.action('send-request').count(),0);assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'approved');assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);await f.assertShared();}
- finally{await f.close();await browser.close();}
+ const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
+ try{
+  const f=await extensionFixture(browser,'unisat',{requests:true});
+  try{await f.top.evaluate(()=>testState.requestError={method:'signMessage',message:'Wallet is locked'});await f.press();assert.equal((await f.ended()).unsure,true);assert.equal(await f.top.locator('dialog.home-question').count(),0);assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'approved');assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);}
+  finally{await f.close();}
+ }finally{await browser.close();}
 });
 for(const engine of ['chromium','webkit'])for(const width of [1280,390])for(const kind of ['metamask','unisat'])test(`round3 ${kind} refusal names the wallet decision at ${width} in ${engine}`,windowTestOptions(engine,30000),async()=>{
  const browser=await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});
- const f=await extensionFixture(browser,kind,{stateTimeout:15000,saved:true,requests:true,pictures:false,...(process.env.WALLET_ROUND3_BASELINE?{hostSource:historicalTestSource('61ed90494:capsules/home/browser/home-wallet-connector-host.js')}:{})});
- try{await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('request-waiting');
-  await f.frame.waitForFunction(()=>window.__windowReadsFinished>0);
-  await f.frame.evaluate(()=>document.fonts.ready);
-  await f.top.evaluate(()=>testState.mode='decline');
-  // Keyboard activation does not depend on pointer geometry after the fixture resize.
-  await f.action('send-request').press('Enter');
-  await f.top.waitForFunction(()=>testState.effects.length===1);
-  await f.state('request-declined');assert.match(await f.frame.locator('main').innerText(),/declined|did not approve/);await shot(f.top,`${kind}-declined-${width}`);}
- finally{await f.close();await browser.close();}
+ try{
+  const f=await extensionFixture(browser,kind,{requests:true,...(process.env.WALLET_ROUND3_BASELINE?{hostSource:historicalTestSource('61ed90494:capsules/home/browser/home-wallet-connector-host.js')}:{})});
+  try{await f.top.setViewportSize({width,height:560});
+   await f.top.evaluate(()=>testState.mode='decline');
+   await f.yes.press('Enter');
+   assert.deepEqual(await f.ended(),{says:'Your wallet said no. Nothing was signed.',unsure:false});}
+  finally{await f.close();}
+ }finally{await browser.close();}
 });
 for(const width of [1280,390])for(const method of ['requestAccounts','signMessage'])test(`round3 locked first-use UniSat at ${method} offers unlock and a working retry at ${width}`,{timeout:30000},async()=>{
  const browser=await requireProductSmokePlaywright().chromium.launch({headless:true,...productSmokeLaunchOptions()});
- const f=await extensionFixture(browser,'unisat',{pictures:false,stateTimeout:15000});
  try{
-  await f.top.setViewportSize({width,height:560});await f.top.locator('iframe').evaluate((frame,width)=>frame.style.width=width+'px',width);await f.state('ready');await f.top.evaluate(method=>{window.sizeHints=[];addEventListener('message',e=>{if(e.data?.type==='home:wallet-content-size')sizeHints.push(e.data);});testState.requestError={method,message:'Wallet is locked'};},method);
-  await f.frame.waitForFunction(()=>window.__windowReadsFinished>0);await f.frame.evaluate(()=>document.fonts.ready);
-  // Keyboard activation keeps this state journey independent of resize geometry.
-  await f.action('connect').press('Enter');await f.top.waitForFunction(()=>testState.effects.length===1,null,{timeout:15000});await f.state('wallet-locked');await f.top.waitForFunction(()=>sizeHints.length>0);assert((await f.top.evaluate(()=>sizeHints)).every(h=>Number.isSafeInteger(h.width)&&h.width>=280&&h.width<=480&&h.height>=100&&h.height<=4000));assert.match(await f.frame.locator('main').innerText(),/Unlock UniSat, then select Try again/);assert.equal(await f.frame.locator('.connection-step .connection-status').count(),1);assert.equal(await f.frame.locator('.connection-step [data-action=connect]').count(),1);await shot(f.top,`unisat-locked-${method}-${width}`);
-  await f.top.evaluate(()=>testState.requestError=null);await f.action('connect').press('Enter');await f.top.waitForFunction(()=>testState.effects.length===2,null,{timeout:15000});await f.state('linked');assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);assert.equal(await f.frame.locator('.connection-step .connection-status').count(),1);await shot(f.top,`unisat-unlocked-connected-${width}`);
- }finally{await f.close();await browser.close();}
+  const f=await extensionFixture(browser,'unisat');
+  try{
+   await f.top.setViewportSize({width,height:560});await f.top.evaluate(method=>{testState.requestError={method,message:'Wallet is locked'};},method);
+   await f.yes.press('Enter');await f.retry();assert.equal(await f.status.textContent(),'Unlock UniSat, then try again.');await shot(f.top,`unisat-locked-${method}-${width}`);
+   await f.top.evaluate(()=>testState.requestError=null);await f.yes.press('Enter');assert.deepEqual(await f.ended(),{done:true});assert.equal(await f.top.evaluate(()=>testState.receipts.length),1);
+  }finally{await f.close();}
+ }finally{await browser.close();}
 });
 
 for(const width of [1280,390])for(const status of [403,409])test(`round3 ${status} refusal has one working recovery at ${width}`,{timeout:30000},async()=>{

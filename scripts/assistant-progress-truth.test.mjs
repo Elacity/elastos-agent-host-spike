@@ -1,3 +1,4 @@
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
@@ -6,7 +7,7 @@ import { extname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
-import { createProgressController } from "../capsules/assistant/browser/agent-progress.js";
+import { createProgressController } from "../scripts/fixtures/former-pages/assistant/browser/agent-progress.js";
 
 /** One turn as the page runs it: every status the person sees, and what stays. */
 function turn(t, during) {
@@ -45,7 +46,7 @@ test("a tool that ran is a step that stays with the answer", t => {
   assert.deepEqual(steps, ["Reviewed the plan"]);
 });
 
-const root = fileURLToPath(new URL("../capsules/", import.meta.url));
+const root = fileURLToPath(new URL("../", import.meta.url));
 const types = { ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css" };
 
 test("a reopened chat shows the model's thinking and tool steps, and no invented step", async t => {
@@ -57,7 +58,7 @@ test("a reopened chat shows the model's thinking and tool steps, and no invented
       response.end('<!doctype html><title>Chat</title><div id="stream"></div>');
       return;
     }
-    const bytes = await readFile(resolve(root, asset[1], "browser", asset[2]));
+    const bytes = await readFile(resolve(root, pageFolder(asset[1]), asset[2]));
     response.writeHead(200, { "content-type": types[extname(asset[2])] || "application/octet-stream" });
     response.end(bytes);
   });

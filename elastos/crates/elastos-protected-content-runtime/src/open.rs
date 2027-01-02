@@ -1084,6 +1084,9 @@ pub async fn open_viewer_session(
     .map_err(|_| RuntimeOpenError::DecryptResult)
 }
 
+mod local_pool;
+pub use local_pool::{open_local_pool_viewer_session, RuntimeOpenLocalPoolSessionInput};
+
 pub async fn cancel_prepared_recipient(
     decrypt: &dyn RuntimeDecryptProvider,
     prepared: &RuntimePreparedRecipient,

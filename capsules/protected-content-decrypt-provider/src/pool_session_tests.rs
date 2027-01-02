@@ -1237,7 +1237,7 @@ fn v2_open_after_the_member_term_opens() {
     );
 }
 
-/// Plan B S4 session lifetime (user 2026-11-13 04:45): the V2 viewer
+/// Plan B S4 session lifetime: the V2 viewer
 /// session lives to the signed rights expiry (`NOW + 180`), capped by the
 /// attestations (`NOW + 200`), past the operation's own expiry, and ends
 /// exactly there.

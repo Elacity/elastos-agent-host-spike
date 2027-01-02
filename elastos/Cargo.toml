@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/elastos-common",
+    "crates/elastos-commands",
     "crates/elastos-bundle-identity",
     "crates/elastos-bundle-identity-windows-handle",
     "crates/elastos-protected-content-contracts",
@@ -10,27 +11,42 @@ members = [
     "crates/elastos-protected-content-rights",
     "crates/elastos-storage",
     "crates/elastos-compute",
+    "crates/elastos-compile-threads",
     "crates/elastos-component-worker",
     "crates/elastos-frame-rules",
+    "crates/elastos-home-icon",
+    "crates/elastos-home-proof",
+    "crates/elastos-photo",
     "crates/elastos-capsule-os",
+    "crates/elastos-home-desk",
+    # Not in crates/: no program links it, `capsule init` writes its text into a project.
+    "app-library/elastos-pass",
     "crates/elastos-crosvm",
     "crates/elastos-vz",
     "crates/elastos-tls",
+    "crates/elastos-direct-line",
     "crates/elastos-identity",
     "crates/elastos-namespace",
+    "crates/elastos-abilities",
     "crates/elastos-auth",
     "crates/elastos-model-contract",
     "crates/elastos-wallet-contract",
+    "crates/elastos-phone-wallet",
     "crates/elastos-runtime",
     "crates/elastos-provider-fence",
+    "crates/elastos-household",
+    "crates/elastos-fixed-host",
     "crates/elastos-server",
     "crates/elastos-module-record",
+    "crates/elastos-person-parcel",
+    "crates/elastos-number",
+    "crates/elastos-webspace",
     "crates/elastos-guest",
     "tests/fixtures/module-record-guest",
-    "capsules/shell",
     "capsules/localhost-provider",
+    "tools/lasting",
 ]
-exclude = ["vendor"]
+exclude = ["vendor", "capsules/shell"]
 resolver = "2"
 
 [workspace.package]
@@ -61,5 +77,12 @@ debug = false
 # See vendor/iroh-relay/ELASTOS-PATCH.md.
 iroh-relay = { path = "vendor/iroh-relay" }
 
+# Carrier signs with a key that another process of Home holds.
+# See vendor/iroh-base/ELASTOS-PATCH.md.
+iroh-base = { path = "vendor/iroh-base" }
+
 # Preserve gossip discovery behind Runtime's received-address pin filter.
 iroh-gossip = { path = "vendor/iroh-gossip" }
+
+# The component worker compiles on several threads of its own.
+rayon = { path = "crates/elastos-compile-threads" }

@@ -12,7 +12,21 @@ struct NotedShells {
     /// An ordinary attach is not recorded: it answers the frame route as it
     /// does without this list.
     frame: Vec<(String, String)>,
+    /// Sessions for the larger screen of one app, for the person who opened it.
+    screens: Vec<(String, ScreenViewer)>,
 }
+
+/// Who looks at the larger screen of which app, by the launch Home signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenViewer {
+    pub(crate) principal: String,
+    pub(crate) app: String,
+    /// The sign-in behind that launch. What the person hands over ends with it.
+    pub(crate) sign_in: String,
+}
+
+/// Screens that may be open at once: eight windows of each of eight apps.
+pub(crate) const SCREEN_SESSION_CAP: usize = 64;
 
 /// Frame shells minted by attach with the secret. A shell created another way
 /// is not in this set. A validate miss drops the token. Past the cap, the
@@ -52,11 +66,26 @@ impl AttachShells {
         })
     }
 
+    /// Records a session for a screen. Returns the one that lost its place.
+    pub(crate) fn note_screen(&self, token: &str, viewer: ScreenViewer) -> Option<String> {
+        let mut set = self.inner.lock().ok()?;
+        let dropped = (set.screens.len() >= SCREEN_SESSION_CAP).then(|| set.screens.remove(0).0);
+        set.screens.push((token.to_string(), viewer));
+        dropped
+    }
+
+    pub(crate) fn screen_viewer(&self, token: &str) -> Option<ScreenViewer> {
+        let set = self.inner.lock().ok()?;
+        let known = set.screens.iter().find(|(kept, _)| kept == token);
+        known.map(|(_, viewer)| viewer.clone())
+    }
+
     pub fn forget(&self, token: &str) {
         let Ok(mut set) = self.inner.lock() else {
             return;
         };
         set.frame.retain(|(kept, _)| kept != token);
+        set.screens.retain(|(kept, _)| kept != token);
     }
 
     #[cfg(test)]
@@ -82,7 +111,8 @@ pub struct AttachState {
 pub struct AttachRequest {
     /// The attach secret from runtime-coords.json.
     pub secret: String,
-    /// Requested scope: "shell" or "client" (default: "client").
+    /// Requested scope: "shell" or "client" (default: "client"). With "check"
+    /// a program asks only whether it knows the secret, and gets no session.
     #[serde(default = "default_scope")]
     pub scope: String,
     /// Legacy field. Runtime only accepts an empty value.
@@ -90,6 +120,10 @@ pub struct AttachRequest {
     pub principal: String,
     /// Gateway carries the signed Home credential only for a frame shell.
     pub home_token: Option<String>,
+    /// The app whose screen is to be shown, for the scope "screen". Its own
+    /// launch token stands in `home_token` then.
+    #[serde(default)]
+    pub app: Option<String>,
 }
 
 fn default_scope() -> String {
@@ -117,6 +151,12 @@ pub async fn attach(
             .into_response();
     }
 
+    if body.scope == "screen" {
+        return attach_screen(&state, body.home_token, body.app).await;
+    }
+    if body.app.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let principal = match (body.home_token, state.data_dir, body.scope.as_str()) {
         (None, _, _) => None,
         (Some(token), Some(dir), "shell") => {
@@ -127,6 +167,9 @@ pub async fn attach(
         }
         _ => return StatusCode::FORBIDDEN.into_response(),
     };
+    if body.scope == "check" {
+        return Json(serde_json::json!({ "session_type": "none" })).into_response();
+    }
 
     let session_type = match body.scope.as_str() {
         "shell" => SessionType::Shell,
@@ -153,6 +196,35 @@ pub async fn attach(
         })),
     )
         .into_response()
+}
+
+/// A session that reaches the larger screen of one app for one person, and
+/// nothing else. The signed launch of that very app stands for both.
+async fn attach_screen(
+    state: &AttachState,
+    token: Option<String>,
+    app: Option<String>,
+) -> axum::response::Response {
+    let viewer = state
+        .data_dir
+        .as_ref()
+        .zip(token.as_ref().zip(app.as_ref()));
+    let viewer = viewer.and_then(|(dir, (token, app))| {
+        crate::api::gateway::verify_screen_launch(dir, token, app).ok()
+    });
+    let Some(viewer) = viewer else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let sessions = &state.session_registry;
+    let session = sessions.create_session(SessionType::Capsule, None).await;
+    if let Some(old) = state.shells.note_screen(&session.token, viewer) {
+        sessions.invalidate_session(&old).await;
+    }
+    Json(serde_json::json!(AttachResponse {
+        token: session.token,
+        session_type: "screen".into(),
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
@@ -322,6 +394,29 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["session_type"], "shell");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_only_checks_the_secret_gets_no_session() {
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let app = Router::new()
+            .route("/api/auth/attach", post(attach))
+            .with_state(AttachState {
+                data_dir: None,
+                session_registry: sessions.clone(),
+                secret: "secret".into(),
+                shells: AttachShells::default(),
+            });
+        for (secret, status) in [("secret", StatusCode::OK), ("wrong", StatusCode::FORBIDDEN)] {
+            let body = serde_json::json!({ "secret": secret, "scope": "check" });
+            let request = Request::post("/api/auth/attach")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), status);
+            assert_eq!(sessions.session_count().await, 0);
+        }
     }
 
     #[tokio::test]

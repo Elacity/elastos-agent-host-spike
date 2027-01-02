@@ -64,6 +64,19 @@ impl FileMark {
     pub fn written(&self) -> (u64, u64, (i64, i64)) {
         (self.number, self.size, self.modified)
     }
+
+    /// Whether the file that was opened has this mark.
+    #[cfg(unix)]
+    pub fn is_of(&self, opened: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        *self
+            == Self {
+                number: opened.ino(),
+                size: opened.len(),
+                modified: (opened.mtime(), opened.mtime_nsec()),
+                changed: (opened.ctime(), opened.ctime_nsec()),
+            }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -92,6 +105,66 @@ fn plain_names(relative: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
 }
 
 pub use platform::HeldName;
+
+/// `whole` with the address in one call, or `parts` when it is longer than the
+/// system takes at once: 4,096 bytes on Linux and 1,024 on a Mac. A person can
+/// have such a file, because Library reaches one name after another. The first folders are
+/// trusted as given, as in the call with the whole address.
+pub fn whole_or_in_parts<T>(
+    path: &Path,
+    whole: impl FnOnce(&Path) -> io::Result<T>,
+    parts: impl FnOnce(&HeldName) -> io::Result<T>,
+) -> io::Result<T> {
+    const FIRST: usize = 900;
+    match whole(path) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidFilename => {
+            let start = path
+                .ancestors()
+                .find(|start| start.as_os_str().len() < FIRST);
+            let Some((start, below)) =
+                start.and_then(|start| Some((start, path.strip_prefix(start).ok()?)))
+            else {
+                return Err(error);
+            };
+            parts(&HeldName::hold(start, below)?)
+        }
+        answer => answer,
+    }
+}
+
+/// What a name is and how long its file, without following a link.
+pub fn look(path: &Path) -> io::Result<(NameKind, u64)> {
+    let whole = |path: &Path| {
+        let found = std::fs::symlink_metadata(path)?;
+        let kind = found.file_type();
+        Ok((
+            match () {
+                () if kind.is_symlink() => NameKind::Link,
+                () if kind.is_dir() => NameKind::Folder,
+                () if kind.is_file() => NameKind::File,
+                () => NameKind::Other,
+            },
+            found.len(),
+        ))
+    };
+    whole_or_in_parts(path, whole, |held| match held.kind()? {
+        None => Err(io::ErrorKind::NotFound.into()),
+        Some(NameKind::File) => Ok((NameKind::File, held.metadata()?.len())),
+        Some(other) => Ok((other, 0)),
+    })
+}
+
+/// The names in a folder.
+pub fn names_in(path: &Path) -> io::Result<Vec<OsString>> {
+    let whole = |path: &Path| {
+        let entries = std::fs::read_dir(path)?;
+        entries.map(|entry| Ok(entry?.file_name())).collect()
+    };
+    whole_or_in_parts(path, whole, |held| {
+        let entries = held.entries()?;
+        Ok(entries.into_iter().map(|entry| entry.name).collect())
+    })
+}
 
 #[cfg(unix)]
 mod platform {
@@ -144,10 +217,77 @@ mod platform {
     }
 
     fn make_at(folder: &OwnedFd, name: &CStr) -> io::Result<()> {
-        if unsafe { libc::mkdirat(folder.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let made = if unsafe { libc::mkdirat(folder.as_raw_fd(), name.as_ptr(), 0o777) } == 0 {
+            Ok(())
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            Err(error)
+        };
+        step()?;
+        save_folder_name(folder, made.is_err())?;
+        made
+    }
+
+    // Another writer may have made the folder but not yet saved its name.
+    fn save_folder_name(folder: &OwnedFd, existing: bool) -> io::Result<()> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let parent = match open_at(folder.as_raw_fd(), c".", flags) {
+            Ok(fd) => File::from(fd),
+            // A confined provider can pass through the parent of an existing root.
+            Err(error) if existing && error.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
+        on_the_disk(&parent)
+    }
+
+    fn on_the_disk(file: &File) -> io::Result<()> {
+        file.sync_all()?;
+        #[cfg(test)]
+        super::tests::LAST_SYNCED.set(Some(FileIdentity::of(&file.metadata().unwrap())));
         Ok(())
+    }
+
+    /// Adds `bytes` to a file that was `before` long. What does not fit is taken
+    /// back, unless somebody else added something too: nothing of theirs goes.
+    pub(super) fn add(mut file: &File, before: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut added = 0;
+        let done = (|| {
+            while added < bytes.len() {
+                match io::Write::write(&mut file, &bytes[added..]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(more) => added += more,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            step()?;
+            on_the_disk(file)
+        })();
+        let Err(error) = done else {
+            return Ok(());
+        };
+        if stopped(&error) {
+            return Err(error);
+        }
+        let back = match file.metadata() {
+            Ok(now) if now.len() != before + added as u64 => {
+                Err(io::Error::other("somebody else added to it"))
+            }
+            Ok(_) => file.set_len(before).and_then(|()| on_the_disk(file)),
+            Err(unknown) => Err(unknown),
+        };
+        match back {
+            Ok(()) => Err(error),
+            Err(left) => {
+                let text = format!("{error}; a part of it may be in the file: {left}");
+                Err(io::Error::new(error.kind(), text))
+            }
+        }
     }
 
     fn mark_of(stat: &libc::stat) -> FileMark {
@@ -188,6 +328,10 @@ mod platform {
                 let part = c_name(part)?;
                 let step = || open_at(folder.as_raw_fd(), &part, FOLDER | libc::O_NOFOLLOW);
                 let next = match step() {
+                    Ok(next) if make => {
+                        save_folder_name(&folder, true)?;
+                        Ok(next)
+                    }
                     Err(error) if make && error.kind() == io::ErrorKind::NotFound => {
                         match make_at(&folder, &part) {
                             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
@@ -263,6 +407,19 @@ mod platform {
             self.leaf(libc::O_RDONLY)
         }
 
+        /// The path reported by the open file, including the spelling of its folders.
+        #[cfg(target_vendor = "apple")]
+        pub fn path_on_disk(&self) -> io::Result<PathBuf> {
+            let file = self.leaf(libc::O_RDONLY)?;
+            let mut path = vec![0u8; libc::PATH_MAX as usize];
+            // SAFETY: F_GETPATH writes one C string of at most PATH_MAX bytes.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            path.truncate(path.iter().position(|byte| *byte == 0).unwrap_or(0));
+            Ok(PathBuf::from(OsString::from_vec(path)))
+        }
+
         /// This name as the disk writes it. A Mac finds `Sea.jpg` also as
         /// `sea.jpg`; elsewhere those are two names.
         pub fn name_on_disk(&self) -> io::Result<OsString> {
@@ -270,31 +427,48 @@ mod platform {
                 return Err(io::ErrorKind::NotFound.into());
             }
             #[cfg(target_vendor = "apple")]
-            {
-                let file = self.leaf(libc::O_RDONLY)?;
-                let mut path = vec![0u8; libc::PATH_MAX as usize];
-                // SAFETY: F_GETPATH writes one C string of at most PATH_MAX bytes.
-                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                path.truncate(path.iter().position(|byte| *byte == 0).unwrap_or(0));
-                if let Some(name) = Path::new(OsStr::from_bytes(&path)).file_name() {
-                    return Ok(name.to_owned());
-                }
+            if let Some(name) = self.path_on_disk()?.file_name() {
+                return Ok(name.to_owned());
             }
             Ok(OsStr::from_bytes(self.name.as_bytes()).to_owned())
         }
 
-        /// Opens for writing, made when it is missing: at its end with
-        /// `append`, emptied without.
+        /// Opens for writing: at the end of the file that is there with `append`.
+        /// Without, it is emptied, or made when it is missing.
         pub fn open_to_write(&self, append: bool) -> io::Result<File> {
             let place = if append {
                 libc::O_APPEND
             } else {
-                libc::O_TRUNC
+                libc::O_CREAT | libc::O_TRUNC
             };
-            self.leaf(libc::O_WRONLY | libc::O_CREAT | place)
+            self.leaf(libc::O_WRONLY | place)
+        }
+
+        /// Adds `bytes` at the end of the file, or makes it with them: all of them
+        /// or none, and on the disk before the answer. What is there is not
+        /// written again, so a large file needs no second room.
+        pub fn append(&self, bytes: &[u8]) -> io::Result<()> {
+            let mut looks = 0..3;
+            let file = loop {
+                match self.open_to_write(true) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    file => break file?,
+                }
+                match self.publish(bytes, 0o666, None, |_| Ok(()), rename_new_at) {
+                    // Somebody else was first, and this goes behind that.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists
+                            && looks.next().is_some() => {}
+                    made => return made,
+                }
+            };
+            let before = file.metadata()?.len();
+            add(&file, before, bytes)
+        }
+
+        /// Create the lock file if absent and preserve its contents.
+        pub fn open_for_lock(&self) -> io::Result<File> {
+            self.leaf(libc::O_RDWR | libc::O_CREAT)
         }
 
         /// What the folder of this name holds.
@@ -398,13 +572,57 @@ mod platform {
         /// The same bytes in place of what is there, in one step. `ready` runs
         /// when they are saved beside it.
         pub fn replace_file(&self, bytes: &[u8], ready: impl FnOnce()) -> io::Result<()> {
+            self.replace_file_while(bytes, None, ready, || Ok(true))
+                .map(drop)
+        }
+
+        /// The same with the `rights` of a person's file, and only while `still`
+        /// says that what is there may go. It looks when no other save of Home can
+        /// come before the new name. After a no, everything is as it was, and the
+        /// answer is `false`.
+        pub fn replace_file_while(
+            &self,
+            bytes: &[u8],
+            rights: Option<u32>,
+            ready: impl FnOnce(),
+            still: impl FnOnce() -> io::Result<bool>,
+        ) -> io::Result<bool> {
+            let mut stays = false;
             let ready = |_: &CStr| {
                 ready();
                 Ok(())
             };
-            self.publish(bytes, 0o600, None, ready, |folder, from, to| {
-                self.alone(|| rename_over_at(folder, from, to))
-            })
+            let done = self.publish(bytes, 0o600, rights, ready, |folder, from, to| {
+                self.alone(|| {
+                    stays = !still()?;
+                    match stays {
+                        true => Err(io::ErrorKind::AlreadyExists.into()),
+                        false => rename_over_at(folder, from, to),
+                    }
+                })
+            });
+            match stays {
+                true => Ok(false),
+                false => done.map(|()| true),
+            }
+        }
+
+        /// Whether this is a file with exactly these bytes.
+        pub fn holds(&self, bytes: &[u8]) -> io::Result<bool> {
+            let file = match self.open() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                file => file?,
+            };
+            let found = file.metadata()?;
+            if !found.is_file() || found.len() != bytes.len() as u64 {
+                return Ok(false);
+            }
+            let mut there = Vec::with_capacity(bytes.len() + 1);
+            io::Read::read_to_end(
+                &mut io::Read::take(file, bytes.len() as u64 + 1),
+                &mut there,
+            )?;
+            Ok(there == bytes)
         }
 
         /// Like [`Self::replace_file`] for a file that keeps its rights, or a
@@ -413,14 +631,34 @@ mod platform {
         /// The helper that saves this way may lock nothing in its box on Linux,
         /// so Home asks it for a person's file only while Library moves none.
         pub fn replace_whole(&self, bytes: &[u8]) -> io::Result<()> {
-            let kept = match self.leaf(libc::O_WRONLY) {
-                Ok(present) => Some(present.metadata()?.permissions().mode() & 0o777),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
+            let kept = self.rights_to_write()?;
             // Closed to others from the first moment; the old rights come after that.
             let mode = if kept.is_some() { 0o600 } else { 0o666 };
             self.publish(bytes, mode, kept, |_| Ok(()), rename_over_at)
+        }
+
+        /// The rights of the file that is there, or `None` when nothing is. A file
+        /// that may not be written is refused, and so is a link.
+        pub fn rights_to_write(&self) -> io::Result<Option<u32>> {
+            match self.leaf(libc::O_WRONLY) {
+                Ok(present) => Ok(Some(present.metadata()?.permissions().mode() & 0o777)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+
+        /// The rights of the file that is there, also when it may not be written.
+        pub fn rights(&self) -> io::Result<u32> {
+            Ok(self.metadata()?.permissions().mode() & 0o777)
+        }
+
+        /// Gives the file these rights. What [`FileMark::written`] says stays.
+        pub fn give_rights(&self, rights: u32) -> io::Result<()> {
+            let file = self.open()?;
+            if file.metadata()?.permissions().mode() & 0o777 == rights {
+                return Ok(());
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(rights))
         }
 
         /// The way of [`crate::durable_file`], inside the held folder: a second
@@ -498,9 +736,21 @@ mod platform {
         pub fn remove(&self) -> io::Result<()> {
             let found = lstat_at(&self.folder, &self.name)?;
             if kind_of(&found) == NameKind::Folder {
-                return remove_tree(&self.folder, &self.name, FileIdentity::of_stat(&found));
+                let identity = FileIdentity::of_stat(&found);
+                return remove_tree(&self.folder, &self.name, identity, false);
             }
             unlink_at(&self.folder, &self.name, 0)
+        }
+
+        /// Remove a private directory tree after its writer has stopped. Only
+        /// this operation may reopen owner-only directories for deletion.
+        pub fn remove_private_tree(&self) -> io::Result<()> {
+            let found = lstat_at(&self.folder, &self.name)?;
+            if self.name.as_c_str() == c"." || kind_of(&found) != NameKind::Folder {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let identity = FileIdentity::of_stat(&found);
+            remove_tree(&self.folder, &self.name, identity, true)
         }
 
         /// Removes this file if it is still the one with `mark`, and says
@@ -597,9 +847,28 @@ mod platform {
         pub fn open_to_write(&self, append: bool) -> io::Result<File> {
             std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
+                .create(!append)
                 .append(append)
                 .truncate(!append)
+                .open(self.not_a_link()?)
+        }
+
+        pub fn append(&self, bytes: &[u8]) -> io::Result<()> {
+            let mut whole = match std::fs::read(self.not_a_link()?) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                whole => whole?,
+            };
+            whole.extend_from_slice(bytes);
+            self.replace_whole(&whole)
+        }
+
+        /// Windows requires read or write access to lock an existing file.
+        pub fn open_for_lock(&self) -> io::Result<File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
                 .open(self.not_a_link()?)
         }
 
@@ -651,6 +920,35 @@ mod platform {
             Err(io::ErrorKind::Unsupported.into())
         }
 
+        pub fn replace_file_while(
+            &self,
+            _bytes: &[u8],
+            _rights: Option<u32>,
+            _ready: impl FnOnce(),
+            _still: impl FnOnce() -> io::Result<bool>,
+        ) -> io::Result<bool> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn holds(&self, bytes: &[u8]) -> io::Result<bool> {
+            match std::fs::read(self.not_a_link()?) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                there => Ok(there? == bytes),
+            }
+        }
+
+        pub fn rights_to_write(&self) -> io::Result<Option<u32>> {
+            Ok(None)
+        }
+
+        pub fn rights(&self) -> io::Result<u32> {
+            Ok(0o600)
+        }
+
+        pub fn give_rights(&self, _rights: u32) -> io::Result<()> {
+            Ok(())
+        }
+
         pub fn replace_whole(&self, bytes: &[u8]) -> io::Result<()> {
             let path = self.not_a_link()?;
             match std::fs::OpenOptions::new().write(true).open(path) {
@@ -700,8 +998,13 @@ mod platform {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::owned_removal::FileIdentity;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    thread_local! {
+        pub(super) static LAST_SYNCED: std::cell::Cell<Option<FileIdentity>> = const { std::cell::Cell::new(None) };
+    }
 
     fn home() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
@@ -709,6 +1012,34 @@ mod tests {
         fs::create_dir_all(home.path().join("theirs")).unwrap();
         fs::write(home.path().join("theirs/note"), b"theirs").unwrap();
         home
+    }
+
+    /// Folders that no single call reaches on Linux.
+    #[test]
+    fn a_file_with_a_very_long_address_is_found_and_read() {
+        let home = home();
+        let folders: PathBuf = std::iter::repeat_n("x".repeat(250), 17).collect();
+        let place = folders.join("letter");
+        let held = HeldName::hold_making_folders(home.path(), &place).unwrap();
+        held.create_file(b"far away").unwrap();
+        let path = home.path().join(&place);
+        assert!(path.as_os_str().len() > 4_096);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            fs::read(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidFilename
+        );
+        assert_eq!(look(&path).unwrap(), (NameKind::File, 8));
+        assert_eq!(look(path.parent().unwrap()).unwrap().0, NameKind::Folder);
+        assert_eq!(names_in(path.parent().unwrap()).unwrap(), ["letter"]);
+        let mut text = String::new();
+        let file = whole_or_in_parts(&path, |path| File::open(path), HeldName::open);
+        std::io::Read::read_to_string(&mut file.unwrap(), &mut text).unwrap();
+        assert_eq!(text, "far away");
+        let gone = look(&path.with_file_name("nothing")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        let named = home.path().join("y".repeat(300));
+        assert!(look(&named).is_err(), "a name that no disk takes");
     }
 
     /// What is told before a new file has its name still fits when it has it, and
@@ -790,6 +1121,7 @@ mod tests {
             end.metadata().map(|_| ()),
             end.open_to_write(false).map(|_| ()),
             end.open_to_write(true).map(|_| ()),
+            end.open_for_lock().map(|_| ()),
         ] {
             assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
@@ -815,6 +1147,7 @@ mod tests {
         let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
         fs::rename(home.path().join("mine/inner"), home.path().join("mine/old")).unwrap();
         symlink("../theirs", home.path().join("mine/inner")).unwrap();
+        assert_eq!(held.open_for_lock().unwrap().metadata().unwrap().len(), 4);
         io::Write::write_all(&mut held.open_to_write(false).unwrap(), b"written").unwrap();
         assert_eq!(
             fs::read(home.path().join("mine/old/note")).unwrap(),
@@ -919,6 +1252,155 @@ mod tests {
         }
     }
 
+    /// Whoever replaces what it has read says so, and is asked when the folder is
+    /// its own: what came meanwhile stays, and so does a name that was taken away.
+    #[test]
+    fn a_file_is_replaced_only_while_it_holds_what_was_read() {
+        let home = home();
+        let path = home.path().join("mine/inner/note");
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
+        let replace = |meanwhile: &dyn Fn()| {
+            fs::write(&path, b"old").unwrap();
+            let done = held.replace_file_while(b"sealed", None, meanwhile, || held.holds(b"old"));
+            let names = fs::read_dir(path.parent().unwrap()).unwrap().count();
+            let now = fs::read(&path).ok();
+            assert_eq!(names, usize::from(now.is_some()), "nothing stays beside it");
+            (done.unwrap(), now)
+        };
+        assert_eq!(replace(&|| ()), (true, Some(b"sealed".to_vec())));
+        for newer in [&b"new"[..], b"older", b""] {
+            let saved = replace(&|| fs::write(&path, newer).unwrap());
+            assert_eq!(saved, (false, Some(newer.to_vec())));
+        }
+        assert_eq!(replace(&|| fs::remove_file(&path).unwrap()), (false, None));
+        let taken = || {
+            fs::remove_file(&path).unwrap();
+            symlink("../../theirs/note", &path).unwrap();
+        };
+        fs::write(&path, b"old").unwrap();
+        let refused = held.replace_file_while(b"sealed", None, taken, || held.holds(b"old"));
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(path.is_symlink());
+    }
+
+    /// The disk takes only a part of what is added. None of it stays, and the
+    /// file goes on as it was. The limit holds for a whole process, so this runs
+    /// in one of its own.
+    #[test]
+    fn what_is_added_is_there_whole_or_not_at_all() {
+        const CHILD: &str = "ELASTOS_TEST_ONLY_TEN_BYTES";
+        let home = home();
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/list")).unwrap();
+        let text = || fs::read_to_string(home.path().join("mine/inner/list"));
+        if std::env::var_os(CHILD).is_none() {
+            held.append(b"first\n").unwrap();
+            assert_eq!(
+                fs::read_dir(home.path().join("mine/inner"))
+                    .unwrap()
+                    .count(),
+                1
+            );
+            LAST_SYNCED.set(None);
+            held.append(b"second\n").unwrap();
+            assert_eq!(text().unwrap(), "first\nsecond\n");
+            let list = fs::metadata(home.path().join("mine/inner/list")).unwrap();
+            assert_eq!(LAST_SYNCED.get(), Some(FileIdentity::of(&list)));
+            let name = "what_is_added_is_there_whole_or_not_at_all";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let limit = |bytes| {
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            // SAFETY: both calls change only this process, which runs one test.
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+        };
+        held.append(b"first\n").unwrap();
+        limit(10);
+        // A Mac holds the limit against what is added, and not against the length
+        // of the file. This is over it both ways, and a part goes in both ways.
+        let long = b"second and longer\n";
+        held.append(long).unwrap_err();
+        assert_eq!(text().unwrap(), "first\n");
+        let new = HeldName::hold(home.path(), Path::new("mine/inner/new")).unwrap();
+        new.append(b"longer than ten\n").unwrap_err();
+        assert_eq!(new.kind().unwrap(), None);
+        // To add never makes a file by the way: a new one is saved with its folder.
+        let missing = new.open_to_write(true).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        // Another program adds a word meanwhile. That stays when this does not fit.
+        let path = home.path().join("mine/inner/list");
+        let end = fs::OpenOptions::new().append(true).open(path).unwrap();
+        io::Write::write_all(&mut &end, b"x\n").unwrap();
+        let told = platform::add(&held.open_to_write(true).unwrap(), 6, long).unwrap_err();
+        assert!(told.to_string().contains("may be in the file"), "{told}");
+        assert!(text().unwrap().starts_with("first\nx\n"));
+        end.set_len(6).unwrap();
+        held.append(b"2nd\n").unwrap();
+        assert_eq!(text().unwrap(), "first\n2nd\n");
+    }
+
+    #[test]
+    fn what_is_added_keeps_the_rights_and_goes_through_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = home();
+        let path = home.path().join("mine/inner/list");
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/list")).unwrap();
+        let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        held.append(b"first\n").unwrap();
+        mode(0o640);
+        held.append(b"second\n").unwrap();
+        let now = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, 0o640);
+        mode(0o440);
+        assert!(held.append(b"third\n").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
+        symlink("../../theirs/note", home.path().join("mine/inner/end")).unwrap();
+        let end = HeldName::hold(home.path(), Path::new("mine/inner/end")).unwrap();
+        let refused = end.append(b"through").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        let note = fs::read(home.path().join("theirs/note")).unwrap();
+        assert_eq!(note, b"theirs");
+    }
+
+    /// A save looks at the rights of the file first, and a file that came to a
+    /// new name gets those of the old one. Neither makes it another file.
+    #[test]
+    fn the_rights_of_a_file_are_read_kept_and_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = home();
+        let path = home.path().join("mine/inner/note");
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
+        assert_eq!(held.rights_to_write().unwrap(), None);
+        held.create_file(b"text").unwrap();
+        let mark = held.mark().unwrap().unwrap();
+        held.give_rights(0o644).unwrap();
+        assert_eq!(held.mark().unwrap().unwrap().written(), mark.written());
+        let rights = held.rights_to_write().unwrap();
+        assert_eq!(rights, Some(0o644));
+        let save = |rights| held.replace_file_while(b"more", rights, || (), || Ok(true));
+        assert!(save(rights).unwrap());
+        assert_eq!(held.rights().unwrap(), 0o644);
+        held.give_rights(0o444).unwrap();
+        let refused = held.rights_to_write().unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(held.rights().unwrap(), 0o444);
+        assert!(save(Some(0o444)).unwrap());
+        let now = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, 0o444);
+    }
+
     /// The helper that saves the files of apps is refused a lock in its box on
     /// Linux. So it never asks for one.
     #[test]
@@ -1017,6 +1499,105 @@ mod tests {
             b"theirs"
         );
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn a_copy_waits_for_each_new_folder_before_writing_below_it() {
+        use crate::durable_file::stop_after;
+        let home = home();
+        let path = Path::new("mine/album/trip/note");
+        let copy = || HeldName::hold_making_folders(home.path(), path)?.create_file(b"whole");
+        for folder in ["mine/album", "mine/album/trip"] {
+            assert!(stop_after(0, copy).is_none());
+            assert!(home.path().join(folder).is_dir());
+            assert_eq!(fs::read_dir(home.path().join(folder)).unwrap().count(), 0);
+        }
+        copy().unwrap();
+        assert_eq!(fs::read(home.path().join(path)).unwrap(), b"whole");
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn existing_roots_work_through_search_only_parents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        fs::create_dir(base.join("Public")).unwrap();
+        fs::create_dir_all(base.join("ElastOS/Documents")).unwrap();
+        let elastos = base.join("ElastOS");
+        for parent in [base, &elastos] {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o300)).unwrap();
+        }
+        let existing = ["Public", "ElastOS/Documents"].map(|root| {
+            let path = Path::new(root);
+            let ensure = HeldName::hold_making_folders(base, path)
+                .and_then(|held| held.make_folder_if_absent());
+            let create = HeldName::hold(base, path).and_then(|held| held.make_folder());
+            (ensure, create)
+        });
+        let new =
+            HeldName::hold(base, Path::new("new")).and_then(|held| held.make_folder_if_absent());
+        for parent in [base, &elastos] {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (ensure, create) in existing {
+            ensure.unwrap();
+            assert_eq!(create.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert!(base.join("new").is_dir());
+        assert_eq!(new.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_retry_saves_the_existing_intermediate_folder_before_the_next_one() {
+        use crate::durable_file::stop_after;
+
+        let home = home();
+        let path = Path::new("mine/album/trip/note");
+        let copy = || HeldName::hold_making_folders(home.path(), path)?.create_file(b"whole");
+        assert!(stop_after(0, copy).is_none());
+        assert!(home.path().join("mine/album").is_dir());
+        LAST_SYNCED.set(None);
+        assert!(stop_after(0, copy).is_none());
+        assert!(home.path().join("mine/album/trip").is_dir());
+        let mine = fs::metadata(home.path().join("mine")).unwrap();
+        assert_eq!(LAST_SYNCED.get(), Some(FileIdentity::of(&mine)));
+        copy().unwrap();
+        assert_eq!(fs::read(home.path().join(path)).unwrap(), b"whole");
+    }
+
+    #[test]
+    fn a_retry_saves_the_folder_name_even_when_it_already_exists() {
+        use crate::durable_file::stop_after;
+        let home = home();
+        let album = HeldName::hold(home.path(), Path::new("mine/album")).unwrap();
+        assert!(stop_after(0, || album.make_folder()).is_none());
+        assert!(home.path().join("mine/album").is_dir());
+        assert!(stop_after(0, || album.make_folder_if_absent().unwrap_err()).is_none());
+        album.make_folder_if_absent().unwrap();
+        assert_eq!(
+            album.make_folder().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn making_a_folder_saves_its_name_in_the_folder_above() {
+        let home = home();
+        let mine = Some(FileIdentity::of(
+            &fs::metadata(home.path().join("mine")).unwrap(),
+        ));
+        let album = HeldName::hold(home.path(), Path::new("mine/album")).unwrap();
+        LAST_SYNCED.set(None);
+        album.make_folder().unwrap();
+        assert_eq!(LAST_SYNCED.get(), mine, "a new folder");
+        LAST_SYNCED.set(None);
+        album.make_folder_if_absent().unwrap();
+        assert_eq!(LAST_SYNCED.get(), mine, "a folder that is there already");
+        LAST_SYNCED.set(None);
+        HeldName::hold_making_folders(home.path(), Path::new("mine/trip/note")).unwrap();
+        assert_eq!(LAST_SYNCED.get(), mine, "a new folder on the way");
     }
 
     #[test]

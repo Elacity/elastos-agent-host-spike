@@ -1,15 +1,15 @@
 //! Passkey approval and one-time delivery of an exported Home CLI grant. These
 //! tests use the real routes. The software passkey is the same in-process p256
 //! authenticator the identity crate uses. The request table is process memory.
-// Twelve tests here write auth state, which Windows refuses (P2-11 step 6), so they
-// are cfg(unix); the helpers only they use are unused on Windows.
+// Every test here with an owner writes auth state, which Windows refuses (P2-11
+// step 6), so it is cfg(unix); the helpers only they use are unused on Windows.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use super::*;
 use axum::response::IntoResponse;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-const SECRET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg";
+pub(super) const SECRET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg";
 const ORIGIN: &str = "http://localhost:61180";
 const RP_ID: &str = "localhost";
 const CREDENTIAL_ID: &str = "cli-mint-owner";
@@ -75,7 +75,7 @@ pub(super) fn install_credential(
     store.save().unwrap();
 }
 
-fn software_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
+pub(super) fn software_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
     let admin = crate::auth::RuntimePrincipalRole::Admin;
     software_person(data_dir, CREDENTIAL_ID, admin)
 }
@@ -140,7 +140,7 @@ pub(super) fn software_person(
 }
 
 /// The server gives each call its sender. Here a program on this computer calls.
-fn app(data_dir: &std::path::Path) -> Router {
+pub(super) fn app(data_dir: &std::path::Path) -> Router {
     gateway_router(test_state(data_dir)).layer(axum::Extension(sender("127.0.0.1")))
 }
 
@@ -215,7 +215,7 @@ pub(super) fn assertion(challenge: &str, signature_ok: bool) -> Value {
 }
 
 /// A passkey counts its uses. Home refuses a count that does not rise.
-fn assertion_at(challenge: &str, signature_ok: bool, count: u32) -> Value {
+pub(super) fn assertion_at(challenge: &str, signature_ok: bool, count: u32) -> Value {
     let client = serde_json::json!({
         "challenge": challenge,
         "origin": ORIGIN,
@@ -250,15 +250,24 @@ fn assertion_at(challenge: &str, signature_ok: bool, count: u32) -> Value {
 }
 
 async fn begin(app: &Router, token: &str, request_id: &str) -> (StatusCode, String) {
-    post_json(
-        app,
-        admin_post("/api/home/cli-mint/begin", token),
-        json!({
-            "schema": BEGIN_SCHEMA,
-            "request_id": request_id,
-        }),
-    )
-    .await
+    begin_shown(app, token, request_id, None).await
+}
+
+/// The owner answers at a page that showed this sentence, or none.
+async fn begin_shown(
+    app: &Router,
+    token: &str,
+    request_id: &str,
+    shown: Option<&str>,
+) -> (StatusCode, String) {
+    let mut body = json!({
+        "schema": BEGIN_SCHEMA,
+        "request_id": request_id,
+    });
+    if let Some(shown) = shown {
+        body["shown"] = json!(shown);
+    }
+    post_json(app, admin_post("/api/home/cli-mint/begin", token), body).await
 }
 
 async fn approve(
@@ -300,7 +309,7 @@ fn terminal_claim() -> axum::http::request::Builder {
         .header(HOST, "localhost:61180")
 }
 
-async fn claim(app: &Router, request_id: &str, secret: &str) -> (StatusCode, String) {
+pub(super) async fn claim(app: &Router, request_id: &str, secret: &str) -> (StatusCode, String) {
     post_json(
         app,
         terminal_claim(),
@@ -326,20 +335,73 @@ async fn cancel(app: &Router, token: &str, request_id: &str) -> (StatusCode, Str
 }
 
 async fn approved_request(app: &Router, token: &str) -> String {
-    let (status, body) = register(app, SECRET).await;
+    approved_request_at(app, token, 1).await
+}
+
+pub(super) async fn approved_request_at(app: &Router, token: &str, count: u32) -> String {
+    let asked = register(app, SECRET).await;
+    approved_after(app, token, count, asked, None).await
+}
+
+async fn register_change(app: &Router, change: Value) -> (StatusCode, String) {
+    let body = json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET, "change": change});
+    post_json(app, terminal_request(), body).await
+}
+
+/// The questions that a page hears of which looks with this body.
+async fn waiting_for(app: &Router, token: &str, look: Value) -> Vec<Value> {
+    let waiting = admin_post("/api/home/cli-mint/waiting", token);
+    let (status, body) = post_json(app, waiting, look).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let request_id = serde_json::from_str::<Value>(&body).unwrap()["request_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (status, body) = begin(app, token, &request_id).await;
+    let told: Value = serde_json::from_str(&body).unwrap();
+    told["requests"].as_array().unwrap().clone()
+}
+
+/// The sentence that Home's page shows for this request.
+async fn sentence_of(app: &Router, token: &str, request_id: &str) -> String {
+    let look = json!({"schema": WAITING_SCHEMA, "shows_changes": true});
+    let waiting = waiting_for(app, token, look).await;
+    let asked = waiting.iter().find(|row| row["request_id"] == request_id);
+    asked.unwrap()["summary"].as_str().unwrap().to_string()
+}
+
+fn asked_id(body: &str) -> String {
+    let asked: Value = serde_json::from_str(body).unwrap();
+    asked["request_id"].as_str().unwrap().to_string()
+}
+
+/// The same for a terminal that asks for this one change.
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+pub(super) async fn approved_change_at(
+    app: &Router,
+    token: &str,
+    count: u32,
+    change: Value,
+) -> String {
+    let asked = register_change(app, change).await;
+    assert_eq!(asked.0, StatusCode::OK, "{}", asked.1);
+    let shown = sentence_of(app, token, &asked_id(&asked.1)).await;
+    approved_after(app, token, count, asked, Some(&shown)).await
+}
+
+async fn approved_after(
+    app: &Router,
+    token: &str,
+    count: u32,
+    (status, body): (StatusCode, String),
+    shown: Option<&str>,
+) -> String {
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = asked_id(&body);
+    let (status, body) = begin_shown(app, token, &request_id, shown).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let challenge = serde_json::from_str::<Value>(&body).unwrap()["options"]["publicKey"]
         ["challenge"]
         .as_str()
         .unwrap()
         .to_string();
-    let (status, body) = approve(app, token, &request_id, assertion(&challenge, true)).await;
+    let response = assertion_at(&challenge, true, count);
+    let (status, body) = approve(app, token, &request_id, response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     request_id
 }
@@ -352,7 +414,7 @@ fn token_life(token: &str) -> (u64, u64) {
     )
 }
 
-fn grant_text(body: &str) -> String {
+pub(super) fn grant_text(body: &str) -> String {
     serde_json::from_str::<Value>(body).unwrap()["grant"]
         .as_str()
         .unwrap()
@@ -546,12 +608,17 @@ async fn fresh_assertion_approves_without_a_launch_grant() {
     assert!(!body.contains(LAUNCH_TOKEN) && !record.contains(LAUNCH_TOKEN));
 }
 
+/// The mint and the part of it that waits in the terminal.
+fn mint_source() -> String {
+    let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    ["gateway_home_cli_mint.rs", "gateway_home_cli_mint_wait.rs"]
+        .map(|file| std::fs::read_to_string(api.join(file)).unwrap())
+        .concat()
+}
+
 #[test]
 fn cli_mint_source_calls_the_existing_signer_once() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/gateway_home_cli_mint.rs"),
-    )
-    .unwrap();
+    let source = mint_source();
     assert_eq!(source.matches("issue_home_launch_token_at(").count(), 1);
     let hash_fn = source
         .split_once("fn secret_hash_matches")
@@ -573,6 +640,37 @@ fn cli_mint_source_calls_the_existing_signer_once() {
     assert!(!source.contains("issue_home_launch_token_with_context"));
     assert!(!source.contains("issue_home_launch_token_for_"));
     assert!(!source.contains("issue_local_runtime_home_launch_token"));
+}
+
+/// The rule at the top of this file, for the next test too.
+#[test]
+fn every_test_with_an_owner_is_for_unix() {
+    let owners = [
+        ["software_", "owner("],
+        ["software_", "person("],
+        ["passkey_", "authority"],
+    ]
+    .map(|name| name.concat());
+    // A checkout on Windows may end its lines with CRLF.
+    let windows = include_str!("cli_mint.rs")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    let source = windows.replace("\r\n", "\n");
+    let (mut kept, mut without) = (0, Vec::<&str>::new());
+    for item in source.split("\n}\n") {
+        let is = |start: &str| item.lines().any(|line| line.starts_with(start));
+        if !(is("#[test") || is("#[tokio::test")) || !owners.iter().any(|name| item.contains(name))
+        {
+            continue;
+        }
+        if is("#[cfg(unix)]") {
+            kept += 1;
+        } else {
+            without.extend(item.lines().find(|line| line.contains("fn ")));
+        }
+    }
+    assert!(without.is_empty(), "write #[cfg(unix)] over {without:?}");
+    assert!(kept > 30, "this test no longer finds the others: {kept}");
 }
 
 #[cfg(unix)]
@@ -644,8 +742,56 @@ async fn request_refuses_a_null_origin() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
+/// A terminal says nothing about a page, and Home's own page names Home. What
+/// comes from any other page puts no question on the owner's screen and gets no
+/// answer, whichever way the browser says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_of_another_site_asks_the_owner_nothing() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = software_owner(dir.path());
+    let app = app(dir.path());
+    let ask = json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET});
+    let claim = json!({
+        "schema": CLAIM_SCHEMA, "request_id": "0".repeat(32), "requester_secret": SECRET,
+    });
+    // A session of the owner changes nothing here.
+    for session in [None, Some(owner.home_token.as_str())] {
+        for from in [
+            ("referer", "https://a.example/"),
+            ("referer", "http://localhost:61181/"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            for (request, body) in [(terminal_request(), &ask), (terminal_claim(), &claim)] {
+                let mut request = request.header(from.0, from.1);
+                if let Some(token) = session {
+                    request = request.header("x-elastos-home-token", token);
+                }
+                let (status, text) = post_json(&app, request, body.clone()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{from:?}: {text}");
+            }
+        }
+    }
+    let waiting = async || {
+        let request = admin_post("/api/home/cli-mint/waiting", &owner.home_token);
+        let (_, text) = post_json(&app, request, json!({"schema": WAITING_SCHEMA})).await;
+        let list: Value = serde_json::from_str(&text).unwrap();
+        list["requests"].as_array().unwrap().len()
+    };
+    assert_eq!(waiting().await, 0);
+    let own = ("referer", "http://localhost:61180/home/");
+    for request in [terminal_request(), terminal_request().header(own.0, own.1)] {
+        let (status, text) = post_json(&app, request, ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    assert_eq!(waiting().await, 2);
+}
+
 /// Home puts a question on its owner's screen only for a program on this
 /// computer, and hands the answer only to such a program.
+#[cfg(unix)]
 #[tokio::test]
 async fn only_a_program_on_this_computer_asks_the_owner() {
     let _mint = mint_test_guard().await;
@@ -1397,10 +1543,7 @@ async fn approve_id(app: &Router, token: &str, request_id: &str) {
 
 #[test]
 fn lock_owner_tracking_stays_out_of_production() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/gateway_home_cli_mint.rs"),
-    )
-    .unwrap();
+    let source = mint_source();
     let production = production_without_cfg_test(&source);
     assert!(
         !production.contains("TABLE_OWNER"),
@@ -1679,6 +1822,86 @@ async fn waiting_list_names_a_pending_request_without_the_secret() {
     assert!(parsed["requests"].as_array().unwrap().is_empty());
 }
 
+/// A page from before an update is still open. It shows each terminal as one
+/// that starts apps, so it hears nothing of a question that it cannot show, and
+/// its yes counts for none. The page that shows the sentence can answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_answers_only_the_question_that_it_shows() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = software_owner(dir.path()).home_token;
+    let app = app(dir.path());
+    let (status, body) = register(&app, SECRET).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let starts_apps = asked_id(&body);
+    let (status, body) = register_change(&app, json!({"keys": "replace_passphrase"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let passphrase = asked_id(&body);
+
+    let before = waiting_for(&app, &token, json!({"schema": WAITING_SCHEMA})).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0]["request_id"], starts_apps);
+    let sentence = sentence_of(&app, &token, &passphrase).await;
+    let lock = "Lock Home and stop its running apps.";
+    assert!(sentence != lock);
+    for (request, shown) in [
+        (&passphrase, None),
+        (&passphrase, Some("")),
+        (&passphrase, Some(lock)),
+        (&starts_apps, Some(&*sentence)),
+    ] {
+        let (status, body) = begin_shown(&app, &token, request, shown).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{shown:?}: {body}");
+        assert_eq!(
+            body,
+            "cli mint request asks for something that this page does not show"
+        );
+        // The question waits as before, for a page that shows it.
+        let record: Value = serde_json::from_str(&record_text(request)).unwrap();
+        assert_eq!(record["state"], "pending", "{shown:?}");
+    }
+    let (status, body) = begin_shown(&app, &token, &passphrase, Some(&sentence)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = begin(&app, &token, &starts_apps).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Home looks at its key file before the passkey counts. What it cannot read
+/// uses up no yes, and the same answer is good when the file is right again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_file_that_home_cannot_use_uses_up_no_yes() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = software_owner(dir.path()).home_token;
+    let app = app(dir.path());
+    let (status, body) = register_change(&app, json!({"keys": "replace_passphrase"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request = asked_id(&body);
+    let sentence = sentence_of(&app, &token, &request).await;
+    let (status, body) = begin_shown(&app, &token, &request, Some(&sentence)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let begun: Value = serde_json::from_str(&body).unwrap();
+    let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
+    let yes = assertion(challenge, true);
+
+    let keys = dir
+        .path()
+        .join("ElastOS/System/Auth/recovery-archive.key.enc");
+    std::fs::create_dir_all(keys.parent().unwrap()).unwrap();
+    let mut file = crate::auth_state_files::open_new_secret_file(&keys).unwrap();
+    std::io::Write::write_all(&mut file, &[b' '; 8193]).unwrap();
+    let (status, body) = approve(&app, &token, &request, yes.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body, "the wrapped key file is too large");
+    let record: Value = serde_json::from_str(&record_text(&request)).unwrap();
+    assert_eq!(record["state"], "begun");
+    std::fs::remove_file(&keys).unwrap();
+    let (status, body) = approve(&app, &token, &request, yes).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn command_prints_one_grant_after_approval() {
@@ -1733,6 +1956,32 @@ async fn command_prints_one_grant_after_approval() {
         "{records:?}"
     );
     assert!(records.iter().all(|record| !record.contains(&grant)));
+}
+
+/// Nobody has answered at the first look, nor at the next ones. The terminal goes on waiting.
+#[cfg(unix)]
+#[tokio::test]
+async fn command_waits_until_the_owner_answers() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = software_owner(dir.path());
+    let (app, url) = serve_app(dir.path()).await;
+    let token = owner.home_token.clone();
+    let result =
+        super::super::gateway_home_cli_mint::request_and_wait_for_exported_home_cli_grant_for_test(
+            &url,
+            std::time::Duration::from_millis(20),
+            move |request_id| async move {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    approve_id(&app, &token, &request_id).await;
+                });
+            },
+        )
+        .await;
+    let (stdout, stderr, code) = command_text(result);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout.lines().count(), 1);
 }
 
 #[cfg(unix)]
@@ -1861,6 +2110,26 @@ async fn short_grant_reaches_only_the_two_headless_routes() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}");
     }
+    let new = r#"{"passphrase":"test Home passphrase"}"#;
+    let no_kit = r#"{"passphrase":"test Home passphrase","without_recovery_kit":true}"#;
+    let forgotten = r#"{"forgotten":true,"new_passphrase":"test Home passphrase"}"#;
+    for (door, body) in [
+        ("lock", "{}"),
+        ("later", "{}"),
+        ("unlock", new),
+        ("wrap-keys", no_kit),
+        ("change-passphrase", forgotten),
+        ("key-store", "{}"),
+        ("key-store/turn-on", new),
+        ("key-store/turn-off", new),
+        ("key-store/unlock", "{}"),
+        ("stay-locked", "{}"),
+        ("open-by-itself", "{}"),
+    ] {
+        let path = format!("/api/auth/home/{door}");
+        let (status, body) = raw_exchange(&app, headless(&path, &grant), Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}");
+    }
     let (status, body) = raw_exchange(
         &app,
         test_browser_request("localhost:61180", "http://localhost:61180")
@@ -1966,6 +2235,7 @@ async fn cli_mint_api_url_reads_the_loopback_home() {
 }
 
 fn home_terminal_request_code(request_id: &str) -> String {
+    use elastos_common::test_process::TestCommand as _;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let script = r#"
 globalThis.document = {
@@ -1993,7 +2263,7 @@ process.stdout.write(mod.terminalRequestCode(process.env.REQUEST_ID));
         .arg("--input-type=module")
         .arg("-e")
         .arg(script)
-        .output()
+        .test_output()
         .expect("node");
     assert!(
         output.status.success(),
@@ -2029,6 +2299,8 @@ struct ClaimStub {
     grant: String,
     /// Hang this many claim attempts, then deliver. `usize::MAX` hangs every claim.
     hang_first: usize,
+    /// The claims that hang have taken the grant, as in Home.
+    taken: bool,
     claims: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -2052,6 +2324,10 @@ async fn stub_claim(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if seen < stub.hang_first {
         std::future::pending::<()>().await;
+    }
+    if stub.taken {
+        let taken = "cli mint grant was already delivered";
+        return (StatusCode::BAD_REQUEST, taken).into_response();
     }
     axum::Json(json!({
         "schema": "elastos.home.cli-mint.claim.result/v1",
@@ -2168,6 +2444,7 @@ async fn command_lost_reply_does_not_ask_for_another_approval() {
         claim_request_id: request_id.clone(),
         grant: "granttoken".to_string(),
         hang_first: usize::MAX,
+        taken: false,
         claims: claims.clone(),
     })
     .await;
@@ -2203,6 +2480,35 @@ async fn command_lost_reply_does_not_ask_for_another_approval() {
 }
 
 #[tokio::test]
+async fn command_says_that_the_answer_with_the_grant_was_lost() {
+    let lost = "Home did not answer the terminal. A grant may already have been delivered. Do not approve again.\n";
+    // Nothing was lost on the way here, so somebody else took it.
+    for (hang_first, says) in [(1, lost), (0, "cli mint request mismatch\n")] {
+        let request_id = "0123456789abcdef0123456789abcdef".to_string();
+        let url = serve_claim_stub(ClaimStub {
+            request_id: request_id.clone(),
+            expires_at: unix_now() + 10,
+            claim_request_id: request_id,
+            grant: "granttoken".to_string(),
+            hang_first,
+            taken: true,
+            claims: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+        .await;
+        let result = super::super::gateway_home_cli_mint::request_and_wait_observed_for_test(
+            &url,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(200),
+            &mut Vec::new(),
+            |_| async {},
+        )
+        .await;
+        let (stdout, stderr, code) = command_text(result);
+        assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", says, 1));
+    }
+}
+
+#[tokio::test]
 async fn command_retries_a_lost_claim_and_prints_one_grant() {
     let request_id = "0123456789abcdef0123456789abcdef".to_string();
     let url = serve_claim_stub(ClaimStub {
@@ -2211,6 +2517,7 @@ async fn command_retries_a_lost_claim_and_prints_one_grant() {
         claim_request_id: request_id,
         grant: "granttoken".to_string(),
         hang_first: 1,
+        taken: false,
         claims: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     })
     .await;
@@ -2242,6 +2549,7 @@ async fn command_rejects_a_claim_for_a_different_request() {
         claim_request_id: "ffffffffffffffffffffffffffffffff".to_string(),
         grant: "granttoken".to_string(),
         hang_first: 0,
+        taken: false,
         claims: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     })
     .await;
@@ -2339,8 +2647,9 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
         let parsed = serde_json::from_str::<Value>(&body).unwrap();
         parsed["request_id"].as_str().unwrap().to_string()
     };
-    let approve_and_claim = async |id: &str, count: u32| {
-        let (status, body) = begin(&app, &token, id).await;
+    let question = "Remove notes and keep its saved data.";
+    let approve_and_claim = async |id: &str, count: u32, shown: Option<&str>| {
+        let (status, body) = begin_shown(&app, &token, id, shown).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let begun = serde_json::from_str::<Value>(&body).unwrap();
         let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
@@ -2360,17 +2669,14 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
 
     // Not approved yet: the owner reads what it is, and there is no grant.
     let id = request(Some(&change)).await;
-    let waiting = json!({"schema": "elastos.home.cli-mint.waiting/v1"});
+    let waiting = json!({"schema": WAITING_SCHEMA, "shows_changes": true});
     let (_, body) = post_json(
         &app,
         admin_post("/api/home/cli-mint/waiting", &token),
         waiting,
     )
     .await;
-    assert!(
-        body.contains("Remove notes and keep its saved data."),
-        "{body}"
-    );
+    assert!(body.contains(question), "{body}");
     let (status, body) = claim(&app, &id, SECRET).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -2379,7 +2685,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     );
 
     // Approved: this change passes the owner check. The app is not installed.
-    let grant = approve_and_claim(&id, 1).await;
+    let grant = approve_and_claim(&id, 1, Some(question)).await;
     assert_eq!(
         send(remove, &grant, change.clone()).await,
         StatusCode::NOT_FOUND
@@ -2414,7 +2720,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     }
 
     // The general terminal grant did not grow.
-    let general = approve_and_claim(&request(None).await, 2).await;
+    let general = approve_and_claim(&request(None).await, 2, None).await;
     assert_eq!(
         send(remove, &general, change.clone()).await,
         StatusCode::FORBIDDEN
@@ -2424,7 +2730,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     let skew =
         super::super::gateway_home_cli_mint::set_cli_mint_signature_skew_for_test(dir.path(), -400);
     let id = request(Some(&change)).await;
-    let old = approve_and_claim(&id, 3).await;
+    let old = approve_and_claim(&id, 3, Some(question)).await;
     drop(skew);
     assert_eq!(send(remove, &old, change).await, StatusCode::FORBIDDEN);
 }
@@ -2486,10 +2792,10 @@ async fn a_terminal_removes_exactly_the_service_its_owner_approved_for_removal()
         }
         post_json(&app, terminal_request(), body).await
     };
-    let approve_and_claim = async |body: &str, count: u32| {
+    let approve_and_claim = async |body: &str, count: u32, shown: Option<&str>| {
         let asked = serde_json::from_str::<Value>(body).unwrap();
         let id = asked["request_id"].as_str().unwrap();
-        let (status, body) = begin(&app, &token, id).await;
+        let (status, body) = begin_shown(&app, &token, id, shown).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let begun = serde_json::from_str::<Value>(&body).unwrap();
         let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
@@ -2506,7 +2812,7 @@ async fn a_terminal_removes_exactly_the_service_its_owner_approved_for_removal()
         post_json(&app, request, body).await
     };
     let remove = "/api/home/provider-bundles/uninstall";
-    let removal = |cid: &str| json!({"remove_service": {"cid": cid}});
+    let removal = |cid: &str| json!({"remove_service_bundle": {"cid": cid}});
 
     // The owner reads what it is. A service that nobody approved is no question.
     let unknown = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
@@ -2530,7 +2836,7 @@ async fn a_terminal_removes_exactly_the_service_its_owner_approved_for_removal()
     let (_, waiting) = post_json(
         &app,
         admin_post("/api/home/cli-mint/waiting", &token),
-        json!({"schema": "elastos.home.cli-mint.waiting/v1"}),
+        json!({"schema": WAITING_SCHEMA, "shows_changes": true}),
     )
     .await;
     let question = "Remove the service example and keep its saved data.";
@@ -2538,9 +2844,9 @@ async fn a_terminal_removes_exactly_the_service_its_owner_approved_for_removal()
 
     // Neither no grant, nor the general one, nor this one for something else.
     let this = json!({"cid": TEST_CIDV1});
-    let grant = approve_and_claim(&asked, 1).await;
+    let grant = approve_and_claim(&asked, 1, Some(question)).await;
     let (_, asked) = request(None).await;
-    let general = approve_and_claim(&asked, 2).await;
+    let general = approve_and_claim(&asked, 2, None).await;
     let app_change =
         json!({"publisher_did":"did:key:zNotes", "app_name":"notes", "install_number":0});
     for (path, grant, body) in [

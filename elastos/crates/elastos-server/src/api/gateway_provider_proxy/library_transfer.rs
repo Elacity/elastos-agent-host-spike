@@ -1,6 +1,6 @@
 use super::*;
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use crate::api::gateway::gateway_home_token::require_drawn_app_launch_context;
+use crate::crypto::FileCipher;
 use rand::RngCore;
 
 const LIBRARY_EVENTS_STREAM_KEEPALIVE_SECS: u64 = 15;
@@ -87,7 +87,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload(
         }
     };
     if registry
-        .registration_for_uri("elastos://object/*")
+        .registration_for_uri("localhost://object/*")
         .await
         .is_none()
     {
@@ -212,8 +212,8 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "object_too_large",
                 format!(
-                    "Library upload exceeds Runtime object upload limit of {} bytes",
-                    MAX_GATEWAY_FILE_SIZE
+                    say!("server.library_upload_exceeds_runtime_object_upload"),
+                    max_gateway_file_size = MAX_GATEWAY_FILE_SIZE
                 ),
             );
         }
@@ -243,7 +243,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
         }
     };
     if registry
-        .registration_for_uri("elastos://object/*")
+        .registration_for_uri("localhost://object/*")
         .await
         .is_none()
     {
@@ -258,9 +258,12 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
     let _ = drop_library_uploads(&state.data_dir, |session| {
         now.saturating_sub(session.updated_at) > LIBRARY_UPLOAD_SESSION_TTL_SECS
     });
-    if let Some(refusal) =
-        library_upload_without_space(&state.data_dir, body.size_bytes.unwrap_or(0))
-    {
+    // At the end the parts and the file they make lie side by side for a moment.
+    // The app chooses the size of its parts, and none is empty.
+    let size = body.size_bytes.unwrap_or(0);
+    let heads = size.min(STAGED_PARTS) * STAGED_PART_EXTRA as u64;
+    let both = size.saturating_mul(2).saturating_add(heads);
+    if let Some(refusal) = library_upload_without_space(&state.data_dir, both) {
         return refusal;
     }
     let session = LibraryUploadSession {
@@ -318,8 +321,8 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
             StatusCode::PAYLOAD_TOO_LARGE,
             "chunk_too_large",
             format!(
-                "Library upload chunk exceeds Runtime chunk limit of {} bytes",
-                LIBRARY_UPLOAD_CHUNK_MAX_BYTES
+                say!("server.library_upload_chunk_exceeds_runtime_chunk"),
+                library_upload_chunk_max_bytes = LIBRARY_UPLOAD_CHUNK_MAX_BYTES
             ),
         );
     }
@@ -373,8 +376,8 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
             StatusCode::PAYLOAD_TOO_LARGE,
             "object_too_large",
             format!(
-                "Library upload exceeds Runtime object upload limit of {} bytes",
-                MAX_GATEWAY_FILE_SIZE
+                say!("server.library_upload_exceeds_runtime_object_upload"),
+                max_gateway_file_size = MAX_GATEWAY_FILE_SIZE
             ),
         );
     }
@@ -423,7 +426,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_finish(
         }
     };
     if registry
-        .registration_for_uri("elastos://object/*")
+        .registration_for_uri("localhost://object/*")
         .await
         .is_none()
     {
@@ -463,13 +466,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_finish(
     }
     let bytes = match read_library_upload_session_bytes(&state.data_dir, &upload_id) {
         Ok(bytes) => bytes,
-        Err(err) => {
-            return library_upload_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "upload_session_error",
-                err.to_string(),
-            )
-        }
+        Err(err) => return library_upload_not_kept(&err),
     };
     if bytes.len() as u64 != session.received_bytes {
         return library_upload_json_error(
@@ -643,14 +640,11 @@ pub(in crate::api::gateway) async fn gateway_library_download(
             Ok(format) => format,
             Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
         };
-    let context = match require_home_launch_token_for_any_context(
-        &state.data_dir,
-        &headers,
-        &[LIBRARY_CAPSULE_ID],
-    ) {
-        Ok(context) => context,
-        Err(err) => return gateway_provider_error_response("object", err),
-    };
+    let context =
+        match require_drawn_app_launch_context(&state.data_dir, &headers, LIBRARY_CAPSULE_ID) {
+            Ok(context) => context,
+            Err(err) => return gateway_provider_error_response("object", err),
+        };
     let registry = match state.provider_registry.as_ref().cloned() {
         Some(registry) => registry,
         None => {
@@ -661,7 +655,7 @@ pub(in crate::api::gateway) async fn gateway_library_download(
         }
     };
     if registry
-        .registration_for_uri("elastos://object/*")
+        .registration_for_uri("localhost://object/*")
         .await
         .is_none()
     {
@@ -984,7 +978,7 @@ fn library_upload_session_data_path(data_dir: &FsPath, upload_id: &str) -> anyho
 /// goes with the upload, when Home locks and when Home ends.
 struct StagedUpload {
     session: LibraryUploadSession,
-    key: Aes256Gcm,
+    key: std::sync::Arc<FileCipher>,
     /// Counts on with each part of any upload: the lowest one waits longest.
     last_part: u64,
 }
@@ -1000,7 +994,7 @@ type StagedUploads = std::collections::HashMap<(PathBuf, String), StagedUpload>;
 const STAGED_PART_HEAD: usize = 4 + 12;
 /// Library sends 200 parts at most. More cost only their heads on the disk.
 const STAGED_PARTS: u64 = if cfg!(test) { 4 } else { 16 * 1024 };
-/// With the tag that `Aes256Gcm` puts after it.
+/// With the tag that `FileCipher` puts after it.
 const STAGED_PART_EXTRA: usize = STAGED_PART_HEAD + 16;
 
 fn staged_uploads() -> std::sync::MutexGuard<'static, StagedUploads> {
@@ -1023,7 +1017,7 @@ fn create_library_upload_session(
     rand::rngs::OsRng.fill_bytes(key.as_mut_slice());
     let staged = StagedUpload {
         session: session.clone(),
-        key: Aes256Gcm::new_from_slice(key.as_slice()).expect("a key of 32 bytes"),
+        key: std::sync::Arc::new(FileCipher::new(key.as_slice())?),
         last_part: next_part_number(),
     };
     // Kept first: what has no key here is removed as a leftover.
@@ -1082,13 +1076,10 @@ fn append_library_upload_chunk(
         .ok_or_else(|| anyhow::anyhow!("upload session changed"))?;
     let mut number = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut number);
-    let part = Payload {
-        msg: bytes,
-        aad: &session.chunk_count.to_be_bytes(),
-    };
+    let aad = session.chunk_count.to_be_bytes();
     let sealed = staged
         .key
-        .encrypt(Nonce::from_slice(&number), part)
+        .seal(&number, bytes, &aad)
         .map_err(|_| anyhow::anyhow!("the upload cannot be sealed"))?;
     let length = u32::try_from(sealed.len())?.to_be_bytes();
     let written = session.received_bytes + session.chunk_count * STAGED_PART_EXTRA as u64;
@@ -1121,8 +1112,8 @@ fn read_library_upload_session_bytes(
         let length = u32::from_be_bytes(length.try_into()?) as usize;
         let (msg, tail) = tail.split_at_checked(length).ok_or_else(broken)?;
         let aad = &number.to_be_bytes();
-        let part = key.decrypt(Nonce::from_slice(nonce), Payload { msg, aad });
-        bytes.extend_from_slice(&part.map_err(|_| broken())?);
+        let part = key.open(nonce, msg.to_vec(), aad).map_err(|_| broken())?;
+        bytes.extend_from_slice(&part);
         rest = tail;
     }
     Ok(bytes)
@@ -1249,11 +1240,14 @@ fn library_upload_without_space(data_dir: &FsPath, bytes: u64) -> Option<Respons
 /// Why Home could not keep a part. A disk that filled while it wrote is the same
 /// refusal as one that was full before: what arrived earlier waits there.
 fn library_upload_not_kept(error: &anyhow::Error) -> Response {
-    let (status, code) = match crate::library::upload_refusal(error)["code"].as_str() {
-        Some("not_enough_space") => (StatusCode::INSUFFICIENT_STORAGE, "not_enough_space"),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "upload_session_error"),
+    let mut refusal = crate::library::upload_refusal(error);
+    let status = if refusal["code"] == "not_enough_space" {
+        StatusCode::INSUFFICIENT_STORAGE
+    } else {
+        refusal["code"] = serde_json::json!("upload_session_error");
+        StatusCode::INTERNAL_SERVER_ERROR
     };
-    library_upload_json_error(status, code, error.to_string())
+    (status, Json(refusal)).into_response()
 }
 
 fn library_upload_json_error(
@@ -1536,6 +1530,31 @@ fn library_events_sse_event(payload: serde_json::Value) -> SseEvent {
         r#"{"schema":"elastos.library.events/v1","status":"error","events":[]}"#.to_string()
     });
     SseEvent::default().event("library-events").data(data)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn upload_refusals_keep_the_library_message_for_a_failed_part() {
+    let raw = anyhow::Error::from(std::io::Error::other("write failed"));
+    let full = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    for (error, status, code) in [
+        (
+            raw,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upload_session_error",
+        ),
+        (full, StatusCode::INSUFFICIENT_STORAGE, "not_enough_space"),
+    ] {
+        let response = library_upload_not_kept(&error);
+        assert_eq!(response.status(), status);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["code"], code);
+        let library = crate::library::provider_error_from_for_test(&error);
+        assert_eq!(answer["message"], library["message"]);
+    }
 }
 
 #[cfg(test)]

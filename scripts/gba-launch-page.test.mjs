@@ -6,11 +6,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(
-  new URL("../capsules/gba-emulator/browser/emulator.js", import.meta.url),
+const source = spoken(readFileSync(
+  new URL("../examples/gba-viewer/page/browser/emulator.js", import.meta.url),
   "utf8",
-).replace(/^import .*\n/gm, "").split("async function loadInstalledGames()")[0];
+)).replace(/^import .*\n/gm, "").split("async function loadInstalledGames()")[0];
 
 // Fixture literals: 18 bytes of ASCII and its sha256, computed independently of
 // the page (node:crypto), not read back from any page value.

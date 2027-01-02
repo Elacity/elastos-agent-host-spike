@@ -82,6 +82,19 @@ textarea {
   gap: 10px;
 }
 
+/* In a tab of its own. It stays in reach above the keyboard of a phone. */
+.creator-back {
+  position: sticky;
+  top: max(8px, env(safe-area-inset-top));
+  z-index: 2;
+  align-self: flex-start;
+  min-height: 44px;
+}
+.creator-back[hidden] { display: none; }
+.leave-question { max-width: min(92vw, 420px); }
+.leave-question::backdrop { background: rgb(0 0 0 / 50%); }
+.leave-question .btn { min-height: 44px; margin-inline-end: 8px; }
+
 .creator-header h1 {
   margin: 0;
   font-size: 1.4rem;
@@ -141,11 +154,11 @@ textarea {
 
 .badge {
   display: inline-block;
-  margin-left: 6px;
+  margin-inline-start: 6px;
   padding: 2px 8px;
   border-radius: var(--el-radius-pill);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--el-accent-words);
   font-size: 0.68rem;
   font-weight: 600;
   text-transform: uppercase;
@@ -310,7 +323,7 @@ textarea {
 .btn-add {
   border: 1px dashed var(--line-strong);
   background: transparent;
-  color: var(--accent);
+  color: var(--el-accent-words);
   border-radius: var(--el-radius-sm);
   padding: 7px 12px;
   font-size: 0.76rem;
@@ -365,7 +378,7 @@ textarea {
 .btn-primary {
   width: 100%;
   border-color: transparent;
-  background: var(--el-accent);
+  background: var(--el-accent-fill);
   color: var(--el-accent-ink);
   padding: 11px 14px;
   font-size: 0.92rem;
@@ -385,7 +398,7 @@ textarea {
 .btn-secondary {
   border-color: transparent;
   background: transparent;
-  color: var(--accent);
+  color: var(--el-accent-words);
 }
 
 .btn-secondary:hover:not(:disabled) {

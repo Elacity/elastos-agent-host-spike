@@ -1,0 +1,23 @@
+[package]
+name = "screen-kit"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+elastos-capsule-os = { path = "../../elastos/crates/elastos-capsule-os" }
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc", "bitflags"] }
+
+[dev-dependencies]
+elastos-capsule-os = { path = "../../elastos/crates/elastos-capsule-os", features = ["fake"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

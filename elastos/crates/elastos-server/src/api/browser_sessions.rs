@@ -8,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::gateway::GatewayState;
 
 const BROWSER_SESSION_REQUEST_COOKIE: &str = "browser-session-request";
+/// Home names the session that it let a guest's page into, and the page names it in
+/// each call. So two pages of a browser are two guests, each with a cookie of its own.
+pub(super) const GUEST_SESSION: &str = "x-elastos-guest-session";
 const BROWSER_SESSION_REQUEST_COOKIE_MAX_AGE_SECS: u64 = 10 * 60;
 
 #[derive(Debug, Deserialize)]
@@ -28,9 +31,8 @@ pub async fn browser_session_request(
     }
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        let host_member_did = elastos_identity::load_or_create_did(&data_dir)
-            .ok()
-            .map(|(_signing_key, did)| did);
+        let host_member_did = crate::room_service::web_door_host(&data_dir)
+            .or_else(|| elastos_identity::runtime_did(&data_dir).ok());
         crate::room_service::request_browser_access(
             &data_dir,
             crate::room_service::BrowserAccessRequestInput {
@@ -49,7 +51,7 @@ pub async fn browser_session_request(
             }
             let secure = super::gateway::request_uses_tls(&headers);
             let mut response = Json(output.clone()).into_response();
-            match set_browser_request_cookie_header(&output.status_secret, secure) {
+            match set_browser_request_cookie_header(&output, secure) {
                 Ok(cookie) => {
                     response.headers_mut().append(SET_COOKIE, cookie);
                     response
@@ -95,17 +97,19 @@ pub async fn browser_session_request_status(
 fn configured_collaboration_browser_session_unsupported_response() -> Response {
     (
         StatusCode::CONFLICT,
-        "Configured collaboration Chat is available only through its signed Home projection.",
+        say!("server.configured_collaboration_chat_is_available"),
     )
         .into_response()
 }
 
+/// Its path is the one question, so that a second page can ask beside it.
 fn set_browser_request_cookie_header(
-    status_secret: &str,
+    asked: &crate::room_service::BrowserAccessRequestOutput,
     secure: bool,
 ) -> anyhow::Result<HeaderValue> {
+    let (secret, id) = (&asked.status_secret, &asked.request_id);
     let mut value = format!(
-        "{BROWSER_SESSION_REQUEST_COOKIE}={status_secret}; Max-Age={BROWSER_SESSION_REQUEST_COOKIE_MAX_AGE_SECS}; Path=/api/browser/session/request; HttpOnly; SameSite=Lax"
+        "{BROWSER_SESSION_REQUEST_COOKIE}={secret}; Max-Age={BROWSER_SESSION_REQUEST_COOKIE_MAX_AGE_SECS}; Path=/api/browser/session/request/{id}; HttpOnly; SameSite=Lax"
     );
     if secure {
         value.push_str("; Secure");
@@ -115,7 +119,9 @@ fn set_browser_request_cookie_header(
 
 fn browser_session_error_response(err: anyhow::Error) -> Response {
     let text = err.to_string();
-    let status = if text.contains("not found") {
+    let status = if text == crate::room_service::TOO_MANY_GUESTS_WAIT {
+        StatusCode::TOO_MANY_REQUESTS
+    } else if text.contains("not found") {
         StatusCode::NOT_FOUND
     } else if text.contains("not an active member")
         || text.contains("no active room member DID")
@@ -167,12 +173,24 @@ fn browser_session_status_response(
         .unwrap_or(12 * 60 * 60);
 
     let mut response = Json(output).into_response();
-    match super::gateway::set_browser_session_cookie_header(&token, max_age_secs, secure) {
-        Ok(cookie) => {
-            response.headers_mut().append(SET_COOKIE, cookie);
-            response
-        }
-        Err(err) => browser_session_error_response(err),
+    name_guest_session(&mut response, &token);
+    // The first one names no session: it is for a page that is opened anew.
+    for cookie in [
+        super::gateway::set_browser_session_cookie_header(&token, max_age_secs, secure),
+        super::gateway::guest_cookie_header(headers, &token, max_age_secs, secure),
+    ] {
+        match cookie {
+            Ok(cookie) => response.headers_mut().append(SET_COOKIE, cookie),
+            Err(err) => return browser_session_error_response(err),
+        };
+    }
+    response
+}
+
+pub(super) fn name_guest_session(response: &mut Response, token: &str) {
+    let name = crate::room_service::session_public_id(token);
+    if let Ok(name) = HeaderValue::from_str(&name) {
+        response.headers_mut().insert(GUEST_SESSION, name);
     }
 }
 

@@ -7,6 +7,7 @@ import {
   plainTextFromClipboardEvent,
 } from "./browser-input-surface.js";
 import { selkiesMessagesForInput } from "./browser-input.js";
+import { bindBrowserInputSurface as bindDesk } from "../../home/browser/gui/screen/browser-input-surface.js";
 
 function clipboardEvent(types, values = {}) {
   return {
@@ -80,7 +81,7 @@ function fakeTarget(extra = {}) {
   };
 }
 
-function surface({ datachannel = true, keyboardCapture = null, optionWritesText = false } = {}) {
+function surface({ datachannel = true, keyboardCapture = null, optionWritesText = false, bind = bindBrowserInputSurface } = {}) {
   globalThis.document = fakeTarget({ visibilityState: "visible" });
   globalThis.window = fakeTarget({ setTimeout, clearTimeout });
   const inputs = [];
@@ -101,11 +102,12 @@ function surface({ datachannel = true, keyboardCapture = null, optionWritesText 
   });
   const renderPanel = fakeTarget({
     focus() {},
+    contains: (node) => node === remoteVideo,
     setPointerCapture: (id) => captured.add(id),
     hasPointerCapture: (id) => captured.has(id),
     releasePointerCapture: (id) => captured.delete(id),
   });
-  bindBrowserInputSurface({
+  bind({
     copyRemoteClipboardToHost: async () => inputs.push({ type: "copy" }),
     friendlyOpenError: (error) => String(error),
     getCurrentPage: () => pages.current,
@@ -290,6 +292,37 @@ for (const [name, end] of [
   ]);
 });
 
+for (const [name, bind] of [["Browser", bindBrowserInputSurface], ["Desktop", bindDesk]]) {
+  test(`${name} releases a drag once when focus leaves the panel`, () => {
+    const h = surface({ bind });
+    h.mouse("pointerdown", 100, 100);
+    h.mouse("pointermove", 120, 100);
+    h.renderPanel.fire("focusout", { relatedTarget: h.remoteVideo });
+    assert.ok(h.captured.has(1));
+    h.renderPanel.fire("focusout", { relatedTarget: fakeTarget() });
+    assert.equal(h.captured.size, 0);
+    globalThis.window.fire("blur");
+    h.flushFrames();
+    assert.deepEqual(h.inputs.map(event => event.buttons), [1, 0]);
+  });
+
+  test(`${name} suppresses the trailing drag click across a clock change`, (t) => {
+    const h = surface({ bind });
+    let now = 1000;
+    t.mock.method(Date, "now", () => now);
+    h.mouse("pointerdown", 100, 100);
+    h.mouse("pointermove", 120, 100);
+    h.mouse("pointerup", 120, 100);
+    now += 3600000;
+    h.mouse("click", 120, 100);
+    assert.deepEqual(h.inputs.map(event => event.buttons), [1, 0]);
+    h.mouse("pointerdown", 125, 100);
+    h.mouse("pointerup", 125, 100);
+    h.mouse("click", 125, 100);
+    assert.equal(h.inputs.at(-1).type, "click");
+  });
+}
+
 test("a visible-tab visibilitychange does not end the drag", () => {
   const h = surface();
   h.mouse("pointerdown", 100, 100);
@@ -424,3 +457,42 @@ test("an accent key and its letter are sent as one character", () => {
   assert.ok(renderPanel.fire("keydown", { key: "e" }).defaultPrevented);
   assert.deepEqual(inputs, [writes("é"), writes("e")]);
 });
+
+for (const [name, bind] of [["Home", bindDesk], ["Browser", bindBrowserInputSurface]]) {
+  test(`${name} forwards every editing and navigation key once`, () => {
+    const { inputs, renderPanel } = surface({ bind });
+    const keys = ["Enter", "Backspace", "Delete", "Escape", "Tab", "ArrowUp", "ArrowDown",
+      "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"];
+    for (const key of keys) assert.ok(renderPanel.fire("keydown", { key }).defaultPrevented, key);
+    assert.deepEqual(inputs, keys.map(key => ({ type: "key", key })));
+  });
+
+  test(`${name} sends physical keys once and keeps input method text separate`, () => {
+    const field = captureField();
+    const { inputs, renderPanel } = surface({ bind, keyboardCapture: field });
+    const letter = { key: "A", code: "KeyQ", shiftKey: true };
+    assert.ok(renderPanel.fire("keydown", letter).defaultPrevented);
+    field.fire("compositionstart");
+    assert.equal(renderPanel.fire("keydown", { ...letter, isComposing: true }).defaultPrevented, false);
+    field.value = "中";
+    field.fire("compositionend", { data: "中" });
+    field.fire("input", { inputType: "insertCompositionText" });
+    assert.deepEqual(inputs, [
+      { ...writes("A"), press: { code: "KeyQ", shift: true, repeat: false } },
+      writes("中"),
+    ]);
+  });
+
+  test(`${name} keeps emoji, AltGr, Option and code-less typing on the text path`, () => {
+    const { inputs, renderPanel } = surface({ bind, optionWritesText: true });
+    for (const event of [{ key: "😀", code: "KeyD" }, { key: "@", code: "KeyL", altKey: true },
+      { key: "€", code: "KeyE", ...withAltGraph }, { key: "a", code: "" }]) {
+      renderPanel.fire("keydown", event);
+    }
+    renderPanel.fire("keydown", { key: "©", code: "KeyC" });
+    renderPanel.fire("keydown", { key: "𐐀", code: "KeyA" });
+    renderPanel.fire("keydown", { key: "b", code: "x".repeat(17) });
+    renderPanel.fire("keydown", { key: "l", code: "KeyL", ctrlKey: true });
+    assert.deepEqual(inputs, ["😀", "@", "€", "a", "©", "𐐀", "b"].map(writes));
+  });
+}

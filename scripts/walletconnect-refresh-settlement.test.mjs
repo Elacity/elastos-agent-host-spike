@@ -3,8 +3,9 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {refreshWalletWindow} from './lib/walletconnect-window-refresh.mjs';
+import { spoken } from "./words.mjs";
 
-const source = readFileSync(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js', import.meta.url), 'utf8');
+const source = spoken(readFileSync(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js', import.meta.url), 'utf8'));
 
 function refreshFrame() {
   const window = new EventTarget(), document = new EventTarget();

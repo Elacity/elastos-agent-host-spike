@@ -10,8 +10,18 @@
 mod did_key_public;
 pub use did_key_public::{decode_did_key_public, encode_did_key_public, DidKeyError, DidKeyPublic};
 
+pub mod signer;
 pub mod store;
 pub mod webauthn;
+
+pub use signer::{
+    authority_did, authority_signer, envelope_digest, existing_runtime_did,
+    existing_runtime_signer, hold_no_keys, key_holder, market_subject_key, may_open_keys,
+    runtime_did, runtime_signer, set_key_holder, DidSigner, KeyHolder, KeyRef, Person, Sealing,
+    Signable,
+};
+#[cfg(unix)]
+pub use store::KeptDeviceKey;
 
 #[cfg(unix)]
 pub use store::install_object_helper_runtime_did;

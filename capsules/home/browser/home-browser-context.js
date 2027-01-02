@@ -1,3 +1,4 @@
+import "./words.js";
 export const HOME_BROWSER_CONTEXT_STORAGE_KEY = "elastos.home.browser-context-id";
 export const HOME_BROWSER_CONTEXT_PATTERN = /^browser:[0-9a-f]{32}$/;
 
@@ -7,7 +8,7 @@ export function isHomeBrowserContextId(value) {
 
 export function createHomeBrowserContextId(cryptoSource) {
   if (!cryptoSource || typeof cryptoSource.getRandomValues !== "function") {
-    throw new Error("Home requires browser crypto for session isolation");
+    throw new Error(say.english("home.home_requires_browser_crypto_for_session"));
   }
   const bytes = new Uint8Array(16);
   cryptoSource.getRandomValues(bytes);

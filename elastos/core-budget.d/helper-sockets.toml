@@ -1,0 +1,2 @@
+delta = 22
+reason = "The folder for the sockets of the AI helper is chosen and checked in model_plan.rs, so that a long folder for temporary files keeps nobody from it."

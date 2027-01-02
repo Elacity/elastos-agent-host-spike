@@ -48,7 +48,7 @@ def active(gateways, expected):
 
 
 def process_tree_contains(pid, executable):
-    rows = subprocess.check_output(['ps', '-axo', 'pid=,ppid=,comm='], text=True)
+    rows = subprocess.check_output(['ps', '-axo', 'pid=,ppid=,comm='], text=True, errors='replace')
     tree = {}
     for line in rows.splitlines():
         fields = line.strip().split(None, 2)

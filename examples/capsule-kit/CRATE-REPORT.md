@@ -6,8 +6,6 @@ archive design needs from the kit (the counted reader, the text checks, the imag
 documents viewer its cheaper write back; let the photo core's hash change once, and rerun every photo
 falsifier, the whole seam set and both container builds. Every falsify script uses the shared runner.
 
-Branch `claude/photo-kit-crate`, from `claude/photo-kit-shared` `3ecb8ae9` (#32). Spike only: nothing changed
-under `elastos/`, `capsules/` or `examples/agent-host/`, and nothing in the Runtime, Home or the Bus.
 
 ## Summary
 
@@ -86,7 +84,7 @@ The container build is now the only reference, and the container recipe changed 
 |---|---|---|
 | Pinned container at `7332bacb`, 10 Nov 2026: two fresh native x86_64 runners each, the same bytes both times | [recorded-hashes.txt](repro/recorded-hashes.txt) | [recorded-hashes.txt](repro/recorded-hashes.txt) |
 | Native, the photo lane's own worktree, after task 012 | `31e9576a7b97dacf1dc1cdc219c6f9dd34888ff8be39abe12c1f54b9058cc691` | `9eef034ffba27f156f1922fef9dafb20483d1e1e1bcf30302bfc1ab161c67fc1` |
-| Native, the old checkout (`/home/user/...`) | `5a284f2f…a516` | `a479a911…066b` |
+| Native, the old checkout | `5a284f2f…a516` | `a479a911…066b` |
 
 The native hashes are the sha256 line that `scripts/build-component-capsule.sh <viewer>` prints for
 `<viewer>.component.wasm` built in that checkout. They depend on the checkout path (see point 2 below), so they
@@ -107,7 +105,7 @@ Two things came with the crate:
    machine. Pattern 4 already names the container build as the one that counts; native Linux matched it before
    only because each core was its own workspace root.
 
-Decided (Sasha, 23 Oct 2026): no shared Cargo workspace in this PR. The container hash stays the only
+The guests have separate Cargo workspaces. The container hash stays the only
 reference (pattern 4). The workspace is written up below as a proposed next slice, not built.
 
 ## Proposed next slice: one Cargo workspace for the guests
@@ -123,8 +121,7 @@ Not built; for a later slice if native builds are to match the container again.
   could mount at the builder's remap target again.
 - **What stays out:** every folder that is its own workspace today and is not a guest (`host-test`,
   `bundle-test`, `bus2`, the bundle tool, `v1-host-test`, `bus2-proof`, `hello`) keeps its `[workspace]` table
-  and its own lock file. `examples/agent-host/` is not touched: it is the DeepSeek chat's, and it is not a
-  member; a check that it still builds on its own is part of the slice.
+  and its own lock file. Agent Host builds separately.
 - **What it costs:** the viewers' own `[workspace]` tables and lock files go; `verify.sh`, `build.sh` and the
   falsify scripts call Cargo with the same manifest paths, but `--locked` then reads the shared lock; the photo
   and documents hashes change once more (and become path-free); both container builds and every falsifier set
@@ -180,10 +177,10 @@ gateway test allows a fifth file.
 | Documents worst shelf | 62.2% | 50.2% |
 | Photo worst album | 64.9% | 59.1% |
 
-## Notes for the next builder
+## Build requirements
 
-Written on 23 Oct 2026, when the Photo track moved to its own lane. The archive viewer's own notes are in
-`examples/archive-viewer/DESIGN.md`, "Notes for the next builder".
+The archive viewer's own notes are in
+`examples/archive-viewer/DESIGN.md`, "Build requirements".
 
 ### Traps (each one cost a run here)
 
@@ -197,8 +194,7 @@ Written on 23 Oct 2026, when the Photo track moved to its own lane. The archive 
 - **Only the pinned-container hash counts.** The kit's crate is a path dependency outside each viewer's
   workspace, so native builds differ with the checkout path. The container mounts the repository at
   `/build/elastos-runtime`, not at the builder's remap target (see "Reproducible build"). The recorded
-  container hashes were rebuilt on 10 Nov 2026 on GitHub's native x86_64 runners, because neither the Mac nor
-  the ROG has Docker; the native hashes above belong to this worktree's path.
+  container hashes come from native x86_64 runners. Native builds depend on the checkout path.
 - **One build folder for the whole repository** (`.cargo/config.toml` points every workspace at
   `target-build/`). Two Cargo runs wait on its lock. Do not run a container build or another `verify.sh` while a
   falsifier set runs: the falsifiers edit kit and viewer sources in place, and a build at that moment compiles a
@@ -227,17 +223,16 @@ Written on 23 Oct 2026, when the Photo track moved to its own lane. The archive 
   The Photos page keeps its copy until the Runtime's four-file gateway test
   allows a fifth file; the docs client imports `cut` from the kit's `docs-render.js` copy.
 - **One shared `examples/` workspace** would make native builds path-free again: a proposed slice, above.
-- **From the archive design:** M4 (lying-archive fixtures) is the app's; M5, M6 and M7 need Anders, the Runtime
-  or the real move PR.
-- **From KIT-REPORT, still open for Anders after 0.8.0:** the generic viewer route, choosing a viewer by what it
+- **Archive design:** M4 (lying-archive fixtures) belongs to the app. M5, M6 and M7 require Runtime integration.
+- **Runtime requirements from KIT-REPORT:** the generic viewer route, choosing a viewer by what it
   accepts, `requires[].cid` in the Runtime manifest, and the fixed-path output.
 - **Pattern 7** (the capsule's own entitlement check) has no Capsule Runtime to run in yet.
 
-## For the Mac and Codex
+## Verification
 
 - Run both `verify.sh` (each runs `capsule-kit/guest/verify.sh` first), the photo page and bundle checks, and
   the whole `falsify-seam.py`.
-- The container builds were rerun on 10 Nov 2026 at `7332bacb` (the side branch `claude/m2-kt2-hash-ci`,
+- The container builds ran at `7332bacb` (see the
   workflow "Kit container hashes"): photo, documents and archive cores, each on two fresh native x86_64
   runners with the same bytes. The record holds those three values. Rerun that workflow at a new commit
   whenever a core's source or the kit's crate changes (the native hashes differ by checkout path; see

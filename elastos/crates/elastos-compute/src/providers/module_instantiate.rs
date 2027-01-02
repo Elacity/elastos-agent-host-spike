@@ -18,8 +18,8 @@ use tokio::sync::Semaphore;
 use wasmparser::{types::EntityType, ValType::*, Validator};
 use wasmtime::{Engine, Linker, Module, Store, StoreLimitsBuilder, UpdateDeadline};
 
-const MAX_CHILD_INPUT_BYTES: usize = 1024 * 1024;
-const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_CHILD_INPUT_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
 const PART_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
 const PART_MEMORIES: usize = 1;
 const PART_TABLES: usize = 4;
@@ -38,6 +38,9 @@ pub struct ModuleBundle {
     pub(super) trusted_creators: Vec<String>,
     pub(super) dependencies: BTreeMap<String, Vec<u8>>,
     pins: BTreeMap<String, [u8; 32]>,
+    /// Who made a part that is not the app's own maker's, as Home admitted it.
+    /// The app is not told, so its own check of the app trusts nobody more.
+    part_makers: BTreeMap<String, String>,
     /// Each part compiles once per app start, so calls do not hold the compiler.
     compiled: Mutex<BTreeMap<String, Module>>,
     /// Parts that no compiler took, with the reason. Only a worker, which gets
@@ -77,6 +80,7 @@ impl ModuleBundle {
             trusted_creators,
             dependencies,
             pins,
+            part_makers: BTreeMap::new(),
             compiled: Mutex::default(),
             refused: BTreeMap::new(),
             #[cfg(test)]
@@ -86,6 +90,24 @@ impl ModuleBundle {
 
     pub fn is_empty(&self) -> bool {
         self.pins.is_empty()
+    }
+
+    /// A Home that lies: after its own check it hands the app these parts in
+    /// place of the right ones, and it would run them. Only the app can refuse.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn handing_over_instead(mut self, parts: Vec<(String, Vec<u8>)>) -> Self {
+        self.pins = parts
+            .iter()
+            .map(|(name, bytes)| (name.clone(), record::content_sha256(bytes)))
+            .collect();
+        self.dependencies = parts.into_iter().collect();
+        self
+    }
+
+    /// The makers that the app's signed manifest names for its parts.
+    pub fn with_part_makers(mut self, makers: BTreeMap<String, String>) -> Self {
+        self.part_makers = makers;
+        self
     }
 
     /// These parts with the programs another worker made of them.
@@ -174,8 +196,11 @@ pub(super) async fn verify_and_run(
         Some(_) => None,
         None => {
             if record::module_record_sections(&bytes).map_err(|e| deny(e.text()))? > 0 {
-                let trust: Vec<_> = bundle.trusted_creators.iter().map(String::as_str).collect();
-                record::verify_signed_wasm(&bytes, &[], &trust).map_err(|e| deny(e.text()))?;
+                let trust: Vec<_> = match bundle.part_makers.get(&name) {
+                    Some(maker) => vec![maker.as_str()],
+                    None => bundle.trusted_creators.iter().map(String::as_str).collect(),
+                };
+                record::verify_signed_part(&bytes, &name, &trust).map_err(|e| deny(e.text()))?;
             }
             let wait = tokio::time::timeout(COMPONENT_COMPILE_WAIT_TIMEOUT, slot.acquire_owned());
             Some(
@@ -228,6 +253,10 @@ fn compiled_part(
 pub fn check_part(bytes: &[u8]) -> Result<(), &'static str> {
     // The engine of a start, with the WebAssembly features that it has.
     let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
+    check_part_for(&engine, bytes)
+}
+
+fn check_part_for(engine: &Engine, bytes: &[u8]) -> Result<(), &'static str> {
     let types = Validator::new()
         .validate_all(bytes)
         .map_err(|_| "invalid WebAssembly")?;
@@ -268,7 +297,7 @@ pub fn check_part(bytes: &[u8]) -> Result<(), &'static str> {
     if !fits {
         return Err("more memory or tables than a part may have");
     }
-    Module::validate(&engine, bytes).map_err(|_| "WebAssembly that Home does not run")
+    Module::validate(engine, bytes).map_err(|_| "WebAssembly that Home does not run")
 }
 
 fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
@@ -277,7 +306,7 @@ fn compile_child(bytes: &[u8]) -> Result<Module, &'static str> {
 }
 
 pub(super) fn compile_part(engine: &Engine, bytes: &[u8]) -> Result<Module, &'static str> {
-    check_part(bytes)?;
+    check_part_for(engine, bytes)?;
     Module::from_binary(engine, bytes).map_err(|_| "child compilation failed")
 }
 
@@ -286,7 +315,7 @@ fn input_len(len: usize) -> Result<u32, &'static str> {
 }
 
 /// Run one call. The store is gone before the app's share is returned.
-fn run_child(
+pub(super) fn run_child(
     module: Module,
     input: &[u8],
     run: &mut PartRun,
@@ -367,15 +396,14 @@ fn call_child(
         .ok_or("output outside child memory")
 }
 
-#[cfg(test)]
 impl PartRun {
     /// One call's full share, outside any app.
-    fn alone() -> Self {
+    pub(super) fn alone() -> Self {
         let memory = super::fuel_bucket::GuestMemory::default().reserve_part(PART_MEMORY);
         Self {
             bucket: None,
             fuel: PART_FUEL,
-            _memory: memory.unwrap(),
+            _memory: memory.expect("an empty share holds one part"),
             stop: Arc::default(),
             cancel: Arc::default(),
         }
@@ -398,17 +426,32 @@ pub(super) fn signed(root: Vec<u8>, helper: Option<&[u8]>) -> ModuleBundle {
     ModuleBundle::new(root, trust, deps.into_iter().collect()).unwrap()
 }
 
+/// A part with the record that its maker's build writes: under its own name.
 #[cfg(test)]
-fn signed_root(mut root: Vec<u8>, pins: &[ModuleDependency<'_>]) -> (Vec<u8>, Vec<String>) {
+pub(super) fn signed_helper(part: Vec<u8>) -> Vec<u8> {
+    signed_as("helper", part, &[]).0
+}
+
+#[cfg(test)]
+fn signed_root(root: Vec<u8>, pins: &[ModuleDependency<'_>]) -> (Vec<u8>, Vec<String>) {
+    signed_as("test", root, pins)
+}
+
+#[cfg(test)]
+fn signed_as(
+    name: &str,
+    mut root: Vec<u8>,
+    pins: &[ModuleDependency<'_>],
+) -> (Vec<u8>, Vec<String>) {
     use ed25519_dalek::{Signer, SigningKey};
     use record::*;
     use wasm_encoder::{CustomSection, Section};
     let key = SigningKey::from_bytes(&[7; 32]);
     let did = encode_ed25519_did_key(key.verifying_key().as_bytes()).unwrap();
-    let payload = canonical_payload_for_module("test", &did, &root, pins).unwrap();
+    let payload = canonical_payload_for_module(name, &did, &root, pins).unwrap();
     let digest = domain_separated_digest(DOMAIN, &payload);
     let sig = key.sign(&digest).to_bytes();
-    let data = canonical_record_for_module("test", &did, &root, pins, &sig).unwrap();
+    let data = canonical_record_for_module(name, &did, &root, pins, &sig).unwrap();
     CustomSection {
         name: SCHEMA.into(),
         data: data.into(),
@@ -674,6 +717,28 @@ fn child_sandbox() {
     ] {
         assert_eq!(call("", body), Err(why));
     }
+}
+
+/// A worker has an engine of its own, and its fence refuses what Home's needs.
+/// So a part is checked with the engine that will run it, and with no other.
+#[cfg(test)]
+#[test]
+fn a_part_is_checked_with_the_engine_that_runs_it() {
+    let mut config = wasmtime::Config::new();
+    config.wasm_simd(false).wasm_relaxed_simd(false);
+    // Every engine of one process agrees on this.
+    config.macos_use_mach_ports(false);
+    let engine = Engine::new(&config).unwrap();
+    let part = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 0)
+            (func (export "run") (param i32 i32) (result i64)
+                (i64x2.extract_lane 0 (v128.const i64x2 0 0))))"#,
+    )
+    .unwrap();
+    check_part(&part).unwrap();
+    let refused = compile_part(&engine, &part).map(drop);
+    assert_eq!(refused, Err("WebAssembly that Home does not run"));
 }
 
 /// How long one call of `bytes` runs when nothing outside it ends it.

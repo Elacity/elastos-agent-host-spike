@@ -3,7 +3,7 @@
 `photo-viewer` is an ElastOS Component (`elastos.component/v1`). It reads an
 album of images by grant, checks each image from its headers, and writes a
 playlist for a render-only surface. It has no display of its own, and it
-imports only the `elastos:bus@v1` interfaces it uses (`types`, `runtime`,
+imports only the `elastos:core@0.1` interfaces it uses (`types`, `runtime`,
 `capabilities`, `providers`). It gets no WASI, files, sockets, clock or
 environment.
 
@@ -13,10 +13,8 @@ release and deployment lists, like `examples/hello`. The nightly
 
 ## What one run does
 
-The Component ABI has no input argument and no return value
-(`elastos/wit/elastos-bus-v1.wit:84-88`). So the first thing a run does is ask
-one question: was it launched with a photo set? It asks for the launch's
-content, `elastos://launch/content/*`, to read.
+Each run first checks whether the person opened a photo set. The guest
+asks to read the content at `localhost://launch/content/*`.
 
 - **Granted: a content launch.** The Runtime started this core because the
   person opened a photo set by its CID. The album is the set's files under
@@ -30,9 +28,9 @@ content, `elastos://launch/content/*`, to read.
 
 | Object | On a content launch | Otherwise | Grant |
 | --- | --- | --- | --- |
-| Album (input) | the Runtime's listing, `elastos://launch/content/` | `localhost://Users/self/.AppData/App/photo-viewer/album.json` | `read` |
-| Images | `elastos://launch/content/images/...` (each file), under the one grant | `localhost://Users/self/Pictures/...` (each item) | `read`, one per image when not launched |
-| Playlist (output) | `elastos://launch/output/playlist.json` | `localhost://Users/self/.AppData/App/photo-viewer/playlist.json` | `write` |
+| Album (input) | the Runtime's listing, `localhost://launch/content/` | `localhost://Users/self/.AppData/App/photo-viewer/album.json` | `read` |
+| Images | `localhost://launch/content/images/...` (each file), under the one grant | `localhost://Users/self/Pictures/...` (each item) | `read`, one per image when not launched |
+| Playlist (output) | `localhost://launch/output/playlist.json` | `localhost://Users/self/.AppData/App/photo-viewer/playlist.json` | `write` |
 
 `capsule.json` asks for exactly these four (`asks`): the launch's content
 (read), the launch's output (write), `Pictures/` (read) and the core's own
@@ -52,7 +50,7 @@ When not launched:
    Unknown fields are refused.
 2. For each item, in order, with the offset/length read window only:
    request `read`; read 32 header bytes and name the type from its magic bytes
-   (PNG, JPEG, WebP); read one byte at 64 MiB to tell an oversize object; read
+   (PNG, JPEG, WebP); read one byte at 16 MiB to tell an oversize object; read
    the frame dimensions (at most 8192 a side and 40,000,000 pixels). PNG and
    WebP dimensions are in the 32 header bytes. For JPEG the guest walks the
    marker segments, reading 4 bytes per marker and 5 bytes of the frame header,
@@ -82,9 +80,9 @@ Two kinds of failure:
 
 | Limit | Value | Why |
 | --- | --- | --- |
-| Album, or a launch's listing | 16 KiB | Read whole: Bus v1 bytes are a JSON array of numbers, about 415 fuel a byte. |
+| Album, or a launch's listing | 16 KiB | The guest reads the whole list in bounded chunks. |
 | Items | 64 | |
-| Object | 64 MiB | One byte past it is read; the body is not. |
+| Object | 16 MiB | Stored photos use a one-byte probe. Launches use a bounded whole read. |
 | JPEG segments before the frame | 32 | Bounds the reads per item. |
 
 `ComponentProvider` gives every run a fixed 100,000,000 fuel

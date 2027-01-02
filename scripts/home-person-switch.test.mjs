@@ -5,11 +5,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { registerHooks } from "node:module";
+import { asWindow } from "../capsules/home/browser/home-screen-frames.js";
 import { createHomeView, homeViewFacts } from "../capsules/home/browser/home-view-frame.js";
+import { spoken } from "./words.mjs";
+import { lateFile } from "../capsules/home/browser/home-later-part.js";
+import { createHomeLinkStatus, LINK_RETRY_MS } from "../capsules/home/browser/home-link-status.js";
 
 const homeOrigin = "https://home.fixture";
 const hostURL = new URL("../capsules/home/browser/home-shell-host.js", import.meta.url);
-const hostSource = readFileSync(hostURL, "utf8");
+const hostSource = spoken(readFileSync(hostURL, "utf8"));
 const hostImports = [...hostSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];
 let fixtureNumber = 0;
 
@@ -22,9 +26,9 @@ function summaryFor(person) {
       proof_binding_id: `proof:${person}`,
     },
     active_shell: {
-      active: "home-gui",
+      active: "home-desk",
       candidates: [
-        { name: "home-gui", launchable: true, title: "Desktop" },
+        { name: "home-desk", launchable: true, title: "Desktop" },
         { name: "home-cli", launchable: true, title: "Terminal" },
       ],
     },
@@ -35,13 +39,38 @@ function unsignedSummary() {
   return {
     authority: { signed_in: false },
     active_shell: {
-      active: "home-gui",
+      active: "home-desk",
       candidates: [
-        { name: "home-gui", launchable: true, title: "Desktop" },
+        { name: "home-desk", launchable: true, title: "Desktop" },
         { name: "home-cli", launchable: true, title: "Terminal" },
       ],
     },
   };
+}
+
+async function settled() {
+  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+// A line that was cut without a word: no answer and no error, until whoever asks gives up.
+function neverAnswered(signal) {
+  return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+}
+
+/** A Home that answers until `cut`, and the page's real link to it. */
+async function cutLine(more = {}) {
+  const line = { cut: false, looks: 0, summary: summaryFor("alice"), link: null };
+  const f = await fixture({
+    fetchJson: async (url, { signal } = {}) => {
+      if (url !== "/api/apps/home/summary") return {};
+      line.looks += 1;
+      return line.cut ? neverAnswered(signal) : line.summary;
+    },
+    createHomeLinkStatus: (options) => (line.link = createHomeLinkStatus(options)),
+    ...more,
+  });
+  await settled();
+  return { f, line };
 }
 
 async function fixture(overrides = {}) {
@@ -57,6 +86,7 @@ async function fixture(overrides = {}) {
   let hideUnlocks = 0;
   let walletCloses = 0;
   const sources = [];
+  const frameLoads = [];
   const webAccess = {
     open: false,
     close(value) {
@@ -79,7 +109,7 @@ async function fixture(overrides = {}) {
     src: "",
     dataset: { route: "" },
     contentWindow: { postMessage() {} },
-    addEventListener() {},
+    addEventListener(type, listener) { if (type === "load") frameLoads.push(listener); },
     getAttribute(name) { return name === "src" ? this.src : null; },
   };
   const root = { hidden: true, dataset: { target: "" } };
@@ -143,7 +173,9 @@ async function fixture(overrides = {}) {
     clearTimeout(id) { timers.delete(id); timerDelays.delete(id); },
     setInterval() { return 1; },
     clearInterval() {},
-    addEventListener() {},
+    addEventListener(type, listener) {
+      if (type === "message") this.message = listener;
+    },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   };
   const clipboardHost = { handle: () => false, retireFrame() {}, resetFrame() {} };
@@ -166,15 +198,28 @@ async function fixture(overrides = {}) {
     }),
     createHomeBackgroundImageReader: () => null,
     createHomeAuthorityCheck: () => () => true,
-    startHomeFrame() {}, createHomeView, homeViewFacts,
+    startHomeFrame() {}, createHomeView, homeViewFacts, asWindow,
+    HOME_DESK_SHELL_ID: "home-desk",
+    createHomeDesk: () => ({ hide() {}, message: () => false,
+      launch: async () => ({ ...await launchHomeTarget("home-gui"), shown() {} }) }),
+    createAppQuestion: () => ({ start() {} }),
     targetById: () => null,
     shellHostRecoveryHomeButton: null,
+    shellHostRecoveryTerminalButton: null, shellHostRecoverySystemButton: null,
     shellHostRecoveryReloadButton: null,
     shellHostRecoverySignOutButton: null,
     createHomeClipboardPrompt: () => ({}),
     createHomeClipboardHost: () => clipboardHost,
     createHomeExternalLinkPrompt: () => ({ retire() {}, transfer() {}, clear() {} }),
-    createHomeLinkStatus: () => ({ replay() {}, reportSuccess() {}, reportFailure: () => false }),
+    createLaterPart: () => ({ retire() {}, transfer() {}, close() {}, ask() {}, shown: false }), lateFile, styleSheet: async () => {},
+    LINK_RETRY_MS,
+    createHomeLinkStatus: overrides.createHomeLinkStatus
+      || (() => ({ replay() {}, reachable: () => true, reportSuccess() {}, reportFailure: () => false })),
+    createHomeAway: () => ({ seen() {}, linkChanged() {}, leaves() {}, notOpened() {} }),
+    clearOlderWorkers: async () => {},
+    keepAwayPage: async () => false,
+    isGatewayUnreachable: () => false,
+    lookForHome: async () => "home",
     bindKeyboardInsetRelay() {},
     bindHomeUnlock() {},
     hideHomeUnlock() { hideUnlocks += 1; },
@@ -182,8 +227,6 @@ async function fixture(overrides = {}) {
     rememberPerson() {},
     showHomeUnlock: async () => {},
     handleHomeWalletConnectorEffect: () => false,
-    handleWalletAppUse: () => false,
-    retireWalletAppUse() {},
     isHomeAuthError: () => false,
     homeSignInRanOut: () => false, homeSignsOut: false,
     refreshHomeSession: overrides.refreshHomeSession || (async () => {
@@ -197,6 +240,7 @@ async function fixture(overrides = {}) {
     startHomeCliMintWatch: () => { mintStarts += 1; },
     stopHomeCliMintWatch: () => { mintStops += 1; },
     closeWalletSignin: () => { walletCloses += 1; },
+    dropRecovery() {},
     abortHomeLock() {},
     abortHomeSessionRefresh() {},
     renewHomeLockAbort() {},
@@ -243,7 +287,8 @@ async function fixture(overrides = {}) {
   const url = `${hostURL.href}?person-switch=${++fixtureNumber}`;
   const hooks = registerHooks({
     resolve(specifier, options, nextResolve) {
-      if (options.parentURL === url) {
+      // The words of the page are its own; nothing stands in for them.
+      if (options.parentURL === url && specifier !== "./words.js") {
         const declaration = hostImports.find((match) => match[2] === specifier);
         assert.ok(declaration, `unexpected host dependency: ${specifier}`);
         const exports = declaration[1].split(",").map((name) => name.trim()).filter(Boolean).map((name) =>
@@ -261,7 +306,8 @@ async function fixture(overrides = {}) {
         ...loaded,
         source: `${loaded.source}
         launchHomeTarget = globalThis.__homePersonSwitchLaunch;
-        export { launchedAppContexts, refreshShellSummary, enterHostAuthGate };
+        export { launchedAppContexts, refreshShellSummary, enterHostAuthGate, keepChatDrafts, chatTextLeft,
+          refreshSignedHomeSession, requestShellSummaryRefresh };
         export function configureFixture(overrides) {
           launchHomeTarget = overrides.launchHomeTarget;
         }
@@ -304,6 +350,18 @@ async function fixture(overrides = {}) {
       current = { ...summaryFor(person), desktop_objects: desktop };
     },
     timerDelays: () => [...timerDelays.values()],
+    async pass(delay) {
+      for (const [id, fn] of [...timers]) {
+        if (!timers.has(id) || timerDelays.get(id) !== delay) continue;
+        timers.delete(id); timerDelays.delete(id);
+        fn();
+      }
+      await settled();
+    },
+    async shellLoaded() {
+      for (const listener of frameLoads.splice(0)) listener();
+      await settled();
+    },
     personName() {
       return person;
     },
@@ -330,6 +388,74 @@ test("a tab whose signed-in person changed closes open windows and loads the new
   assert.equal(f.frames.has("alice-library"), false, "Alice's open window stays closed");
   assert.equal(f.launches(), 2, "the desktop loads again for the new person");
   assert.notEqual(f.frame.dataset.route, aliceRoute);
+});
+
+for (const next of ["alice", "bob"]) {
+  test(`a new session for ${next} starts without Alice's Chat drafts or a lost-text warning`, async () => {
+    const f = await fixture();
+    await readyAlice(f);
+    f.api.keepChatDrafts("alice", { closed: true }, [[null, "Unsent"]]);
+    f.setToken("");
+    await f.api.refreshShellSummary();
+    assert.equal(f.api.chatTextLeft(), true, "refreshing the same session keeps the draft");
+
+    f.shellState.currentSummary.authority.session_id = "previous-session";
+    f.setPerson(next);
+    await f.api.refreshShellSummary();
+    const warning = f.api.chatTextLeft();
+    const replies = [];
+    f.api.keepChatDrafts(next, { postMessage: ({ drafts }) => replies.push(drafts) }, null);
+    assert.deepEqual({ warning, replies }, { warning: false, replies: [[]] });
+  });
+}
+
+test("Home declines a wallet question withdrawn while its text is loading", async () => {
+  const reading = Promise.withResolvers();
+  const text = Promise.withResolvers();
+  const answers = [];
+  const f = await fixture({ fetchJson: async (url, init) => {
+    if (url === "/api/apps/home/wallet-question") {
+      reading.resolve();
+      return text.promise;
+    }
+    if (url === "/api/apps/home/wallet-question/answer") answers.push(JSON.parse(init.body));
+    return summaryFor("alice");
+  } });
+  await readyAlice(f);
+  const shown = [];
+  document.createElement = () => ({
+    setAttribute() {}, addEventListener() {}, append() {}, focus() {},
+    showModal() { this.open = true; shown.push(this); },
+    replaceChildren() {}, close() { this.open = false; }, remove() {},
+  });
+  document.body.append = () => {};
+  const replies = [];
+  const source = { postMessage: (reply) => replies.push(reply) };
+  const number = "a".repeat(32);
+  f.frames.set("wallet", { targetId: "wallet", origin: "null", source });
+  const send = (data) => window.message({ origin: "null", source, data: { homeToken: "wallet", number, ...data } });
+  send({ type: "elastos.home.wallet-question.request/v1", requestId: "one" });
+  await reading.promise;
+  send({ type: "elastos.home.wallet-question.request/v1", requestId: "repeat" });
+  send({ type: "elastos.home.wallet-question.end/v1" });
+  await new Promise((resolve) => setImmediate(resolve));
+  text.resolve({ title: "Continue?", parts: [], yes: "Continue" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(shown.length, 0);
+  assert.deepEqual(answers, [{ number, yes: false }]);
+  assert.deepEqual(replies, ["one", "repeat"].map((requestId) => ({ type: "elastos.home.wallet-question.result/v1", requestId })));
+
+  const next = "b".repeat(32);
+  send({ type: "elastos.home.wallet-question.request/v1", number: next, requestId: "two" });
+  await new Promise((resolve) => setImmediate(resolve));
+  send({ type: "elastos.home.wallet-question.end/v1" });
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].open, true, "the previous number cannot close the new question");
+  send({ type: "elastos.home.wallet-question.end/v1", number: next });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(shown[0].open, false);
+  assert.deepEqual(answers, [{ number, yes: false }, { number: next, yes: false }]);
+  assert.deepEqual(replies[2], { type: "elastos.home.wallet-question.result/v1", requestId: "two" });
 });
 
 test("a Desktop that Home could not read yet keeps its files, and the page asks again", async () => {
@@ -701,4 +827,65 @@ test("a timed-out person switch still refreshes Bob on the next summary", async 
   await f.api.refreshShellSummary();
   assert.equal(f.token(), "token:bob", "Bob's tab holds Bob's Home token after the retry");
   assert.equal(f.launches() >= 2, true, "the desktop loads again for Bob after the retry");
+});
+
+test("a look at Home that hangs ends, and the next one brings what is new", async () => {
+  const { f, line } = await cutLine();
+  await f.api.refreshShellSummary();
+  line.cut = true;
+  const hangs = f.api.refreshShellSummary().catch((error) => error.name);
+  await settled();
+  line.cut = false;
+  line.summary = { ...summaryFor("alice"), targets: [{ target: "new-app" }] };
+  let next = "waits";
+  void f.api.refreshShellSummary().then(() => { next = "drawn"; });
+  await f.pass(10_000);
+  assert.deepEqual([await Promise.race([hangs, "hangs"]), next], ["TimeoutError", "drawn"]);
+  assert.equal(f.shellState.currentSummary.targets[0].target, "new-app");
+});
+
+test("a look that hung is made again, also when another question was answered meanwhile", async () => {
+  const { f, line } = await cutLine();
+  await f.api.refreshShellSummary();
+  line.cut = true;
+  f.api.requestShellSummaryRefresh({ delay: 0 });
+  await f.pass(0);
+  const before = line.looks;
+  await f.pass(10_000);
+  assert.equal(line.link.reachable(), false, "the page says that Home does not answer");
+  line.cut = false;
+  line.link.reportSuccess();
+  await f.pass(LINK_RETRY_MS);
+  await f.pass(0);
+  assert.equal(line.looks, before + 1);
+  assert.equal(line.link.reachable(), true);
+});
+
+test("a renewal of the sign-in that hangs ends, and the page looks at Home again", async () => {
+  let cut = false;
+  const { f, line } = await cutLine({ refreshHomeSession: ({ signal } = {}) => cut
+    ? neverAnswered(signal)
+    : Promise.resolve({ home_token: "token:alice", principal_id: "alice", session_id: "session:alice" }) });
+  await f.api.refreshShellSummary();
+  cut = true;
+  let ended = false;
+  void f.api.refreshSignedHomeSession().then(() => { ended = true; });
+  await f.pass(10_000);
+  assert.equal(ended, true);
+  assert.equal(line.link.reachable(), false);
+  const before = line.looks;
+  await f.pass(LINK_RETRY_MS);
+  await f.pass(0);
+  assert.equal(line.looks, before + 1);
+});
+
+test("a Home that is slow right after it opened is not one that did not open", async () => {
+  const { f, line } = await cutLine();
+  line.cut = true;
+  const before = line.looks;
+  await f.shellLoaded();
+  assert.equal(line.looks, before + 1, "the second look of the start");
+  await f.pass(10_000);
+  assert.equal(f.recovery.hidden, true);
+  assert.equal(line.link.reachable(), false);
 });

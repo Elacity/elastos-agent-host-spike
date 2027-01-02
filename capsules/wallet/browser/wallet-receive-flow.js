@@ -1,3 +1,4 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { BITCOIN_STAYS, EVM_COINS, servesAllEvmChains } from "./wallet-format.js?v=wallet-20261225a";
 
@@ -6,7 +7,7 @@ export function createWalletReceiveFlow({
   buildViewAccounts,
   closeModal,
   copyButton,
-  currentSheet,
+  currentSheet = () => ({ live: () => true }),
   fetchJson,
   flowRow,
   modalButton,
@@ -25,7 +26,14 @@ export function createWalletReceiveFlow({
         method: "POST",
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ address: account.address }),
-      }).then((qr) => qr.svg || "", () => ""));
+      }).then((qr) => {
+        if (!qr.svg) throw new Error(say("wallet.home_did_not_answer_try_again"));
+        return { svg: qr.svg };
+      }).catch((error) => {
+        // The next look asks anew.
+        accountQrs.delete(account.address);
+        return { problem: String(error.message || error) };
+      }));
     }
     return accountQrs.get(account.address);
   }
@@ -39,7 +47,7 @@ export function createWalletReceiveFlow({
   function openReceiveFlow() {
     const accounts = selectedOrAllAccounts();
     if (accounts.length === 0) {
-      openInfoModal("Receive", "Create an account before receiving funds.");
+      openInfoModal(say("wallet.receive_2"), say("wallet.create_an_account_before_receiving_funds"));
       return;
     }
     if (accounts.length === 1) {
@@ -47,8 +55,8 @@ export function createWalletReceiveFlow({
       return;
     }
     openFlowModal(
-      "Receive",
-      "Choose an account",
+      say("wallet.receive_2"),
+      say("wallet.choose_an_account"),
       accounts.map((account) =>
         flowRow(account.name, account.network, () => renderReceiveAddress(account)),
       ),
@@ -57,10 +65,10 @@ export function createWalletReceiveFlow({
 
   function warningFor(account) {
     const text = servesAllEvmChains(account)
-      ? `${EVM_COINS} Always choose the correct chain in the sending wallet.`
+      ? say("wallet.evm_coins_always_choose_the_correct_chain_in", { evm_coins: EVM_COINS })
       : account.proof_type === "siwe_erc1271"
-      ? `This is a contract wallet. It exists only on ${account.network}. Coins sent to this address on another chain may be lost.`
-      : `Send only ${account.network} assets to this address. Other assets may be lost.`;
+      ? say("wallet.this_is_a_contract_wallet_it_exists_only_on", { network: account.network })
+      : say("wallet.send_only_network_assets_to_this_address", { network: account.network });
     // Another wallet's address can send with that wallet.
     return account.proof_type === "managed_btc_p2wpkh" ? `${text} ${BITCOIN_STAYS}` : text;
   }
@@ -70,14 +78,14 @@ export function createWalletReceiveFlow({
     // it is. What stands there comes with the address, from the account as it is then.
     const qrBox = document.createElement("div");
     qrBox.className = "wallet-qr";
-    qrBox.append(textNode("p", "Preparing QR.", "wallet-state"));
+    qrBox.append(textNode("p", say("wallet.preparing_qr"), "wallet-state"));
     const place = "0".repeat(account.address.length);
     const address = textNode("div", place, "wallet-qr-address");
     const warning = textNode("p", warningFor(account), "wallet-flow-hint");
     const copy = copyButton(place);
     for (const node of [address, copy, warning]) node.style.visibility = "hidden";
-    openFlowModal("Receive", account.name, [qrBox, address, copy, warning], [
-      modalButton("Done", closeModal),
+    openFlowModal(say("wallet.receive_2"), account.name, [qrBox, address, copy, warning], [
+      modalButton(say("wallet.done"), closeModal),
     ]);
     const sheet = currentSheet();
     qrForAccount(account);
@@ -90,10 +98,12 @@ export function createWalletReceiveFlow({
       address.style.visibility = warning.style.visibility = "";
       copy.replaceWith(copyButton(now.address));
       const qr = await qrForAccount(now);
-      if (!buildViewAccounts().some((held) => held.group_key === now.group_key)) throw new Error("This address is not in Wallet any more.");
-      qrBox.innerHTML = qr;
+      if (!buildViewAccounts().some((held) => held.group_key === now.group_key)) throw new Error(say("wallet.this_address_is_not_in_wallet_any_more"));
+      // Only the picture may be missing. The address and its Copy stay.
+      if (qr.problem) qrBox.replaceChildren(textNode("p", qr.problem, "wallet-state"));
+      else qrBox.innerHTML = qr.svg;
     } catch (error) {
-      if (sheet.live()) openInfoModal("Receive", String(error.message || error));
+      if (sheet.live()) openInfoModal(say("wallet.receive_2"), String(error.message || error));
     }
   }
 

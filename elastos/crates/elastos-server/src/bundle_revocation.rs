@@ -5,12 +5,14 @@ use anyhow::{ensure, Result};
 use ed25519_dalek::SigningKey;
 use elastos_bundle_identity::LabCid;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::{collections::BTreeMap, fs, io, time::SystemTime};
 
 const REVOCATION_SCHEMA: &str = "elastos.capsule.revocation/v1";
 const REVOCATION_STORE_SCHEMA: &str = "elastos.capsule.revocation-store/v1";
 const REVOCATION_DOMAIN: &str = "elastos.capsule.revocation.v1";
-const MAX_REVOCATIONS: usize = 1024;
+pub(crate) const MAX_REVOCATIONS: usize = 1024;
 const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_REASON_BYTES: usize = 256;
 pub(crate) const FILE: &str = "ElastOS/System/Auth/bundle-revocations.json";
@@ -132,6 +134,38 @@ pub(crate) fn load_revocations(dir: &Path) -> Result<RevocationSet, BundleRefusa
         tracing::warn!(%error, "Cannot verify the bundle revocation store");
         BundleRefusal::Store("Cannot verify the bundle revocation store".into())
     })
+}
+
+/// The same list for whoever asks many times a minute. It is read and checked
+/// again when its file is another one than before: each change writes a new file.
+pub(crate) fn current_revocations(dir: &Path) -> Result<Arc<RevocationSet>, BundleRefusal> {
+    type Read = BTreeMap<PathBuf, (FileMark, Arc<RevocationSet>)>;
+    static READ: Mutex<Read> = Mutex::new(BTreeMap::new());
+    // The mark comes first. A file that is replaced meanwhile has another one next time.
+    let mark = file_mark(&dir.join(FILE));
+    let key = crate::auth_state_files::home_key(dir);
+    let known = || READ.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((before, set)) = known().get(&key) {
+        if mark.is_some() && *before == mark {
+            return Ok(set.clone());
+        }
+    }
+    let set = Arc::new(load_revocations(dir)?);
+    if mark.is_some() {
+        known().insert(key, (mark, set.clone()));
+    }
+    Ok(set)
+}
+
+type FileMark = Option<(u64, u64, SystemTime)>;
+
+fn file_mark(path: &Path) -> FileMark {
+    let is = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let file = std::os::unix::fs::MetadataExt::ino(&is);
+    #[cfg(not(unix))]
+    let file = 0;
+    Some((file, is.len(), is.modified().ok()?))
 }
 
 /// Callers that ingest remote notices must first select publishers trusted

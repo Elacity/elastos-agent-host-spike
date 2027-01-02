@@ -1,6 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
+use flate2::{write::GzEncoder, Compression};
 use sha2::{Digest, Sha256};
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -67,10 +69,73 @@ fn toolchain_gcc_ld() -> Option<PathBuf> {
     }
 }
 
+/// The static program for Intel Linux is close to the 200 MiB that the updaters
+/// of all released Homes take. Its table of addresses has five million bytes, and
+/// GNU ld packs it to a hundredth. The start code of Rust's musl unpacks it; one
+/// that loads the musl of the computer could meet an older one that does not. A
+/// GNU ld that does not know the word leaves the table as it is, and says so.
+fn pack_the_table_of_addresses() {
+    let is = |key: &str, want: &str| env::var(key).as_deref() == Ok(want);
+    if is("CARGO_CFG_TARGET_ARCH", "x86_64") && is("CARGO_CFG_TARGET_ENV", "musl") && is_static() {
+        println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+    }
+}
+
+/// Cargo does not name `crt-static` among the features of musl, although programs
+/// for musl are static unless the flags of the build say otherwise.
+fn is_static() -> bool {
+    let told = |key: &str| env::var(key).unwrap_or_default();
+    let features = told("CARGO_CFG_TARGET_FEATURE");
+    features.split(',').any(|feature| feature == "crt-static")
+        || (told("CARGO_CFG_TARGET_ENV") == "musl"
+            && !told("CARGO_ENCODED_RUSTFLAGS").contains("-crt-static"))
+}
+
+/// The connection module that this program brings, or nothing. Its library is
+/// built first, for the same system, by `build_direct_line` in
+/// `scripts/publish-release.sh`; the signature of the program covers it.
+fn direct_line() {
+    println!("cargo:rerun-if-env-changed=ELASTOS_DIRECT_LINE_LIBRARY");
+    let library = env::var_os("ELASTOS_DIRECT_LINE_LIBRARY").map(PathBuf::from);
+    let bytes = library.map_or_else(Vec::new, |path| {
+        println!("cargo:rerun-if-changed={}", path.display());
+        assert!(
+            !is_static(),
+            "a static program cannot load a connection module; build it without one"
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("Cannot read {}: {e}", path.display()))
+    });
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    std::fs::write(out.join("direct-line"), bytes).expect("write the connection module");
+}
+
+// A source build can use a separate worker. A release carries its own copy
+// for a preview on a computer without an installed Home. It is packed: every
+// updater that people have refuses a program over 200 MiB.
+fn preview_worker() -> std::io::Result<()> {
+    println!("cargo:rerun-if-env-changed=ELASTOS_PREVIEW_WORKER");
+    let out =
+        PathBuf::from(env::var("OUT_DIR").map_err(std::io::Error::other)?).join("preview-worker");
+    if let Some(path) = env::var_os("ELASTOS_PREVIEW_WORKER").map(PathBuf::from) {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = std::fs::read(path)?;
+        assert!(!bytes.is_empty(), "empty preview worker");
+        let mut packed = GzEncoder::new(std::fs::File::create(out)?, Compression::default());
+        packed.write_all(&bytes)?;
+        packed.finish()?.sync_all()
+    } else {
+        std::fs::write(out, [])
+    }
+}
+
 fn main() {
+    preview_worker().unwrap_or_else(|err| panic!("Cannot embed the preview worker: {err}"));
     let_arm_linux_debug_programs_link();
+    pack_the_table_of_addresses();
+    direct_line();
     loader_digest("HOME_FRAME", "../../../capsules/home/browser/home-frame.js");
     loader_digest("DEV_SHELL", "src/dev_loader/dev-shell.js");
+    loader_digest("DEV_WORDS", "src/dev_loader/words.js");
     println!("cargo:rerun-if-env-changed=ELASTOS_RELEASE_RELAY_URL");
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
     let pin_file =

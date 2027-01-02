@@ -17,6 +17,12 @@ pub(crate) use session_cookies::{
     home_session_clear_cookie_header, home_session_cookie_header_for_token,
 };
 
+/// Whom a request names, for what is no right.
+#[path = "gateway_home_signed_in.rs"]
+mod signed_in;
+pub(in crate::api) use signed_in::signed_in_person;
+pub(super) use signed_in::signed_principals;
+
 const HOME_LAUNCH_TOKEN_SCHEMA: &str = "elastos.home.launch-token/v4";
 const HOME_LAUNCH_CONTEXT_SCHEMA: &str = "elastos.runtime.browser-launch/v1";
 pub(super) const GATEWAY_AGENT_REFUSAL: &str =
@@ -247,6 +253,25 @@ impl RuntimeWalletAuthority {
         &self.root
     }
 
+    /// For what Home itself asks of Wallet for the person of this page.
+    pub(in crate::api) fn of_home(context: &HomeLaunchTokenContext) -> anyhow::Result<Self> {
+        let grant = context.grant_id().to_string();
+        let verified = VerifiedWalletInvocationContext::new(
+            context.principal_id().to_string(),
+            context.session_id().to_string(),
+            context.proof_binding_id().map(ToString::to_string),
+            grant.clone(),
+            HOME_CAPSULE_ID.to_string(),
+            grant,
+        )
+        .map_err(|err| anyhow::anyhow!("invalid verified Wallet authority: {err}"))?;
+        Ok(Self {
+            context: verified,
+            root: context.root().clone(),
+            principal_did: context.principal_did.clone(),
+        })
+    }
+
     pub(in crate::api) fn home_launch_context(&self) -> HomeLaunchTokenContext {
         HomeLaunchTokenContext::resolved(
             self.root().clone(),
@@ -294,6 +319,9 @@ impl RuntimeWalletAuthority {
 #[derive(Clone, Copy)]
 enum HomeLaunchOriginPolicy {
     Browser,
+    /// The screen of an app, which Home draws: in a page of its own, which has
+    /// no origin, or in Home's own page.
+    DrawnByHome,
     InternalShell,
 }
 
@@ -323,13 +351,13 @@ pub(in crate::api) fn legacy_session_cookie_token(
     )
     .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
     payload.principal_did = None;
-    let (signing_key, _) = elastos_identity::load_or_create_did(data_dir)?;
+    let signing_key = elastos_identity::runtime_signer(data_dir)?.for_person(&payload.principal_id);
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+    let (signature, signer_did) = crate::crypto::sign_in_domain(
         &signing_key,
         HOME_LAUNCH_TOKEN_DOMAIN,
         canonical.as_bytes(),
-    );
+    )?;
     let envelope = HomeLaunchTokenEnvelope {
         payload,
         signature,
@@ -374,173 +402,20 @@ fn home_launch_cookie_header(
 
 type SessionGrant = elastos_runtime::auth::AuthSessionGrantV1;
 
-const DEVICE_GRANT_FILE: &str = "ElastOS/System/device-launch-grant.json";
-#[cfg(unix)]
-const DEVICE_GRANT_MAX_BYTES: u64 = 4096;
-static DEVICE_LAUNCH_GRANT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn device_grant_reason(reason: &str) -> anyhow::Error {
-    anyhow::anyhow!("device launch grant {DEVICE_GRANT_FILE} is {reason}")
-}
-
-fn device_launch_grant_path(dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-    elastos_common::localhost::rooted_localhost_fs_path(dir, DEVICE_GRANT_FILE)
-        .ok_or_else(|| anyhow::anyhow!("device grant path escaped its Home"))
-}
-
-fn read_device_launch_grant(dir: &std::path::Path) -> anyhow::Result<Option<SessionGrant>> {
-    let Some(bytes) = read_device_grant_bytes(&device_launch_grant_path(dir)?)? else {
-        return Ok(None);
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| device_grant_reason("corrupt"))
-}
-
-#[cfg(unix)]
-fn read_device_grant_bytes(path: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(device_grant_reason("unreadable")),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(device_grant_reason("a symlink"));
-    }
-    let uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != uid {
-        return Err(device_grant_reason("refused"));
-    }
-    if meta.len() > DEVICE_GRANT_MAX_BYTES {
-        return Err(device_grant_reason("oversized"));
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|_| device_grant_reason("unreadable"))?;
-    let held = file.metadata()?;
-    if !held.is_file() || held.uid() != uid || held.len() > DEVICE_GRANT_MAX_BYTES {
-        return Err(device_grant_reason("refused"));
-    }
-    let mut bytes = Vec::new();
-    file.take(DEVICE_GRANT_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
-}
-
-#[cfg(not(unix))]
-fn read_device_grant_bytes(_path: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
-    Err(device_grant_reason("unsupported on this platform"))
-}
-
-fn write_device_launch_grant(dir: &std::path::Path, grant: &SessionGrant) -> anyhow::Result<()> {
-    let path = device_launch_grant_path(dir)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("device grant has no folder"))?;
-    crate::auth_state_files::ensure_regular_auth_parent(dir, parent)?;
-    crate::auth_state_files::write_secret_json_atomic(&path, grant)
-}
-
-fn device_grant_is_for(grant: &SessionGrant, principal_id: &str) -> bool {
-    grant.schema == SessionGrant::SCHEMA
-        && grant.principal_id == principal_id
-        && grant.proof_binding_id.is_empty()
-        && grant.apps == [HOME_CAPSULE_ID.to_string(), HOME_CLI_SHELL_ID.to_string()]
-        && valid_local_authority_id(&grant.session_id, "local:")
-        && valid_local_authority_id(&grant.grant_id, "grant:local:")
-}
-
-#[cfg(unix)]
-fn lock_device_launch_grant(dir: &std::path::Path) -> anyhow::Result<crate::host_lock::FileLock> {
-    let path = device_launch_grant_path(dir)?;
-    let lock_path = path.with_file_name("device-launch-grant.json.lock");
-    let parent = lock_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("device grant lock has no folder"))?;
-    crate::auth_state_files::ensure_regular_auth_parent(dir, parent)?;
-    let file = crate::auth_state_files::open_regular_lock_file(&lock_path, "device launch grant")?;
-    crate::host_lock::FileLock::exclusive(file)
-        .map_err(|err| anyhow::anyhow!("failed to lock device launch grant: {err}"))
-}
-
-fn with_device_grant_lock<T>(
-    dir: &std::path::Path,
-    operation: impl FnOnce(&std::path::Path) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let _held = DEVICE_LAUNCH_GRANT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let auth_dir = home_launch_auth_data_dir(dir);
-    // The mutex separates threads in this process. The file lock separates processes.
-    #[cfg(unix)]
-    let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
-    operation(&auth_dir)
-}
-
-/// Setup has committed. Verification checks the permanent setup marker
-/// independently of whether the retired file could be removed. The setup
-/// marker also closes verification if unlink fails.
-pub(in crate::api) fn retire_device_launch_grant(data_dir: &std::path::Path) {
-    let result = with_device_grant_lock(data_dir, |dir| {
-        match std::fs::remove_file(device_launch_grant_path(dir)?) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err.into()),
-        }
-    });
-    if result.is_err() {
-        tracing::warn!("Could not remove the retired device launch grant");
-    }
-}
-
-fn load_or_create_device_launch_grant(
-    dir: &std::path::Path,
-    principal_id: &str,
-    now: u64,
-) -> anyhow::Result<SessionGrant> {
-    let _held = DEVICE_LAUNCH_GRANT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let auth_dir = home_launch_auth_data_dir(dir);
-    // The mutex separates threads in this process. The file lock separates processes.
-    #[cfg(unix)]
-    let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
-    if crate::api::auth_gateway::owner_setup_completed(&auth_dir)? {
-        anyhow::bail!("This Home has an owner. Run `elastos home --cli-launch-token` and approve the request with your passkey.");
-    }
-    if let Some(stored) = read_device_launch_grant(&auth_dir)? {
-        if !device_grant_is_for(&stored, principal_id) {
-            return Err(device_grant_reason("foreign"));
-        }
-        if stored.expires_at > now {
-            return Ok(stored);
-        }
-    }
-    #[cfg(test)]
-    tests::pause_before_device_grant_create();
-    let grant = SessionGrant {
-        schema: SessionGrant::SCHEMA.to_string(),
-        grant_id: format!("grant:local:{}", uuid_like_token()),
-        session_id: format!("local:{}", uuid_like_token()),
-        principal_id: principal_id.to_string(),
-        principal_did: None,
-        proof_binding_id: String::new(),
-        issued_at: now,
-        expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
-        apps: vec![HOME_CAPSULE_ID.to_string(), HOME_CLI_SHELL_ID.to_string()],
-    };
-    write_device_launch_grant(&auth_dir, &grant)?;
-    Ok(grant)
-}
+/// The launch grant of the device itself.
+#[path = "gateway_home_device_grant.rs"]
+mod device_grant;
+pub(in crate::api) use device_grant::retire_device_launch_grant;
+#[cfg(all(test, unix))]
+use device_grant::{
+    device_launch_grant_path, write_device_launch_grant, DEVICE_GRANT_FILE, DEVICE_GRANT_MAX_BYTES,
+};
+use device_grant::{load_or_create_device_launch_grant, read_device_launch_grant};
 
 fn local_device_root(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<crate::auth::ResolvedPrincipalRoot> {
-    let (_signing_key, did) = elastos_identity::load_or_create_did(data_dir)?;
+    let did = elastos_identity::runtime_did(data_dir)?;
     let principal_id = elastos_runtime::auth::PrincipalId::device_did(&did)
         .as_str()
         .to_string();
@@ -902,7 +777,8 @@ fn issue_home_launch_token_at_with_identity(
         LaunchExpiry::Grant => bound.map_err(GrantLookup::into_error)?,
     };
     crate::auth::prepare_principal_root_lifecycle(data_dir)?;
-    let (signing_key, _did) = elastos_identity::load_or_create_did(data_dir)?;
+    let signing_key =
+        elastos_identity::runtime_signer(data_dir)?.for_person(context.principal_id());
     let payload = HomeLaunchTokenPayload {
         schema: HOME_LAUNCH_TOKEN_SCHEMA.to_string(),
         launch_id: previous_launch_id
@@ -1082,6 +958,24 @@ pub(crate) fn require_home_launch_token_context(
     require_home_launch_grant(data_dir, headers, expected_app).map(|required| required.context)
 }
 
+/// The launch of an app whose screen Home draws. The pages of apps have no
+/// origin, so what comes from Home's own address comes from Home's own page.
+/// Every other door still takes the launch of an app from the app's page alone.
+pub(super) fn require_drawn_app_launch_context(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    app: &str,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    require_home_launch_token_for_any_from_with_origin(
+        data_dir,
+        headers,
+        &[app],
+        None,
+        HomeLaunchOriginPolicy::DrawnByHome,
+    )
+    .map(|required| required.context)
+}
+
 pub(super) fn require_home_launch_grant(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
@@ -1108,7 +1002,7 @@ pub(crate) fn require_home_launch_token_for_any_context(
 /// The grant app named by a verified launch token. Proof-bound tokens and
 /// launch-bound tokens name `authority_actor`. A proofless unbound device
 /// token names `executable_actor`, matching issue and verify.
-pub(super) fn launch_token_grant_app<'a>(
+fn launch_token_grant_app<'a>(
     proof_binding_id: Option<&str>,
     launch_context: &'a HomeLaunchContext,
 ) -> &'a str {
@@ -1472,6 +1366,38 @@ pub(in crate::api) fn verify_frame_principal(
     Ok(launch.context.principal_id().to_owned())
 }
 
+/// Whose larger screen a page may show: the person and the app of a launch
+/// that Home signed for that app, while the sign-in behind it lasts.
+pub(in crate::api) fn verify_screen_launch(
+    data_dir: &std::path::Path,
+    token: &str,
+    app: &str,
+) -> anyhow::Result<crate::api::handlers::attach::ScreenViewer> {
+    verify_screen_window(data_dir, token, app).map(|(viewer, _)| viewer)
+}
+
+/// The same, with the identity of that one launch.
+pub(in crate::api) fn verify_screen_window(
+    data_dir: &std::path::Path,
+    token: &str,
+    app: &str,
+) -> anyhow::Result<(crate::api::handlers::attach::ScreenViewer, String)> {
+    if app == HOME_CAPSULE_ID || is_trusted_home_shell_id(app) {
+        anyhow::bail!("Home has no app screen");
+    }
+    let launch = require_carried_home_launch_token(data_dir, token, &[app])?;
+    refuse_agent_principal(&launch.context)?;
+    if let Some(reason) = home_frame_binding_refusal(data_dir, &launch.context) {
+        anyhow::bail!(reason);
+    }
+    let viewer = crate::api::handlers::attach::ScreenViewer {
+        principal: launch.context.principal_id().to_owned(),
+        app: app.to_owned(),
+        sign_in: launch.context.session_id().to_owned(),
+    };
+    Ok((viewer, launch.launch_id))
+}
+
 /// Forward only the Home token selected by browser admission. If both
 /// credentials are present, admission verifies both and prefers the cookie.
 /// After that admission the cookie wins over an older header from the same
@@ -1510,10 +1436,7 @@ pub(crate) fn require_home_page_or_cli_launch_context(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
-    let context = if headers.contains_key("origin")
-        || headers.contains_key("referer")
-        || headers.contains_key("sec-fetch-site")
-    {
+    let context = if !from_terminal(headers) {
         require_home_page_launch_request(headers)?;
         require_home_token_context(data_dir, headers)?
     } else {
@@ -1536,11 +1459,30 @@ pub(crate) fn require_home_page_or_cli_launch_context(
     Ok(context)
 }
 
+/// Whether the owner behind this request used the passkey after Home was last
+/// closed: at the sign-in of the page, or at the approval of the terminal's
+/// command. `context` is what admitted the request.
+#[cfg(unix)]
+pub(in crate::api) fn passkey_since_closed(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    context: &HomeLaunchTokenContext,
+) -> bool {
+    let confirmed = if from_terminal(headers) {
+        home_launch_token_header(headers)
+    } else {
+        Some(context.session_id().to_owned())
+    };
+    confirmed.is_some_and(|what| crate::home_key_custody::passkey_since_closed(data_dir, &what))
+}
+
 /// The actor of a terminal grant for one app change. No other route lists it,
 /// so this grant cannot open an app, lock Home or reach a wallet.
 pub(super) const APP_CHANGE_ACTOR: &str = "home-app-change";
 
-pub(super) fn from_terminal(headers: &HeaderMap) -> bool {
+/// Whether a program asks, such as a terminal, and no page of a browser. Only
+/// this place decides it, so a door and the check behind it always agree.
+pub(in crate::api) fn from_terminal(headers: &HeaderMap) -> bool {
     ["origin", "referer", "sec-fetch-site"]
         .iter()
         .all(|name| !headers.contains_key(*name))
@@ -1567,6 +1509,31 @@ pub(super) fn require_app_change_grant(
     }
     require_resident_owner(data_dir, &required.context)?;
     Ok(required.context)
+}
+
+/// The actor of a terminal grant for one command about Home's keys. Only the
+/// doors of those commands take it.
+pub(super) const KEY_COMMAND_ACTOR: &str = "home-key-command";
+
+/// A live terminal grant for one command about Home's keys, still held by a
+/// Home owner, and what it names.
+#[cfg(unix)]
+pub(super) fn require_key_command_grant(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+) -> anyhow::Result<(HomeLaunchTokenContext, String)> {
+    let required = require_home_launch_token_for_any_from_with_origin(
+        data_dir,
+        headers,
+        &[KEY_COMMAND_ACTOR],
+        None,
+        HomeLaunchOriginPolicy::InternalShell,
+    )?;
+    if required.launch_context.authority_actor != HOME_CAPSULE_ID {
+        anyhow::bail!("home_cli_launch_grant_mismatch");
+    }
+    require_resident_owner(data_dir, &required.context)?;
+    Ok((required.context, required.launch_context.selected_resource))
 }
 
 /// Identify the verified projection before Home's general wallet authority
@@ -1669,14 +1636,30 @@ fn require_signed_browser_launch(
 }
 
 fn presented_launch_origin_policy(headers: &HeaderMap) -> HomeLaunchOriginPolicy {
-    if headers.contains_key("origin")
-        || headers.contains_key("referer")
-        || headers.contains_key("sec-fetch-site")
-    {
-        HomeLaunchOriginPolicy::Browser
-    } else {
+    if from_terminal(headers) {
         HomeLaunchOriginPolicy::InternalShell
+    } else {
+        HomeLaunchOriginPolicy::Browser
     }
+}
+
+/// The app whose screen this path is a part of, for Home's own code that draws
+/// it. The handler of the route compares the launch with the same name.
+fn drawn_app(path: &str) -> Option<&str> {
+    match path {
+        "/api/apps/browser/picture" => return Some("browser"),
+        // The window of Library reads the file that a person gives to a website.
+        "/api/provider/object/download/raw" => return Some("library"),
+        _ => {}
+    }
+    let (app, part) = path.strip_prefix("/api/apps/")?.split_once("/screen/")?;
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    (plain(app) && plain(part)).then_some(app)
 }
 
 /// Verify a launch before body extraction. The handler retains its actor gate.
@@ -1702,25 +1685,30 @@ pub(super) fn require_gateway_launch_for(
             path,
             "/api/home/apps/install"
                 | "/api/home/apps/remove"
+                | "/api/home/services/remove"
                 | "/api/home/provider-bundles/uninstall"
         )
     {
         // The route compares the grant with the change it is asked to make.
         return require_app_change_grant(data_dir, headers, None).map(|_| ());
     }
+    if let Some(app) = drawn_app(path) {
+        let context = require_drawn_app_launch_context(data_dir, headers, app)?;
+        return refuse_agent_principal(&context);
+    }
     match launch_read_page(path) {
         Some(page) => require_launch_bound_token(data_dir, headers, page, false).map(|_| ()),
-        None => require_gateway_launch(data_dir, headers),
+        None => require_gateway_launch(data_dir, headers).map(|_| ()),
     }
 }
 
 pub(super) fn require_gateway_launch(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HomeLaunchTokenContext> {
     if let Ok(context) = require_home_token_context(data_dir, headers) {
         refuse_agent_principal(&context)?;
-        return Ok(());
+        return Ok(context);
     }
     let token = single_home_launch_token_header(headers)?
         .ok_or_else(|| anyhow::anyhow!("missing launch token"))?;
@@ -1738,6 +1726,7 @@ pub(super) fn require_gateway_launch(
     if (actor == "home-cli" && launch.selected_resource == "home-launch")
         || actor == "home-shell"
         || actor == APP_CHANGE_ACTOR
+        || actor == KEY_COMMAND_ACTOR
     {
         anyhow::bail!("home_launch_grant_scope_mismatch");
     }
@@ -1748,7 +1737,8 @@ pub(super) fn require_gateway_launch(
         None,
         presented_launch_origin_policy(headers),
     )?;
-    refuse_agent_principal(&required.context)
+    refuse_agent_principal(&required.context)?;
+    Ok(required.context)
 }
 
 /// Refuse a token whose resolved principal is an Agent. Both success paths of
@@ -2036,7 +2026,24 @@ fn require_home_launch_token_for_any_from_expected_did(
         {
             require_exact_home_browser_origin(headers)?
         }
-        HomeLaunchOriginPolicy::Browser => require_capsule_browser_origin(headers)?,
+        HomeLaunchOriginPolicy::DrawnByHome
+            if single_browser_header(headers, axum::http::header::ORIGIN.as_str())?
+                != Some("null") =>
+        {
+            require_exact_home_browser_origin(headers)?
+        }
+        // Home draws its page for System in its own page, and the page of an
+        // app has no address: what comes with Home's address comes from Home.
+        HomeLaunchOriginPolicy::Browser
+            if required.launch_context.executable_actor == SYSTEM_CAPSULE_ID
+                && single_browser_header(headers, axum::http::header::ORIGIN.as_str())?
+                    != Some("null") =>
+        {
+            require_exact_home_browser_origin(headers)?
+        }
+        HomeLaunchOriginPolicy::Browser | HomeLaunchOriginPolicy::DrawnByHome => {
+            require_capsule_browser_origin(headers)?
+        }
         HomeLaunchOriginPolicy::InternalShell => require_internal_shell_origin(headers)?,
     }
     Ok(required)
@@ -2459,44 +2466,10 @@ fn require_exact_home_browser_origin(headers: &HeaderMap) -> anyhow::Result<()> 
 }
 
 fn require_internal_shell_origin(headers: &HeaderMap) -> anyhow::Result<()> {
-    if headers.contains_key(axum::http::header::ORIGIN)
-        || headers.contains_key(axum::http::header::REFERER)
-        || headers.contains_key("sec-fetch-site")
-    {
+    if !from_terminal(headers) {
         anyhow::bail!("internal launch transfer must not carry browser provenance");
     }
     Ok(())
-}
-
-/// The people named by the signed Home tokens a request carries. The route
-/// still decides whether a token is good for it. A token signed by anyone else
-/// names nobody here, and no route takes it.
-pub(super) fn signed_principals(data_dir: &std::path::Path, headers: &HeaderMap) -> Vec<String> {
-    let Some(did) = load_existing_gateway_runtime_did(data_dir) else {
-        return Vec::new();
-    };
-    let cookie = held_home_session_cookie_name(headers)
-        .and_then(|name| single_cookie_value(headers, &name))
-        .ok()
-        .flatten();
-    let header = headers
-        .get_all("x-elastos-home-token")
-        .iter()
-        .filter_map(|value| Some(value.to_str().ok()?.trim().to_owned()));
-    header
-        .chain(cookie)
-        .filter_map(|token| {
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(token)
-                .ok()?;
-            let (_, token) = crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(
-                &bytes,
-                std::slice::from_ref(&did),
-            )
-            .ok()?;
-            Some(token["payload"]["principal_id"].as_str()?.to_owned())
-        })
-        .collect()
 }
 
 fn single_home_launch_token_header(headers: &HeaderMap) -> anyhow::Result<Option<String>> {
@@ -3300,6 +3273,16 @@ mod tests {
         valid.insert("host", "localhost:61180".parse().unwrap());
         valid.insert("origin", "null".parse().unwrap());
         require_home_launch_token(data_dir.path(), &valid, "browser").unwrap();
+        // A browser says this of every request of an app's page, because the page
+        // has no origin. A page of a website can say the same, so what counts is
+        // the launch, which only the app's page has.
+        valid.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        require_home_launch_token(data_dir.path(), &valid, "browser").unwrap();
+        let mut no_launch = valid.clone();
+        no_launch.remove("x-elastos-home-token");
+        require_home_launch_token(data_dir.path(), &no_launch, "browser").unwrap_err();
+        require_home_launch_token(data_dir.path(), &valid, "library").unwrap_err();
+        valid.remove("sec-fetch-site");
 
         let mut stolen = valid.clone();
         stolen.insert("origin", "https://evil.example".parse().unwrap());
@@ -5340,9 +5323,6 @@ mod tests {
         let pause = tempfile::tempdir().unwrap();
         let principal = device_principal(dir.path());
         let now = now_ts();
-        // The auth folder is created once here. Two callers resolving it together
-        // both try to create ElastOS/System/Auth, and one gets "File exists".
-        crate::auth::ResolvedPrincipalRoot::resolve(dir.path(), dir.path(), &principal).unwrap();
         let seeded = load_or_create_device_launch_grant(dir.path(), &principal, now).unwrap();
         let auth = home_launch_auth_data_dir(dir.path());
         let mut stored = read_device_launch_grant(&auth).unwrap().unwrap();

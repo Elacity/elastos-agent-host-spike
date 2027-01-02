@@ -3,9 +3,10 @@
 // other app is a plain stand-in page.
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer } from "./home-desk-server.mjs";
 import { extname } from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "../product-smoke-browser.mjs";
+import { appAndFile, appRoute, pageFile } from "./app-page-folder.mjs";
 
 const TYPES = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
   ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp", ".woff2": "font/woff2" };
@@ -46,6 +47,7 @@ export async function pressSeen(button, options) {
 /** Puts the pointer on a button and comes back once the button has heard of it. */
 export async function pointerSeen(button, { timeout = 30_000 } = {}) {
   const until = performance.now() + timeout;
+  let why;
   for (let step = 0; ; step += 1) {
     const at = await button.evaluate((node, first) => {
       if (first || node.heard === undefined) {
@@ -56,8 +58,13 @@ export async function pointerSeen(button, { timeout = 30_000 } = {}) {
       return node.heard ? null : { x: width / 2, y: height / 2 };
     }, step === 0);
     if (!at) break;
-    if (performance.now() > until) throw new Error(`the pointer never reached ${button}`);
-    await button.hover({ position: { x: at.x + (step % 2), y: at.y } });
+    const left = until - performance.now();
+    if (left <= 0) throw new Error(`the pointer never reached ${button}`, { cause: why });
+    // What has no size yet has no middle. And it is measured anew when half the time is over: it may have another one by
+    // then. Not sooner, because a page behind another draws only now and then.
+    if (!at.x) { await new Promise((again) => setTimeout(again, 20)); continue; }
+    await button.hover({ position: { x: at.x + (step % 2), y: at.y }, timeout: Math.max(left / 2, Math.min(left, 500)) })
+      .catch((error) => { if (error.name !== "TimeoutError") throw error; why = error; });
   }
 }
 
@@ -80,8 +87,8 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
     authority: { signed_in: true, principal_id: PRINCIPAL, session_id: "session", proof_binding_id: "binding", wallet_connected: false },
     browser_state: { schema: "elastos.home.browser-state/v1", principal_id: PRINCIPAL, localhost_root: USER,
       ...(home.layout ? { layout: home.layout } : {}), recent_targets: [], session: null },
-    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-gui", candidates: [{ name: "home-gui", title: "Desktop",
-      description: "", route: "/apps/home-gui/", role: "shell", trust_state: "trusted", launchable: true }] },
+    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-desk", candidates: [{ name: "home-desk", title: "Desktop",
+      description: "", route: "/apps/home/gui/", role: "shell", trust_state: "trusted", launchable: true }] },
     appearance: { schema: "elastos.home.appearance/v1", revision: 0, theme: "dark", accent: "blue", accent_custom: "#4f7fff",
       dock_auto_hide: false, sounds: false, focus_mode: false, background_image_url: null, background_overlay_enabled: true,
       background_overlay_opacity: 0.55 },
@@ -92,7 +99,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
       { ...libraryItem("Trash", "inode/directory", { uri: `${USER}/.Trash` }), capabilities: ["open", "properties"],
         metadata: { system_kind: "trash", empty: home.trash.empty } },
     ] },
-    targets: Object.entries(titles).map(([target, title]) => ({ target, title, description: "", route: `/apps/${target}/`,
+    targets: Object.entries(titles).map(([target, title]) => ({ target, title, description: "", route: appRoute(target),
       attach_kind: "iframe", role: target === "documents" ? "viewer" : "app", target_kind: "app", icon: icon(target) })),
   });
 
@@ -144,7 +151,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
     "/api/apps/home/events": { schema: "elastos.home.events/v1", events: [], cursor: "" },
   };
   const server = createServer(async (request, response) => {
-    const { pathname } = new URL(request.url, "http://fixture");
+    const url = new URL(request.url, "http://fixture"), { pathname } = url;
     try {
       if (request.method === "OPTIONS") return response.writeHead(204, cors).end();
       if (pathname.startsWith("/api/provider/object/")) {
@@ -165,20 +172,20 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
             launch_status: "failed", launch_detail: "documents launch requires a selected document" });
         }
         return json(response, 200, { target, attach_kind: "iframe", title: titles[target] || "Desktop", capsule_id: target,
-          launch_status: "launched", route: `/apps/${target}/?${new URLSearchParams(query)}#home_token=${target}-token-${home.launches.length}` });
+          launch_status: "launched", route: `${appRoute(target, query)}#home_token=${target}-token-${home.launches.length}` });
       }
       if (api[pathname]) return json(response, 200, api[pathname]);
       if (pathname.startsWith("/api/")) return json(response, 404, { error: "not in this fixture" });
-      const [, app, name] = /^\/apps\/([a-z0-9-]+)\/(.*)$/.exec(decodeURIComponent(pathname)) || [];
+      const [app, name] = appAndFile(url).map(decodeURIComponent);
       const real = ["home", "home-gui", "library"].includes(app);
       if (app && !real && !name) {
         return response.writeHead(200, { ...cors, "content-type": "text/html; charset=utf-8" })
           .end(home.standIns[app] || `<!doctype html><title>${app}</title><h1>${titles[app] || app}</h1><textarea aria-label="Text"></textarea>`);
       }
-      const file = app && !name.includes("..") && [`${app}/browser/${name || "index.html"}`, `${app}/${name}`]
+      const file = app && !name.includes("..") && [`../${pageFile(app, name)}`, `${app}/${name}`]
         .map((path) => new URL(path, capsules)).find((path) => existsSync(path));
       if (!file) return response.writeHead(404, cors).end();
-      response.writeHead(200, { ...cors, "content-type": TYPES[extname(file.pathname)] || "application/octet-stream" })
+      response.writeHead(200, { ...cors, "content-type": TYPES[extname(name || "index.html")] || "application/octet-stream" })
         .end(await readFile(file));
     } catch (error) {
       home.errors.push(String(error?.stack || error));
@@ -197,7 +204,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
     const page = await context.newPage();
     page.on("pageerror", (error) => home.errors.push(String(error?.stack || error)));
     await page.goto(`http://127.0.0.1:${server.address().port}/apps/home/`);
-    await page.waitForFunction(() => document.querySelector("#active-shell-frame")?.src.includes("/apps/home-gui/"));
+    await page.waitForFunction(() => document.querySelector("#active-shell-frame")?.src.includes("/apps/home/gui/"));
     const desktop = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
     // The frame may still have no page at all.
     await desktop.waitForFunction(() => document.body?.dataset.homeStatus === "ready");

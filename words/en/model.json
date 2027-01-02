@@ -1,0 +1,21 @@
+{
+  "model.hosted_external_https_is_paused": "Hosted external HTTPS is paused.",
+  "model.not_enough_memory_for_this_model_it_needs_the": "Not enough memory for this model: it needs {the_true} GB and {the_false} GB is available. Close other apps, then try again.",
+  "model.not_enough_memory_for_this_model_your_mac": "Not enough memory for this model: your Mac reports critically low memory. Close other apps, then try again.",
+  "model.your_mac_ran_critically_low_on_memory_so_the": "Your Mac ran critically low on memory, so the model was stopped. Close other apps, then try again.",
+  "model.the_local_model_engine_could_not_start_check": "The local model engine could not start. Check its installation and try again.",
+  "model.home_could_not_confirm_that_the_previous_model": "Home could not confirm that the previous model stopped. Wait a moment, then ask again.",
+  "model.model_run_was_cancelled": "Model run was cancelled.",
+  "model.this_home_does_not_allow_web_access_for_this": "This Home does not allow web access for this service. The Home owner can allow it in System > Models > Web access.",
+  "model.hosted_access_ended_during_this_reply_approve": "Hosted access ended during this reply. Approve the new request in Inbox to use it again.",
+  "model.hosted_access_is_waiting_for_approval_in": "Hosted access is waiting for approval in Inbox.",
+  "model.hosted_access_was_denied_in_inbox": "Hosted access was denied in Inbox.",
+  "model.hosted_access_ended_approve_the_new_request": "Hosted access ended. Approve the new request in Inbox to use it again.",
+  "model.runtime_refused_the_hosted_request_before": "Runtime refused the hosted request before provider dispatch.",
+  "model.home_keeps_too_many_answers_at_the_moment": "Home keeps too many answers at the moment. Try again later.",
+  "model.model_history_was_recovered_the_previous": "Model history was recovered. The previous outcome is unknown.",
+  "model.home_has_to_put_away_answers_of_an_earlier": "Home has to put away answers of an earlier version first. In This Home > Models, remove the models on this Home, then get them again.",
+  "model.model_is_busy": "Model is busy.",
+  "model.this_linux_keeps_a_model_from_starting_an": "This Linux keeps a model from starting. An admin of this computer has to allow unprivileged user namespaces in the settings of this Linux.",
+  "model.this_online_model_has_sent_all_the_requests": "This online model has sent all the requests its owner allows in a day. The Home owner can allow more in System > Models."
+}

@@ -1,0 +1,2 @@
+delta = 15
+reason = "The engine on Linux chooses its processor library itself: launch enters the engine's private library folder (4 lines), its system call list allows getcwd and close-on-exec for that look (9), and only libraries that the system lets run are put there (2)."

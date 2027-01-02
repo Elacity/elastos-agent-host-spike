@@ -16,18 +16,18 @@ function fixtureWindow(location) {
   });
 }
 globalThis.window = fixtureWindow({ href: "http://home.invalid/apps/assistant/", hash: "#home_token=fixture" });
-const live = await import("../capsules/assistant/browser/agent-live.js");
-const { turnStoreGet, cheapTurnSnapshot } = await import("../capsules/assistant/browser/agent-context.js");
-const { recoverStalePersistedTurn } = await import("../capsules/assistant/browser/agent-stream-qos.js");
-const controller = await import("../capsules/assistant/browser/agent-stream.js");
-const workspace = await import("../capsules/assistant/browser/agent-workspace.js");
-const sessions = await import("../capsules/assistant/browser/agent-sessions.js");
+const live = await import("../scripts/fixtures/former-pages/assistant/browser/agent-live.js");
+const { turnStoreGet, cheapTurnSnapshot } = await import("../scripts/fixtures/former-pages/assistant/browser/agent-context.js");
+const { recoverStalePersistedTurn } = await import("../scripts/fixtures/former-pages/assistant/browser/agent-stream-qos.js");
+const controller = await import("../scripts/fixtures/former-pages/assistant/browser/agent-stream.js");
+const workspace = await import("../scripts/fixtures/former-pages/assistant/browser/agent-workspace.js");
+const sessions = await import("../scripts/fixtures/former-pages/assistant/browser/agent-sessions.js");
 const defer = () => { let resolve, reject; const promise = new Promise((r, e) => { resolve = r; reject = e; }); return { promise, resolve, reject }; };
 const terminal = (kind) => ({ events: [{ sequence: 1, kind, terminal: true, data: kind === "output" ? { schema: "elastos.model.output.text/v1", text: "Done" } : {} }], next_cursor: 1, has_more: false });
 const fixtureContext = { context_window_tokens: 4096, max_output_tokens: 1024 };
 
 test("new model request IDs capture a bounded clock and cryptographic nonce", async () => {
-  const { newModelRequestId } = await import("../capsules/assistant/browser/model-contract.js");
+  const { newModelRequestId } = await import("../scripts/fixtures/former-pages/assistant/browser/model-contract.js");
   let nonceCalls = 0;
   assert.equal(newModelRequestId(1234, { randomUUID: () => { nonceCalls++; return "fixture-uuid"; } }), "model-v1:1234:fixture-uuid");
   assert.equal(nonceCalls, 1);
@@ -559,7 +559,7 @@ test("default instruction is saved as empty; the alpha.24 default migrates and c
 });
 
 test("nested Agent Models intent registers top Home with exact origin and leaves draft alone", async () => {
-  const { openModelsFromAgent } = await import("../capsules/assistant/browser/harness-host.js");
+  const { openModelsFromAgent } = await import("../scripts/fixtures/former-pages/assistant/browser/harness-host.js");
   const prior = { href: window.location.href, top: window.top };
   const messages = [];
   window.top = { postMessage: (message, origin) => messages.push({ message, origin }) };
@@ -576,7 +576,7 @@ test("nested Agent Models intent registers top Home with exact origin and leaves
 });
 
 test("nested Agent Settings intent opens System models with exact origin", async () => {
-  const { openAiProviderSettingsFromAgent } = await import("../capsules/assistant/browser/harness-host.js");
+  const { openAiProviderSettingsFromAgent } = await import("../scripts/fixtures/former-pages/assistant/browser/harness-host.js");
   const prior = { href: window.location.href, top: window.top };
   const messages = [];
   window.top = { postMessage: (message, origin) => messages.push({ message, origin }) };
@@ -590,7 +590,7 @@ test("nested Agent Settings intent opens System models with exact origin", async
 });
 
 test("an Assistant link asks Home GUI for Browser first and Home's link prompt only for that same link", async () => {
-  const { openWebLink, openWebLinkThroughHomePrompt } = await import("../capsules/assistant/browser/harness-host.js");
+  const { openWebLink, openWebLinkThroughHomePrompt } = await import("../scripts/fixtures/former-pages/assistant/browser/harness-host.js");
   const prior = { href: window.location.href, top: window.top, parent: window.parent };
   const toParent = [], toTop = [];
   window.parent = { postMessage: (message, origin) => toParent.push({ message, origin }) };
@@ -789,6 +789,80 @@ test("an attached poll at cursor 7 settles from a retained terminal event", asyn
   assert.equal(calls.filter((c) => c.op === "runs_events").length, 1);
 });
 
+test("words are shown before Home has them on record, and none is lost or shown twice", async () => {
+  const at = (sequence, text) => ({ sequence, kind: "text_delta", data: { text } });
+  const looks = [
+    { events: [at(1, "One ")], next_cursor: 1 },
+    { events: [], next_cursor: 1, live_text: "two " },
+    { events: [], next_cursor: 1, live_text: "two three " },
+    { events: [], next_cursor: 1, live_text: "two three " },
+    // The record repeats the live words. Its first event can end in the middle of them.
+    { events: [at(2, "two th"), at(3, "ree four ")], next_cursor: 3 },
+    { events: [], next_cursor: 3, live_text: "five " },
+    // A page that ends inside the live words, and the rest with the next one.
+    { events: [at(4, "fi")], next_cursor: 4, has_more: true, live_text: "not here" },
+    { events: [at(5, "ve six.")], next_cursor: 5 },
+    { events: [{ sequence: 6, kind: "output", terminal: true, data: { schema: "elastos.model.output.text/v1", text: "One two three four five six." } }], next_cursor: 6 },
+  ];
+  globalThis.fetch = async (url) => {
+    const op = new URL(url).pathname.split("/").pop();
+    const data = op === "offers_list" ? { offers: [{ id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext }] }
+      : op === "runs_create" ? { run_id: "run-live", sequence_cursor: 0 } : op === "runs_events" ? { has_more: false, ...looks.shift() } : {};
+    return { ok: true, json: async () => data };
+  };
+  await live.probeLiveInference({ force: true });
+  const shown = [];
+  const result = await live.streamChatViaContract([{ role: "user", content: "fixture" }], { onDelta: ({ contentDelta }) => shown.push(contentDelta) });
+  assert.equal(result.turnManifest.state, "completed");
+  assert.deepEqual(shown, ["One ", "two ", "three ", "four ", "five ", "six."]);
+});
+
+test("an answer goes on after Home could not be reached for a moment, and the page says so meanwhile", async t => {
+  const page = (sequence, kind, data) => ({ events: [{ sequence, kind, data, terminal: kind === "output" }], next_cursor: sequence, has_more: false });
+  const answers = [page(1, "text_delta", { text: "One " }), "away", "broken", 502, "late", page(2, "text_delta", { text: "two." }),
+    page(3, "output", { schema: "elastos.model.output.text/v1", text: "One two." })];
+  const asked = [];
+  const home = (list) => async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [{ id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext }] }) };
+    if (op !== "runs_events") return { ok: true, json: async () => ({ run_id: "run-moment", sequence_cursor: 0 }) };
+    asked.push(JSON.parse(init.body).after_sequence);
+    const answer = list.length > 1 ? list.shift() : list[0];
+    if (answer === "away") throw new TypeError("Failed to fetch");
+    // Home answered, and the line broke while its words were on the way.
+    if (answer === "broken") return { ok: true, status: 200, json: async () => { throw new TypeError("network error"); } };
+    if (answer === "late") throw new DOMException("The operation timed out.", "TimeoutError");
+    if (answer === 502 || answer === 500) return { ok: false, status: answer, json: async () => { throw new SyntaxError("a tunnel's page"); } };
+    return { ok: true, json: async () => answer };
+  };
+  globalThis.fetch = home(answers);
+  await live.probeLiveInference({ force: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ask = async () => {
+    const shown = [], says = [];
+    let settled = false, waited = 0;
+    const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], { onDelta: ({ contentDelta }) => shown.push(contentDelta), onMissed: (missed) => says.push(missed) });
+    result.catch(() => {}).finally(() => { settled = true; });
+    for (; !settled; waited += 50) { t.mock.timers.tick(50); await new Promise(setImmediate); assert.ok(waited < 30_000); }
+    return { result, shown, says, waited };
+  };
+  const first = await ask();
+  assert.equal((await first.result).turnManifest.state, "completed");
+  assert.deepEqual(first.shown, ["One ", "two."]);
+  assert.deepEqual(first.says, [true, true, true, true, false]);
+  assert.deepEqual(asked, [0, 1, 1, 1, 1, 1, 2], "every look asks for what comes after the last known word");
+  // Home stays away: after a quarter of a minute the person decides.
+  globalThis.fetch = home([page(1, "text_delta", { text: "One " }), "away"]);
+  const second = await ask();
+  await assert.rejects(second.result, TypeError);
+  assert.ok(second.waited > 14_000 && second.waited < 20_000, String(second.waited));
+  // Home itself says no: nothing is asked again.
+  globalThis.fetch = home([500]);
+  const third = await ask();
+  await assert.rejects(third.result, (error) => error.status === 500);
+  assert.deepEqual(third.says, []);
+});
+
 test("a completed pruned journal states that live output was not retained", async () => {
   const calls = [];
   const deltas = [];
@@ -916,6 +990,37 @@ test("late creation acknowledgement after detach retains its run ID", async () =
   assert.deepEqual(calls, ["runs_create"]);
 });
 
+test("a question that Home names late takes nothing from what the model menu says of the newer one", async t => {
+  t.after(() => { live.detachLiveChatStream(); live.clearBackendReports(); live.selectLiveOffer(""); });
+  const cost = value => ({ schema: "elastos.model.backend-report/v1", cost: { status: "reported", value: { value, unit: "USD" } } });
+  const named = [defer(), defer()], events = defer();
+  let created = 0;
+  globalThis.fetch = async url => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [{ id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext }] }) };
+    if (op === "catalog") return { ok: false, status: 503, json: async () => ({}) };
+    const answer = op === "runs_create" ? named[created++] : events;
+    return { ok: true, json: async () => answer.promise };
+  };
+  await live.probeLiveInference({ force: true });
+  const shown = () => live.getLiveInferenceState().models[0].selectionFacts.cost;
+  const older = live.streamChatViaContract([{ role: "user", content: "older" }]);
+  await new Promise(setImmediate);
+  const newer = live.streamChatViaContract([{ role: "user", content: "newer" }]);
+  await new Promise(setImmediate);
+  assert.equal(created, 2);
+  named[1].resolve({ run_id: "newer-run", sequence_cursor: 0 });
+  await new Promise(setImmediate);
+  named[0].resolve({ run_id: "older-run", status: "completed", terminal: { status: "completed", output: { schema: "elastos.model.output.text/v1", text: "Done" }, backend_report: cost("9.00") } });
+  await older;
+  assert.equal(shown(), "", "the older answer is not the one that is read here");
+  const page = terminal("output");
+  page.events[0].backend_report = cost("0.01");
+  events.resolve(page);
+  await newer;
+  assert.equal(shown(), "0.01 USD");
+});
+
 for (const left of [false, true]) test(`a run whose chat is deleted before its ID arrives is stopped once, when the ID arrives${left ? ", also after the chat was left" : ""}`, async () => {
   const requested = defer(), acknowledgement = defer(), calls = [];
   globalThis.fetch = async (url, init) => {
@@ -1012,7 +1117,7 @@ test("missing local launch token is proved refused before fetch", () => {
     globalThis.window = fixtureWindow({ hash: "", href: "http://home.invalid/apps/assistant/" });
     let calls = 0;
     globalThis.fetch = async () => { calls += 1; throw new Error("unexpected fetch"); };
-    const { modelRunCall } = await import(${JSON.stringify(new URL("../capsules/assistant/browser/agent-live.js", import.meta.url).href)});
+    const { modelRunCall } = await import(${JSON.stringify(new URL("../scripts/fixtures/former-pages/assistant/browser/agent-live.js", import.meta.url).href)});
     await assert.rejects(modelRunCall("runs_create", {}),
       (error) => error.code === "missing-home-launch-token" && error.preDispatchRefusal === true);
     assert.equal(calls, 0);
@@ -1406,6 +1511,149 @@ test("the wait for a busy model ends after five minutes", async t => {
   assert.ok(home.asked.length <= 20, `few askings: ${home.asked.length}`);
 });
 
+/** What comes without any more waiting, or an error. */
+const soon = (promise) => Promise.race([promise, (async () => {
+  for (let turn = 0; turn < 200; turn += 1) await new Promise(setImmediate);
+  throw new Error("nothing came");
+})()]);
+
+test("a computer that slept during the wait for a busy model asks nothing when it wakes up", async t => {
+  // Asleep, one clock goes on and the other stands still, or it is put back.
+  for (const clock of [Date, performance]) await t.test(clock === Date ? "the day's clock" : "the page's clock", async t => {
+    const home = await busyHome(t, Infinity);
+    const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], { onWaiting: home.onWaiting });
+    await home.waits();
+    const awake = clock.now();
+    t.mock.method(clock, "now", () => awake + 6 * 60_000);
+    t.mock.timers.tick(3000);
+    await assert.rejects(soon(result), (error) => error.code === "model_busy");
+    assert.equal(home.asked.length, 1);
+  });
+});
+
+test("the chat says when the line had no room for its question, and that it asks again", async t => {
+  const home = await busyHome(t, 1);
+  const { ctx, status } = streamControllerFixture();
+  controller.startTurnForPrompt("fixture");
+  const until = async (done) => { for (let turn = 0; turn < 200 && !done(); turn += 1) await new Promise(setImmediate); };
+  await until(() => status.textContent);
+  assert.equal(status.textContent, "Too many questions wait for this model. Yours is asked again while this chat stays open.");
+  t.mock.timers.tick(3000);
+  await until(() => ctx.sessions[0].lastTurn.state === "completed");
+  assert.equal(home.asked.length, 2);
+  assert.equal(status.textContent, "");
+});
+
+/** AbortSignal.timeout with the clock of the test. */
+function mockLimits(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new DOMException("The operation timed out.", "TimeoutError")), ms);
+    return limit.signal;
+  });
+}
+const hangs = (signal) => new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+
+test("a question that Home does not answer frees the page, and its run is kept when Home names it later", async t => {
+  t.after(() => { live.detachLiveChatStream(); live.selectLiveOffer(""); });
+  const asked = [];
+  let named = defer();
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [{ id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext }] }) };
+    asked.push([op, JSON.parse(init.body).run_id]);
+    return { ok: true, json: async () => op === "runs_create" ? named.promise : {} };
+  };
+  await live.probeLiveInference({ force: true });
+  mockLimits(t);
+  for (const view of [{ sequence_cursor: 0 }, { status: "completed", terminal: { status: "completed", output: { schema: "elastos.model.output.text/v1", text: "Done" } } }]) {
+    let turn, late = 0;
+    named = defer();
+    asked.length = 0;
+    const result = live.streamChatViaContract([{ role: "user", content: "fixture" }], {
+      onState: (next) => { turn = { ...next }; }, onNamedLate: () => { late += 1; }, onDelta: () => assert.fail("nobody reads here any more") });
+    let ended = null;
+    result.catch((error) => { ended = error.code; });
+    await new Promise(setImmediate);
+    await live.abortLiveChatStream();
+    t.mock.timers.tick(59_000);
+    await new Promise(setImmediate);
+    assert.equal(ended, null);
+    t.mock.timers.tick(1000);
+    await new Promise(setImmediate);
+    assert.equal(ended, "run_acceptance_unknown");
+    assert.equal(turn.state, "settlement_unknown");
+    assert.ok(live.unresolvedModelTurn(turn));
+    named.resolve({ run_id: "late-run", ...view });
+    await new Promise(setImmediate);
+    assert.equal(turn.providerRunId, "late-run");
+    assert.ok(live.unresolvedModelTurn(turn), "whoever opens the chat reads the answer");
+    assert.equal(late, 1);
+    // Stop was pressed, so the run that begins after all is stopped.
+    assert.deepEqual(asked, [["runs_create", undefined], ...(view.terminal ? [] : [["runs_cancel", "late-run"]])]);
+  }
+});
+
+test("an answer that is looked up again goes on after a look that hangs, and Stop reaches it meanwhile", async t => {
+  t.after(() => live.detachLiveChatStream());
+  const saved = () => ({ turnId: `hangs-${Math.random()}`, providerRunId: "run-hangs", state: "settlement_unknown" });
+  const asked = [];
+  let gets = 0;
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").pop();
+    asked.push(op);
+    if (op === "runs_get" && ++gets === 1) return hangs(init.signal);
+    return { ok: true, json: async () => op === "runs_events" ? terminal("output") : { run_id: "run-hangs", status: "running" } };
+  };
+  mockLimits(t);
+  const wait = async (ms) => { for (let at = 0; at < ms; at += 250) { t.mock.timers.tick(250); await new Promise(setImmediate); } };
+  const says = [];
+  const result = live.streamChatViaContract([], { turnManifest: saved(), onMissed: (missed) => says.push(missed) });
+  await wait(21_000);
+  assert.equal((await soon(result)).turnManifest.state, "completed");
+  assert.deepEqual(says, [true, false]);
+  assert.deepEqual(asked, ["runs_get", "runs_get", "runs_events"]);
+
+  gets = 0;
+  asked.length = 0;
+  const stopped = live.streamChatViaContract([], { turnManifest: saved() });
+  await new Promise(setImmediate);
+  await live.abortLiveChatStream();
+  assert.deepEqual(asked, ["runs_get", "runs_cancel"]);
+  const ended = assert.rejects(stopped, (error) => error.name === "TimeoutError");
+  await wait(20_000);
+  await soon(ended);
+});
+
+test("a Stop that did not reach Home can be pressed again", async () => {
+  const f = await fixture(true);
+  await live.abortLiveChatStream();
+  await live.abortLiveChatStream();
+  assert.equal(f.calls.filter((c) => c.op === "runs_cancel").length, 2);
+  f.events.resolve(terminal("cancelled"));
+  assert.equal((await f.result).turnManifest.state, "stopped");
+});
+
+test("a list of models that was lost on its way is unread, not empty", async t => {
+  t.after(() => live.selectLiveOffer(""));
+  const { ctx } = streamControllerFixture();
+  ctx.sessions[0].messages = [];
+  const offer = { id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"] };
+  for (const [name, list, state, word] of [
+    ["broken off", async () => { throw new TypeError("network error"); }, "unreachable", live.MODELS_UNREAD_STATUS],
+    ["no list", async () => ({}), "unreachable", live.MODELS_UNREAD_STATUS],
+    ["an empty list", async () => ({ offers: [] }), "no-model-offers", ""],
+    ["a list", async () => ({ offers: [offer] }), "model-offers", ""],
+  ]) {
+    globalThis.fetch = async (url) => ({ ok: true, status: 200, json: new URL(url).pathname.endsWith("offers_list") ? list
+      : async () => ({ schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [] }) });
+    await live.probeLiveInference({ force: true });
+    assert.equal(live.getLiveInferenceState().endpointState, state, name);
+    assert.equal(live.modelUnknownWord(), word, name);
+  }
+});
+
 test("only a model on this Home is asked again by itself", async t => {
   const home = await busyHome(t, Infinity, { remote_service: { display_name: "Anna" } });
   await assert.rejects(
@@ -1443,6 +1691,62 @@ test("the chat says that another answer is running until its own turn comes", as
   }
   assert.equal(ctx.sessions[0].lastTurn.state, "completed");
   assert.deepEqual(seen, ["", "Another answer is running. Yours starts when it ends.", ""]);
+});
+
+test("the chat says how many questions are before its own, and follows the line", async t => {
+  t.after(() => { live.detachLiveChatStream(); live.selectLiveOffer(""); });
+  const { ctx, status } = streamControllerFixture();
+  const event = (sequence, kind, data = {}) => ({ sequence, kind, data, terminal: kind === "output" });
+  const looks = [
+    { events: [event(1, "waiting")], next_cursor: 1, ahead: 3 }, { events: [], next_cursor: 1, ahead: 3 }, { events: [], next_cursor: 1, ahead: 2 },
+    { events: [], next_cursor: 1, ahead: 1 }, { events: [event(2, "started")], next_cursor: 2 }, { events: [], next_cursor: 2, ahead: 4 },
+    { events: [event(3, "output", { schema: "elastos.model.output.text/v1", text: "Done" })], next_cursor: 3 },
+  ];
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [
+      { id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext },
+    ] }) };
+    if (op !== "runs_events") return { ok: true, json: async () => op === "runs_create" ? { run_id: "run-in-line", sequence_cursor: 0, status: "running" } : {} };
+    seen.push(status.textContent);
+    return { ok: true, json: async () => ({ has_more: false, ...looks[seen.length - 1] }) };
+  };
+  await live.probeLiveInference({ force: true });
+  controller.startTurnForPrompt("fixture");
+  for (const deadline = Date.now() + 5000; ctx.sessions[0].lastTurn?.state !== "completed" && Date.now() < deadline;) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(ctx.sessions[0].lastTurn.state, "completed");
+  const three = "3 questions are before yours. Yours is answered after them.";
+  assert.deepEqual(seen, ["", three, three, three.replace("3", "2"), "Another answer is running. Yours starts when it ends.", "", ""]);
+});
+
+test("a look that Home misses takes nothing away from what the chat says about the line", async t => {
+  t.after(() => { live.detachLiveChatStream(); live.selectLiveOffer(""); });
+  const { ctx, status } = streamControllerFixture();
+  const line = { events: [], next_cursor: 1, ahead: 2 };
+  const looks = [{ ...line, events: [{ sequence: 1, kind: "waiting", data: {} }] }, null, line, line,
+    { events: [{ sequence: 2, kind: "output", terminal: true, data: { schema: "elastos.model.output.text/v1", text: "Done" } }], next_cursor: 2 }];
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: [
+      { id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext },
+    ] }) };
+    if (op !== "runs_events") return { ok: true, json: async () => op === "runs_create" ? { run_id: "run-line-away", sequence_cursor: 0, status: "running" } : {} };
+    seen.push(status.textContent);
+    const page = looks[seen.length - 1];
+    if (!page) throw new TypeError("Failed to fetch");
+    return { ok: true, json: async () => ({ has_more: false, ...page }) };
+  };
+  await live.probeLiveInference({ force: true });
+  controller.startTurnForPrompt("fixture");
+  for (const deadline = Date.now() + 5000; ctx.sessions[0].lastTurn?.state !== "completed" && Date.now() < deadline;) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const two = "2 questions are before yours. Yours is answered after them.";
+  assert.deepEqual(seen, ["", two, "Home does not answer at the moment. Trying again.", two, two]);
 });
 
 test("saved model_busy lastTurn shows Busy after restore", () => {
@@ -1489,6 +1793,19 @@ test("www refusals point to Web access when only the saved error code remains", 
   controller.renderActiveSession();
   assert.equal(status.textContent, sentence);
   assert.doesNotMatch(status.textContent, /Model run failed/);
+});
+
+test("a hosted model at its daily limit says so live and after restore", () => {
+  const sentence = "This online model has sent all the requests its owner allows in a day. The Home owner can allow more in System > Models.";
+  assert.equal(controller.formatStreamError({ code: "hosted_daily_limit" }), sentence);
+  const { ctx, status } = streamControllerFixture();
+  ctx.sessions[0] = recoverStalePersistedTurn({
+    id: "one", title: "Limit", group: "Today",
+    messages: [{ role: "user", text: "Hello", modelText: "Hello" }],
+    lastTurn: { state: "failed", error: "hosted_daily_limit", providerRunId: "run-limit", completedAt: 1 },
+  });
+  controller.renderActiveSession();
+  assert.equal(status.textContent, sentence);
 });
 
 test("a reply cut off by End says so live and after restore", () => {
@@ -1573,7 +1890,8 @@ test("the words of an answer are kept in the chat that asked, whichever chat is 
     await until(() => controller.getLiveTurnCanonical().answer === "Words so far");
     ctx.activeSessionId = other.id;
     if (end === "left") controller.stopAgentStream({ cancelRun: false });
-    lost.reject(new TypeError(end));
+    // An answer of Home that says no ends the reading at once. Without any answer the page looks again.
+    lost.reject(Object.assign(new TypeError(end), end === "left" ? {} : { status: 500 }));
     await until(() => own.messages.length + other.messages.length > 1);
     assert.deepEqual(own.messages.map((message) => message.text), ["fixture", "Words so far"], end);
     assert.deepEqual(other.messages, [], end);
@@ -1795,9 +2113,9 @@ test("actual composer preserves draft for missing runs and unknown acceptance un
   Object.assign(window, { innerHeight: 800, matchMedia: () => ({ matches: true }) });
   globalThis.requestAnimationFrame = window.requestAnimationFrame;
   globalThis.cancelAnimationFrame = window.cancelAnimationFrame;
-  const harness = await import("../capsules/assistant/browser/agent-harness.js");
-  const shelf = await import("../capsules/assistant/browser/agent-shelf.js");
-  const bridge = await import("../capsules/assistant/browser/agent-send.js");
+  const harness = await import("../scripts/fixtures/former-pages/assistant/browser/agent-harness.js");
+  const shelf = await import("../scripts/fixtures/former-pages/assistant/browser/agent-shelf.js");
+  const bridge = await import("../scripts/fixtures/former-pages/assistant/browser/agent-send.js");
   bridge.registerAgentHarnessApi({ sendToAgentHarness: harness.sendToAgentHarness });
   const calls = [];
   globalThis.fetch = async (url, init) => {
@@ -1808,6 +2126,8 @@ test("actual composer preserves draft for missing runs and unknown acceptance un
       ? { offers: [{ id: "fixture", title: "Fixture", operation: "text", input_modalities: ["text/plain"], output_modalities: ["text/plain"], context: fixtureContext }] }
       : op === "runs_create" ? { run_id: "new-draft-run", sequence_cursor: 0 } : terminal("settlement_unknown") };
   };
+  // The page has looked at the models of this Home, as it does when it loads.
+  await live.probeLiveInference({ force: true });
   const draft = { text: "new unsent prompt", parts: [{ id: "attachment", kind: "file", name: "notes.txt", text: "reference" }] };
   for (const acceptanceUnknown of [false, true]) {
     calls.length = 0;
@@ -1910,7 +2230,7 @@ test("only an exact provider-refused expired fresh create permits deliberate ret
       if (mode === "wrong-phase") refusal.dispatch = "not_started";
       return { ok: false, status: mode === "wrong-status" ? 200 : 409, json: async () => ({ status: "error",
         code: mode === "generic" ? "denied" : mode === "remote" ? "remote_model_invocation_refused" : "model_invocation_refused",
-        reason: "request_expired", message: "This request is no longer valid. Check your device's clock, then try again.", refusal }) };
+        reason: "request_expired", message: "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.", refusal }) };
     };
     live.selectLiveOffer(offerId);
     await live.probeLiveInference({ force: true });
@@ -1991,7 +2311,7 @@ test("a same-Home authority timeout tells the person to try again", async t => {
 test("the open model menu follows each read, keeps focus on its action, and closing Assistant stops re-reads", async t => {
   t.after(() => live.selectLiveOffer(""));
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const harness = await import("../capsules/assistant/browser/agent-harness.js");
+  const harness = await import("../scripts/fixtures/former-pages/assistant/browser/agent-harness.js");
   const el = (tag) => {
     const node = { tagName: tag.toUpperCase(), id: "", className: "", dataset: {}, attrs: {}, hidden: false, children: [], parent: null,
       textContent: "", offsetHeight: 0, style: { removeProperty() {} },
@@ -2129,7 +2449,7 @@ test("with no model the empty Assistant names the one step and opens Marketplace
   const priorQuery = document.querySelector;
   document.querySelector = selector => selector === "#agent-composer-send" ? send
     : selector === "#agent-composer-input" ? { value: "hello" } : priorQuery(selector);
-  const shelf = await import("../capsules/assistant/browser/agent-shelf.js");
+  const shelf = await import("../scripts/fixtures/former-pages/assistant/browser/agent-shelf.js");
   shelf.syncAgentSendButton();
   assert.equal(send.disabled, true);
   assert.equal(send.title, "Get a model to start");
@@ -2161,6 +2481,6 @@ test("a Stop the local engine cannot confirm reads as Stopped and keeps its unkn
   await controller.stopAgentStream();
   while (Date.now() - started < 4000 && ctx.sessions[0].lastTurn?.state !== "settlement_unknown") await new Promise(r => setTimeout(r, 10));
   await new Promise(setImmediate);
-  assert.equal(status.textContent, "Stopped.");
+  assert.equal(status.textContent, "Stopped here. Home could not confirm that the model has stopped.");
   assert.equal(ctx.sessions[0].lastTurn.state, "settlement_unknown", "the turn keeps the engine's unknown state");
 });

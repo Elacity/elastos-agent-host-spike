@@ -140,6 +140,10 @@ fn command_contract_is_home_cli_and_terminal_scoped() {
     assert_eq!(normalize_contract_command("contacts"), "people");
     assert_eq!(normalize_contract_command("exit-nodes"), "exits");
     assert_eq!(normalize_contract_command("settings"), "system");
+    assert_eq!(
+        contract_command(&contract, "system").usage,
+        "system [shell <home-desk>|updates|profile|diagnostics]"
+    );
     assert_eq!(normalize_contract_command("dev"), "debug");
     assert_eq!(normalize_debug_command("webspaces"), "spaces");
     assert_eq!(normalize_debug_command("shortcuts"), "terminal");
@@ -376,18 +380,22 @@ fn home_cli_line_mode_accepts_shared_snapshot_backed_commands() {
 }
 
 #[test]
-fn system_line_mode_emits_home_gui_shell_switch() {
+fn system_line_mode_emits_home_desk_shell_switch_on_older_homes() {
     let mut snapshot = sample_snapshot();
     snapshot.active_shell.active = Some("home-cli".to_string());
     snapshot.session.mode = "browser_pty".to_string();
+    snapshot
+        .active_shell
+        .candidates
+        .retain(|candidate| candidate.name != "home-desk");
 
     assert_eq!(
         system_line_action("system shell home-gui", &snapshot).unwrap(),
-        Some("shell-switch:home-gui".to_string())
+        Some("shell-switch:home-desk".to_string())
     );
     assert_eq!(
         system_line_action("settings shell gui", &snapshot).unwrap(),
-        Some("shell-switch:home-gui".to_string())
+        Some("shell-switch:home-desk".to_string())
     );
     assert!(system_line_action("system shell browser", &snapshot).is_err());
 
@@ -433,7 +441,7 @@ fn sign_out_is_available_only_for_browser_home_sessions() {
 fn system_cli_exposes_shell_status_not_debug_dump() {
     let snapshot = sample_snapshot();
     let lines = system_settings_lines(&snapshot).join("\n");
-    assert!(lines.contains("system shell home-gui"));
+    assert!(lines.contains("system shell home-desk"));
     assert!(lines.contains("signout"));
     assert!(lines.contains("Home"));
     assert!(lines.contains("Updates"));
@@ -466,7 +474,7 @@ fn system_cli_exposes_shell_status_not_debug_dump() {
     let screen = build_tui_screen(&snapshot, &state, 100, 30);
     assert!(screen.contains("System"));
     assert!(screen.contains("Return to Home Desktop"));
-    assert!(screen.contains("system shell home-gui"));
+    assert!(screen.contains("system shell home-desk"));
     assert!(screen.contains("Sign out"));
     assert!(screen.contains("Shell"));
     assert!(screen.contains("Status"));
@@ -965,6 +973,10 @@ fn sample_snapshot() -> HomeSnapshot {
                 },
                 ActiveShellCandidateStatus {
                     name: "home-gui".to_string(),
+                    launchable: true,
+                },
+                ActiveShellCandidateStatus {
+                    name: "home-desk".to_string(),
                     launchable: true,
                 },
             ],
@@ -1467,9 +1479,9 @@ fn home_actions_stay_task_focused() {
 }
 
 #[test]
-fn quit_action_switches_browser_pty_back_to_home_gui_only() {
+fn quit_action_switches_only_browser_pty_back_to_home_desk() {
     let mut snapshot = sample_snapshot();
-    assert_eq!(quit_action(&snapshot), "shell-switch:home-gui");
+    assert_eq!(quit_action(&snapshot), "shell-switch:home-desk");
 
     snapshot.session.mode = "native_terminal".to_string();
     assert_eq!(quit_action(&snapshot), "quit");
@@ -2217,6 +2229,10 @@ fn unresolved_inbox_review_requests_surface_desktop_handoff() {
     assert!(buf.contains("ActionUse  ready"));
     assert!(buf.contains("Enter      open Desktop Inbox for review"));
 
+    snapshot
+        .active_shell
+        .candidates
+        .retain(|candidate| candidate.name != "home-desk");
     snapshot.notifications.entries[0].id = "agent-plan-request:plan-1".to_string();
     snapshot.notifications.entries[0].action_ref = Some(NotificationActionRefStatus {
         app: "inbox".to_string(),
@@ -2226,6 +2242,8 @@ fn unresolved_inbox_review_requests_surface_desktop_handoff() {
     assert_eq!(action.id, "inbox-review-notification:agent-plan-request:plan-1");
     assert!(action.ready);
     assert_eq!(state.activate(&snapshot), Some(action.id));
+    snapshot.active_shell.candidates.clear();
+    assert!(!selected_notification_action(&snapshot, 0).unwrap().ready);
 }
 
 #[test]
@@ -2265,6 +2283,8 @@ fn live_direct_message_and_service_requests_hand_off_to_desktop_in_native_termin
         "chat-open-direct:direct:sha256:abc",
         "service-approve-request:req-1",
         "service-deny-request:req-1",
+        "app-update-load:bafynotes",
+        "app-update-approve:bafynotes",
     ] {
         let mut snapshot = sample_snapshot();
         snapshot.session.mode = "native".to_string();
@@ -2695,7 +2715,7 @@ fn system_tab_stays_short_and_actionable() {
     assert!(lines.iter().any(|line| line.starts_with("Updates")));
     assert!(lines
         .iter()
-        .any(|line| line.contains("system shell home-gui")));
+        .any(|line| line.contains("system shell home-desk")));
     assert!(!lines.iter().any(|line| line.starts_with("Session")));
     assert!(!lines.iter().any(|line| line.starts_with("Profile")));
     assert!(!lines.iter().any(|line| line.starts_with("Diagnostics")));
@@ -2788,5 +2808,6 @@ fn a_release_without_people_and_updates_offers_neither_in_words() {
     let hints = offered_help(dashboard_command_hint_lines(), &snapshot).join("\n");
     assert!(hints.contains("inbox") && !named(&hints), "{hints}");
     assert!(source_update_policy_label(&snapshot).starts_with("no check"));
+    assert!(source_update_policy_label(&snapshot).contains("This Home > About"));
     assert!(!network_summary(&snapshot).contains("Collaboration"));
 }

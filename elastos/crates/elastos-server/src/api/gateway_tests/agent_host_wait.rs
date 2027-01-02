@@ -38,11 +38,11 @@ async fn host() -> Host {
     use crate::bundle_admission::tests::key;
     use crate::stage_cmd::bundle_cid;
     let temp = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/agent-host");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/agent-host");
     let folder = temp.path().join("agent-host");
     std::fs::create_dir_all(&folder).unwrap();
     let component = std::fs::read(source.join("agent-host.component.wasm")).expect(
-        "examples/agent-host/agent-host.component.wasm is missing; build the component first",
+        "capsules/agent-host/agent-host.component.wasm is missing; build the component first",
     );
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
@@ -91,6 +91,8 @@ async fn host() -> Host {
     ));
     let store = Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit_log));
     let providers = Arc::new(ProviderRegistry::new());
+    crate::runtime::tests::NoteModel::offer(&providers, &data_dir, &home.owner).await;
+    crate::runtime::tests::give_agent_task(&data_dir, &agent_id, "Invite Ana to dinner");
     runtime
         .set_provider_registry(
             providers.clone(),
@@ -112,66 +114,39 @@ async fn host() -> Host {
     }
 }
 
-fn launch(
-    host: &Host,
-) -> tokio::task::JoinHandle<elastos_common::Result<elastos_compute::CapsuleHandle>> {
-    let runtime = host.runtime.clone();
-    let data_dir = host.data_dir.clone();
-    let agent_id = host.agent_id.clone();
-    let folder = host.folder.clone();
-    tokio::spawn(async move {
-        let admission = crate::agent_admission::admit_launch(
-            &data_dir,
-            &data_dir,
-            Some(crate::agents::tests::OWNER_ID),
-            Some(&agent_id),
-            crate::agent_admission::walk_launch(&folder).unwrap(),
-        )
-        .unwrap()
-        .unwrap();
-        runtime
-            .run_local_admitted(&folder, Vec::new(), admission)
-            .await
-            .map(|(handle, _)| handle)
-    })
+async fn launch(host: &Host) -> elastos_compute::CapsuleHandle {
+    let admission = crate::agent_admission::admit_launch(
+        &host.data_dir,
+        &host.data_dir,
+        Some(crate::agents::tests::OWNER_ID),
+        Some(&host.agent_id),
+        crate::agent_admission::walk_launch(&host.folder).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let started = host
+        .runtime
+        .run_local_admitted(&host.folder, Vec::new(), admission)
+        .await;
+    started.expect("the agent starts").0
 }
-/// The model path is not available in these journeys: the fixture denies the
-/// guest's model asks, so the guest falls back to its fixed planner and still
-/// stores the plan whose wait is under test.
-async fn deny_model_asks(
-    store: &elastos_runtime::capability::pending::PendingRequestStore,
-    task: &tokio::task::JoinHandle<elastos_common::Result<elastos_compute::CapsuleHandle>>,
-) {
-    use elastos_runtime::capability::pending::Settler;
-    for _ in 0..500 {
-        if let Some(pending) = store.list_pending().await.into_iter().next() {
-            assert_eq!(pending.resource.as_str(), "localhost://model/offers");
-            store
-                .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
-                .await
-                .unwrap();
-            return;
-        }
-        assert!(!task.is_finished(), "the guest ended before its model ask");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the guest did not ask for a model grant");
-}
-async fn grant_opening_asks(
-    host: &Host,
-    task: &mut tokio::task::JoinHandle<elastos_common::Result<elastos_compute::CapsuleHandle>>,
-) {
-    for _ in 0..3 {
+
+/// The owner says yes to each right that the agent asks for before it hands in
+/// its plan: two for its journal, one for plans, one for the task and, where a
+/// plan has one step, two for the model.
+async fn grant_opening_asks(host: &Host) {
+    loop {
         let started = std::time::Instant::now();
         let pending = loop {
             if let Some(request) = host.store.list_pending().await.into_iter().next() {
                 break request;
             }
-            if task.is_finished() {
-                panic!("guest ended before its asks");
+            if crate::runtime::tests::stored_plan_steps(&host.data_dir).is_some() {
+                return;
             }
             if started.elapsed() > Duration::from_secs(20) {
-                panic!("the guest did not ask");
+                let says = crate::runtime::tests::agent_says(&host.runtime, &host.agent_id).await;
+                panic!("the guest did not ask; it says {says}");
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
@@ -195,84 +170,128 @@ async fn grant_opening_asks(
     }
 }
 
-async fn plan_file(data_dir: &Path) -> PathBuf {
-    let dir = data_dir.join("inspect-actions");
-    for _ in 0..400 {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            if let Some(path) = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            {
-                return path;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+/// The stored steps of the plan, in their order.
+fn plan_records(data_dir: &Path) -> Vec<serde_json::Value> {
+    let files = std::fs::read_dir(data_dir.join("inspect-actions")).unwrap();
+    let mut steps: Vec<serde_json::Value> = files
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|end| end == "json"))
+        .map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap())
+        .collect();
+    steps.sort_by_key(|step| step["part"]["number"].as_u64());
+    steps
+}
+
+/// Settles all steps after approval and only the first step after refusal.
+fn settle(data_dir: &Path, status: &str) {
+    let mut steps = plan_records(data_dir);
+    assert!(!steps.is_empty(), "the guest did not store a plan");
+    if status != "completed" {
+        steps.truncate(1);
     }
-    panic!("the guest did not store a plan");
+    for record in steps {
+        assert_eq!(record["status"], "pending", "{record}");
+        let request_id = record["request_id"].as_str().expect("request id");
+        super::super::gateway_inspect_actions::settle_plan_through_dispatch_for_test(
+            data_dir,
+            request_id,
+            status,
+            serde_json::json!({"status": "ok", "data": {"done": true}}),
+        )
+        .expect("the approval route settles the plan");
+    }
 }
 
-fn settle(data_dir: &Path, path: &Path, status: &str) {
-    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(record["status"], "pending", "{record}");
-    let request_id = record["request_id"].as_str().expect("request id");
-    super::super::gateway_inspect_actions::settle_plan_through_dispatch_for_test(
-        data_dir,
-        request_id,
-        status,
-        serde_json::json!({"status": "ok", "data": {"done": true}}),
-    )
-    .expect("the approval route settles the plan");
+/// The agent's own screen, once it says this.
+async fn screen(host: &Host, guest: &elastos_compute::CapsuleHandle, words: &str) -> String {
+    crate::runtime::tests::agent_screen_with(&host.runtime, &host.agent_id, guest, words).await
 }
 
-async fn finish(
-    task: tokio::task::JoinHandle<elastos_common::Result<elastos_compute::CapsuleHandle>>,
-) -> Result<elastos_compute::CapsuleHandle, elastos_common::ElastosError> {
-    tokio::time::timeout(Duration::from_secs(20), task)
+/// The shipped agent's own plan, once its owner approved it: Home writes the
+/// document, the agent says so, and its owner finds and reads it.
+#[tokio::test]
+#[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
+async fn the_real_guests_approved_plan_is_a_document_that_its_owner_reads() {
+    use super::agent_plan::{agent_plan_state, dispatch_context, set_approved};
+    let host = host().await;
+    let (data_dir, agent) = (&host.data_dir, &host.agent_id);
+    let root =
+        crate::auth::principal_stored_localhost_root(Some(data_dir.as_path()), agent).unwrap();
+    let names = || crate::object_store::agent_document_names(data_dir, &root).unwrap();
+    let guest = launch(&host).await;
+    // The owner's Start binds the run to its plans. The start of these tests does not.
+    host.runtime.bind_plan_instance(&guest.id.0, agent);
+    grant_opening_asks(&host).await;
+    screen(&host, &guest, "a plan in Inbox").await;
+    assert_eq!(names(), ["task.txt"], "a document came before the yes");
+    for step in plan_records(data_dir) {
+        let id = step["request_id"].as_str().unwrap();
+        set_approved(data_dir, id);
+        super::super::gateway_inspect_actions::dispatch_approved_agent_plan(
+            &agent_plan_state(data_dir),
+            &dispatch_context(crate::agents::tests::OWNER_ID),
+            id,
+        )
         .await
-        .expect("the guest did not finish")
-        .expect("the guest task panicked")
+        .unwrap();
+    }
+    for step in plan_records(data_dir) {
+        assert_eq!(step["status"], "completed", "{}", step["result"]);
+    }
+    let says = screen(&host, &guest, "answer.md is written").await;
+    assert!(
+        says.contains("Open “Task and documents” in System under Agents to read it."),
+        "{says}"
+    );
+    assert_eq!(names(), ["answer.md", "task.txt"]);
+    let uri = format!("{root}/Documents/answer.md");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(data_dir, &uri).unwrap();
+    let document =
+        crate::object_store::read_protected_agent_document(data_dir, agent, &root, &uri, &path)
+            .unwrap();
+    assert_eq!(document, b"Dear Ana, come at six.");
+    host.runtime.stop(&guest).await.unwrap();
 }
 
 /// Approval at 31s and at 100s, denial at 45s, and the named limit.
 /// Short clocks: 1ms is 1s of the 300s the owner has.
 /// The park itself stays long, so only the product notify ends it.
 #[tokio::test]
-#[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+#[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
 async fn the_real_guest_waits_out_the_owner_approval_time() {
-    for (owner_ms, status) in [(31, "completed"), (100, "completed"), (45, "denied")] {
+    for (owner_ms, status, told) in [
+        (31, "completed", "answer.md is written"),
+        (100, "completed", "answer.md is written"),
+        (45, "denied", "You said no to my plan"),
+    ] {
         let host = host().await;
         let _clock = ClockGuard {
             home: host.data_dir.clone(),
         };
         crate::api::gateway::seams::set_plan_park_ms(&host.data_dir, 120_000);
-        let mut task = launch(&host);
-        grant_opening_asks(&host, &mut task).await;
-        deny_model_asks(&host.store, &task).await;
-        let path = plan_file(&host.data_dir).await;
+        let guest = launch(&host).await;
+        grant_opening_asks(&host).await;
         tokio::time::sleep(Duration::from_millis(owner_ms)).await;
+        let waiting = screen(&host, &guest, "a plan in Inbox").await;
         assert!(
-            !task.is_finished(),
+            !waiting.contains(told),
             "the guest ended before the {owner_ms}s decision"
         );
-        settle(&host.data_dir, &path, status);
-        finish(task)
-            .await
-            .unwrap_or_else(|error| panic!("{owner_ms}s {status} did not land: {error:#}"));
+        settle(&host.data_dir, status);
+        screen(&host, &guest, told).await;
+        host.runtime.stop(&guest).await.unwrap();
     }
     let host = host().await;
     let _clock = ClockGuard {
         home: host.data_dir.clone(),
     };
     crate::api::gateway::seams::set_plan_park_ms(&host.data_dir, 30);
-    let mut task = launch(&host);
-    grant_opening_asks(&host, &mut task).await;
-    deny_model_asks(&host.store, &task).await;
-    let _plan = plan_file(&host.data_dir).await;
-    let error = finish(task).await.expect_err("the limit returned success");
-    let text = format!("{error:#}");
+    let guest = launch(&host).await;
+    grant_opening_asks(&host).await;
+    let ended = screen(&host, &guest, "Nobody answered my plan in time").await;
     assert!(
-        text.contains("the plan decision expired"),
-        "the guest did not name its limit: {text}"
+        ended.contains("answer.md was not written"),
+        "the guest did not name its limit: {ended}"
     );
+    host.runtime.stop(&guest).await.unwrap();
 }

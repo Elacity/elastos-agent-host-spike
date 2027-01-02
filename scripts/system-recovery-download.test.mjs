@@ -169,7 +169,7 @@ async function exerciseRecoverySave({ summaryFails = false, localArchive = false
     await note.filter({ hasText: 'It includes your Profile.' }).waitFor({ timeout: 5000 });
     await frame.locator('#recovery-profile-setup').waitFor({ state: 'hidden', timeout: 5000 });
     assert.match(await note.textContent(), /Store it offline\. It includes your Profile\./);
-    assert.doesNotMatch(await note.textContent(), /Refresh System/);
+    assert.doesNotMatch(await note.textContent(), /Refresh (?:System|This Home)/);
     assert.equal(saved, true);
     assert.equal(await frame.locator('#recovery-saving').isVisible(), false);
     assert(summaryReads >= 2, 'System refreshes setup state without a page refresh');
@@ -207,7 +207,7 @@ for (const [name, ready, passkey, answer, button, status, text] of [
   ['a passkey that was not used', true, { error: 'You did not confirm with your passkey, so Home did not go on.' }, null,
     'Download Recovery Kit', '', 'You did not confirm with your passkey, so Home did not go on.'],
   ['a new Home without a passphrase', false, { stepUpToken: 'fixture-step-up' }, 'home_locked',
-    'Create Profile and save kit', 'Finish setup', 'Set a Home passphrase first: choose Home keys in the account menu, then try again.'],
+    'Create Profile and save kit', 'Finish setup', 'Set a Home passphrase first: choose Home keys in the ElastOS menu, then try again.'],
 ]) {
   test(`${name} is said, and the kit status stays`, { timeout: 90_000 }, async () => {
     const server = await startSystemFixtureServer({

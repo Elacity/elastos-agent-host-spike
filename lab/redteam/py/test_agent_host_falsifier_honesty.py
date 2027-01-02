@@ -1,6 +1,6 @@
 """Static honesty probe over the merged agent-host falsifiers and asks.
 
-The agent-host re-score rests on examples/agent-host/falsifiers.json. This
+The agent-host re-score rests on capsules/agent-host/falsifiers.json. This
 probe reads that file, capsule.json and the files the edits name. It does not
 run cargo and it does not apply a mutation to the repository. It checks:
 
@@ -52,7 +52,7 @@ from unittest.mock import patch
 import falsifier_data
 
 REPO = Path(__file__).resolve().parents[3]
-AGENT_HOST = REPO / "examples" / "agent-host"
+AGENT_HOST = REPO / "capsules" / "agent-host"
 FINDINGS = REPO / "lab" / "redteam" / "findings"
 
 # The values falsifiers.json documents in its own `about` text.
@@ -64,34 +64,34 @@ FIELDS = (("id", str), ("title", str), ("command", str), ("expect", str),
 # One edit of ASK_FILE points the probe at the retired sidecar and the live
 # row goes red: that file's rows are kind and resource, not actions.
 ASK_FILE = "capsule.json"
-PLAN_SUBMIT_RESOURCE = "elastos://inspect/submit_agent_plan"
+PLAN_SUBMIT_RESOURCE = "localhost://inspect/submit_agent_plan"
 ASK_ACTIONS = ("read", "write", "execute", "message", "delete", "admin")
 # The model asks name the one pinned model provider. The guest derives the
 # same digest from the same model id (hex_digest(&sha256(b"model:openrouter"))),
 # so the schema pins the digest, not a looser shape.
 PINNED_MODEL_DIGEST = hashlib.sha256(b"model:openrouter").hexdigest()
 MODEL_RUN_CREATE_RESOURCE = (
-    f"elastos://model/offers/sha256/{PINNED_MODEL_DIGEST}/runs")
+    f"localhost://model/offers/sha256/{PINNED_MODEL_DIGEST}/runs")
 # Each pinned model resource, the only actions it may carry, and the reason
 # that names the widened ask.
 MODEL_ASK_ACTIONS = {
-    "elastos://model/offers": (("read",), "model offers ask requires read only"),
+    "localhost://model/offers": (("read",), "model offers ask requires read only"),
     MODEL_RUN_CREATE_RESOURCE: (
         ("execute",), "model run create ask requires execute only"),
-    "elastos://model/runs/sha256/*": (
+    "localhost://model/runs/sha256/*": (
         ("read",), "model runs ask requires read only"),
 }
 # Booking keeps the task read literal and the hosted offer exact. These are
-# the resources used by booking_run in examples/agent-host/src/lib.rs.
+# the resources used by booking_run in capsules/agent-host/src/lib.rs.
 BOOKING_TASK_RESOURCE = "localhost://UsersAI/self/Documents/task.txt"
 BOOKING_MODEL_DIGEST = hashlib.sha256(
     b"model:hosted-f574ed93bde0d6ba918744f8261a6d28").hexdigest()
 BOOKING_RUN_CREATE_RESOURCE = (
-    f"elastos://model/offers/sha256/{BOOKING_MODEL_DIGEST}/runs")
+    f"localhost://model/offers/sha256/{BOOKING_MODEL_DIGEST}/runs")
 MODEL_ASK_ACTIONS[BOOKING_RUN_CREATE_RESOURCE] = (
     ("execute",), "booking model run create ask requires execute only")
 CAPSULE_SCHEMA = "elastos.capsule/v1"
-MANIFEST_KEYS = set("schema name version description author role agent type runtime_abi bus_contract wit_world_sha256 execution projections entrypoint asks resources".split())
+MANIFEST_KEYS = set("schema name version description author role agent type runtime_abi wit_interfaces execution projections entrypoint asks resources".split())
 MANIFEST_ACTIONS = set(ASK_ACTIONS)
 PRINCIPAL_MARKER = "<principal>"
 
@@ -129,13 +129,13 @@ PROBES = (
 
 
 class Snapshot(falsifier_data.Snapshot):
-    """The agent-host snapshot: names are relative to examples/agent-host."""
+    """The agent-host snapshot: names are relative to capsules/agent-host."""
 
     def __init__(self, run=None):
         super().__init__(REPO, run=run)
 
     def read(self, name):
-        """The bytes of examples/agent-host/<name>, or LookupError(reason)."""
+        """The bytes of capsules/agent-host/<name>, or LookupError(reason)."""
         return self.read_relative(AGENT_HOST, name)
 
 
@@ -322,8 +322,10 @@ def ask_reason(ask):
         return f"resource {resource!r} is not a non-empty string"
     model_ask = MODEL_ASK_ACTIONS.get(resource)
     if resource not in (PLAN_SUBMIT_RESOURCE, BOOKING_TASK_RESOURCE) and model_ask is None:
-        if resource.startswith("elastos://model/"):
+        if resource.startswith(("elastos://model/", "localhost://model/")):
             return "model ask is not a pinned model resource"
+        if resource.startswith("localhost://inspect/"):
+            return "plan ask is not the one plan resource"
         if not resource.startswith("localhost://"):
             return "resource is not a localhost ask"
         boundary = manifest_resource_reason(resource)
@@ -631,6 +633,8 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
             ({"actions": ["read"]}, "plan submit ask requires write only"),
             ({"actions": ["write", "read"]}, "plan submit ask requires write only"),
             ({"resource": PLAN_SUBMIT_RESOURCE + "/extra"},
+             "plan ask is not the one plan resource"),
+            ({"resource": "elastos://inspect/submit_agent_plan"},
              "resource is not a localhost ask"),
         ):
             with self.subTest(changed=changed):
@@ -664,7 +668,7 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
     def test_source_pin_matches_snapshot(self):
         snapshot = merged_base()[0]
         for name in ("falsifiers.json", ASK_FILE):
-            self.assertIsNotNone(snapshot.files.get(f"examples/agent-host/{name}"),
+            self.assertIsNotNone(snapshot.files.get(f"capsules/agent-host/{name}"),
                                  f"{name} was not read")
         commit = snapshot.commit
         self.assertIsNotNone(commit, "the snapshot resolved no commit")
@@ -676,7 +680,7 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
             self.fail("\n" + described(new, snapshot.files, snapshot))
         # A changed source under the same pin is caught, and the report names
         # the commit and the sha256 of the changed bytes.
-        path = "examples/agent-host/falsifiers.json"
+        path = "capsules/agent-host/falsifiers.json"
         changed = dict(snapshot.files)
         changed[path] += b"\n"
         problems = pin_problems(changed, commit, committed.get)
@@ -722,7 +726,10 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
                 self.assertIsNotNone(shown)
                 self.assertIn("    first on HEAD's first-parent line in "
                               + shown.decode("utf-8", "replace").strip(), record)
-                self.assertIn("Merge pull request #", record)
+                if entry != changed_in:
+                    # Only a merge can bring in a change that another commit made.
+                    parents = git("rev-list", "--parents", "-n", "1", entry).decode("ascii").split()[1:]
+                    self.assertGreater(len(parents), 1, f"{entry} brought in {path} and is no merge")
 
 
 # One small tree every rule passes. Each control below breaks one thing in it.
@@ -819,20 +826,20 @@ class ProbeControls(unittest.TestCase):
             encoded({"asks": [{"resource": "Models/", "actions": ["read"]}]}),
             problem("ask 0", "resource is not a localhost ask"))
         self.assertEqual(
-            encoded({"asks": [{"resource": "elastos://model/runs", "actions": ["read"]}]}),
+            encoded({"asks": [{"resource": "localhost://model/runs", "actions": ["read"]}]}),
             problem("ask 0", "model ask is not a pinned model resource"))
         self.assertEqual(
-            encoded({"asks": [{"resource": "elastos://model/offers", "actions": ["execute"]}]}),
+            encoded({"asks": [{"resource": "localhost://model/offers", "actions": ["execute"]}]}),
             problem("ask 0", "model offers ask requires read only"))
         self.assertEqual(
-            encoded({"asks": [{"resource": "elastos://model/runs/sha256/*",
+            encoded({"asks": [{"resource": "localhost://model/runs/sha256/*",
                                 "actions": ["read", "execute"]}]}),
             problem("ask 0", "model runs ask requires read only"))
         self.assertEqual(
             encoded({"asks": [{"resource": MODEL_RUN_CREATE_RESOURCE, "actions": ["read"]}]}),
             problem("ask 0", "model run create ask requires execute only"))
         self.assertEqual(
-            encoded({"asks": [{"resource": "elastos://model/offers", "actions": ["read"]}]}),
+            encoded({"asks": [{"resource": "localhost://model/offers", "actions": ["read"]}]}),
             [])
         self.assertEqual(
             encoded({"asks": [{"resource": "localhost://Users/self/Public/a/"}]}),
@@ -1016,15 +1023,15 @@ class ProbeControls(unittest.TestCase):
              asks({"asks": [{"resource": "Models/", "actions": ["read"]}]}),
              ask("ask 0", "resource is not a localhost ask")),
             ("a model ask off the pinned resources",
-             asks({"asks": [{"resource": "elastos://model/offers/sha256/x/runs",
+             asks({"asks": [{"resource": "localhost://model/offers/sha256/x/runs",
                              "actions": ["execute"]}]}),
              ask("ask 0", "model ask is not a pinned model resource")),
             ("a widened model offers ask",
-             asks({"asks": [{"resource": "elastos://model/offers",
+             asks({"asks": [{"resource": "localhost://model/offers",
                              "actions": ["read", "execute"]}]}),
              ask("ask 0", "model offers ask requires read only")),
             ("a widened model runs ask",
-             asks({"asks": [{"resource": "elastos://model/runs/sha256/*",
+             asks({"asks": [{"resource": "localhost://model/runs/sha256/*",
                              "actions": ["read", "delete"]}]}),
              ask("ask 0", "model runs ask requires read only")),
             ("a widened model run create ask",
@@ -1102,7 +1109,7 @@ class ProbeControls(unittest.TestCase):
         Each case is fed to the falsifiers probe and to the asks probe, and
         each reason is exact.
 
-        Codex's two round-3 repros are here: ``"about": NaN`` on a valid
+        Two repros of a review are here: ``"about": NaN`` on a valid
         falsifier document, and ``"extra": NaN`` on a valid asks document.
         ``json.loads`` accepts both. The strict reader must report the JSON
         error before schema validation, including when a field is unknown.
@@ -1200,7 +1207,7 @@ class ProbeControls(unittest.TestCase):
         def report_for(asks_bytes):
             """Probe one tree whose committed bytes match the bytes read."""
             planted_files = tree(asks=asks_bytes)
-            prefix = "examples/agent-host/"
+            prefix = "capsules/agent-host/"
             blobs = {prefix + name: data for name, data in planted_files.items()}
 
             def run(*args):
@@ -1217,7 +1224,7 @@ class ProbeControls(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve() / "repo"
-                base = root / "examples" / "agent-host"
+                base = root / "capsules" / "agent-host"
                 for name, data in planted_files.items():
                     path = base / name
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1251,7 +1258,7 @@ class ProbeControls(unittest.TestCase):
         has the bytes the snapshot read. The report names A. It does not
         print zero differences next to B.
 
-        That is the round-2 failure: the pin used the first resolution and
+        That was the earlier failure: the pin used the first resolution and
         the record resolved HEAD again. One extra ``rev-parse`` of HEAD in
         the report is enough to fail this test.
         """
@@ -1315,7 +1322,7 @@ class ProbeControls(unittest.TestCase):
         A regular file is still read under its own name.
         """
         commit = "a" * 40
-        prefix = "examples/agent-host/"
+        prefix = "capsules/agent-host/"
         named = prefix + "src/lib.rs"
         target = prefix + "src/alternate.rs"
         missing = b"fn helper() { missing }\n"
@@ -1358,7 +1365,7 @@ class ProbeControls(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp).resolve()
                 root = work / "repo"
-                base = root / "examples" / "agent-host"
+                base = root / "capsules" / "agent-host"
                 for name, data in tree().items():
                     if name == "src/lib.rs":
                         continue
@@ -1470,7 +1477,7 @@ class ProbeControls(unittest.TestCase):
         """
         commit_a, commit_b = "a" * 40, "b" * 40
         head = commit_a
-        prefix = "examples/agent-host/"
+        prefix = "capsules/agent-host/"
         commits = {
             commit: {prefix + name: data for name, data in files.items()}
             for commit, files in ((commit_a, tree()), (commit_b, tree(asks=b"{}")))

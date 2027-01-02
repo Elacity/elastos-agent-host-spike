@@ -42,10 +42,10 @@ test("a payment shows recipient, exact amount, chain and highest fee", () => {
   assert.ok(!plain.includes("cannot explain"));
 });
 
-test("a payment that MetaMask signs is said in coins, by Wallet and by Home", async () => {
+test("a payment that MetaMask signs is said in coins", async () => {
   const payment = { ...transaction, chain_id: 8453, from: "0x1111111111111111111111111111111111111111",
     value: `0x${(5n * 10n ** 16n).toString(16)}` };
-  for (const app of ["wallet", "home"]) {
+  for (const app of ["wallet"]) {
     const { metamaskPayment } = await import(`../capsules/${app}/browser/transaction-text.js`);
     const lines = metamaskPayment(payment, HASH).split("\n");
     assert.ok(lines.includes("Amount 0.05 ETH · Nonce 7"), lines.join("\n"));
@@ -116,6 +116,20 @@ test("a purchase in Marketplace shows price, receiver, chain and what one gets",
   assert.match(card({ kind: "payment", transaction: pay, purchase: { ...buy, app: null } }).text, /^You get\nAccess to one item$/m);
   // What cannot be shown has no Approve.
   assert.equal(card({ kind: "payment", transaction: pay, purchase: { ...buy, price: "much" } }).approve, undefined);
+});
+
+test("putting the pass of an app up for sale shows the app, the price, the number and the fee", () => {
+  const channel = transaction.to, token = "0x6666666666666666666666666666666666666666", data = `0x47cbeeb4${"00".repeat(160)}`;
+  const mint = { ...transaction, chain_id: 8453, value: "0x0", data };
+  const sell = { step: "sell", app: "pro-notes\u202e", price: "0x4c4b40", copies: "0x64", pay_token: token, channel,
+    currency: { symbol: "USDC", decimals: 6 } };
+  const shown = card({ kind: "payment", transaction: mint, purchase: sell });
+  for (const line of ["Put a pass up for sale", "App\npro-notes⟦U+202E⟧", "Price of one pass\n5 USDC", "Number of passes\n100", "Chain\nBase",
+    `In the channel\n${channel}`, "You pay only the fee now. You get 95 percent of each sale, and the market keeps 5."]) assert.ok(shown.text.includes(line), line);
+  assert.ok(shown.text.includes(data), "the whole instruction can be read");
+  assert.doesNotMatch(shown.text, /^(You pay|Receiver|You allow)$/m);
+  assert.ok(shown.approve);
+  assert.equal(card({ kind: "payment", transaction: mint, purchase: { ...sell, copies: "many" } }).approve, undefined);
 });
 
 test("a signature that Wallet cannot explain is loud: danger first, no is the large button, Approve last", () => {

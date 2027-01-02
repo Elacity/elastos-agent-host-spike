@@ -1,5 +1,6 @@
 // A release can leave parts of Home out (docs/TEST_RELEASE.md). Its pages then show no way to them. The official
 // release names none, and each page here is opened both ways.
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
@@ -53,7 +54,7 @@ test("System shows no sharing, no connection and no models of its own where the 
   const opened = (frame) => frame.locator(".settings-content").evaluateAll((pages) => pages.filter((page) => page.checkVisibility()).map((page) => page.dataset.settings));
 
   let frame = await open("about");
-  assert.deepEqual(await sections(frame), ["Accounts", "Appearance", "Shell", "Security", "Models", "Sharing", "Agents", "About"]);
+  assert.deepEqual(await sections(frame), ["Accounts", "Appearance", "Shell", "Security", "Permissions", "Models", "Storage", "Sharing", "Agents", "About"]);
   await frame.locator("#connection").waitFor();
   assert.match(await frame.locator('[data-field="source-policy"]').textContent(), /^Home installs only updates signed/);
   await frame.locator('[data-settings="models"].settings-sidebar-item').click();
@@ -64,7 +65,7 @@ test("System shows no sharing, no connection and no models of its own where the 
 
   leftOut = LEFT_OUT;
   frame = await open("about");
-  assert.deepEqual(await sections(frame), ["Accounts", "Appearance", "Shell", "Security", "Models", "Agents", "About"]);
+  assert.deepEqual(await sections(frame), ["Accounts", "Appearance", "Shell", "Security", "Permissions", "Models", "Storage", "Agents", "About"]);
   assert.equal(await frame.locator('[data-field="source-policy"]').textContent(), "This version of Home does not look for new versions by itself.");
   await page.waitForLoadState("networkidle");
   assert.equal(await frame.locator("#connection").isVisible(), false);
@@ -213,8 +214,8 @@ async function heldSystem(t) {
 // One test for each kind of Home and each thing a person does, so that each has its own time on a slow machine:
 // together they try every order, and the last one counts them.
 // The sections in the order of the sidebar, and those that each word finds.
-const all = ["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"];
-const finds = { wallpaper: ["personalization"], contacts: ["sharing"], install: ["agents", "about"], qqq: [] };
+const all = ["account", "personalization", "shell", "security", "permissions", "models", "storage", "sharing", "agents", "about"];
+const finds = { wallpaper: ["personalization"], contacts: ["sharing", "about"], install: ["agents", "about"], qqq: [] };
 const typing = (words) => ({ words }), pressing = (section) => ({ section });
 const people = [
   ...["wallpaper", "contacts", "install"].map((words) => ({ steps: [typing(words)] })),
@@ -268,7 +269,9 @@ test(`System's search in ${home} from ${from}, ${steps.map((step) => step.sectio
         const there = all.filter((name) => name === "sharing" ? said.summary && !left : name !== "agents" || (said.agents && apps));
         const waited = !begun;
         begun = Boolean(said.wait || (said.summary && said.agents));
-        const hits = begun && words ? there.filter((name) => finds[words].includes(name)) : there;
+        // In About only Connection speaks of contacts, and a release without other Homes has none.
+        const gone = (name) => name === "about" && words === "contacts" && left && said.summary;
+        const hits = begun && words ? there.filter((name) => finds[words].includes(name) && !gone(name)) : there;
         // Only typing opens a hit, at once or when the wait ends. A late answer moves nobody.
         if (begun && words && typedLast && (waited || step.words) && hits.length && !hits.includes(at)) at = hits[0];
         assert.deepEqual(await seen(system.frame), view(hits, at, Boolean(begun && words && hits.includes(at))));
@@ -293,7 +296,7 @@ test("The orders in which System's search was wrong before", async (t) => {
     await type("");
     await say("summary");
     await say("agents");
-    assert.deepEqual(await seen(frame), view(["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"], "account"));
+    assert.deepEqual(await seen(frame), view(["account", "personalization", "shell", "security", "permissions", "models", "storage", "sharing", "agents", "about"], "account"));
   });
   await t.test("wallpaper, then a Runtime without Agents answers first: Appearance is open and marked", async () => {
     const { frame, say, type } = await open({ apps: null });
@@ -364,9 +367,9 @@ test("System's search finds what an official Home has, and nothing that the rele
     const { frame, say, type } = await open({ left });
     await say("summary");
     await say("agents");
-    for (const [words, section] of [["contacts", "sharing"], ["connection", "about"], ["module", "about"], ["prompts stay there", "models"]]) {
+    for (const [words, ...found] of [["contacts", "sharing", "about"], ["connection", "about"], ["module", "about"], ["prompts stay there", "models"]]) {
       await type(words);
-      assert.deepEqual((await seen(frame)).sections, left ? [] : [section], words);
+      assert.deepEqual((await seen(frame)).sections, left ? [] : found, words);
     }
   }
 });
@@ -415,7 +418,7 @@ test("Marketplace has no empty category for what the release leaves out", async 
       if (pathname.startsWith("/api/")) return json({});
       try {
         const [, , name, ...rest] = pathname.split("/");
-        const file = new URL(`../capsules/${name}/browser/${rest.join("/")}`, import.meta.url);
+        const file = new URL(`../${pageFolder(name)}/${rest.join("/")}`, import.meta.url);
         return route.fulfill({ headers: cors, contentType: types[extname(pathname)] || "application/octet-stream", body: await readFile(file) });
       } catch { return route.fulfill({ status: 404, headers: cors, body: "" }); }
     });
@@ -431,16 +434,21 @@ test("Marketplace has no empty category for what the release leaves out", async 
   const entries = ({ frame }) => shown(frame.locator(".store-nav-item .store-nav-label-text"));
 
   const official = await open({ protected_content: false });
-  assert.deepEqual(await entries(official), ["Discover", "Installed", "Apps", "Viewers", "Models", "Content"]);
+  assert.deepEqual(await entries(official), ["Discover", "Installed", "Paid apps", "Apps", "Viewers", "Models", "Content"]);
   assert.equal(await official.frame.locator("#media-off-note").isVisible(), true);
   assert.equal(await official.frame.locator(".store-product-context").textContent(), "Apps on this Home and protected content");
 
   const left = await open({ protected_content: false, left_out: LEFT_OUT });
-  assert.deepEqual(await entries(left), ["Discover", "Installed", "Apps", "Viewers"]);
+  assert.deepEqual(await entries(left), ["Discover", "Installed", "Paid apps", "Apps", "Viewers"]);
   assert.equal(await left.frame.locator("#media-off-note").isVisible(), false);
   assert.equal(await left.frame.locator(".store-product-context").textContent(), "Apps on this Home");
-  // The arrow keys go only through what is there.
-  await left.frame.locator('.store-nav-item[data-destination="installed"]').focus();
+  // The arrow keys go only through what is there. Paid apps opens a sheet, so
+  // the destination stays until the next place that is a page.
+  await left.frame.locator('.store-nav-item[data-destination="installed"]').click();
+  assert.equal(await left.frame.locator("#store-title").textContent(), "Installed");
+  await left.page.keyboard.press("ArrowDown");
+  assert.equal(await left.frame.locator("#open-paid-apps").evaluate((node) => node === document.activeElement), true);
+  assert.equal(await left.frame.locator("#store-title").textContent(), "Installed");
   for (const [key, title] of [["ArrowDown", "Apps"], ["ArrowDown", "Viewers"], ["ArrowDown", "Viewers"]]) {
     await left.page.keyboard.press(key);
     assert.equal(await left.frame.locator("#store-title").textContent(), title);
@@ -474,7 +482,7 @@ test("Marketplace has no empty category for what the release leaves out", async 
     await early.frame.locator("#store-sections .store-section").first().waitFor();
     if (policy.left_out) assert.deepEqual((await drawn(early.inner)).filter((line) => words.test(line)), []);
     else {
-      assert.deepEqual(await entries(early), ["Discover", "Installed", "Apps", "Viewers", "Models", "Content"]);
+      assert.deepEqual(await entries(early), ["Discover", "Installed", "Paid apps", "Apps", "Viewers", "Models", "Content"]);
       assert.equal(await early.frame.locator(".store-product-context").innerText(), "Apps on this Home and protected content");
       assert.equal(await place(), before, "nothing moves when the last words come");
     }
@@ -484,7 +492,7 @@ test("Marketplace has no empty category for what the release leaves out", async 
 
 test("Assistant's icon and its Settings do not say where a model runs", async () => {
   // An online model answers on its provider's computer, in every Home.
-  for (const file of ["home-gui/browser/home-gui-template.html", "assistant/browser/agent-configure.js"]) {
+  for (const file of ["home/browser/gui/desk/markup.js", "../scripts/fixtures/former-pages/assistant/browser/agent-configure.js"]) {
     assert.doesNotMatch(await readFile(new URL(`../capsules/${file}`, import.meta.url), "utf8"), /on this machine/i, file);
   }
 });

@@ -4,6 +4,8 @@
 // on Home's own page. Path 8 of scripts/v3-acceptance runs this.
 import assert from "node:assert/strict";
 import { pointerOnTopPageControl, pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { isDrawn, readyDesktop, systemInFront } from "./lib/home-place.mjs";
+import { openSection } from "./lib/journey.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, first] = process.argv.slice(2);
@@ -22,12 +24,15 @@ let step = "start";
 const told = [];
 page.on("console", (message) => told.push(`${message.type()}: ${message.text()}`));
 page.on("response", (answer) => {
-  if (answer.url().includes("/api/auth/")) told.push(`${answer.status()} ${new URL(answer.url()).pathname}`);
+  const { pathname } = new URL(answer.url());
+  if (pathname.startsWith("/api/auth/") || answer.status() >= 400) told.push(`${answer.status()} ${pathname}`);
 });
 const wait = { timeout: 60000 };
 const keys = page.locator("#home-keys");
 const words = keys.locator("p[role=status]");
 const main = keys.locator("button:not([type=button])");
+// All of its words: "Unlock Home" has these in it, and is the other button.
+const lock = main.filter({ hasText: /^Lock Home$/ });
 const fields = keys.locator("input[type=password]");
 // After a change the page loads again. What that cuts off is asked once more, on the page as it is then.
 const steady = async (ask) => {
@@ -35,7 +40,7 @@ const steady = async (ask) => {
     try {
       return await ask();
     } catch (error) {
-      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context|[Ff]rame (was|got) detached|contentFrame|Target page, context or browser has been closed/
+      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context|[Ff]rame (was|got) detached|Target page, context or browser has been closed/
         .test(error.message)) throw error;
       await page.waitForLoadState().catch(() => {});
       await new Promise((done) => setTimeout(done, 200));
@@ -54,28 +59,16 @@ const becomes = async (locked, when) => {
   }
   assert.fail(`${when}: Home says ${JSON.stringify(await state())}`);
 };
-// A press goes to what the browser has drawn. Right after a sheet has closed that is still the sheet, and the press on
-// the desktop below is lost. A picture is there only when the page is drawn anew.
-const press = async (control) => {
-  await control.waitFor(wait);
-  await page.screenshot();
-  await control.click(wait);
-};
 const menu = (item) => steady(async () => {
-  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
-    && document.body.dataset.homeAuthority === "signed", null, wait);
-  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  assert(shell, "contentFrame: Home's desktop is just loading");
-  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
-  if (await shell.locator("#setup-sheet").isVisible()) await press(shell.locator("#setup-sheet-close"));
-  const list = shell.locator("#toolbar-identity-menu");
+  const shell = await readyDesktop(page, wait);
+  const list = shell.locator('[data-panel="home-menu"]');
   if (!await list.isVisible()) {
     // Right after a sheet of the top page has gone, the browser still sends a press to the page above the desktop.
-    const logo = shell.locator("[aria-controls=toolbar-identity-menu]").first();
+    const logo = shell.locator('[data-id="bar.home"]');
     await pointerOnTopPageControl(logo, wait);
     await logo.click();
   }
-  await shell.locator(item).click(wait);
+  await list.locator(`[data-id="${item}"]`).click(wait);
   return shell;
 });
 // An open Home greets the person and then loads its page again. What is pressed before that is gone with the old page.
@@ -156,10 +149,13 @@ try {
   await keys.waitFor({ state: "hidden", ...wait });
 
   step = "lock Home from its menu";
-  await menu("#identity-menu-keys");
-  await main.filter({ hasText: "Lock Home" }).waitFor(wait);
-  await main.click();
+  await menu("home.keys");
+  await lock.waitFor(wait);
+  assert.equal((await state()).locked, false, "Home was locked before anybody pressed Lock Home");
+  await markPage();
+  await lock.click();
   await becomes(true, "after Lock Home");
+  await loadedAgain();
 
   step = "unlock Home";
   const refusal = await mistype();
@@ -167,10 +163,14 @@ try {
   await unlock();
 
   step = "change the passphrase in System";
-  const desktop = await menu("#identity-menu-system");
-  const system = desktop.frameLocator('section.window[data-target="system"] iframe');
-  await system.locator('[data-settings="security"]').first().click(wait);
-  await system.getByRole("button", { name: "Change passphrase", exact: true }).click(wait);
+  const desktop = await menu("home.settings");
+  const system = await systemInFront(desktop, wait);
+  assert(isDrawn(system), "Home does not draw System as an app");
+  // For this step the app opens Home's own card, which has the button.
+  await openSection(system, "Security", wait);
+  await system.getByRole("button", { name: "Lock Home or change the passphrase", exact: true }).click(wait);
+  await keys.waitFor({ state: "visible", ...wait });
+  await keys.getByRole("button", { name: "Change passphrase", exact: true }).click(wait);
   const sheet = page.locator("#home-passphrase");
   await sheet.waitFor({ state: "visible", ...wait });
   for (const [field, text] of [["now", phrase], ["new", `${phrase} again`], ["again", `${phrase} again`]]) {
@@ -190,10 +190,13 @@ try {
   await sheet.getByRole("heading", { name: "Your new passphrase is set", exact: true }).waitFor(wait);
   assert.equal((await state()).locked, false, "the change locked Home");
   await sheet.getByRole("button", { name: "Done", exact: true }).click();
+  // The card that led here comes back.
+  await keys.getByRole("button", { name: "Cancel", exact: true }).click(wait);
+  await keys.waitFor({ state: "hidden", ...wait });
   phrase = `${phrase} again`;
 
   step = "sign out";
-  await menu("#identity-menu-sign-out");
+  await menu("home.leave");
   // System is still open, so Home asks first. Nobody is signed out before the answer.
   const leave = page.getByRole("dialog", { name: "Sign Out?" });
   await leave.waitFor({ state: "visible", ...wait });
@@ -207,13 +210,28 @@ try {
   // A Home that knows its people shows a clock with the person's own button.
   await page.locator("#home-unlock-person").click(wait);
   await unlock();
-  await menu("#identity-menu-keys");
-  await main.filter({ hasText: "Lock Home" }).waitFor(wait);
+
+  step = "lock the screen from the menu";
+  await menu("home.lock");
+  // System was open and comes back with its person. Then Home asks first here as well.
+  const asks = page.getByRole("dialog", { name: "Lock Screen?" }), again = main.filter({ hasText: /^Unlock Home$/ });
+  await again.or(asks).first().waitFor({ state: "visible", ...wait });
+  if (await asks.isVisible()) {
+    assert.equal((await state()).locked, false, "Home was locked before the answer");
+    await pressTopPageControl(asks.getByRole("button", { name: "Lock Screen", exact: true }), wait);
+  }
+  await becomes(true, "after Lock Screen");
+  await card();
   console.log("sets the passphrase, locks Home, is refused with a wrong passphrase, unlocks it, changes the passphrase, signs out, which locks "
-    + "Home, and comes back");
+    + "Home, comes back and locks the screen");
 } catch (error) {
   const shown = await page.evaluate(() => document.querySelector("#home-keys")?.innerText).catch(() => "");
-  console.error(`at "${step}": ${error.stack || error}\nthe passphrase card says: ${shown}\n${told.slice(-25).join("\n")}`);
+  // What the person has in front of them in System, when it is open.
+  const said = (await page.locator('section.window[data-target="system"]').last().innerText({ timeout: 2000 }).catch(() => ""))
+    .replace(/\s+/g, " ").slice(0, 700);
+  console.error(`at "${step}": ${error.stack || error}\nthe passphrase card says: ${shown}\nSystem says: ${said}\n${told.slice(-25).join("\n")}`);
+  const folder = process.env.SMOKE_SCREENSHOTS;
+  if (folder) await page.screenshot({ path: `${folder}/home-keys-stopped.png` }).catch(() => {});
   process.exitCode = 1;
 } finally {
   await browser.close();

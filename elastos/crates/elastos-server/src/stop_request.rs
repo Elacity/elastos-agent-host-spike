@@ -23,7 +23,7 @@ pub fn stop_asked() -> bool {
     *ASKED.borrow()
 }
 
-pub(crate) async fn asked() {
+pub async fn asked() {
     let _ = ASKED.subscribe().wait_for(|asked| *asked).await;
 }
 
@@ -128,6 +128,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_setup_ends_by_itself_after_a_stop_or_is_dropped() {
+        use elastos_common::test_process::TestCommand as _;
         let Some(case) = std::env::var_os("ELASTOS_STOP_REQUEST_CASE") else {
             for case in ["before", "during", "never"] {
                 let name = "stop_request::tests::a_setup_ends_by_itself_after_a_stop_or_is_dropped";
@@ -135,7 +136,7 @@ mod tests {
                     .args(["--exact", name])
                     .env("ELASTOS_STOP_REQUEST_CASE", case)
                     .stdout(Stdio::null())
-                    .status()
+                    .test_status()
                     .unwrap();
                 assert!(status.success(), "{case}");
             }
@@ -239,7 +240,9 @@ mod tests {
                 shown.extend_from_slice(&some[..read]);
             }
             drop(window);
-            let status = child.wait().unwrap();
+            let status = elastos_common::test_process::finish(&mut child, None)
+                .unwrap()
+                .status;
             assert_eq!(
                 status.code(),
                 Some(expected),

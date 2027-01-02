@@ -33,9 +33,10 @@ spawned_pids=""
 
 cd "$repo_root"
 
-cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml
+local_exit_target="${CARGO_TARGET_DIR:-$repo_root/elastos/tools/browser-local-exit/target}"
+cargo build --quiet --manifest-path elastos/tools/browser-local-exit/Cargo.toml --target-dir "$local_exit_target"
 
-exit_bin="$repo_root/elastos/tools/browser-local-exit/target/debug/browser-local-exit"
+exit_bin="$local_exit_target/debug/browser-local-exit"
 [[ -x "$exit_bin" ]] || {
   echo "[local-exit-orphan] browser-local-exit binary was not built" >&2
   exit 1

@@ -15,12 +15,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fmt;
 
+mod error;
 mod payment_ends;
 mod wallet_display;
 mod wallet_unicode;
 mod wiping_json;
+pub use error::{ContractError, ContractResult};
 pub use payment_ends::*;
 pub use wallet_display::{
     validate_wallet_display_fields, wallet_display_identity, WalletDisplayIdentity,
@@ -102,31 +103,6 @@ pub fn account_serves_chain_namespace(
         || (is_evm_eoa_proof_type(account_proof_type)
             && chain_namespaces_compatible(account_chain_namespace, requested_chain_namespace))
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContractError(String);
-
-impl ContractError {
-    fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl fmt::Display for ContractError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ContractError {}
-
-impl From<serde_json::Error> for ContractError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::new(format!("invalid Wallet Bus JSON: {error}"))
-    }
-}
-
-pub type ContractResult<T> = Result<T, ContractError>;
 
 /// A public Chain network identifier after syntax validation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -1178,6 +1154,32 @@ impl WalletProviderRequestV2 {
         validate_request_id(&request_id)?;
         validate_lifetime(issued_at, expires_at, None)?;
         let authority = WalletAuthorityV2::derive(context, &operation);
+        Self::bound(request_id, issued_at, expires_at, authority, operation)
+    }
+
+    /// The same question of the same person, with another form of what it carries. A
+    /// key keeper puts the keys of a Kit in, where Home only named them.
+    pub fn with_operation(&self, operation: WalletProviderOperationV2) -> ContractResult<Self> {
+        operation.validate()?;
+        if operation.kind() != self.operation.kind() {
+            return Err(ContractError::new("Wallet request changed its operation"));
+        }
+        Self::bound(
+            self.request_id.clone(),
+            self.issued_at,
+            self.expires_at,
+            self.authority.clone(),
+            operation,
+        )
+    }
+
+    fn bound(
+        request_id: String,
+        issued_at: u64,
+        expires_at: u64,
+        authority: WalletAuthorityV2,
+        operation: WalletProviderOperationV2,
+    ) -> ContractResult<Self> {
         let request_sha256 = request_hash(&operation)?;
         let session_binding = derive_session_binding(&authority)?;
         let account_binding = operation

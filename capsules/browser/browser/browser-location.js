@@ -1,3 +1,4 @@
+import "./words.js";
 import { commitHistoryState } from "./browser-history.js?v=browser-20260520e";
 import { isBrowserErrorUrl } from "./browser-runtime-api.js?v=browser-20261110b";
 
@@ -6,12 +7,13 @@ const ADDRESS_EDIT_STALE_MS = 15000;
 export function createBrowserLocationController({
   addressInput,
   updateNavState,
-  titleSuffix = "ElastOS Browser",
+  titleSuffix = say("browser.elastos_browser"),
 }) {
   let currentUrl = addressInput?.value || "";
   let historyEntries = [];
   let historyIndex = -1;
   let addressDraftDirty = false;
+  let keepForPage = false;
   let addressDraftEditedAt = 0;
 
   function commitHistory(url, mode) {
@@ -35,12 +37,21 @@ export function createBrowserLocationController({
     );
   }
 
+  // Polling can resume after editing. Even a forced status refresh for the
+  // same page leaves the refused address or its unsent correction in place.
+  function keepAddressDraft(value) {
+    keepForPage = true;
+    addressInput.value = value;
+  }
+
   function markAddressDraftEdited() {
+    keepForPage = Boolean(addressInput.value.trim());
     addressDraftDirty = true;
     addressDraftEditedAt = performance.now();
   }
 
   function clearAddressDraft() {
+    keepForPage = false;
     addressDraftDirty = false;
     addressDraftEditedAt = 0;
   }
@@ -80,7 +91,7 @@ export function createBrowserLocationController({
       return;
     }
     if (url === currentUrl) {
-      if (shouldUpdateAddressBar(forceAddress)) {
+      if (!keepForPage && shouldUpdateAddressBar(forceAddress)) {
         addressInput.value = url;
       }
       if (title) {
@@ -92,6 +103,7 @@ export function createBrowserLocationController({
       updateNavState();
       return;
     }
+    keepForPage = false;
     currentUrl = url;
     if (shouldUpdateAddressBar(forceAddress)) {
       addressInput.value = url;
@@ -106,6 +118,7 @@ export function createBrowserLocationController({
     clearAddressDraft,
     getCurrentUrl,
     isAddressEditing,
+    keepAddressDraft,
     markAddressDraftEdited,
     resetAddressToCurrent,
     setCurrentUrl,

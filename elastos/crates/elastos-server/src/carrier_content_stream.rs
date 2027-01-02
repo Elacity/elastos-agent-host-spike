@@ -88,7 +88,7 @@ impl ReadSlot {
         let mut active = READS.lock().unwrap_or_else(|e| e.into_inner());
         let key = (home.to_path_buf(), peer.to_owned());
         if active.contains(&key) {
-            return Err("This Home is already sending you content.");
+            return Err(say!("server.this_home_is_already_sending_you_content"));
         }
         if active
             .iter()
@@ -96,7 +96,7 @@ impl ReadSlot {
             .count()
             >= 2
         {
-            return Err("This Home is busy sending content. Try again soon.");
+            return Err(say!("server.this_home_is_busy_sending_content_try_again"));
         }
         active.insert(key.clone());
         Ok(Self(key))
@@ -182,7 +182,7 @@ where
     let Ok(Ok((permit, data, len))) = timeout(PREPARE_TIMEOUT, prepare).await else {
         let error = match busy {
             Some(reason) => json!({"code":"busy","error":reason,"ok":false}),
-            None => json!({"ok":false,"error":"This Home cannot send the content."}),
+            None => json!({"ok":false,"error":say!("server.this_home_cannot_send_the_content")}),
         };
         timeout(IDLE_TIMEOUT, super::write_json_line(send, &error)).await??;
         return timeout(IDLE_TIMEOUT, context.hooks.finish(send, false)).await?;
@@ -239,9 +239,9 @@ pub async fn receive_content_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>
         ensure!(line.ends_with(b"\n"), "Invalid error reply");
         let error: serde_json::Value = serde_json::from_slice(&line)?;
         if error["code"] == "busy" {
-            anyhow::bail!("The other Home is busy sending content. Try again soon.");
+            anyhow::bail!(say!("server.the_other_home_is_busy_sending_content_try"));
         }
-        anyhow::bail!("The other Home could not send the content.");
+        anyhow::bail!(say!("server.the_other_home_could_not_send_the_content"));
     }
     let declared = u64::from_be_bytes(header);
     ensure!(

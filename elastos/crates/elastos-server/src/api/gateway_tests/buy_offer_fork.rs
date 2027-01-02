@@ -128,13 +128,17 @@ impl ForkChain {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        input
-            .write_all(format!("{}\n{}\n", self.init, request).as_bytes())
-            .await
-            .unwrap();
-        drop(input);
-        let output = child.wait_with_output().await.unwrap();
+        let output = tokio::time::timeout(elastos_common::test_process::LIMIT, async {
+            let mut input = child.stdin.take().unwrap();
+            input
+                .write_all(format!("{}\n{}\n", self.init, request).as_bytes())
+                .await
+                .unwrap();
+            drop(input);
+            child.wait_with_output().await.unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("chain-provider timed out"));
         assert!(output.status.success(), "chain-provider exited");
         let mut lines = output.stdout.split(|b| *b == b'\n');
         let init: Value = serde_json::from_slice(lines.next().unwrap()).unwrap();

@@ -223,9 +223,18 @@ def heard(home):
 
 
 def reports(text):
-    """What each stand-in said last: {name: (its words about the device key, what else it reached, what was absent)}."""
+    """What the stand-ins of each name said: {name: (words about the device key, what else was reached, what was absent)}.
+    Home starts some helpers twice, in its own process and in the one for apps. One of them that reaches something is
+    enough, whatever the other one says."""
     found = re.findall(r"stand-in ([a-z0-9-]+): (read=\w+ list=\w+ write=\w+ link=\w+) reached=(\S*) absent=(\S*) end", text)
-    return {name: (key, *({word for word in words.split(",") if word} for words in rest)) for name, key, *rest in found}
+    said = {}
+    for name, key, *rest in found:
+        told = [dict(word.split("=") for word in key.split()), *({word for word in words.split(",") if word} for words in rest)]
+        before = said.setdefault(name, told)
+        for what, how in told[0].items():
+            before[0][what] = next(worst for worst in ("OPEN", "missing", "denied") if worst in (how, before[0][what]))
+        before[1:] = [one | other for one, other in zip(before[1:], told[1:])]
+    return {name: (" ".join(f"{what}={how}" for what, how in key.items()), *rest) for name, (key, *rest) in said.items()}
 
 
 def program(pid, command):
@@ -237,7 +246,8 @@ def program(pid, command):
 
 
 def helpers(home):
-    """The native helpers that are running: {name: pid}. Home starts a checked copy of each."""
+    """The native helpers that are running: {name: [pid, ...]}, each process of a helper that Home starts twice. Home starts
+    a checked copy of each."""
     names = {sha(path): path.name for path in (home.data / "bin").iterdir() if path.is_file()}
     found = {}
     for pid, command in home.children():
@@ -246,8 +256,17 @@ def helpers(home):
         except OSError:
             continue  # it has ended, or it is not ours to read
         if name not in ("", "elastos", "shell"):
-            found[name] = pid
+            found.setdefault(name, []).append(pid)
     return found
+
+
+def loose_and_inside(before, now):
+    """Of two looks {name: {pid: whether it is in a box}}: the helpers with a loose process, and those whose every process
+    is in its box. A process counts as loose only when it says so twice: it may just be starting or stopping."""
+    loose = {name for name, states in now.items()
+             if any(state is False and before.get(name, {}).get(pid) is False for pid, state in states.items())}
+    inside = {name for name, states in now.items() if all(states.values()) and any(before.get(name, {}).values())}
+    return sorted(loose), sorted(inside - loose)
 
 
 SHUT = "read=denied list=denied write=denied link=denied"
@@ -341,19 +360,18 @@ def look_at_helpers(case, proven, service):
     home.enrol()
     home.ok("/api/apps/home/runtime/ensure", {})
     without_a_box(home, "did-provider", service)
-    # A helper counts as loose only when it says so twice: it may just be starting or stopping.
     running, seen, open_to = {}, {}, {}
     for _ in range(3):
         seen, now = running, helpers(home)
-        running = {name: confined(pid) for name, pid in now.items()}
-        for name, pid in now.items():
-            found = mac_says(box, home, name, pid)
-            if confined(pid) is not None:  # it still runs, so that was an answer about it
-                open_to[name] = found
+        running = {name: {pid: confined(pid) for pid in pids} for name, pids in now.items()}
+        for name, pids in now.items():
+            found = [(mac_says(box, home, name, pid), confined(pid)) for pid in pids]
+            told = [files for files, still in found if still is not None]  # it still runs, so that was an answer about it
+            if told:
+                open_to[name] = sorted({file for files in told for file in files or ()}) or (None if None in told else [])
         time.sleep(5)
     home.stop()
-    free = sorted(name for name, inside in running.items() if inside is False and seen.get(name) is False)
-    inside = sorted(name for name, state in running.items() if state and seen.get(name))
+    free, inside = loose_and_inside(seen, running)
     # A real helper that is not there after its start has stopped, so its box may not let it work.
     gone = sorted(always(home) - set(inside) - set(free) - set(home.missing))
     wrong = [f"Home starts {', '.join(free)} without confinement"] if free else []
@@ -396,6 +414,7 @@ def look_at_helpers(case, proven, service):
     proven(f"the owner's keys, the files of other helpers, a file outside and a local socket are refused to "
            f"{', '.join(sorted(full))}; a local port is refused to all but "
            f"{', '.join(sorted(name for name in full if 'port:service' in told[name][1])) or 'none'}; "
-           f"running confined: {', '.join(inside) or 'none seen'}; not started here: {', '.join(silent) or 'none'}"
+           f"running confined: {', '.join(name + ' twice' * (len(running[name]) > 1) for name in inside) or 'none seen'}; "
+           f"not started here: {', '.join(silent) or 'none'}"
            + "".join(f"; macOS tells no single file about the running {name}" for name in sorted(open_to)
                      if open_to[name] is None))

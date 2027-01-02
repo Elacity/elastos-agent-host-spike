@@ -2655,8 +2655,8 @@ mod tests {
         // `MAX_OBJECT_PLAINTEXT_CHUNK_BYTES_V1 + 16 + 8` (AEAD tag + framing
         // slack) and deferred verifying it against this crate's real framing,
         // since that crate cannot see `payload.rs`'s constants. This crate
-        // depends on it, so the assertion belongs here (controller ruling
-        // R2). The only per-chunk overhead this file's framing adds is the
+        // depends on it, so the assertion belongs here.
+        // The only per-chunk overhead this file's framing adds is the
         // AEAD tag (chunks are concatenated ciphertext blocks with no
         // per-chunk length/magic of their own) — derived here from
         // `PAYLOAD_TAG_BYTES_V1`, not copied as a literal.

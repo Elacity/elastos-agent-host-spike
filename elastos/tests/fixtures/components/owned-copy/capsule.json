@@ -1,0 +1,26 @@
+{
+  "schema": "elastos.capsule/v1",
+  "version": "0.1.0",
+  "name": "four-seasons",
+  "description": "Four short poems. Every copy of this little book has a number.",
+  "author": "ElastOS",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "wit_interfaces": {
+    "elastos:access@0.1": "def3f1dd9c8604801aebbc6d3b0863400f2538fb1c5a1c07b205b8e71aa66db7",
+    "elastos:core@0.1": "462ea00fa860b685541e9ebf9eef16f3cdf1d3aeda61e15f914d69b0263166f3",
+    "elastos:ui@0.2": "0090bfe0f995818c645fab183395999925d3ce4d2438caf5240b4c31bbf61db7"
+  },
+  "execution": "component",
+  "entrypoint": "four-seasons.component.wasm",
+  "resources": {
+    "memory_mb": 16,
+    "cpu_shares": 10
+  },
+  "access": {
+    "chain": "owned-copies-test",
+    "contract": "0x80e9870f3bc9d9316695298cdfb12d53d1744aae",
+    "item_id": "1"
+  }
+}

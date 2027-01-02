@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import vm from "node:vm";
 import { readFileSync } from "node:fs";
+import { spoken } from "./words.mjs";
 
 const test = (name, callback) => nodeTest(name, { timeout: 5000 }, callback);
 
 // Import the production controller with its browser-only absolute import mapped
 // to the same local module used by the existing Assistant controller fixture.
 const asset = path => new URL(`../capsules/${path}`, import.meta.url).href;
-const source = readFileSync(new URL("../capsules/assistant/browser/assistant.js", import.meta.url), "utf8")
-  .replace('"/apps/home/home-clipboard-client.js?v=home-20261111a"', JSON.stringify(asset("home/browser/home-clipboard-client.js")))
-  .replace('"./vendor/katex/katex.mjs"', JSON.stringify(asset("assistant/browser/vendor/katex/katex.mjs")))
+const source = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/assistant/browser/assistant.js", import.meta.url), "utf8"))
+  .replace('"/apps/home/home-clipboard-client.js?v=home-20261227a"', JSON.stringify(asset("home/browser/home-clipboard-client.js")))
+  .replace('"./math.js"', JSON.stringify(asset("../scripts/fixtures/former-pages/assistant/browser/math.js")))
+  .replace('"./agent-state.js"', JSON.stringify(asset("../scripts/fixtures/former-pages/assistant/browser/agent-state.js")))
   .replace('"./model-selection.js"', JSON.stringify(asset("_shared/model-selection.js")))
-  .replace('"./model-contract.js"', JSON.stringify(asset("assistant/browser/model-contract.js")));
+  .replace('"./model-contract.js"', JSON.stringify(asset("../scripts/fixtures/former-pages/assistant/browser/model-contract.js")));
 const { createAssistantApp } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
 const clone = value => structuredClone(value);
 const runId = `run:sha256:${"a".repeat(64)}`;
@@ -35,7 +38,7 @@ const defer = () => {
 const flush = () => new Promise(setImmediate);
 
 async function fixture(t, { mode = "studio", studioState = {}, beforeCreate = async () => true,
-  create = async () => completed(), readEvents = async () => events(),
+  create = async () => completed(), readEvents = async () => events(), offers = null,
   cancel = async () => completed() } = {}) {
   const calls = [], savedBeforeCreate = [], snapshots = [], timers = new Map();
   let ordinal = 0, timerId = 0;
@@ -58,6 +61,7 @@ async function fixture(t, { mode = "studio", studioState = {}, beforeCreate = as
       assert.equal(init.headers["x-elastos-home-token"], "fixture-token");
       const body = init.body ? JSON.parse(init.body) : null;
       calls.push({ url, body });
+      if (url === "/api/provider/model/offers_list" && offers) return offers();
       if (url === "/api/provider/model/offers_list") return response({ offers: [mode === "chat"
         ? { id: "chat-fixture", title: "Fixture text", operation: "text.generate",
           input_modalities: ["text/plain"], output_modalities: ["text/plain"] } : offer] });
@@ -83,6 +87,97 @@ async function fixture(t, { mode = "studio", studioState = {}, beforeCreate = as
   return { app, calls, savedBeforeCreate, snapshots, timers,
     operations: () => calls.filter(call => call.url.includes("/runs_")) };
 }
+
+test("Studio uses the current Home token through refresh, creation, polling and stop", async t => {
+  let token = "launch";
+  const requests = [];
+  const timers = new Map();
+  let timerId = 0;
+  const app = createAssistantApp({
+    studioOnly: true, studioSessionId: "studio-session",
+    getHomeToken: () => token,
+    setTimeoutFn: callback => { const id = ++timerId; timers.set(id, callback); return id; },
+    clearTimeoutFn: id => timers.delete(id),
+    homeClipboardClientFactory: () => ({}),
+    fetchFn: async (url, { headers }) => {
+      const operation = url.split("/").at(-1);
+      requests.push([operation, headers["x-elastos-home-token"]]);
+      if (operation === "offers_list") return response({ offers: [offer] });
+      if (operation === "catalog") return response({ capsules: [] });
+      if (operation === "runs_create") {
+        token = "renewed-during-run";
+        return response({ status: "ok", data: {
+          schema: "elastos.model.run/v1", run_id: runId, status: "running", sequence_cursor: 0,
+        } });
+      }
+      if (operation === "runs_events") return response({ data: { run_id: runId, next_cursor: 0, has_more: false, events: [] } });
+      if (operation === "runs_cancel") return completed();
+      throw new Error(url);
+    },
+  });
+  t.after(() => app.dispose());
+  await app.initialize();
+  token = "renewed";
+  await app.refreshModels();
+  app.setDraft("A harbour at night");
+  assert.equal(app.snapshot().sendDisabled, false);
+  assert.equal(await app.sendDraft(), true);
+  await flush();
+  assert.equal(timers.size, 1, "the next poll waits for the test clock");
+  assert.equal(await app.stopRun(), true);
+  assert.deepEqual(requests, [
+    ["offers_list", "launch"], ["catalog", "launch"],
+    ["offers_list", "renewed"], ["catalog", "renewed"], ["runs_create", "renewed"],
+    ["runs_events", "renewed-during-run"], ["runs_cancel", "renewed-during-run"],
+  ]);
+});
+
+test("Assistant uses the current Home token for the workspace, controls and clipboard", async t => {
+  let token = "", save;
+  const requests = [], posts = [], clipboard = [];
+  const app = createAssistantApp({
+    getHomeToken: () => token, homeOrigin: "https://home.example",
+    targetWindow: { postMessage: message => posts.push(message) },
+    setTimeoutFn: callback => { save = callback; return 1; },
+    clearTimeoutFn: () => { save = null; },
+    homeClipboardClientFactory: ({ homeToken }) => ({
+      setHomeToken(value) { homeToken = value; },
+      start() { clipboard.push(homeToken); },
+      writeText() { clipboard.push(homeToken); },
+    }),
+    fetchFn: async (url, { method, headers }) => {
+      requests.push([method, url.split("/").at(-1), headers["x-elastos-home-token"]]);
+      if (url.endsWith("/offers_list")) return response({ offers: [{ id: "chat", title: "Chat",
+        operation: "text.generate", input_modalities: ["text/plain"], output_modalities: ["text/plain"] }] });
+      if (url.endsWith("/catalog")) return response({ capsules: [] });
+      if (url.endsWith("/workspace")) return response({ sessions: [{ id: "chat",
+        messages: [{ role: "user", content: "Hello" }] }] });
+      throw new Error(url);
+    },
+  });
+  t.after(() => app.dispose());
+  token = "launch";
+  await app.initialize();
+  assert.deepEqual(requests, [["POST", "offers_list", token], ["GET", "catalog", token], ["GET", "workspace", token]]);
+  token = "renewed";
+  app.setDraft("Continue");
+  assert.equal(app.snapshot().homeToken, token);
+  assert.equal(app.snapshot().sendDisabled, false);
+  assert.equal(app.snapshot().copyDisabled, false);
+  assert.equal(app.openModels(), true);
+  assert.equal(posts[0].homeToken, token);
+  assert.equal(await app.copyTranscript(), true);
+  assert.deepEqual(clipboard, ["launch", "renewed"]);
+  save();
+  await flush();
+  assert.deepEqual(requests.at(-1), ["PUT", "workspace", token]);
+  token = "";
+  app.setDraft("Wait");
+  assert.equal(save, null);
+  assert.equal(app.snapshot().sendDisabled, true);
+  assert.equal(app.snapshot().copyDisabled, true);
+  assert.equal(app.openModels(), false);
+});
 
 for (const mode of ["studio", "chat"]) {
   for (const lateRequest of ["Stop", "poll"]) {
@@ -150,6 +245,64 @@ for (const mode of ["studio", "chat"]) {
   }
 }
 
+test("Studio looks again when Home was away for a moment, says so, and gives up only later", async t => {
+  const running = () => response({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: runId, status: "running", sequence_cursor: 0 } });
+  for (const away of [3, Infinity]) {
+    let looks = 0;
+    const f = await fixture(t, { create: async () => running(), readEvents: async () => {
+      looks += 1;
+      // The second time Home answers, and its words are lost on the way.
+      if (looks === 2) return { ok: true, status: 200, json: async () => { throw new TypeError("network error"); } };
+      if (looks <= away) throw new TypeError("Failed to fetch");
+      return events();
+    } });
+    f.app.setDraft("A harbour at night");
+    await f.app.sendDraft();
+    await flush();
+    const says = [];
+    for (let turn = 0; turn < 12 && f.timers.size; turn += 1) {
+      says.push(f.app.snapshot().statusMessage);
+      const [[id, look]] = f.timers;
+      f.timers.delete(id); look(); await flush(); await flush();
+    }
+    const view = f.app.snapshot();
+    const again = "Home does not answer at the moment. Trying again.";
+    if (away === 3) {
+      assert.deepEqual(says, [again, again, again]);
+      assert.equal(view.activeRun.status, "completed");
+      assert.equal(view.statusMessage, "");
+    } else {
+      assert.deepEqual(says, Array(5).fill(again));
+      assert.match(view.statusMessage, /Connection lost\. The run outcome is unknown/);
+    }
+  }
+});
+
+test("Studio keeps saying that a Stop was lost until the run ends, and Stop can be pressed again", async t => {
+  const running = { schema: "elastos.model.run/v1", run_id: runId, status: "running", sequence_cursor: 0 };
+  const nothing = { status: "ok", data: { run_id: runId, next_cursor: 0, has_more: false, events: [] } };
+  let away = true, stops = 0;
+  const f = await fixture(t, { create: async () => response({ status: "ok", data: running }),
+    readEvents: async () => { if (away) throw new TypeError("Failed to fetch"); return response(nothing); },
+    cancel: async () => { stops += 1; if (away) throw new TypeError("Failed to fetch"); return completed(); } });
+  f.app.setDraft("A harbour at night");
+  await f.app.sendDraft();
+  await flush();
+  const lookAgain = async () => { const [[id, look]] = f.timers; f.timers.delete(id); look(); await flush(); await flush(); };
+  assert.equal(await f.app.stopRun(), false);
+  const lost = "The stop response was lost. The run outcome is unknown.";
+  await lookAgain();
+  assert.equal(f.app.snapshot().statusMessage, lost, "Home is still away");
+  away = false;
+  await lookAgain();
+  assert.equal(f.app.snapshot().statusMessage, lost, "Home is back, and the run goes on");
+  assert.equal(f.app.snapshot().activeRun.status, "running");
+  assert.equal(await f.app.stopRun(), true);
+  assert.equal(stops, 2);
+  assert.equal(f.app.snapshot().activeRun.status, "completed");
+  assert.equal(f.app.snapshot().statusMessage, "");
+});
+
 for (const mode of ["studio", "chat"]) {
   test(`${mode} reports an unknown outcome after a lost Stop response on an unfinished run`, async t => {
     const poll = defer(), pollStarted = defer();
@@ -171,6 +324,7 @@ for (const mode of ["studio", "chat"]) {
     assert.equal(view.activeRun.status, "settlement_unknown");
     assert.equal(view.activeRun.terminal, false);
     assert.equal(view.statusMessage, "The stop response was lost. The run outcome is unknown.");
+    assert.equal(view.activeRun.cancelRequested, false, "Stop can be pressed again");
     if (mode === "studio") assert.equal(view.studioHistory[0].status, "settlement_unknown");
   });
 }
@@ -203,6 +357,7 @@ for (const mode of ["studio", "chat"]) {
       assert.equal(view.activeRun.terminal, false);
       assert.equal(view.activeRun.status, "running");
       assert.equal(view.statusMessage, "busy");
+      assert.equal(view.activeRun.cancelRequested, false, "Stop can be pressed again");
       assert.equal(f.timers.size, timerCount + (request === "poll" ? 1 : 0));
       if (mode === "studio") assert.equal(view.studioHistory[0].status, "running");
     });
@@ -245,6 +400,29 @@ test("Studio double-submit during a delayed create makes one request", async t =
   assert.deepEqual(f.operations().map(call => call.url), ["/api/provider/model/runs_create"]);
 });
 
+test("Studio says that Home has not answered a request, and takes the answer when it comes", async t => {
+  const release = defer(), sent = defer();
+  const f = await fixture(t, { create: async () => { sent.resolve(); return release.promise; } });
+  f.app.setDraft("A harbour at night");
+  const result = f.app.sendDraft();
+  await sent.promise;
+  assert.equal(f.timers.size, 1);
+  [...f.timers.values()][0]();
+  assert.match(f.app.snapshot().statusMessage, /Home has not answered this request yet/);
+  release.resolve(completed());
+  assert.equal(await result, true);
+  assert.equal(f.app.snapshot().activeRun.status, "completed");
+  assert.equal(f.app.snapshot().statusMessage, "");
+  assert.equal(f.timers.size, 0);
+});
+
+test("Studio does not say that there are no models when their list was lost", async t => {
+  for (const list of [async () => { throw new TypeError("network error"); }, async () => ({})]) {
+    const f = await fixture(t, { offers: async () => ({ ok: true, status: 200, json: list }) });
+    assert.equal(f.app.snapshot().statusMessage, "Model provider unavailable.");
+  }
+});
+
 test("lost Studio create response preserves its request across reload without redispatch", async t => {
   const prompt = "Uncertain submission remains editable 🌍";
   const f = await fixture(t, { studioState: { studioDraft: prompt }, create: async () => {
@@ -260,13 +438,18 @@ test("lost Studio create response preserves its request across reload without re
   assert.equal(saved.studioHistory[0].createRequestId, saved.activeRun.createRequestId);
   assert.equal(await f.app.sendDraft(), false);
   await f.app.resumeRun();
-  assert.equal(f.operations().length, 1);
-  const restored = await fixture(t, { studioState: saved });
+  assert.equal(f.operations().length, 2);
+  assert.equal(f.operations()[1].body.request_id, saved.activeRun.createRequestId);
+  const restored = await fixture(t, { studioState: saved, create: async () => {
+    throw new TypeError("response lost after dispatch");
+  } });
   await flush();
+  assert.deepEqual(restored.operations(), []);
   await restored.app.resumeRun();
   assert.equal(await restored.app.sendDraft(), false);
   assert.equal(await restored.app.stopRun(), false);
-  assert.deepEqual(restored.operations(), []);
+  assert.equal(restored.operations().filter(call => call.url.includes("runs_create")).length, 1);
+  assert.equal(restored.operations().find(call => call.url.includes("runs_create")).body.request_id, saved.activeRun.createRequestId);
   assert.equal(restored.app.snapshot().activeRun.createRequestId, saved.activeRun.createRequestId);
   assert.equal(restored.app.snapshot().studioDraft, prompt);
 });
@@ -278,7 +461,7 @@ test("Studio accepts an exact expired fresh refusal and preserves deliberate ret
       requests++;
       if (requests > 1) return completed();
       return { ok: false, status: 409, json: async () => ({ status: "error", code: "model_invocation_refused", reason: "request_expired",
-        message: "This request is no longer valid. Check your device's clock, then try again.", refusal: { schema: "elastos.model.invocation-refusal/v1", scope: "invocation", dispatch: "provider_refused",
+        message: "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.", refusal: { schema: "elastos.model.invocation-refusal/v1", scope: "invocation", dispatch: "provider_refused",
           request_id: exact ? body.request_id : "other", offer_id: body.offer_id, operation: body.operation, input_hash: `sha256:${"a".repeat(64)}` } }) };
     } });
     assert.equal(await f.app.sendDraft(), false);
@@ -417,4 +600,87 @@ test("Studio preserves the complete Unicode prompt and previous output history",
   await flush();
   assert.deepEqual(restored.app.snapshot().studioHistory, saved.studioHistory);
   assert.deepEqual(restored.operations(), []);
+});
+
+test("Check uses only the original Studio offer", async t => {
+  for (const [offerId, listed] of [
+    ["missing", offer],
+    ["", { ...offer, id: "" }],
+    [offer.id, { ...offer, operation: "image.generate" }],
+  ]) {
+    const f = await fixture(t, {
+      offers: async () => response({ offers: [listed] }),
+      studioState: { activeRun: { ...restoredRun, runId: "", offerId, status: "settlement_unknown" } },
+    });
+    assert.equal(await f.app.resumeRun(), false);
+    assert.deepEqual(f.operations(), []);
+  }
+});
+
+test("Check waits for a pending retry and stops when Studio closes", async t => {
+  const pending = defer();
+  let requests = 0;
+  const f = await fixture(t, { studioState: { studioDraft: "A fox" }, create: async () => {
+    if (++requests === 1) throw new TypeError("lost");
+    return pending.promise;
+  } });
+  assert.equal(await f.app.sendDraft(), false);
+  const first = f.app.resumeRun();
+  const second = f.app.resumeRun();
+  f.app.dispose();
+  const third = f.app.resumeRun();
+  pending.resolve(completed());
+  await Promise.all([first, second, third]);
+  assert.equal(requests, 2);
+  assert.equal(f.app.snapshot().activeRun.runId, "");
+});
+
+test("Check finishes only a matching expired Studio request", async t => {
+  for (const exact of [true, false]) {
+    let requests = 0;
+    const f = await fixture(t, { studioState: { studioDraft: "A fox" }, create: async body => {
+      if (++requests === 1) throw new TypeError("lost");
+      return { ok: false, status: 409, json: async () => ({
+        status: "error", code: "model_invocation_refused", reason: "request_expired",
+        refusal: { schema: "elastos.model.invocation-refusal/v1", scope: "invocation", dispatch: "provider_refused",
+          request_id: exact ? body.request_id : "other", offer_id: body.offer_id, operation: body.operation,
+          input_hash: `sha256:${"a".repeat(64)}` },
+      }) };
+    } });
+    assert.equal(await f.app.sendDraft(), false);
+    assert.equal(await f.app.resumeRun(), false);
+    assert.equal(f.app.snapshot().activeRun.status, exact ? "not_sent" : "settlement_unknown");
+    assert.equal(f.app.snapshot().activeRun.terminal, exact);
+    assert.equal(f.app.snapshot().studioDraft, "A fox");
+  }
+});
+
+test("deleting a Studio session cancels its run and disposes its controller", async t => {
+  const studio = { activeRun: restoredRun };
+  const f = await fixture(t, { studioState: studio, readEvents: () => defer().promise });
+  const session = { id: restoredRun.sessionId, studio };
+  const window = new EventTarget();
+  const element = () => ({ append() {}, after() {}, addEventListener() {}, setAttribute() {} });
+  const dispose = t.mock.method(f.app, "dispose");
+  const modes = spoken(readFileSync(new URL("../scripts/fixtures/former-pages/assistant/browser/assistant-modes.js", import.meta.url), "utf8"))
+    .replace(/^import .*;$/gm, "").replace("export async function", "async function");
+  const bind = vm.runInNewContext(modes + "\nbindAssistantModes", {
+    window, URL, location: { href: "https://home.example/" }, structuredClone,
+    document: { body: { dataset: {} }, querySelector: element, querySelectorAll: () => [],
+      createElement: element, addEventListener() {} },
+    getAgentWorkspaceSnapshot: () => ({ sessions: [session] }),
+    getAssistantSession: () => session, getHomeGuiLaunchToken: () => "fixture",
+    createAssistantApp: () => ({ ...f.app, initialize() {} }),
+    fetchModelOffers: async () => ({}), eligibleStudioOffers: () => [],
+    bindWorkspaceMergeGuard() {}, applyAssistantModeDraft() {}, setAssistantMode() {}, setAssistantWorkspaceField() {},
+  });
+  await bind();
+  const remove = sessionId => window.dispatchEvent(new CustomEvent("assistant:session-deleted", { detail: { sessionId } }));
+  remove("another-session");
+  assert.equal(dispose.mock.callCount(), 0);
+  assert.equal(f.operations().some(call => call.url.endsWith("/runs_cancel")), false);
+  remove(session.id);
+  const cancels = f.operations().filter(call => call.url.endsWith("/runs_cancel"));
+  assert.deepEqual(cancels.map(call => call.body.run_id), [runId]);
+  assert.equal(dispose.mock.callCount(), 1);
 });

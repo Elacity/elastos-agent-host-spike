@@ -1,0 +1,8 @@
+[package]
+# The engine looks for this name when it may compile on several threads.
+name = "rayon"
+version = "1.5.3"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Shares the compiling of an app among a few threads of the standard library"

@@ -703,6 +703,7 @@ enum OwnerPoolScenario {
 
 #[cfg(unix)]
 async fn isolated_owner_member_mint_fixture(scenario: OwnerPoolScenario) {
+    use elastos_common::test_process::TestCommand as _;
     // This test configures its own pool as the default WCI pool. Keep that
     // process-wide environment isolated from concurrent tests.
     const CHILD: &str = "ELASTOS_TEST_OWNER_QUORUM_CHILD";
@@ -711,7 +712,7 @@ async fn isolated_owner_member_mint_fixture(scenario: OwnerPoolScenario) {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
             .env(CHILD, "1")
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
         assert!(

@@ -1,0 +1,59 @@
+// A question from an app of one person to an app of another, and its answer.
+// An app names a person by a handle of elastos:core, never by a text, a device
+// or an address: one that its person chose (elastos:messaging/people), or one
+// who asked it something. Home names the person who asks, so nobody can ask as
+// somebody else. Both people have accepted each other as contacts, and each
+// allowed their own app its part in this service.
+//
+// Nothing is stored. A question reaches the other app at most once, while that
+// app is open. Text that has to arrive later is a message: elastos:messaging.
+//
+// The rights, each for the action `message`, from elastos:core/handles:
+//   elastos://connections/ask/<service>      for `ask`
+//   elastos://connections/answer/<service>   for `next` and `answer`
+// A service has a name of at most 64 small letters, digits, `.` and `-`, such as
+// `chess.example`. Both people read it when they allow it.
+//
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
+
+package elastos:carrier@0.1.0;
+
+interface call {
+  use elastos:core/types@0.1.0.{bus-error};
+  use elastos:core/handles@0.1.0.{grant, person};
+
+  // Names one question to the app that got it, until it is answered.
+  type question-id = string;
+
+  record question {
+    id: question-id,
+    // Home has checked who asks.
+    %from: person,
+    operation: string,
+    body: list<u8>,
+  }
+
+  variant reply {
+    // At most 64 KiB, as in a question.
+    done(list<u8>),
+    // The other app could not do it, in its own words of at most 1000 bytes.
+    failed(string),
+  }
+
+  // Asks an app of this person and waits up to 25 seconds. The errors say what is
+  // known about it:
+  //   unavailable  nothing was done: no app of theirs answers this, or there is no
+  //                way to their Home now
+  //   timeout      nobody knows whether it was done
+  //   denied       nothing was done: no right, or this person is no contact
+  ask: async func(permission: borrow<grant>, to: borrow<person>, service: string, operation: string, body: list<u8>) -> result<reply, bus-error>;
+  // The next question about this service. It waits up to 25 seconds, and then
+  // `timeout` says that none came. Ask again as long as the app answers. A
+  // question that comes after the app stopped waiting for this call is lost, and
+  // the other person hears `timeout`.
+  next: async func(permission: borrow<grant>, service: string) -> result<question, bus-error>;
+  // Answers one question. The other person waits 20 seconds in all. `not-found`:
+  // nobody waits for this answer any more.
+  answer: async func(permission: borrow<grant>, service: string, id: question-id, answer: reply) -> result<_, bus-error>;
+}

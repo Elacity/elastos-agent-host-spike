@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { inertSystemApiResponse, makeAppearanceRecord, makeSystemSummary } from "./system-uiux-fixture.mjs";
 
@@ -58,7 +59,7 @@ async function open(browser, target, refused = 0) {
     }
     const path = rest || "index.html";
     return route.fulfill({ headers, contentType: types[path.split(".").pop()] || "application/octet-stream",
-      body: readFileSync(new URL(`../capsules/${app}/browser/${path}`, import.meta.url)) });
+      body: readFileSync(new URL(`../${pageFolder(app)}/${path}`, import.meta.url)) });
   });
   await page.goto(`${HOME}/`);
   const frame = path => page.frames().find(one => new URL(one.url()).pathname === path);
@@ -131,7 +132,7 @@ for (const target of ["system", "inbox"]) {
   });
 }
 
-for (const target of ["system", "inbox", "creator", "elacity-player", "elacity-reader"]) {
+for (const target of ["system", "inbox"]) {
   test(`an open ${target} window is renewed also when Home did not answer at first`, { timeout: 60_000 }, async () => {
     const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
     try {

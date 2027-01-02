@@ -153,7 +153,7 @@ export function installScriptedExtension({ fixture, spec }, page = globalThis) {
   }
   const ethereum = observation.ethereum;
   if (ethereum === 'object' || ethereum?.type === 'object' || ethereum?.isMetaMask) {
-    // Round 1 measured presence only, not flags or identity with an announcement.
+    // The fixture records presence only, not flags or identity with an announcement.
     page.ethereum = getProvider('legacy', typeof ethereum === 'object'
       ? Object.fromEntries(['isMetaMask', 'isRabby'].filter((key) => typeof ethereum[key] === 'boolean').map((key) => [key, ethereum[key]])) : {});
   }

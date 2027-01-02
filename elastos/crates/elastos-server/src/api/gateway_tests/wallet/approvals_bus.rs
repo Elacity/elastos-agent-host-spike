@@ -5,11 +5,14 @@ fn approval_callers_use_wallet_bus_v2_while_deferred_paths_remain_explicit() {
     let migrated_sources = [
         include_str!("../../gateway_wallet_approvals.rs"),
         include_str!("../../gateway_inbox.rs"),
+        include_str!("../../gateway_inbox/grants.rs"),
         include_str!("../../gateway_wallet_send.rs"),
         include_str!("../../gateway_browser_wallet.rs"),
         include_str!("../../gateway_wallet_app.rs"),
         include_str!("../../gateway_wallet_connectors.rs"),
         include_str!("../../gateway_home_system.rs"),
+        include_str!("../../gateway_home_desktop_objects.rs"),
+        include_str!("../../gateway_home_layout_targets.rs"),
     ]
     .join("\n");
     for retired in [
@@ -48,6 +51,7 @@ fn approval_callers_use_wallet_bus_v2_while_deferred_paths_remain_explicit() {
         include_str!("../../gateway_wallet_adapter.rs"),
         include_str!("../../gateway_wallet_accounts.rs"),
         include_str!("../../auth_gateway.rs"),
+        include_str!("../../auth_gateway/root_readiness.rs"),
     ]
     .join("\n");
     for retired in [

@@ -1,5 +1,6 @@
 # REPORT ONLY, blocks nothing today. The scoreboard owner switches this list to blocking (UNREACHED_BLOCKS in scripts/check-production-callers.py) on the day the last core check of v3 is on main.
 # Public functions that the shipped program never reached on 22 December 2026, in files where something else is reached. Remove a line when its function is called or deleted. The graph is read by name, so a few may be wrong.
+# The six names of a room's join invite in room_service.rs (ValidatedRoomJoinInvite, claim_, decode_ and validate_, and both export_room_invite_envelope) have no caller in the shipped program either: only tests use them. They left production-callers-allow.json because three of them are compiled for tests alone now, not because anything calls them. Delete them or connect them.
 capsules/custody-provider/src/lib.rs custody_provider::LoadedCustodyProviderState::provision_remote_share
 capsules/custody-provider/src/lib.rs custody_provider::validate_state_root_path
 capsules/protected-content-protect-provider/src/remote_object.rs protected_content_protect_provider::remote_object::RemoteObjectReceiverV1::attestation
@@ -266,10 +267,14 @@ elastos/crates/elastos-server/src/protected_content_runtime.rs elastos_server::p
 elastos/crates/elastos-server/src/protected_content_runtime/creator.rs elastos_server::protected_content_runtime::creator::verify_remote_seal_publication
 elastos/crates/elastos-server/src/remote_seal_source.rs elastos_server::remote_seal_source::RemoteSealObjectFile::from_authorized_file
 elastos/crates/elastos-server/src/resource_bridge.rs elastos_server::resource_bridge::handle_remote_request
+elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::ValidatedRoomJoinInvite
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::append_attachment_object
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::append_attachment_object_with_transport
+elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::claim_room_join_invite
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::conversation_feed
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::decode_room_join_invite_token
+elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::export_room_invite_envelope
+elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::export_room_invite_envelope_with_claim
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::ingest_room_object_envelope
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::recent_local_room_object_envelopes
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::revoke_session
@@ -279,6 +284,7 @@ elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::start_local_runtime_session
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::start_local_runtime_session_with_transport
 elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::unused_local_conversation_available
+elastos/crates/elastos-server/src/room_service.rs elastos_server::room_service::validate_room_join_invite_token
 elastos/crates/elastos-server/src/runtime.rs elastos_server::runtime::Runtime::admit_folder
 elastos/crates/elastos-server/src/runtime.rs elastos_server::runtime::Runtime::check_bundle_signature
 elastos/crates/elastos-server/src/runtime.rs elastos_server::runtime::Runtime::check_capsule_access
@@ -288,7 +294,6 @@ elastos/crates/elastos-server/src/runtime_control.rs elastos_server::runtime_con
 elastos/crates/elastos-server/src/shares.rs elastos_server::shares::build_share_bundle_with_viewer_dir
 elastos/crates/elastos-server/src/shares.rs elastos_server::shares::check_viewer_entrypoint
 elastos/crates/elastos-server/src/sources.rs elastos_server::sources::OwnershipRepairGuard::new
-elastos/crates/elastos-server/src/update.rs elastos_server::update::evict_changed_capsule_cache
 elastos/crates/elastos-server/src/update.rs elastos_server::update::run_frozen_update_for_data_dir
 elastos/crates/elastos-server/src/update.rs elastos_server::update::run_update
 elastos/crates/elastos-storage/src/cache.rs elastos_storage::cache::ContentCache::current_size

@@ -10,7 +10,7 @@
 //! keeps the first line it printed; `wasm_capsule_tools::receipt` renders the
 //! run's receipt and writes it only through the shared new-file writer.
 //!
-//! Task 065 (Rong's WC-1 and WC-2): `run` takes no granted imports and reads
+//! Task 065 (WC-1 and WC-2): `run` takes no granted imports and reads
 //! no lab grants file. Its one `verify_bundle` call audits with an empty
 //! list, so a module with any core import is refused by the import's own name
 //! and never reaches an engine.
@@ -34,6 +34,7 @@ use common::componentize::componentize;
 use common::grants::{importing, IMPORTING_MODULE};
 use common::wasm_shape::{self, FuncType, ValType};
 use ed25519_dalek::SigningKey;
+use elastos_common::test_process::TestCommand as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -204,7 +205,7 @@ fn stand_in_executables_start_under_concurrent_spawns() {
                         "#!/bin/sh\nprintf '%s' fixture-ok\n",
                     );
                     let output = Command::new(&path)
-                        .output()
+                        .test_output()
                         .unwrap_or_else(|e| panic!("start fixture {}: {e}", path.display()));
                     assert!(output.status.success(), "fixture failed: {output:?}");
                     assert_eq!(output.stdout, b"fixture-ok");
@@ -216,7 +217,7 @@ fn stand_in_executables_start_under_concurrent_spawns() {
                 for _ in 0..ROUNDS {
                     let status = Command::new("/bin/sh")
                         .args(["-c", ":"])
-                        .status()
+                        .test_status()
                         .expect("spawn sibling shell");
                     assert!(status.success(), "sibling shell failed: {status}");
                 }
@@ -2033,7 +2034,7 @@ fn receipt_records_observed_engine_versions() {
     // on the same bundle give the same name.
     assert_eq!(runs[0].0.cid(), runs[1].0.cid());
     let cid = name.to_string();
-    // The printed form is cc-capsule-identity's to check: its one parse.
+    // The printed form is capsule-identity's to check: its one parse.
     let parsed: LabCid = cid
         .parse()
         .unwrap_or_else(|refusal| panic!("{cid} does not parse as a lab CID: {refusal}"));
@@ -2384,7 +2385,7 @@ fn real_receipt_names_both_installed_engines() {
             .arg("--version")
             .env_clear()
             .stdin(std::process::Stdio::null())
-            .output()
+            .test_output()
             .expect("ask the engine its version");
         assert_eq!(
             printed.stdout.split(|&byte| byte == b'\n').next(),
@@ -2510,7 +2511,7 @@ fn built_capsule(root: &Path) -> Vec<u8> {
     fs::read(out.join("capsule.wasm")).expect("read the built capsule.wasm")
 }
 
-/// wc-009a, Rong's test: the capsule `tools/build` makes, signed, with nothing
+/// wc-009a, the capsule `tools/build` makes, signed, with nothing
 /// granted (task 065: `run` takes no grants): each engine is asked its version
 /// once and runs the module once, and no run folder is left.
 #[test]
@@ -2573,7 +2574,7 @@ fn zero_grants_zero_imports_runs_on_both_real_engines() {
     eprintln!("PASS: zero grants, zero imports: both engines printed {FIXED_OUTPUT}");
 }
 
-/// Task 065 (Rong's WC-1): no core-module import is granted. The signed
+/// Task 065 (WC-1): no core-module import is granted. The signed
 /// module that imports `env.f`, through `run` on [`counting`] stand-ins, is
 /// refused by the verifier with the audit's own `undeclared import env.f`; no
 /// run folder is made and no engine is started, not even for `--version`.
@@ -3526,7 +3527,7 @@ fn process_peak_rss_follows_the_memory_the_engine_touched() {
 /// runner conversion makes it.
 const DECLARED_64_MB: u64 = 67_108_864;
 
-/// Task 063 (wc-010c, the cap half; Flint, INBOX 28 Oct 00:25): one test that
+/// Task 063 (wc-010c, the cap half): one test that
 /// reads the existing cap rules (tasks 027, 033, 034) through both receipts,
 /// on each engine. It adds no rule. (a) The built capsule through `run` on both
 /// real engines: the v4 receipt names the declared 64 MB, `wasmtime` ENFORCED
@@ -4116,7 +4117,7 @@ fn census_tool(
     let output = std::process::Command::new(tool)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .output()
+        .test_output()
         .map_err(|error| format!("the census tool {tool} did not start: {error}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -4427,7 +4428,7 @@ fn stop_run_engines<T>(work_root: &Path, runner: &std::thread::JoinHandle<T>) ->
             .args(["-KILL", "-f"])
             .arg(work_root)
             .stdin(std::process::Stdio::null())
-            .output()
+            .test_output()
         {
             Ok(output) if matches!(output.status.code(), Some(0 | 1)) => None,
             Ok(output) => Some(format!(
@@ -4523,7 +4524,7 @@ fn killed_run_leaves_nothing_under_the_scratch_root() {
         let killed = std::process::Command::new(KILL)
             .args(["-KILL"])
             .args(&pids)
-            .status()
+            .test_status()
             .map_err(|error| format!("{KILL} did not start: {error}"));
         let stopped = match &killed {
             Ok(status) if status.success() => Vec::new(),
@@ -5947,7 +5948,7 @@ fn host_secret_fixture_never_reaches_either_real_engine() {
         .env("HOME", case.home())
         .env(A8_CASE, &case.root)
         .stdin(std::process::Stdio::null())
-        .output()
+        .test_output()
         .expect("start the child test");
     let stdout = String::from_utf8_lossy(&child.stdout);
     let stderr = String::from_utf8_lossy(&child.stderr);
@@ -6135,7 +6136,7 @@ const LIFECYCLE_COMPONENT_BUS_IMPORTS: [&str; 1] = ["elastos:bus/types@1.0.0"];
 /// the one audit reader with no declared import, (c) is wrapped by the
 /// Runtime's own componentize tool with exit 0, and (d) its component imports
 /// exactly the Bus interfaces measured for it, each one the Runtime's own
-/// allowlist read returned. Rong's contract (28 Oct) is one bounded run,
+/// allowlist read returned. The contract is one bounded run,
 /// 100M fuel, 128 MiB; no engine runs it here. Lab stand-in, not admission.
 #[test]
 fn componentized_capsule_is_a_product_capsule_v1_with_lifecycle_run() {
@@ -6201,7 +6202,7 @@ fn componentized_capsule_is_a_product_capsule_v1_with_lifecycle_run() {
 }
 
 /// Task 064: the Runtime's own componentize tool refuses the `env.f` module
-/// (Rong's WC-1 import), with the measured line.
+/// (WC-1 import), with the measured line.
 #[test]
 fn runtime_componentize_refuses_the_env_f_module() {
     let refused = componentize(IMPORTING_MODULE);

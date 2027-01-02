@@ -100,3 +100,19 @@ test("Send on a German device asks Home for the amount that was typed", async ()
   assert.deepEqual(said, ["Write the amount like 0,5."]);
   assert.deepEqual(asked, ["0.5"]);
 });
+
+test("Wallet reads and shows the same decimal sign in Home's language", async (t) => {
+  const { relativeTime } = await import("../capsules/wallet/browser/wallet-format.js");
+  const before = elastosWords.language();
+  t.after(() => elastosWords.set(before));
+  await onDevice("en-US", () => {
+    elastosWords.set("de");
+    assert.equal(formatAmount(1234.5), "1.234,5");
+    assert.equal(formatMoney(12.5, "usd", {}), "12,50\u00a0$");
+    assert.equal(typedAmount("1,234"), "1.234");
+    assert.equal(typedAmount("1.234"), "");
+    assert.match(amountHint(), /0,5/);
+    assert.equal(relativeTime(Date.now() / 1000 - 3 * 86400), "vor 3 Tagen");
+    assert.equal(relativeTime(Date.now() / 1000 + 330), "in 5 Minuten");
+  });
+});

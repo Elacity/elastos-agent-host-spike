@@ -21,7 +21,7 @@ permissions:
 
 env:
   # The same pin as in ci.yml, whose jobs check the archive again.
-  CI_LLAMA_AMD64_SHA256: 13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028
+  CI_LLAMA_AMD64_SHA256: 6b3cfb282f7300db76db0dca557f34f4e55cf56172706c02f0e6caa902b7bd37
   CI_USE_CACHE: ${{ inputs.use-cache }}
 
 jobs:

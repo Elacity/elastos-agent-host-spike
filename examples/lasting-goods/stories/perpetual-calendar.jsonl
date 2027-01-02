@@ -1,0 +1,30 @@
+{"start": {"person": "person:shelf", "app": "perpetual-calendar", "session": "session:shelf", "device": "device:shelf"}}
+"screen"
+{"event": "opened"}
+{"event": {"pressed": "next"}}
+"screen"
+{"event": {"pressed": "previous"}}
+"screen"
+{"event": {"text-submitted": ["go", "2046-12"]}}
+"screen"
+{"event": {"toggle-changed": ["week-numbers", true]}}
+"screen"
+{"event": {"select-changed": ["first-day", "sunday"]}}
+"screen"
+{"event": {"text-submitted": ["go", "1582-10"]}}
+"screen"
+{"event": {"tab-selected": "tab.year"}}
+"screen"
+{"event": {"text-submitted": ["weekday", "1969-07-20"]}}
+"screen"
+{"event": {"text-submitted": ["weekday", "30 February"]}}
+"screen"
+{"event": {"text-submitted": ["weekday", "2044-02-29"]}}
+"screen"
+{"event": {"tab-selected": "tab.month"}}
+"screen"
+{"event": {"tab-selected": "tab.year"}}
+"screen"
+{"event": {"confirmed": "start-over"}}
+"screen"
+{"event": "closed"}

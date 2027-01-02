@@ -9,6 +9,7 @@
 // passkey step-up refusals arrive as plain text and are shown as sent.
 // The wording and pure readers live in `src/model.js`; what the state means
 // and the markup for each screen live in `src/view.js`.
+import "./words.js";
 import {
   DEFAULT_TERM_DAYS,
   OFFER_UNREAD_LINE,
@@ -158,17 +159,18 @@ const SUMMARY_RETRY_MS = [2_000, 5_000, 15_000, 30_000];
 const COPIED_MS = 1_400;
 // A node answers a request in its own time; the summary carries the answer.
 const REQUEST_POLL_MS = 10_000;
-const COPIED_LABEL = "Copied";
-const COPY_FAILED_LABEL = "Copy failed. Try again.";
-const FILE_UNREADABLE_LINE = "This Home could not read the file. Drop a .node-card file, or paste its text.";
+const COPIED_LABEL = say("custody.copied");
+const COPY_FAILED_LABEL = say("custody.copy_failed_try_again");
+const FILE_UNREADABLE_LINE = say("custody.this_home_could_not_read_the_file_drop_a_node");
 
 /* ---------- App ---------- */
 
 // `createClipboard({ homeOrigin, homeToken })` gives Home's clipboard client
 // and `createNavigation(options)` Home's navigation client, which renews this
 // frame's launch authority; main.js passes both, so this module stays
-// importable without Home.
-export function bootCustodyApp({ createClipboard = null, createNavigation = null } = {}) {
+// importable without Home. `tab` stands for them in a browser tab of its own:
+// `opening`, which names it to Home, and `passkey(operation, request)`.
+export function bootCustodyApp({ createClipboard = null, createNavigation = null, tab = null } = {}) {
   const lockedShell = document.getElementById("locked-shell");
   const custodyShell = document.getElementById("custody-shell");
   const poolsNode = document.getElementById("pools-body");
@@ -177,8 +179,8 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
   const nodesTabBadge = document.getElementById("nodes-tab-badge");
   const fileInput = document.getElementById("card-file");
   const launchParams = new URLSearchParams(window.location.search);
-  let homeToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
-  const homeParentOrigin = launchParams.get("home_origin") || "";
+  let homeToken = tab?.opening || new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
+  const homeParentOrigin = tab ? "" : launchParams.get("home_origin") || "";
   const SECTION_IDS = new Set(["pools", "nodes"]);
 
   const state = {
@@ -276,6 +278,12 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
   custodyShell?.classList.remove("hidden");
   render();
   refreshSummary();
+  return {
+    refresh: refreshSummary,
+    // Cards, an offer or an address that only this page has.
+    hasDraft: () => Boolean(state.offer.edited || readText(state.poolAdd.address)
+      || (!state.summary?.pool_installed && state.slots.some((slot) => slot?.kind && slot.kind !== "empty"))),
+  };
 
   function announceReady() {
     if (homeToken && homeParentOrigin && window.top !== window) {
@@ -284,8 +292,8 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
         type: "home:menu-manifest",
         homeToken,
         menus: [
-          { title: "File", items: [{ label: "Close Window", cmd: "__close-window" }] },
-          { title: "View", items: [{ label: "Refresh", cmd: "refresh" }] },
+          { title: say("custody.file"), items: [{ label: say("custody.close_window"), cmd: "__close-window" }] },
+          { title: say("custody.view"), items: [{ label: say("custody.refresh"), cmd: "refresh" }] },
         ],
       }, homeParentOrigin);
     }
@@ -515,19 +523,20 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     );
   }
 
-  // Copied from System (capsules/system/browser/system.js): Home runs the
+  // Copied from System (capsules/home/browser/settings/system.js): Home runs the
   // passkey ceremony for the launch it owns and returns a one-use token bound
   // to this exact operation and request.
   function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
+    if (tab) return tab.passkey(operation, request);
     if (!homeToken || window.top === window || !parentOrigin) {
-      return Promise.reject(new Error("Open Custody from Home to verify your passkey."));
+      return Promise.reject(new Error(say.english("custody.open_custody_from_home_to_verify_your_passkey")));
     }
     const requestId = window.crypto?.randomUUID?.()
       || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     return new Promise((resolve, reject) => {
       const timeout = window.setTimeout(() => {
         window.removeEventListener("message", onResult);
-        reject(new Error("Passkey verification timed out."));
+        reject(new Error(say.english("custody.passkey_verification_timed_out")));
       }, 120_000);
       const onResult = (event) => {
         if (event.source !== window.top || event.origin !== parentOrigin) {
@@ -547,14 +556,14 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
           ? ["type", "requestId", "stepUpToken"]
           : ["type", "requestId", "error"];
         if (!hasExactKeys(result, expectedKeys)) {
-          reject(new Error("Passkey verification returned an invalid result."));
+          reject(new Error(say.english("custody.passkey_verification_returned_an_invalid")));
           return;
         }
         if (stepUpToken) {
           resolve(stepUpToken);
           return;
         }
-        reject(new Error(readText(result.error) || "Passkey verification failed."));
+        reject(new Error(readText(result.error) || say.english("custody.passkey_verification_failed")));
       };
       window.addEventListener("message", onResult);
       window.top.postMessage({
@@ -853,7 +862,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
         const reason = readText(error.detail) || readText(error.text) || UNAVAILABLE_LINE.replace(/\.$/, "");
         state.notice = {
           tone: "danger",
-          line: `Creating the pool signing key failed: ${reason.replace(/\.$/, "")}. Nothing changed.`,
+          line: say("custody.creating_the_pool_signing_key_failed_reason", { reason: reason.replace(/\.$/, "") }),
           reason: "",
         };
       }
@@ -985,7 +994,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     let text = "";
     try {
       if (file.size > MAX_CARD_FILE_BYTES) {
-        throw new Error("too large");
+        throw new Error(say.english("custody.too_large"));
       }
       text = await file.text();
     } catch (_error) {
@@ -1133,7 +1142,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     } catch (error) {
       if (state.slots[index] === slot) {
         slot.busy = false;
-        slot.error = readText(error?.message) || "Passkey verification failed.";
+        slot.error = say.again(readText(error?.message)) || say("custody.passkey_verification_failed");
         render();
       }
       return;
@@ -1326,7 +1335,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       stepUpToken = await requestHomePasskeyStepUp(homeToken, homeParentOrigin, "custody.pool.install", request);
     } catch (error) {
       if (generation === signGeneration) {
-        state.sign = { phase: "cancelled", message: readText(error?.message) };
+        state.sign = { phase: "cancelled", message: say.again(readText(error?.message)) };
         render();
       }
       return;
@@ -1383,7 +1392,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       const shown = errorView(error);
       state.notice = {
         tone: "pending",
-        line: `${view.shareName(share)} is not registered on this Home yet. Releases cannot reach it.`,
+        line: say("custody.share_name_is_not_registered_on_this_home_yet", { shareName: view.shareName(share) }),
         reason: shown.reason || (error.code ? "" : shown.line),
       };
     } finally {
@@ -1420,7 +1429,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     try {
       stepUpToken = await requestHomePasskeyStepUp(homeToken, homeParentOrigin, KNOWN_POOL_ADD_OPERATION, request);
     } catch (error) {
-      state.poolAdd = { address, busy: false, error: readText(error?.message) || "Passkey verification failed.", added: "" };
+      state.poolAdd = { address, busy: false, error: say.again(readText(error?.message)) || say("custody.passkey_verification_failed"), added: "" };
       render();
       return;
     }
@@ -1429,7 +1438,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
         method: "POST",
         body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
       });
-      state.poolAdd = { address: "", busy: false, error: "", added: "The pool was added." };
+      state.poolAdd = { address: "", busy: false, error: "", added: say("custody.the_pool_was_added") };
       await loadKnownPools();
     } catch (error) {
       state.poolAdd = { address, busy: false, error: knownPoolRefusalLine(error?.code), added: "" };
@@ -1592,7 +1601,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       stepUpToken = await requestHomePasskeyStepUp(homeToken, homeParentOrigin, SERVED_POOL_REMOVE_OPERATION, request);
     } catch (error) {
       state.stoppingPool = "";
-      state.hostingNotice = { tone: "danger", line: readText(error?.message) || "Passkey verification failed.", reason: "" };
+      state.hostingNotice = { tone: "danger", line: say.again(readText(error?.message)) || say("custody.passkey_verification_failed"), reason: "" };
       render();
       return;
     }
@@ -1631,7 +1640,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       );
     } catch (error) {
       state.confirmingPublisher = "";
-      state.hostingNotice = { tone: "danger", line: readText(error?.message) || "Passkey verification failed.", reason: "" };
+      state.hostingNotice = { tone: "danger", line: say.again(readText(error?.message)) || say("custody.passkey_verification_failed"), reason: "" };
       render();
       return;
     }

@@ -7,7 +7,7 @@ import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./prod
 
 const { chromium } = requireProductSmokePlaywright();
 
-const capsuleRoot = path.resolve("capsules/library/browser");
+const capsuleRoot = path.resolve("scripts/fixtures/former-pages/library/browser");
 const homeNavigationClientPath = path.resolve("capsules/home/browser/home-navigation-client.js");
 const homeClipboardClientPath = path.resolve(
   "capsules/home/browser/home-clipboard-client.js",
@@ -132,6 +132,11 @@ function createAppServer() {
       return;
     }
 
+    if (url.pathname === "/apps/home/words-client.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+      createReadStream("capsules/home/browser/words-client.js").pipe(res);
+      return;
+    }
     if (url.pathname === "/apps/home/home-navigation-client.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
       createReadStream(homeNavigationClientPath).pipe(res);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { measurePrefixHit, packStablePrefix } from "../capsules/assistant/browser/agent-context.js";
+import { measurePrefixHit, packStablePrefix } from "../scripts/fixtures/former-pages/assistant/browser/agent-context.js";
 
 const head = "You are the ElastOS agent host.";
 

@@ -50,6 +50,7 @@ fn error_code(error: ModuleRecordError) -> i32 {
         ModuleRecordError::NotWasm => 20,
         ModuleRecordError::MissingRecordSection => 21,
         ModuleRecordError::DuplicateRecordSection => 22,
+        ModuleRecordError::OtherName => 23,
     }
 }
 

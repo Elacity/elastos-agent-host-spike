@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // The steps that end on the published release. Every other step ends on this source.
-const PUBLISHED = ["before", "cli", "rollback", "staging", "automatic", "cold", "never-ready-first"];
+export const PUBLISHED = ["before", "cli", "rollback", "staging", "automatic", "cold", "never-ready-first"];
 const PRICES_HOST = "api.coingecko.com";
 // Wallet's note when nobody has allowed prices, in both releases (gateway_wallet_prices.rs).
 const PRICES_NOT_ALLOWED = /price source is not configured|price HTTP source is not approved/;
@@ -16,10 +16,14 @@ const WEB_LIST_REFUSES = `This Home does not allow web access to ${PRICES_HOST}.
 const UPDATE_FINISHES = "browser_update_finishing";
 const BROWSER_REQUEST = "browser_internet_request";
 const REQUESTS = [BROWSER_REQUEST, "walletconnect_internet_request", "external_http_request"];
-// The machines on which Home has Browser, in both releases (browser_available in setup/browser_config.rs). On Intel
-// Linux the package is there and Home refuses to open it, always with this answer.
+// The machines on which Home has an engine for Browser, in both releases (browser_available in setup/browser_config.rs).
+// On Intel Linux the published release has the package and refuses to open it, always with this answer. The sealed
+// Browser of this source opens there, because it can use another Home's engine (browser_app_available).
 export const BROWSER_MACHINES = ["darwin-arm64", "linux-arm64"];
 export const NOT_OFFERED = "Home target not found";
+// What the screen of Wallet's connection says in this source (words/en/wallet-walletconnect.json).
+export const CONNECTOR_STARTING = "Checking the connection…";
+export const CONNECTOR_OFF = "WalletConnect is off.";
 
 const rows = (value) => Array.isArray(value) ? value.flatMap(rows)
   : value && typeof value === "object" ? [value, ...Object.values(value).flatMap(rows)] : [];
@@ -46,10 +50,41 @@ export function stepUp(page, token, operation, request) {
   }, { token, operation, request });
 }
 
+// The list of contacts in People.
+const PEOPLE_ROWS = "people.rows";
+
+// One range per turn of checkContact's existing wait. A new version starts with its own rows.
+export async function screenContacts(people, contacts) {
+  const look = async () => {
+    const list = (await people.look()).get(PEOPLE_ROWS)?.rows;
+    const kept = people.rows.get(PEOPLE_ROWS);
+    const rows = list && kept?.version === list.version ? kept.rows : new Map();
+    let first = 0;
+    while (first < list?.total && rows.has(first)) first++;
+    return { list, rows, first };
+  };
+  let { list, rows, first } = await look();
+  if (list && first < list.total) {
+    await people.say({ rows_wanted: [PEOPLE_ROWS, list.version, first, Math.min(200, list.total - first)] });
+    ({ list, rows, first } = await look());
+  }
+  if (list?.total !== contacts.length || first !== contacts.length || rows.size !== first) return [];
+  const text = (spans) => spans.map((span) => span.text).join("").replace(/[\u2068\u2069]/g, "");
+  if (text(people.elements.get("people.title")?.text?.spans || []) !== `Contacts (${contacts.length})`) return [];
+  const names = new Map(contacts.map((row) => [row.contact_id, row.display_name]));
+  if (names.size !== contacts.length) return [];
+  for (const row of rows.values()) {
+    if (!row.key || names.get(row.key) !== text(row.cells[0])) return [];
+    names.delete(row.key);
+  }
+  return contacts;
+}
+
 /**
  * `folder` holds what the contact's own Home writes (update-hop-contact.mjs). `launch(app)` answers the token of a
- * freshly opened app, or {opening} for one that Home draws itself, and `launch.home(path)` asks what Home's own page
- * asks. `launch.refused(app)` answers {status, error} of an app that Home does not open. `request(path, token, body)`
+ * freshly opened app, and `launch.home(path)` asks what Home's own page
+ * asks. `launch.screen(app)` answers {token, run} of an app whose screen Home draws. `launch.refused(app)` answers
+ * {status, error} of an app that Home does not open. `request(path, token, body)`
  * asks an app's route and answers {status, body}. A test without a real Home has no `patience`.
  */
 export function keptByUpdates({ page, folder, request, patience = 1, machine = `${process.platform}-${process.arch}` }) {
@@ -77,18 +112,21 @@ export function keptByUpdates({ page, folder, request, patience = 1, machine = `
       const { status, body } = await request("people/summary", people);
       return status === 200 ? body?.people?.contacts || [] : [];
     }
-    need(people?.opening, `Home did not open People as an app of its own at ${name}`);
-    const [home, screen] = [await launch.home("/api/apps/home/summary"),
-      await launch.home("/api/apps/home/frame?app=" + encodeURIComponent(people.opening))];
-    const [contacts, told] = [home.body?.people?.contacts || [], JSON.stringify(screen.body?.nodes || [])];
-    const shown = told.includes(`"Contacts (${contacts.length})"`)
-      && contacts.every((row) => told.includes(JSON.stringify(row.display_name).slice(1, -1)));
-    return shown ? contacts : [];
+    const contacts = (await launch.home("/api/apps/home/summary")).body?.people?.contacts || [];
+    return screenContacts(people, contacts);
   }
 
   // The person gives the contact's profile to People. The other person accepts in their own Inbox.
   async function checkContact(name, launch, initial) {
-    const people = await launch("people");
+    let people;
+    if (PUBLISHED.includes(name)) people = await launch("people");
+    else {
+      const launched = await launch.screen("people");
+      need(launched.run, `Home did not open People as an app of its own at ${name}`);
+      people = drawnApp("people", "People", name, launched);
+      await until(async () => (await people.look()).size > 0, `People drew nothing at ${name}`, 60 * patience);
+      await people.say({ window_shown: "wide" });
+    }
     if (initial) {
       const asked = await until(async () => {
         const { status, body } = await request("people/contacts/request", people, { profile_id: contact.profile_id });
@@ -129,6 +167,49 @@ export function keptByUpdates({ page, folder, request, patience = 1, machine = `
   const connect = async (connector) => {
     const { status, body } = await request("wallet-walletconnect/relay-admission", connector, {});
     return { status, off: status === 403 && body?.error === "walletconnect_internet_off" };
+  };
+  // An app whose screen Home draws, as Home's page has it: `title` is what a fault calls it.
+  const drawnApp = (app, title, name, { token, run }) => {
+    const path = (part, more = "") => `${app}/screen/${part}?run=${encodeURIComponent(run)}${more}`;
+    let seen = 0;
+    const elements = new Map(), rows = new Map();
+    // Each look brings what is new. A look from the start would count as a new page, which is not shown yet.
+    const view = () => request(path("view", `&after=${seen}&now=true`), token);
+    const look = async () => {
+      const { status, body } = await view();
+      need(status === 200, `${title} has no screen at ${name}`, { status });
+      seen = body.revision;
+      const window = body.windows?.find((one) => one.id === 0);
+      for (const element of window?.elements || []) elements.set(element.id, element.body);
+      if (window?.order) for (const id of [...elements.keys()]) if (!window.order.includes(id)) elements.delete(id);
+      for (const [id, part] of Object.entries(window?.rows || {})) {
+        if (rows.get(id)?.version !== part.version) rows.set(id, { version: part.version, rows: new Map() });
+        for (const [place, row] of part.rows) rows.get(id).rows.set(Number(place), row);
+      }
+      return elements;
+    };
+    const say = (what) => until(async () => {
+      const { status, body } = await request(path("say"), token, [{ did: { window: 0, seen, what } }]);
+      const answer = (status === 200 && Array.isArray(body) && body[0]) || {};
+      if ("ok" in answer) return true;
+      need(["conflict", "unavailable"].includes(answer.refused?.why), `${title} did not take ${JSON.stringify(what)} at ${name}`, { status });
+      await look();
+      return false;
+    }, `${title} never stood still at ${name}`, 60 * patience);
+    return { view, look, say, elements, rows };
+  };
+  const drawnConnect = async (name, launched) => {
+    const { view, look, say } = drawnApp("wallet-walletconnect", "Wallet's connection", name, launched);
+    const text = async () => (await look()).get("state")?.status?.text;
+    await until(text, `Wallet's connection drew nothing at ${name}`, 60 * patience);
+    await say({ window_shown: "wide" });
+    const said = await until(async () => {
+      const now = await text();
+      return now && now !== CONNECTOR_STARTING && now;
+    }, `Wallet's connection did not say its state at ${name}`, 60 * patience);
+    await say("window_closed");
+    await until(async () => (await view()).status === 410, `Wallet's connection went on after its window was closed at ${name}`, 60 * patience);
+    return { off: said === CONNECTOR_OFF };
   };
 
   // The published release's apps ask, and the person answers in Inbox: Browser may use the internet (where Home has
@@ -192,20 +273,24 @@ export function keptByUpdates({ page, folder, request, patience = 1, machine = `
   }
 
   async function checkPermissions(name, launch, initial) {
-    const apps = { inbox: await launch("inbox"), wallet: await launch("wallet"), connector: await launch("wallet-walletconnect") };
+    const published = PUBLISHED.includes(name);
+    const apps = { inbox: await launch("inbox"), wallet: await launch("wallet") };
+    const drawn = published ? null : await launch.screen("wallet-walletconnect");
+    need(published || drawn?.run, `Home did not open Wallet's connection as an app of its own at ${name}`);
+    apps.connector = drawn ? drawn.token : await launch("wallet-walletconnect");
     if (hasBrowser) apps.browser = await launch("browser");
     else {
       const seen = await launch.refused("browser");
-      need(seen.status === 404 && seen.error === NOT_OFFERED, `Home did not say at ${name} that it has no Browser on this machine`, seen);
+      if (published) need(seen.status === 404 && seen.error === NOT_OFFERED, `Home did not say at ${name} that it has no Browser on this machine`, seen);
+      else need(seen.status === 200 && seen.opened, `Home did not open Browser at ${name}, which can use another Home's engine`, seen);
     }
-    const published = PUBLISHED.includes(name);
     if (initial) await decide(apps);
     if (!published && !listed) await allowAddress(apps);
     if (hasBrowser) await checkBrowser(name, apps.browser, published);
     const fetched = await prices(apps.wallet);
     need(fetched.allowed && fetched.listed, `Home lost the person's yes to prices for Wallet at ${name}`, fetched);
     const connector = (await request("wallet-walletconnect/internet", apps.connector)).body;
-    const refused = await connect(apps.connector);
+    const refused = drawn ? await drawnConnect(name, drawn) : await connect(apps.connector);
     need(refused.off && connector?.status === "refused",
       `Home lost the person's no to Wallet's connection at ${name}`, { status: connector?.status, refused });
     // Every app has just been used, so whatever would ask again has asked.

@@ -1,12 +1,15 @@
 """Path 1: the first start of a Home, and what each of its programs can reach (CORE-2, SEC-CON-2).
 
-CORE-2: The part of Home that talks to the browser holds no keys. Home itself still holds them. The rest of this file is
-that test.
+CORE-2: Neither the part of Home that talks to the browser nor the one that serves its pages holds a key. The rest of
+this file is that test.
 SEC-CON-2: each helper that Home starts runs in a box, which refuses it the owner's keys and what the other helpers
 keep. That test is helper_boxes.py.
 
-Home starts as a person starts it. This test opens a connection to Home as a browser does, and asks the system which
-running program holds the other end of it. Then it looks into that program, from outside:
+Home starts as a person starts it, and runs as three programs: one talks to the browser, one runs the code of all
+pages, and one keeps the keys. This test looks into them, from outside.
+
+The one that talks to the browser: this test opens a connection to Home as a browser does, and asks the system which
+running program holds the other end of it. Then:
 - it is not the program that has Home's keys, and nothing about Home's folder stands in its command or environment;
 - which files it has open;
 - Linux: the bytes of the real keys are searched in its memory. The same search must find the owner's key in Home, or
@@ -16,17 +19,33 @@ running program holds the other end of it. Then it looks into that program, from
 It does so before the owner has signed in, after the owner has set the passphrase and opened Home, and once more after
 this program was killed and Home has started the next one. Home must work each time, and nothing may be left at the end.
 
-What this does not say: what the browser sends goes through this program, so it sees a session's cookie and the
-passphrase while the owner types it. And Home itself, which has the keys, still runs the code of all pages.
+The one that serves the pages, which is Home itself:
+- Linux: the same search in its memory finds none of the keys, before the sign-in, while the owner's Home is open and
+  works with their files, and after its keys were lost. A program of this test that has the keys shows that the search
+  finds them;
+- both systems: no key file is open in it. While the one with the keys stands still, pages still come, and nothing that
+  needs a key does; once it goes on, that comes too. So the keys are there and nowhere else.
+
+The one that keeps the keys is a child of Home, and no other program of the same person can read it. After it was
+killed Home goes on with a new one, and the Home is locked; the owner opens it again and finds what they had saved.
+
+What this does not say: what the browser sends goes through the first two, so they see a session's cookie and the
+passphrase while the owner types it. And Home runs as the person whose files these are, so the system would let it
+open a key file. It does not, and this test looks for it, but no wall stands there yet.
 """
+import contextlib
+import ctypes
 import errno
 import hashlib
 import os
+import plistlib
 import re
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -217,15 +236,119 @@ def look(home, secrets, when):
     log = home.log.resolve()
     files = [name for name in open_files(pid) if str(home.folder) in name and Path(name).resolve() != log]
     assert not files, f"{what} has files of Home open: {files}"
-    # The same questions to Home itself. When they find nothing there, they prove nothing.
+    # The same questions where the answer is known. When they find nothing there, they prove nothing.
     if LINUX:
-        if when != "before the owner" and "the owner's data key" not in in_memory(host, secrets):
-            raise NoResult("the search does not find the owner's key in Home, which has it, so it proves nothing")
+        with a_program_with(secrets) as other:
+            if in_memory(other, secrets) != set(secrets):
+                raise NoResult("the search does not find the keys in a program that has them, so it proves nothing")
     elif not (box.macos_allowed(host, b"file-read-data", home.data / "identity/device.key")
               and box.macos_allowed(host, b"network-outbound", OTHERS_SOCKET)
               and box.macos_allowed(pid, b"network-outbound", command.split("__browser-front ")[1].split()[0])):
         raise NoResult("macOS does not name what Home and this program can do, so its answers prove nothing")
+    pages_have_no_key(home, secrets, when)
     return pid
+
+
+@contextlib.contextmanager
+def a_program_with(secrets):
+    """A small program of this test that has these bytes in its memory."""
+    code = ("import sys\nheld = [bytes.fromhex(line) for line in sys.stdin.readline().split()]\n"
+            "print('ready', flush=True)\nsys.stdin.readline()\n")
+    with subprocess.Popen([sys.executable, "-I", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as program:
+        program.stdin.write(" ".join(secret.hex() for secret in secrets.values()) + "\n")
+        program.stdin.flush()
+        if program.stdout.readline() != "ready\n":
+            raise NoResult("the program of this test that has the keys did not start")
+        yield program.pid
+        program.stdin.close()
+
+
+def pages_have_no_key(home, secrets, when):
+    """Home itself, which runs the code of all pages, holds no key and has no key file open."""
+    what = f"{when}, the program that serves the pages"
+    held = in_memory(home.host, secrets) if LINUX else set()
+    assert not held, f"{what} has in its memory: {', '.join(sorted(held))}"
+    keys = {str(name.resolve()) for name in files_of(home) if "key" in name.name}
+    opened = [name for name in open_files(home.host) if name in keys]
+    assert not opened, f"{what} has key files open: {opened}"
+
+
+def keeper_of(home):
+    """The child of Home that keeps the keys."""
+    found = [pid for pid, (parent, command) in table_of_processes().items()
+             if parent == home.host and "__key-keeper" in command]
+    assert len(found) == 1, f"Home has {len(found)} programs that keep its keys"
+    return found[0]
+
+
+def closed_to_others(pid):
+    """No other program of the same person reads the memory of the one with the keys."""
+    if LINUX:
+        if os.geteuid() == 0:
+            raise NoResult("this test runs as root, whom no program can keep out")
+        try:
+            with open(f"/proc/{pid}/mem", "rb"):
+                pass
+        except PermissionError:
+            return
+        raise AssertionError("another program of this person can read the memory of the one with the keys")
+    # A list of the areas of memory, without what is in them, macOS 27 gives of every program (`vmmap`). Who may read and
+    # change them has the program's task. macOS gives it of a program that is signed for debugging: so the question works.
+    with a_program_open_to_all() as other:
+        assert task_of(other) == 0, f"macOS did not give the task of a program that is open to all: {task_of(other)}"
+    assert task_of(pid) != 0, "another program of this person can look into the one with the keys"
+
+
+def task_of(pid):
+    """What macOS answers when this program asks for the task of another one. 0: it has it now."""
+    system = ctypes.CDLL(None)
+    task = ctypes.c_uint(0)
+    return system.task_for_pid(ctypes.c_uint.in_dll(system, "mach_task_self_"), pid, ctypes.byref(task))
+
+
+@contextlib.contextmanager
+def a_program_open_to_all():
+    """A Mac program that waits, signed as a developer signs one to look into it."""
+    with tempfile.TemporaryDirectory() as folder:
+        code, program, rights = (Path(folder) / name for name in ("wait.c", "wait", "rights.plist"))
+        code.write_text("#include <unistd.h>\nint main(void) { char byte; write(1, \"r\", 1); return (int)read(0, &byte, 1); }\n")
+        rights.write_bytes(plistlib.dumps({"com.apple.security.get-task-allow": True}))
+        for made in (["cc", "-o", program, code], ["codesign", "-f", "-s", "-", "--entitlements", rights, program]):
+            if subprocess.run(made, capture_output=True).returncode:
+                raise NoResult(f"{made[0]} did not make the program that this test compares with")
+        with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as waiting:
+            if waiting.stdout.read(1) != b"r":
+                raise NoResult("the program that this test compares with did not start")
+            yield waiting.pid
+            waiting.stdin.close()
+
+
+def keys_are_there_and_nowhere_else(home):
+    """While the one with the keys stands still, pages come and signatures do not."""
+    keeper, answered = keeper_of(home), []
+    asked = threading.Thread(target=lambda: answered.append(home.post("/api/auth/sessions/refresh", {})), daemon=True)
+    os.kill(keeper, signal.SIGSTOP)
+    try:
+        assert home.healthy(), "Home does not answer while the program with the keys stands still"
+        asked.start()
+        asked.join(4)
+        assert asked.is_alive(), f"Home signed a pass without the program that has the key: {answered}"
+        assert home.healthy(), "Home does not answer while something waits for the program with the keys"
+    finally:
+        os.kill(keeper, signal.SIGCONT)
+    asked.join(30)
+    assert answered and answered[0].status == 200, f"nothing came after the program with the keys went on: {answered}"
+    done = answered[0].json
+    home.token, home.system_token = done["home_token"], done["system_token"]
+    home.opener = home.token, home.jar
+
+
+def saved(home, word=None):
+    """What the owner's Home has saved in its protected place."""
+    if word is not None:
+        home.ok("/api/apps/home/state", {"layout": {"note": word}})
+    return (home.ok("/api/apps/home/state").get("layout") or {}).get("note")
 
 
 def gone(pid, seconds=20):
@@ -258,6 +381,7 @@ with Case("CORE-2", "SEC-CON-2") as case:
                    "the owner's data key": keys[ARCHIVE_KEY], "the wallet key": keys[WALLET_KEY],
                    "the wallet key as text": keys[WALLET_KEY].hex().encode()}
         first = look(home, secrets, "before the owner")
+        closed_to_others(keeper_of(home))
 
         home.enrol(passphrase=False)
         home.ok("/api/auth/home/wrap-keys", {"passphrase": PASSPHRASE, "without_recovery_kit": True})
@@ -267,7 +391,21 @@ with Case("CORE-2", "SEC-CON-2") as case:
         page = home.get("/home/")
         assert page.status == 200 and "<html" in page.text.lower(), f"Home's page answers {page}"
         assert home.ok("/api/apps/home/summary")["targets"], "Home shows the owner nothing"
+        assert saved(home, "kept by the owner") == "kept by the owner", "Home did not save the owner's change"
         assert look(home, secrets, "with the owner's Home open") == first, "Home replaced a healthy program"
+        keys_are_there_and_nowhere_else(home)
+
+        # The program with the keys ends. Home goes on, locked, with a new one.
+        keeper = keeper_of(home)
+        os.kill(keeper, signal.SIGKILL)
+        assert gone(keeper), "the killed program is still there"
+        assert home.until(lambda: home.get("/api/auth/home/lock-status").json["locked"], 30), (
+            "Home still says that it is open after its keys have gone")
+        look(home, secrets, "after the keys were lost")
+        assert keeper_of(home) != keeper, "nobody keeps the keys any more"
+        home.open_keys()
+        assert saved(home) == "kept by the owner", "the owner does not find what they had saved"
+        look(home, secrets, "with the Home open again")
 
         os.kill(first, signal.SIGKILL)
         assert gone(first), "the killed program is still there"
@@ -276,12 +414,25 @@ with Case("CORE-2", "SEC-CON-2") as case:
         second = look(home, secrets, "after the first one was killed")
         assert home.ok("/api/apps/home/summary")["targets"], "the owner's session did not go on"
 
+        keeper = keeper_of(home)
         home.stop()
         assert gone(second), "the program that talks to the browser outlived Home"
+        assert gone(keeper), "the program that keeps the keys outlived Home"
         assert v3home.port_is_free(home.port), "Home's port is still taken after Home has stopped"
+
+        # The keys stay where they are when the owner lets Home seal everything before the connection has it.
+        home.run("config", "set", "seal_before_connection", "true")
+        home.start()
+        closed_to_others(keeper_of(home))
+        home.open_keys()
+        assert saved(home) == "kept by the owner", "the owner does not find what they had saved, with sealing on"
+        look(home, secrets, "with everything for other Homes sealed first")
+        home.stop()
         seen = ("its memory holds none of the five keys and it was refused every call it tried" if LINUX else
                 "macOS lets it open no file of Home, start no program and reach no other program's socket")
-        proven(f"another program than Home answers the browser: {seen}, before the sign-in, with Home open, and after a kill; "
-               "Home itself still holds the keys")
+        pages = "none of the five keys is in its memory" if LINUX else "it has no key file open"
+        proven(f"another program than Home answers the browser: {seen}, before the sign-in, with Home open, and after a "
+               f"kill. Home serves the pages without a key: {pages}, and nothing is signed while the one program that "
+               "keeps the keys stands still; when that one ends, the Home is locked, and its owner opens it again")
     with case.check("SEC-CON-2") as proven:
         helper_boxes.helpers_confined(case, proven)

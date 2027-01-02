@@ -1,7 +1,7 @@
 //! Fuel of the product-ROM open: the built GBA core runs once under the shared
 //! harness's own fuel runner, with the Runtime's listing and a 1,933,560-byte
 //! ROM made in a temporary directory. The number is printed and must stay
-//! under a tenth of the 100,000,000 budget (ruling r3 §8 A7: a measurement,
+//! under a tenth of the 100,000,000 budget (A7: a measurement,
 //! not a plant).
 
 use std::path::{Path, PathBuf};
@@ -102,4 +102,38 @@ fn detailed_fuel_records_one_write_and_none_when_write_is_denied() {
         0 < fuel.write_steps[0] && fuel.write_steps[0] < fuel.total,
         "{fuel:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_reads_the_listing_then_digests_the_rom() {
+    let core = core_dir();
+    let manifest =
+        serde_json::from_slice(&std::fs::read(core.join("capsule.json")).unwrap()).unwrap();
+    let bytes = std::fs::read(core.join("gba-viewer-core.component.wasm")).unwrap();
+    capsule_v1_host_test::validate_component_imports_for_manifest(&bytes, &manifest).unwrap();
+    let listing = "elastos://launch/content/";
+    let mut bridge = bridge_with_rom(&[1; 64]);
+    // The JSON ends in the second guest window, within one launch read.
+    let bytes = bridge.objects.get_mut(listing).unwrap();
+    bytes.splice(..0, std::iter::repeat_n(b' ', 8192));
+    let (result, bridge) = capsule_v1_host_test::run(&core, manifest, bridge).await;
+    result.unwrap();
+    assert_eq!(bridge.invokes_on(listing), 1);
+    let body = &bridge
+        .lines
+        .iter()
+        .find(|line| line["request"]["uri"] == listing)
+        .unwrap()["request"]["body"];
+    assert_eq!(body["check_revision"], true);
+    assert!(body.get("ranged").is_none());
+    let rom = "elastos://launch/content/ucity.gba";
+    assert_eq!(bridge.invokes_on(rom), 1);
+    assert!(bridge
+        .lines
+        .iter()
+        .any(|line| line["request"]["uri"] == rom && line["request"]["operation"] == "digest"));
+    let record: serde_json::Value =
+        serde_json::from_str(&bridge.written["elastos://launch/output/rom.json"]).unwrap();
+    assert_eq!(record["path"], "ucity.gba");
+    assert_eq!(record["size"], 64);
 }

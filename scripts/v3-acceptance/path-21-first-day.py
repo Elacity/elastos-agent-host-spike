@@ -5,35 +5,51 @@ This file looks at the computer beside her: what is on the disk after her setup,
 """
 import base64
 import json
-import subprocess
 
+from app_workers import apps, lasting
+import downloaded_home
 import journey
 import people_app
+import real_browser
+import release_apps
 import v3home
-from v3home import ROOT, Case, NoResult
+from on_disk import Disk
+from v3home import ROOT, Case
 
 
 def manifest(name):
     return json.loads((ROOT / "capsules" / name / "capsule.json").read_text())
 
 
-# Every app, game and view of the release, so that her desktop shows all the icons that a person's desktop shows. People
-# is laid out by people_app.
-RELEASE = [name for name in json.loads((ROOT / "components.json").read_text())["external"]
-           if (ROOT / "capsules" / name / "capsule.json").is_file() and manifest(name)["role"] in ("app", "viewer", "content")
-           and name != people_app.NAME]
-PROGRAMS = [name for name in RELEASE if manifest(name).get("execution") == "component"]
-v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, *RELEASE)))
+# Setup selects the home profile. Also walk a Home with all the optional apps
+# and the second game of the tests as a separate installation.
+components = v3home.components_for((v3home.SECOND,))
+profile = components["profiles"]["home"]["components"]
+available = [name for name in components["external"] if (ROOT / "capsules" / name / "capsule.json").is_file()
+             and manifest(name)["role"] in ("app", "viewer", "content") and name != people_app.NAME]
+EXTRA = [name for name in available if name not in profile] + [v3home.SECOND]
+assert {"home-desk", people_app.NAME, *v3home.PAGES} <= set(profile)
+DEFAULT = tuple(dict.fromkeys((*v3home.PAGES, *(n for n in available if n in profile), "home-desk", people_app.NAME)))
+assert {"media-viewer", "gba-emulator", "gba-nonogram"} <= set(DEFAULT)
+v3home.PAGES = ()  # every app is packed as the release packs it, the ones that are pages too
 
 
-def build_programs(home):
-    """The apps that are programs, built from this source the way setup builds them."""
-    for name in PROGRAMS:
-        built = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"), str(ROOT / "capsules" / name)], cwd=ROOT,
-                               env=dict(home.env, COMPONENT_CAPSULE_OUT_DIR=str(home.data / "capsules" / name)),
-                               capture_output=True, text=True, timeout=900)
-        if built.returncode:
-            raise NoResult(f"{name} could not be built for this test: {built.stderr[-300:]}")
+def desktop_worker(home, opening):
+    """Only the desktop has opened. Match its launch to the one running app and its worker."""
+    workers = lasting(home)
+    live = [(row["id"], row["name"]) for row in apps(home) if row["status"] == "running"]
+    assert opening and live == [(opening, "home-desk")], f"the desktop launch {opening} has no unique running component: {live}"
+    assert len(workers) == 1, f"the desktop has {len(workers)} workers and not one of its own"
+    return ("home-desk", True, "home-desk", v3home.confined(next(iter(workers))) is True)
+
+
+def app_worker(home, app, run):
+    """What runs behind the screen of this app that she has open now."""
+    program = json.loads((home.data / "capsules" / app / "capsule.json").read_text()).get("execution") == "component"
+    workers = lasting(home)
+    running = {row["id"]: row["name"] for row in apps(home) if row["status"] == "running"}
+    return (app, program, running.get(run),
+            len(workers) >= len(running) and all(v3home.confined(pid) is True for pid in workers))
 
 
 def not_on_disk(home, key):
@@ -45,8 +61,10 @@ def not_on_disk(home, key):
         except ValueError:
             continue
         forms |= {raw, raw.hex().encode(), base64.b64encode(raw).rstrip(b"="), base64.urlsafe_b64encode(raw).rstrip(b"=")}
-    seen = [str(path.relative_to(home.data)) for path in home.data.rglob("*")
-            if path.is_file() and not path.is_symlink() and any(form in path.read_bytes() for form in forms if len(form) > 15)]
+    # Home goes on writing, and a file that is written has another name first. The second look sees what got its own name
+    # during the first one.
+    seen = sorted({name for _ in range(2) for name, content in Disk(home.data).files()
+                   if content is not None and any(form in content for form in forms if len(form) > 15)})
     assert not seen, f"the setup key is still in {', '.join(seen)}"
 
 
@@ -65,15 +83,26 @@ def closed_kit(kit):
 
 with Case("E2E-1") as case:
     with case.check("E2E-1") as proven:
-        maya = journey.Journey(case, "E2E-1", sizes=("desk", "phone"))
-        for size in maya.sizes:  # one new Home after the other: a person's start has one port
-            home = case.home(size).install(lambda home: (build_programs(home), people_app.lay_out(home)))
-            for name in (*PROGRAMS, people_app.NAME):
-                people_app.record(home, name)
-            home.start()
+        sizes = ("extras-desk", "extras-phone", "home-desk", "home-phone")
+        maya = journey.Journey(case, "E2E-1", sizes=sizes)
+        looks = {size: [] for size in sizes}
+        for size in sizes:  # one new Home after the other: a person's start has one port
+            names = DEFAULT if size.startswith("home-") else DEFAULT + tuple(EXTRA)
+            home = None
+            if size == "home-desk":  # she downloads this one, when there is a release to download
+                with maya.step("the gateway download installs and opens this Home"):
+                    home = downloaded_home.install(case, size).start(env=real_browser.DIRECT)
+            if not home:
+                home = case.home(size).install(lambda home: release_apps.install(home, names))
+                release_apps.record(home)
+                home.start()
             maya.browser("journey-first-day.mjs", home.origin, size=size,
-                         setup_key=lambda key: not_on_disk(home, key), kit=closed_kit)
-            home.stop()
-        maya.in_the_worker("Home's own screen and apps run in the worker without keys", home,
-                           ("home-gui", "people", "inbox", "chat-room", "library", "assistant", "wallet", "marketplace"))
+                         desktop_worker=lambda opening: looks[size].append(desktop_worker(home, opening)),
+                         app_worker=lambda app, run: looks[size].append(app_worker(home, app, run)),
+                         setup_key=lambda key: not_on_disk(home, key), kit=closed_kit,
+                         models=lambda: {"here": home.runs_models()})
+            for one in case.homes:  # also the publisher's Home, when she downloaded hers
+                one.stop()
+        maya.in_the_worker("Home's own screen and apps run in the worker without keys", looks,
+                           ("home-desk", "people", "inbox", "chat-room", "library", "assistant", "wallet", "marketplace"))
         maya.end(proven, "a new person sets up Home, saves a kit, makes a wallet and opens every app, on a desk and on a phone")

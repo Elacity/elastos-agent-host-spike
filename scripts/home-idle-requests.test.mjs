@@ -1,8 +1,11 @@
 // What Home's open page asks of Home while nobody touches it. The page runs with a clock of its own, so an hour is
 // counted in requests and takes no hour. More requests than here cost a laptop its battery.
+import { VIEW } from "./lib/home-desk-pretended.mjs";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { runInThisContext } from "node:vm";
 
 const HOUR = 60 * 60 * 1000;
 let now = 0;
@@ -91,20 +94,21 @@ globalThis.window = { EventSource: FakeEventSource, location: place, navigator: 
   setInterval: (callback, delay) => later(callback, delay, delay), clearInterval: id => timers.delete(id),
   setTimeout: (callback, delay) => later(callback, delay), clearTimeout: id => timers.delete(id) };
 
-let requests = [];
+let requests = [], looks = [];
 const asked = path => requests.filter(one => one === path).length;
 let answers;
 const newAnswers = () => ({
   "/api/apps/home/summary": { app: { id: "home", route: "/apps/home/" }, authority: { signed_in: true, proof_binding_id: "proof:passkey:host" },
     identity: { profile: { display_name: "Verified Person" } }, runtime: { version: "idle-test" }, targets: [{ target: "system" }],
-    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-gui", candidates: [{ name: "home-gui", launchable: true, title: "Home GUI" }] } },
+    active_shell: { schema: "elastos.home.active-shell/v1", active: "home-desk", candidates: [{ name: "home-desk", launchable: true, title: "Home GUI" }] } },
   "/api/auth/passkey/status": { registered: true, guest_registration_enabled: false },
   "/api/auth/sessions/refresh": { home_token: "trusted-home-host-token" },
-  "/api/apps/home/launch": { target: "home-gui", attach_kind: "iframe", route: "/apps/home-gui/#home_token=shell-token" },
+  "/api/apps/home/launch": VIEW,
   "/api/home/cli-mint/waiting": { schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] },
   "/api/home/publisher-trust/waiting": { requests: [], trusted_publishers: [] },
 });
-globalThis.fetch = async url => {
+globalThis.fetch = async (url, init) => {
+  if (String(url).startsWith("/api/apps/home/summary")) looks.push(init?.headers?.["x-elastos-home-desktop"]);
   requests.push(String(url).split("?")[0]);
   const body = answers[String(url).split("?")[0]] || { ok: true };
   return { ok: true, status: 200, statusText: "OK", json: async () => body, text: async () => JSON.stringify(body) };
@@ -131,7 +135,7 @@ async function openPage() {
   visit += 1;
   now = Date.UTC(2026, 11, 24, 9);
   for (const old of [timers, elements, listeners.window, listeners.document]) old.clear();
-  streams.length = requests.length = heard.length = 0;
+  streams.length = requests.length = heard.length = looks.length = 0;
   answers = newAnswers();
   globalThis.document = newDocument();
   for (const id of ["#home-cli-mint-prompt", "#home-publisher-trust-prompt", "#home-clipboard-prompt", "#home-unlock",
@@ -155,9 +159,22 @@ test.after(() => {
   Date.now = clock;
 });
 
+test("the page says with each look at Home which desktop it draws", async () => {
+  // Without this Home takes it for a page from before an update, which knows the Desktop by another name.
+  runInThisContext(readFileSync(new URL("../capsules/home/browser/home-boot-hint.js", import.meta.url), "utf8"));
+  stream().tell(["home.summary.changed"]);
+  await pass(3000);
+  assert(looks.length >= 3, `looked ${looks.length} times`);
+  assert.deepEqual([...new Set(looks)], ["home-desk"]);
+});
+
 test("an hour of an open page that hears from Home", async () => {
   requests = [];
+  // The desktop looks at its windows each time a question of Home comes or goes. One that is away does not go again.
+  const written = [], mint = element("#home-cli-mint-prompt");
+  Object.defineProperty(mint, "hidden", { get: () => true, set: (now) => { written.push(now); } });
   await pass(HOUR);
+  assert.deepEqual(written, [], "Home hides what is hidden");
   assert(asked(MINT) <= 121 && asked(TRUST) <= 121, `asked for questions ${asked(MINT)} and ${asked(TRUST)} times`);
   assert(asked(MINT) >= 100 && asked(TRUST) >= 100, "a lost word is made up for within half a minute");
   assert(asked(SESSION) >= 350, "the sign-in is checked as often as before");

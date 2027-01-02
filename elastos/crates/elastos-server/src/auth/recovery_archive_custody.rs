@@ -7,10 +7,11 @@ use crate::home_key_custody::{
     CustodyError, EnvelopeSummary, HomeKekBackend, HomeKeyState, HomeKeyVault, HomeLockedError,
     WrappedHomeKeyEnvelopeV1 as Envelope, *,
 };
+use crate::key_keeper::KeyFiles;
 use anyhow::{ensure, Result};
 use elastos_identity::object_helper_process;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PURPOSE: &str = "recovery-archive";
 
@@ -22,7 +23,7 @@ fn custody(message: impl Into<String>) -> anyhow::Error {
 }
 
 /// A Home that had a passphrase never goes on as if nothing had been locked.
-pub(crate) const KEY_LOST: &str = "This Home has a passphrase, but its key file ElastOS/System/Auth/recovery-archive.key.enc is missing. Put that file back from a backup, then start Home again. Home uses no other key in its place.";
+pub(crate) const KEY_LOST: &str = say!("server.this_home_has_a_passphrase_but_its_key_file");
 
 /// Written with the first audit row about the passphrase. The audit record
 /// keeps its last 512 rows only, so it forgets.
@@ -120,47 +121,86 @@ fn observe_key_file(path: &Path, purpose: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The Auth directory flock serializes the file snapshot with migration.
-/// Callers can already hold an Auth or principal-root mutation lock.
-pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
-    ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+/// The key files of a Home, and the key when it can be used now. The Auth directory
+/// flock serializes the file snapshot with migration. Callers can already hold an
+/// Auth or principal-root mutation lock.
+pub(crate) fn key_files(dir: &Path) -> Result<(KeyFiles, Option<Key>)> {
     let path = recovery_archive_key_path(dir)?;
     let enc = path.with_extension("key.enc");
-    ensure_no_symlink_components(dir, &path)?;
-    let (protections, passphrase) = history(dir)?;
     let parent = path.parent().context("missing archive directory")?;
     let _guard = parent
         .try_exists()?
         .then(|| lock_directory(dir, &path))
         .transpose()?;
     let plain = observe_key_file(&path, PURPOSE)?;
-    let wrapped = observe_key_file(&enc, "wrapped recovery key")?;
-    if wrapped {
-        let envelope = Envelope::read(&enc, PURPOSE).map_err(|error| custody(error.to_string()))?;
-        envelope
-            .validate_structure()
-            .map_err(|error| custody(error.to_string()))?;
-        if plain {
-            if HomeKeyVault::is_unlocked(dir) {
-                return Err(custody(
-                    crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE,
-                ));
-            }
-        } else if let Some(key) = HomeKeyVault::wrapped_archive_key(dir, &envelope)? {
-            return Ok(HomeKeyState::Unlocked(key));
+    if !observe_key_file(&enc, "wrapped recovery key")? {
+        return Ok(match plain {
+            // A key beside an open vault is refused by the caller, unread.
+            true if HomeKeyVault::is_unlocked(dir) => (KeyFiles::Plain, None),
+            true => (KeyFiles::Plain, Some(read_existing_key(&path)?)),
+            false => (KeyFiles::None, None),
+        });
+    }
+    let envelope = Envelope::read(&enc, PURPOSE).map_err(|error| custody(error.to_string()))?;
+    envelope
+        .validate_structure()
+        .map_err(|error| custody(error.to_string()))?;
+    if plain {
+        if HomeKeyVault::is_unlocked(dir) {
+            return Err(custody(
+                crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE,
+            ));
         }
-        // Locked Home with both files is interrupted migration. Startup stays
-        // locked; unlock opens the envelope and finishes the unlink.
-        return Ok(HomeKeyState::LockedWrapped(EnvelopeSummary { path: enc }));
+    } else if let Some(key) = HomeKeyVault::wrapped_archive_key(dir, &envelope)? {
+        return Ok((KeyFiles::Open, Some(key)));
+    }
+    // Locked Home with both files is interrupted migration. Startup stays
+    // locked; unlock opens the envelope and finishes the unlink.
+    Ok((KeyFiles::Locked, None))
+}
+
+/// The Home works with the key as an older version wrote it. This looks at the names
+/// of the files and waits for no lock.
+pub(crate) fn has_no_passphrase(dir: &Path) -> bool {
+    recovery_archive_key_path(dir)
+        .is_ok_and(|path| path.is_file() && !path.with_extension("key.enc").exists())
+}
+
+pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
+    ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    let path = recovery_archive_key_path(dir)?;
+    ensure_no_symlink_components(dir, &path)?;
+    let (protections, passphrase) = history(dir)?;
+    let kept = crate::key_keeper::kept(dir);
+    let (files, key) = match &kept {
+        Some(keeper) => (keeper.key_files()?, None),
+        None => key_files(dir)?,
+    };
+    match files {
+        KeyFiles::Open => {
+            return Ok(key.map_or(HomeKeyState::Kept { passphrase: true }, |key| {
+                HomeKeyState::Unlocked(key)
+            }))
+        }
+        KeyFiles::Locked => {
+            return Ok(HomeKeyState::LockedWrapped(EnvelopeSummary {
+                path: path.with_extension("key.enc"),
+            }))
+        }
+        KeyFiles::Plain | KeyFiles::None => {}
     }
     if passphrase {
         return Err(custody(KEY_LOST));
     }
-    if plain {
+    if files == KeyFiles::Plain {
         if HomeKeyVault::is_unlocked(dir) {
             return Err(custody(RECOVERY_ARCHIVE_KEY_MISSING));
         }
-        return Ok(HomeKeyState::NoPassphrase(read_existing_key(&path)?));
+        return match key {
+            Some(key) => Ok(HomeKeyState::NoPassphrase(key)),
+            None if kept.is_some() => Ok(HomeKeyState::Kept { passphrase: false }),
+            None => Err(custody(RECOVERY_ARCHIVE_KEY_MISSING)),
+        };
     }
     if protections || HomeKeyVault::is_unlocked(dir) {
         return Err(custody(RECOVERY_ARCHIVE_KEY_MISSING));
@@ -168,12 +208,31 @@ pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
     Ok(HomeKeyState::FreshUninitialized)
 }
 
+/// Protected files can be opened and written now, by whoever has the key.
+pub(crate) fn ensure_open(dir: &Path) -> Result<()> {
+    ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    match HomeKeyVault::inspect(dir)? {
+        HomeKeyState::Unlocked(_) | HomeKeyState::NoPassphrase(_) | HomeKeyState::Kept { .. } => {
+            Ok(())
+        }
+        HomeKeyState::FreshUninitialized | HomeKeyState::LockedWrapped(_) => {
+            Err(HomeLockedError.into())
+        }
+    }
+}
+
 fn open_unlocked_archive_key(dir: &Path) -> Result<Key> {
     ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    if crate::key_keeper::keeping() {
+        return key_files(dir)?.1.ok_or_else(|| HomeLockedError.into());
+    }
     match HomeKeyVault::inspect(dir)? {
         HomeKeyState::Unlocked(key) | HomeKeyState::NoPassphrase(key) => Ok(key),
         HomeKeyState::FreshUninitialized | HomeKeyState::LockedWrapped(_) => {
             Err(HomeLockedError.into())
+        }
+        HomeKeyState::Kept { .. } => {
+            anyhow::bail!("this process does not have the keys of this Home")
         }
     }
 }
@@ -205,9 +264,9 @@ pub(crate) fn unlock(
     unlock_checked(dir, backend, wrap, None, cancel)
 }
 
-pub(crate) fn unlock_checked(
+pub(crate) fn unlock_checked<B: HomeKekBackend>(
     dir: &Path,
-    backend: impl HomeKekBackend,
+    backend: B,
     wrap: bool,
     authorize: Option<&dyn Fn() -> Result<()>>,
     cancel: Option<&CancellationFlag>,
@@ -225,13 +284,46 @@ pub(crate) fn unlock_checked(
         Ok(())
     };
     check_active()?;
-    let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
     ensure_no_symlink_components(dir, &path)?;
-    let enc = path.with_extension("key.enc");
     // Check Auth before creating directories. With the Home mutex held,
     // take the directory lock only for the snapshot and final write.
-    let (protections, passphrase) = history(dir)?;
+    let history = history(dir)?;
+    if let Some(keeper) = crate::key_keeper::kept(dir) {
+        let vault = if let Some(way) = B::KEEPER_HAS {
+            keeper.unlock_by(way, history, authorize, &check_active)?
+        } else {
+            let phrase = backend
+                .passphrase()
+                .context("only a passphrase opens this Home")?;
+            keeper.unlock(phrase, wrap, history, authorize, &check_active)?
+        };
+        let guard = lock_directory(dir, &path)?;
+        return Ok((
+            HomeKeyVault {
+                keys: VaultKeys::Kept(vault),
+                did: elastos_identity::existing_runtime_did(dir)?,
+                unlocked_by: None,
+            },
+            guard,
+        ));
+    }
+    unlock_here(dir, backend, wrap, history, authorize, &check_active)
+}
+
+/// Opens or sets the passphrase in the process that may have the keys. `history`
+/// is what [`history`] says about this Home.
+pub(crate) fn unlock_here(
+    dir: &Path,
+    backend: impl HomeKekBackend,
+    wrap: bool,
+    (protections, passphrase): (bool, bool),
+    authorize: Option<&dyn Fn() -> Result<()>>,
+    check_active: &dyn Fn() -> Result<()>,
+) -> Result<(HomeKeyVault, File)> {
+    let did = elastos_identity::existing_runtime_did(dir)?;
+    let path = recovery_archive_key_path(dir)?;
+    let enc = path.with_extension("key.enc");
     let mut guard = lock_directory(dir, &path)?;
     let read_envelope = || -> Result<Option<Envelope>> {
         observe_optional_regular_file_identity(&enc, PURPOSE)?
@@ -325,16 +417,133 @@ pub(crate) fn unlock_checked(
     }
     Ok((
         HomeKeyVault {
-            kek,
+            keys: VaultKeys::Here { kek, archive },
             did,
-            archive,
             unlocked_by: None,
         },
         guard,
     ))
 }
 
-fn open_with_any(envelope: &Envelope, did: &str, keks: Vec<Key>) -> Result<(Key, Key)> {
+/// The change may or may not be on the disk, and Home can no longer say which.
+pub(crate) const CHANGE_UNSURE: &str = say!("server.home_could_not_finish_changing_the_passphrase");
+
+/// Both wrapped files as the next passphrase opens them. It is on the disk only
+/// while Home changes its passphrase, and opens nothing that they do not.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangeRecord {
+    schema: String,
+    pub(crate) archive: Envelope,
+    pub(crate) wallet: Option<Envelope>,
+}
+
+const CHANGE_SCHEMA: &str = "elastos.home.passphrase-change/v1";
+const CHANGE_FILE: &str = "home-passphrase-change.enc";
+
+pub(crate) fn change_record(dir: &Path) -> Result<Option<ChangeRecord>> {
+    const LONGEST: u64 = 16 * 1024;
+    let path = recovery_archive_key_path(dir)?.with_file_name(CHANGE_FILE);
+    if observe_optional_regular_file_identity(&path, "passphrase change record")?.is_none() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    open_verified_private_file(&path)?
+        .take(LONGEST + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LONGEST, "the record is too large");
+    let record: ChangeRecord = serde_json::from_slice(&bytes)?;
+    ensure!(record.schema == CHANGE_SCHEMA, "unknown record");
+    Ok(Some(record))
+}
+
+pub(crate) fn forget_change(dir: &Path) -> Result<()> {
+    let path = recovery_archive_key_path(dir)?.with_file_name(CHANGE_FILE);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => {
+            removed?;
+            sync_parent_directory(&path)
+        }
+    }
+}
+
+fn refuse_readable_key(dir: &Path) -> Result<PathBuf> {
+    let path = recovery_archive_key_path(dir)?;
+    ensure!(
+        !observe_key_file(&path, PURPOSE)?,
+        RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE
+    );
+    Ok(path)
+}
+
+/// Home's wrapped file, before its passphrase changes.
+pub(crate) fn rewrap_file(dir: &Path) -> Result<Envelope> {
+    let path = refuse_readable_key(dir)?;
+    let _guard = lock_directory(dir, &path)?;
+    Envelope::read(&path.with_extension("key.enc"), PURPOSE)
+}
+
+/// Wrap the same key with the key of another passphrase. Nobody reads the file
+/// until `publish` has given this process the new key. When a step fails, the
+/// file is as it was. `wallet` is the wallet's new file, for the record.
+pub(crate) fn rewrap(
+    dir: &Path,
+    (did, kek, archive): (&str, &Key, &Key),
+    (salt, next): ([u8; 16], &Key),
+    wallet: Option<Envelope>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let path = refuse_readable_key(dir)?;
+    let _guard = lock_directory(dir, &path)?;
+    let enc = path.with_extension("key.enc");
+    // A copy that the old passphrase opens would outlive the change.
+    remove_files(&enc, unfinished)?;
+    let opens = |with: &Key| {
+        Envelope::read(&enc, PURPOSE)
+            .and_then(|file| file.open(did, with))
+            .is_ok_and(|key| key.ct_eq(archive))
+    };
+    let before = Envelope::read(&enc, PURPOSE)?;
+    ensure!(
+        archive.ct_eq(&before.open(did, kek)?),
+        "the wrapped recovery archive key does not match the open Home key"
+    );
+    let record = ChangeRecord {
+        schema: CHANGE_SCHEMA.into(),
+        archive: Envelope::wrap((PURPOSE, did), salt, next, archive)?,
+        wallet,
+    };
+    let changed = write_secret_json_atomic(&path.with_file_name(CHANGE_FILE), &record)
+        .and_then(|()| {
+            #[cfg(test)]
+            stop::here("change recorded");
+            write_secret_json_atomic(&enc, &record.archive)
+        })
+        .and_then(|()| {
+            #[cfg(test)]
+            stop::here("archive rewrapped");
+            ensure!(
+                opens(next),
+                "the saved key differs from the recovery archive key"
+            );
+            Ok(())
+        })
+        .and_then(|()| publish());
+    let Err(error) = changed else {
+        return Ok(());
+    };
+    if !opens(kek) {
+        let back = write_secret_json_atomic(&enc, &before);
+        ensure!(back.is_ok() && opens(kek), CHANGE_UNSURE);
+    }
+    if let Err(error) = forget_change(dir) {
+        tracing::warn!(%error, "the record of an unfinished change stays until the next unlock");
+    }
+    Err(error)
+}
+
+pub(crate) fn open_with_any(envelope: &Envelope, did: &str, keks: Vec<Key>) -> Result<(Key, Key)> {
     let mut refused = HomePassphraseMismatch.into();
     for kek in keks {
         match envelope.open(did, &kek) {
@@ -357,48 +566,15 @@ pub(crate) fn wrapped_salt(dir: &Path) -> Result<[u8; 16]> {
     Ok(Envelope::read(&path.with_extension("key.enc"), PURPOSE)?.salt)
 }
 
-/// Write Home's own file for the next passphrase, whose key is `next`. Nobody
-/// reads it until `publish` has given this process that key. When a step fails,
-/// the file is as it was.
-pub(crate) fn rewrap(
-    dir: &Path,
-    (did, kek, archive): (&str, &Key, &Key),
-    (file, next): (&Envelope, &Key),
-    publish: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+/// The keys of a Home for a command in a terminal, which opens nothing for others.
+pub(crate) fn open_wrapped(dir: &Path, did: &str, keks: Vec<Key>) -> Result<(Key, Key)> {
     let path = recovery_archive_key_path(dir)?;
     let _guard = lock_directory(dir, &path)?;
-    ensure!(
-        !observe_key_file(&path, PURPOSE)?,
-        RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE
-    );
-    let enc = path.with_extension("key.enc");
-    // A copy that the old passphrase opens would outlive the change.
-    remove_files(&enc, unfinished)?;
-    let opens = |with: &Key| {
-        Envelope::read(&enc, PURPOSE)
-            .and_then(|file| file.open(did, with))
-            .is_ok_and(|key| key.ct_eq(archive))
-    };
-    let before = Envelope::read(&enc, PURPOSE)?;
-    ensure!(
-        opens(kek),
-        "the wrapped recovery archive key does not match the open Home key"
-    );
-    let changed = write_secret_json_atomic(&enc, file).and_then(|()| {
-        #[cfg(test)]
-        stop::here("archive rewrapped");
-        ensure!(
-            opens(next),
-            "the saved key differs from the recovery archive key"
-        );
-        publish()
-    });
-    if changed.is_err() && !opens(kek) {
-        let back = write_secret_json_atomic(&enc, &before);
-        ensure!(back.is_ok() && opens(kek), CHANGE_UNSURE);
-    }
-    changed
+    open_with_any(
+        &Envelope::read(&path.with_extension("key.enc"), PURPOSE)?,
+        did,
+        keks,
+    )
 }
 
 /// Setting the passphrase failed, so the Home goes on with the keys it has.
@@ -426,8 +602,22 @@ pub(crate) mod stop {
     pub(crate) fn at(step: &'static str) {
         AT.set(step);
     }
+    type Meeting = (&'static str, std::sync::Arc<std::sync::Barrier>);
+    thread_local! {
+        static MEETS: std::cell::RefCell<Option<Meeting>> = const { std::cell::RefCell::new(None) };
+    }
+    /// This thread meets another one at the step, and goes on at their second meeting.
+    #[cfg(feature = "passphrase-unlock")]
+    pub(crate) fn wait_at(step: &'static str, other: std::sync::Arc<std::sync::Barrier>) {
+        MEETS.set(Some((step, other)));
+    }
     pub(crate) fn here(step: &'static str) {
         assert!(AT.get() != step, "stopped: {step}");
+        let meets = MEETS.with_borrow_mut(|meeting| meeting.take_if(|(at, _)| *at == step));
+        if let Some((_, other)) = meets {
+            other.wait();
+            other.wait();
+        }
     }
 }
 
@@ -507,7 +697,9 @@ fn assert_archive_loaders_refuse(dir: &Path) -> Result<()> {
     assert!(load_or_create_recovery_archive_key(dir).is_err());
     assert!(load_existing_recovery_archive_key(dir).is_err());
     match HomeKeyVault::inspect(dir) {
-        Ok(HomeKeyState::Unlocked(_) | HomeKeyState::NoPassphrase(_)) => {
+        Ok(
+            HomeKeyState::Unlocked(_) | HomeKeyState::NoPassphrase(_) | HomeKeyState::Kept { .. },
+        ) => {
             panic!("inspect reported an open Home while loaders refused")
         }
         Ok(HomeKeyState::FreshUninitialized | HomeKeyState::LockedWrapped(_)) | Err(_) => {}
@@ -742,6 +934,7 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
 #[cfg(feature = "passphrase-unlock")]
 #[test]
 fn object_helper_refuses_legacy_archive_key() -> Result<()> {
+    use elastos_common::test_process::TestCommand as _;
     use std::os::unix::process::CommandExt;
     const FIXTURE: &str = "TEST_ARCHIVE_HELPER_HOME";
     if let Some(path) = std::env::var_os(FIXTURE) {
@@ -760,7 +953,7 @@ fn object_helper_refuses_legacy_archive_key() -> Result<()> {
         .env("ELASTOS_OBJECT_HELPER", "1")
         .env(FIXTURE, dir)
         .arg("object_helper_refuses_legacy_archive_key")
-        .status()?;
+        .test_status()?;
     HomeKeyVault::lock(dir);
     assert!(status.success());
     Ok(())

@@ -1,0 +1,255 @@
+//! How a service talks with Home: one line of JSON for each question and one
+//! for its answer. Nothing here needs a package from anywhere. You can replace
+//! this file with a JSON package of your choice.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+/// Any JSON value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    List(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+
+impl Json {
+    /// The field of an object, or `Null`.
+    pub fn get(&self, field: &str) -> &Json {
+        match self {
+            Json::Object(fields) => fields.get(field).unwrap_or(&Json::Null),
+            _ => &Json::Null,
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// An object from its fields.
+    pub fn object<const N: usize>(fields: [(&str, Json); N]) -> Json {
+        Json::Object(fields.map(|(name, value)| (name.to_string(), value)).into())
+    }
+
+    pub fn parse(line: &str) -> Option<Json> {
+        let mut reader = Reader { bytes: line.as_bytes(), at: 0 };
+        let value = reader.value(0)?;
+        reader.space();
+        (reader.at == reader.bytes.len()).then_some(value)
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Json::Number(value) if value.is_finite() => out.push_str(&value.to_string()),
+            Json::Number(_) => out.push_str("null"),
+            Json::Text(text) => write_text(text, out),
+            Json::List(items) => {
+                out.push('[');
+                for (at, item) in items.iter().enumerate() {
+                    if at > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Json::Object(fields) => {
+                out.push('{');
+                for (at, (name, value)) in fields.iter().enumerate() {
+                    if at > 0 {
+                        out.push(',');
+                    }
+                    write_text(name, out);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    for letter in text.chars() {
+        match letter {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            letter if letter < ' ' => out.push_str(&format!("\\u{:04x}", letter as u32)),
+            letter => out.push(letter),
+        }
+    }
+    out.push('"');
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn space(&mut self) {
+        while matches!(self.bytes.get(self.at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.at += 1;
+        }
+    }
+
+    fn take(&mut self, word: &str) -> bool {
+        let found = self.bytes[self.at..].starts_with(word.as_bytes());
+        if found {
+            self.at += word.len();
+        }
+        found
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        self.space();
+        if depth > 32 {
+            return None;
+        }
+        match self.bytes.get(self.at)? {
+            b'n' => self.take("null").then_some(Json::Null),
+            b't' => self.take("true").then_some(Json::Bool(true)),
+            b'f' => self.take("false").then_some(Json::Bool(false)),
+            b'"' => self.string().map(Json::Text),
+            b'[' => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.take("]") {
+                    return Some(Json::List(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    if self.take("]") {
+                        return Some(Json::List(items));
+                    }
+                    self.take(",").then_some(())?;
+                }
+            }
+            b'{' => {
+                self.at += 1;
+                let mut fields = BTreeMap::new();
+                self.space();
+                if self.take("}") {
+                    return Some(Json::Object(fields));
+                }
+                loop {
+                    self.space();
+                    let name = self.string()?;
+                    self.space();
+                    self.take(":").then_some(())?;
+                    fields.insert(name, self.value(depth + 1)?);
+                    self.space();
+                    if self.take("}") {
+                        return Some(Json::Object(fields));
+                    }
+                    self.take(",").then_some(())?;
+                }
+            }
+            _ => {
+                let start = self.at;
+                while matches!(self.bytes.get(self.at), Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')) {
+                    self.at += 1;
+                }
+                let digits = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
+                digits.parse().ok().map(Json::Number)
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.take("\"").then_some(())?;
+        let mut text = Vec::new();
+        loop {
+            let byte = *self.bytes.get(self.at)?;
+            self.at += 1;
+            match byte {
+                b'"' => return String::from_utf8(text).ok(),
+                b'\\' => {
+                    let escaped = *self.bytes.get(self.at)?;
+                    self.at += 1;
+                    let letter = match escaped {
+                        b'n' => '\n',
+                        b't' => '\t',
+                        b'r' => '\r',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'"' | b'\\' | b'/' => escaped as char,
+                        b'u' => self.letter()?,
+                        _ => return None,
+                    };
+                    text.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                byte => text.push(byte),
+            }
+        }
+    }
+
+    fn letter(&mut self) -> Option<char> {
+        let first = self.hex()?;
+        if !(0xd800..0xdc00).contains(&first) {
+            return char::from_u32(first);
+        }
+        self.take("\\u").then_some(())?;
+        let second = self.hex()?;
+        let low = second.checked_sub(0xdc00).filter(|low| *low < 0x400)?;
+        char::from_u32(0x10000 + ((first - 0xd800) << 10) + low)
+    }
+
+    fn hex(&mut self) -> Option<u32> {
+        let digits = self.bytes.get(self.at..self.at + 4)?;
+        self.at += 4;
+        u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    }
+}
+
+/// Answers questions until Home ends this service. `answer` gets the operation,
+/// what the app sent with it, and the one folder where this service can keep
+/// files. An error is told to the app in these words.
+pub fn serve(
+    mut answer: impl FnMut(&str, &Json, &PathBuf) -> Result<Json, String>,
+) -> std::io::Result<()> {
+    let mut folder = PathBuf::new();
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let question = Json::parse(&line?).unwrap_or(Json::Null);
+        let operation = question.get("op").text().unwrap_or_default();
+        let answered = match operation {
+            "init" => {
+                let path = question.get("config").get("base_path").text();
+                folder = PathBuf::from(path.unwrap_or_default());
+                Ok(Json::Object(BTreeMap::new()))
+            }
+            "shutdown" => Ok(Json::Object(BTreeMap::new())),
+            operation => answer(operation, &question, &folder),
+        };
+        let said = match answered {
+            Ok(data) => Json::object([("status", Json::Text("ok".into())), ("data", data)]),
+            Err(why) => Json::object([
+                ("status", Json::Text("error".into())),
+                ("code", Json::Text("refused".into())),
+                ("message", Json::Text(why)),
+            ]),
+        };
+        let mut line = String::new();
+        said.write(&mut line);
+        writeln!(out, "{line}")?;
+        out.flush()?;
+        if operation == "shutdown" {
+            break;
+        }
+    }
+    Ok(())
+}

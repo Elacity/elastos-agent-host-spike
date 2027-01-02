@@ -15,8 +15,7 @@ preview = ["dep:docs-model", "dep:miniz_oxide"]
 
 [dependencies]
 # The capsule kit's guest crate: the Bus calls, refusals, reads, URI check and
-# the Bus v1 WIT glue (the `wit` feature only, so a Bus v2 guest never carries
-# Bus v1 bindings).
+# the core package bindings (only with the `wit` feature).
 capsule-kit-guest = { path = "../capsule-kit/guest", default-features = false, features = ["bus"] }
 # The typed blocks of a preview: the documents model's, so the page draws one
 # shape (DESIGN.md, "What the kit gives", M2).

@@ -181,9 +181,7 @@ pub fn evaluate_validated_rights_with_evidence_at(
         AuthenticatedRuntimeReleaseOperationAnyV1::V1(operation) => {
             operation.statement().release_request().issued_at()
         }
-        AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
-            operation.statement().issued_at()
-        }
+        AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => operation.issued_at(),
     };
     let issued_at = now_unix_seconds.max(decision_window_start);
     let decision_statement = NodeRightsDecisionStatementV1::new(
@@ -569,10 +567,7 @@ mod tests {
                 operation.statement().policy_body(),
                 operation.statement().evidence_request(),
             ),
-            Any::V2(operation) => (
-                operation.statement().policy_body(),
-                operation.statement().evidence_request(),
-            ),
+            Any::V2(operation) => (operation.policy_body(), operation.evidence_request()),
         }
     }
 

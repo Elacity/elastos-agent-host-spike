@@ -269,3 +269,87 @@ async fn frontdoor_runtime_operator_sessions_keep_exact_paths_and_prebody_refusa
         );
     }
 }
+
+/// Another Home asks a witness as a program. Whatever a browser says about where
+/// its request comes from closes the door, each of the three on its own. The
+/// launch of an open app and the session of the owner do not open it again.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn a_witness_is_asked_by_a_home_and_by_no_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority_with_name(dir.path(), Some("frontdoor"));
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "dev_mode = true\npaid_witness = true\n",
+    )
+    .unwrap();
+    let app = app(dir.path());
+    let launch = app_token_for_authority(dir.path(), "assistant", &owner);
+    let ask = async |token: Option<&str>, from: Option<(&str, &str)>| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(elastos_common::access_witness::WITNESS_PATH)
+            .header(HOST, "localhost:61180")
+            .header(CONTENT_TYPE, "application/json");
+        for (name, value) in token
+            .map(|token| ("x-elastos-home-token", token))
+            .into_iter()
+            .chain(from)
+        {
+            request = request.header(name, value);
+        }
+        let request = request.body(Body::from("{}")).unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    };
+    for token in [None, Some(launch.as_str()), Some(owner.home_token.as_str())] {
+        for (from, status) in [
+            // This Home has no wallet service, so the answer behind the door is 404.
+            (None, StatusCode::NOT_FOUND),
+            (Some(("origin", "null")), StatusCode::FORBIDDEN),
+            (
+                Some(("origin", "http://localhost:61180")),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("referer", "https://a.example/")),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("referer", "http://localhost:61180/home/")),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("sec-fetch-site", "cross-site")),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("sec-fetch-site", "same-origin")),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let kind = token.map(|token| token == launch);
+            assert_eq!(
+                ask(token, from).await,
+                status,
+                "app launch {kind:?}, {from:?}"
+            );
+        }
+    }
+    // Both open what is theirs, so it is the page that is refused above.
+    for (path, token, origin) in [
+        ("/api/apps/assistant/workspace", &launch, "null"),
+        (
+            "/api/apps/home/summary",
+            &owner.home_token,
+            "http://localhost:61180",
+        ),
+    ] {
+        let request = test_browser_request("localhost:61180", origin)
+            .uri(path)
+            .header("x-elastos-home-token", token)
+            .body(Body::empty())
+            .unwrap();
+        let status = app.clone().oneshot(request).await.unwrap().status();
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+}

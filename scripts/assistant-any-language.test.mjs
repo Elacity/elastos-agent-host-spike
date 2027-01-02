@@ -9,7 +9,7 @@ globalThis.window = Object.assign(new EventTarget(), {
 });
 globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, body: null };
 
-const page = "../capsules/assistant/browser/";
+const page = "../scripts/fixtures/former-pages/assistant/browser/";
 const { attachProviderPayload, compileContext, cutText } = await import(`${page}agent-context.js`);
 const { titleFromPrompt } = await import(`${page}agent-stream.js`);
 const shelf = await import(`${page}agent-shelf.js`);

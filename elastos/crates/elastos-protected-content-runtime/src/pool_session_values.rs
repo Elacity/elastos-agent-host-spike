@@ -88,7 +88,7 @@ pub struct PoolSessionOpenV1 {
     pub terminal_receipt: SignedTerminalReceiptV1,
 }
 
-/// The session's end (user 2026-11-13 04:45): the signed rights expiry,
+/// The session's end: the signed rights expiry,
 /// capped by the earliest attestation expiry
 /// (`AuthenticatedRuntimeReleaseOperationV2::session_expires_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

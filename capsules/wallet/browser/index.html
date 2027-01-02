@@ -3,40 +3,42 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wallet · ElastOS</title>
+<title data-say="wallet.wallet_elastos">Wallet · ElastOS</title>
+<script type="module" src="./words.js"></script>
 <script src="./elastos-theme.js"></script>
+<script defer src="./elastos-keyboard.js"></script>
 <link rel="stylesheet" href="./elastos-ui.css">
 <link rel="stylesheet" href="./style.css?v=wallet-20261226a">
 </head>
 <body>
-  <main class="wallet-shell" aria-label="Wallet">
+  <main class="wallet-shell" aria-label="Wallet" data-say-aria-label="wallet.wallet">
     <section class="wallet-page">
-      <section class="wallet-hero" aria-label="Wallet balance" data-face="front">
-        <nav class="wallet-hero-actions" aria-label="Wallet actions">
+      <section class="wallet-hero" aria-label="Wallet balance" data-face="front" data-say-aria-label="wallet.wallet_balance">
+        <nav class="wallet-hero-actions" aria-label="Wallet actions" data-say-aria-label="wallet.wallet_actions">
           <p id="wallet-status" class="wallet-status" hidden role="status" aria-live="polite"></p>
           <div class="wallet-hero-nav">
-            <button id="wallet-activity-open" disabled data-wallet-starts class="wallet-nav-button wallet-nav-button-text" type="button" aria-label="Activity">
+            <button id="wallet-activity-open" disabled data-wallet-starts class="wallet-nav-button wallet-nav-button-text" type="button" aria-label="Activity" data-say-aria-label="wallet.activity">
               <svg class="wallet-nav-icon-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3.25" y="2.5" width="9.5" height="11" rx="1.5" />
                 <path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3" />
               </svg>
-              <span>Activity</span>
+              <span data-say="wallet.activity">Activity</span>
               <span id="wallet-approvals-badge" class="wallet-nav-badge" hidden></span>
             </button>
-            <button id="wallet-settings-open" disabled data-wallet-starts class="wallet-nav-button wallet-nav-button-text" type="button" aria-label="Open settings" title="Settings">
+            <button id="wallet-settings-open" disabled data-wallet-starts class="wallet-nav-button wallet-nav-button-text" type="button" aria-label="Open settings" title="Settings" data-say-aria-label="wallet.open_settings" data-say-title="wallet.settings">
               <svg class="wallet-nav-icon-svg" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="3" />
                 <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0 1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
               </svg>
-              <span>Settings</span>
+              <span data-say="wallet.settings">Settings</span>
             </button>
-            <button id="wallet-privacy" disabled data-wallet-starts class="wallet-nav-button wallet-nav-button-text" type="button" aria-label="Hide balances" aria-pressed="false" title="Hide balances">
+            <button id="wallet-privacy" disabled data-wallet-starts class="wallet-nav-button wallet-nav-button-text" type="button" aria-label="Hide balances" aria-pressed="false" title="Hide balances" data-say-aria-label="wallet.hide_balances" data-say-title="wallet.hide_balances">
               <svg class="wallet-nav-icon-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M1.75 8s2.5-3.75 6.25-3.75S14.25 8 14.25 8s-2.5 3.75-6.25 3.75S1.75 8 1.75 8Z" />
                 <circle cx="8" cy="8" r="1.75" />
                 <path class="wallet-eye-closed" d="M2.25 2.25l11.5 11.5" />
               </svg>
-              <span>Hide</span>
+              <span data-say="wallet.hide">Hide</span>
             </button>
           </div>
         </nav>
@@ -46,7 +48,7 @@
               <div class="wallet-hero-row">
                 <div class="wallet-hero-balance">
                   <div class="wallet-hero-balance-label-row">
-                    <p class="eyebrow">Total balance</p>
+                    <p class="eyebrow" data-say="wallet.total_balance">Total balance</p>
                   </div>
                   <div class="wallet-hero-balance-top">
                     <div id="wallet-total-balance" class="wallet-total-value" aria-live="polite">$—,———</div>
@@ -59,7 +61,7 @@
                   id="wallet-account-card"
                   class="wallet-account-card"
                   aria-label="Selected address"
-                  hidden
+                  hidden data-say-aria-label="wallet.selected_address"
                 >
                   <div class="wallet-account-card-top">
                     <div class="wallet-account-card-brand">
@@ -84,18 +86,18 @@
                   </div>
                 </section>
                 <div class="wallet-action-row">
-                  <button id="wallet-send" class="wallet-button" type="button" disabled>↗ Send</button>
-                  <button id="wallet-receive" class="wallet-button wallet-button-secondary" type="button" disabled>↙ Receive</button>
+                  <button id="wallet-send" class="wallet-button" type="button" disabled data-say="wallet.send">↗ Send</button>
+                  <button id="wallet-receive" class="wallet-button wallet-button-secondary" type="button" disabled data-say="wallet.receive">↙ Receive</button>
                 </div>
                 <div id="wallet-hero-pending" class="wallet-hero-pending" hidden aria-live="polite"></div>
                 <div id="wallet-get-started" class="wallet-action-row wallet-get-started" hidden>
-                  <button id="wallet-create-cta" class="wallet-button" type="button">Create address</button>
-                  <button id="wallet-connect-cta" class="wallet-button wallet-button-secondary" type="button">
+                  <button id="wallet-create-cta" class="wallet-button" type="button" data-say="wallet.create_address">Create address</button>
+                  <button id="wallet-connect-cta" class="wallet-button wallet-button-secondary" type="button" data-say="wallet.connect_a_wallet">
                     Connect a wallet
                   </button>
                 </div>
               </div>
-              <p id="wallet-balance-state" class="wallet-state">Loading balances</p>
+              <p id="wallet-balance-state" class="wallet-state" data-say="wallet.loading_balances">Loading balances</p>
               <div id="wallet-web-access" class="wallet-web-access" role="status" hidden>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16.5 9.5 11l4 4L20 8.5M15 8.5h5v5" /></svg>
                 <div>
@@ -103,7 +105,7 @@
                   <p></p>
                   <small></small>
                 </div>
-                <button class="wallet-button wallet-button-secondary" type="button" hidden>Turn on</button>
+                <button class="wallet-button wallet-button-secondary" type="button" hidden data-say="wallet.turn_on">Turn on</button>
               </div>
             </div>
             <div
@@ -116,15 +118,15 @@
         </div>
       </section>
 
-      <section class="wallet-section wallet-accounts-section" aria-label="Addresses" data-face="front">
+      <section class="wallet-section wallet-accounts-section" aria-label="Addresses" data-face="front" data-say-aria-label="wallet.addresses">
         <div class="wallet-section-heading">
           <div>
-            <h1>Addresses</h1>
-            <span id="wallet-account-state" class="wallet-state"></span>
+            <h1 data-say="wallet.addresses">Addresses</h1>
+            <span id="wallet-account-state" class="wallet-state" data-say="wallet.0_addresses"></span>
           </div>
-          <div class="wallet-section-actions" aria-label="Address actions">
-            <button class="wallet-button wallet-button-secondary" type="button" disabled data-wallet-starts data-wallet-create-account aria-label="Create address">+ Create</button>
-            <button class="wallet-button wallet-button-secondary" type="button" disabled data-wallet-starts data-wallet-import-recovery-key aria-label="Import Wallet key">↓ Import</button>
+          <div class="wallet-section-actions" aria-label="Address actions" data-say-aria-label="wallet.address_actions">
+            <button class="wallet-button wallet-button-secondary" type="button" disabled data-wallet-starts data-wallet-create-account aria-label="Create address" data-say="wallet.create" data-say-aria-label="wallet.create_address">+ Create</button>
+            <button class="wallet-button wallet-button-secondary" type="button" disabled data-wallet-starts data-wallet-import-recovery-key aria-label="Import Wallet key" data-say="wallet.import" data-say-aria-label="wallet.import_wallet_key">↓ Import</button>
           </div>
         </div>
         <div class="wallet-accounts-scene">
@@ -142,42 +144,42 @@
         </div>
       </section>
 
-      <section id="wallet-signers" class="wallet-section" aria-label="Wallets and signers">
+      <section id="wallet-signers" class="wallet-section" aria-label="Wallets and signers" data-say-aria-label="wallet.wallets_and_signers">
         <div class="wallet-section-heading">
           <div>
-            <p class="eyebrow">Approval methods</p>
-            <h2>Wallets &amp; signers</h2>
+            <p class="eyebrow" data-say="wallet.approval_methods">Approval methods</p>
+            <h2 data-say="wallet.wallets_signers">Wallets &amp; signers</h2>
           </div>
         </div>
-        <p class="wallet-state">Wallet sign-in is managed in <a id="wallet-signin-system" href="#accounts">System &gt; Accounts</a>.</p>
+        <p class="wallet-state" data-say="wallet.wallet_sign_in_is_managed_in">Wallet sign-in is managed in <a id="wallet-signin-system" href="#accounts" data-say="wallet.system_accounts">System &gt; Accounts</a>.</p>
         <div id="wallet-methods" class="wallet-methods"></div>
       </section>
     </section>
 
     <div id="wallet-drawer-backdrop" class="wallet-drawer-backdrop" hidden></div>
 
-    <aside id="wallet-settings-drawer" class="wallet-drawer wallet-settings-drawer" hidden aria-label="Settings">
+    <aside id="wallet-settings-drawer" class="wallet-drawer wallet-settings-drawer" hidden aria-label="Settings" data-say-aria-label="wallet.settings">
       <header class="wallet-drawer-header">
         <div>
-          <p class="eyebrow">Wallet</p>
-          <h2>Settings</h2>
+          <p class="eyebrow" data-say="wallet.wallet">Wallet</p>
+          <h2 data-say="wallet.settings">Settings</h2>
         </div>
-        <button class="wallet-icon-button" type="button" data-wallet-close-drawer aria-label="Close settings">×</button>
+        <button class="wallet-icon-button" type="button" data-wallet-close-drawer aria-label="Close settings" data-say-aria-label="wallet.close_settings">×</button>
       </header>
       <div class="wallet-settings">
         <div class="wallet-settings-main">
           <section class="wallet-settings-card">
-            <h3>Manage addresses</h3>
-            <button id="wallet-create" class="wallet-button" type="button" data-wallet-create-account>Create address</button>
-            <button class="wallet-button wallet-button-secondary" type="button" data-wallet-import-recovery-key>Import Wallet recovery key</button>
+            <h3 data-say="wallet.manage_addresses">Manage addresses</h3>
+            <button id="wallet-create" class="wallet-button" type="button" data-wallet-create-account data-say="wallet.create_address">Create address</button>
+            <button class="wallet-button wallet-button-secondary" type="button" data-wallet-import-recovery-key data-say="wallet.import_wallet_recovery_key">Import Wallet recovery key</button>
           </section>
           <section id="wallet-settings-wallets" class="wallet-settings-card" hidden>
-            <h3>Connected wallets</h3>
+            <h3 data-say="wallet.connected_wallets">Connected wallets</h3>
             <div id="wallet-settings-wallet-list" class="wallet-card-title"></div>
           </section>
           <section class="wallet-settings-card">
-            <h3>Display currency</h3>
-            <div id="wallet-currency-settings" class="wallet-segmented wallet-segmented-full" role="group" aria-label="Settings currency">
+            <h3 data-say="wallet.display_currency">Display currency</h3>
+            <div id="wallet-currency-settings" class="wallet-segmented wallet-segmented-full" role="group" aria-label="Settings currency" data-say-aria-label="wallet.settings_currency">
               <button type="button" data-wallet-currency="usd">USD</button>
               <button type="button" data-wallet-currency="btc">BTC</button>
               <button type="button" data-wallet-currency="ela">ELA</button>
@@ -187,13 +189,13 @@
       </div>
     </aside>
 
-    <aside id="wallet-activity-drawer" class="wallet-drawer" hidden aria-label="Activity">
+    <aside id="wallet-activity-drawer" class="wallet-drawer" hidden aria-label="Activity" data-say-aria-label="wallet.activity">
       <header class="wallet-drawer-header">
         <div>
-          <p class="eyebrow">Wallet</p>
-          <h2>Recent activity</h2>
+          <p class="eyebrow" data-say="wallet.wallet">Wallet</p>
+          <h2 data-say="wallet.recent_activity">Recent activity</h2>
         </div>
-        <button class="wallet-icon-button" type="button" data-wallet-close-drawer aria-label="Close activity">×</button>
+        <button class="wallet-icon-button" type="button" data-wallet-close-drawer aria-label="Close activity" data-say-aria-label="wallet.close_activity">×</button>
       </header>
       <div id="wallet-activity" class="wallet-activity-list"></div>
     </aside>

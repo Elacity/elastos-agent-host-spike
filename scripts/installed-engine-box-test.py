@@ -56,7 +56,7 @@ class LinuxFacts(unittest.TestCase):
         (folder / "net/unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 0 1 1 555 /s\n")
         (folder / "ns/net").symlink_to(net)
         (folder / "ns/user").symlink_to(user)
-        (folder / "cwd").symlink_to("/")
+        (folder / "cwd").symlink_to(self.libraries)
         for number, target in enumerate(("pipe:[4]", str(self.weight), "socket:[555]", "anon_inode:[eventpoll]")):
             (folder / "fd" / str(number)).symlink_to(target)
         return folder
@@ -118,7 +118,9 @@ class LinuxFacts(unittest.TestCase):
         links = [
             ("ns/net", "net:[1]", "shares the Runtime's net namespace"),
             ("ns/user", "user:[1]", "shares the Runtime's user namespace"),
-            ("cwd", "/home", "outside the root folder"),
+            ("cwd", "/home", "runs in another folder"),
+            ("cwd", "/", "runs in another folder"),
+            ("cwd", str(self.data / "provider-copies"), "runs in another folder"),
             ("fd/1", str(self.data / "providers/model-provider/secrets/key"), "open file outside its box"),
             ("fd/1", str(self.data / "providers/model-provider/journal"), "open file outside its box"),
             ("fd/1", "/etc/passwd", "open file outside its box"),
@@ -156,6 +158,9 @@ class LinuxFacts(unittest.TestCase):
         self.refuses("variable it was not given", PROVIDER)  # its Runtime was not asked for timings
         (self.proc / "10/environ").write_text("HOME=/home/x\0ELASTOS_MODEL_TIMING_DIAGNOSTICS=1\0")
         self.refuses("variable it was not given", ENGINE)
+        self.refuses("runs in another folder", PROVIDER)
+        (engine / "cwd").unlink()
+        (engine / "cwd").symlink_to("/")
         self.refuses("open file outside its box", PROVIDER)  # it holds the model file
         (engine / "fd/1").unlink()
         (engine / "fd/1").symlink_to(self.data / "providers/model-provider/journal")
@@ -259,7 +264,7 @@ class MacFacts(unittest.TestCase):
                     "macos_open_files": lambda _: self.rows((number, *held))}):
                 return BOX["macos_facts"](3, 1, role, self.DATA, self.WEIGHT, self.BOUND, "x")
         self.assertEqual(facts([flag], [flag])[1], 2)
-        # Gemini's case: a product that always hands both over, though nobody asked.
+        # A product that always hands both over, though nobody asked.
         with self.assertRaisesRegex(BoxError, "variable it was not given"):
             facts([], [flag])
         for arguments in (dict(runtime_env=[], given=[]), dict(runtime_env=[flag], given=[], role=ENGINE),
@@ -526,7 +531,7 @@ class OneRule(unittest.TestCase):
                             BOX["tally"]({"a": answer}, {"a": listed})
 
     def test_each_list_is_of_the_right_kind(self):
-        # Codex's case: a refusal and a stop without an engine say nothing about a running one.
+        # A refusal and a stop without an engine say nothing about a running one.
         for name in ("REFUSAL_FACTS", "STOP_FACTS", "RECOVERY_FACTS"):
             self.assertEqual(set(BOX[name].values()), {BOX["ABSENT"]}, name)
         self.assertEqual(sorted(name for name, kind in BOX["LOADED_STOP_FACTS"].items() if kind != BOX["ABSENT"]),
@@ -591,9 +596,40 @@ class OneRule(unittest.TestCase):
     def test_an_unknown_process_is_not_skipped(self):
         for linux, broken in ((True, "sha256"), (False, "image_digest")):
             self.globals(LINUX=linux, linux_children=lambda _: [7], macos_children=lambda pid: [pid + 1],
-                         **{broken: mock.Mock(side_effect=PermissionError())})
+                         is_key_keeper=lambda _: False, **{broken: mock.Mock(side_effect=PermissionError())})
             with self.assertRaises(PermissionError):
                 BOX["find_boxed"](1, "a", "b")
+
+    def test_a_home_has_one_key_keeper_that_nobody_reads(self):
+        digests = {7: "a", 8: "b"}
+
+        def sha256(path):
+            pid = int(path.split("/")[2])
+            if pid not in digests:
+                raise PermissionError()
+            return digests[pid]
+        with tempfile.TemporaryDirectory() as folder:
+            socket = Path(folder, "engine-bind-x/s/engine.sock")
+            socket.parent.mkdir(parents=True)
+            socket.touch()
+            commands = {7: f"llama -m w --host {socket} ".encode(), 8: b""}
+            for unread, names, seen in (([9], {9}, True), ([9, 10], {9, 10}, False), ([9], set(), False)):
+                self.globals(LINUX=True, linux_children=lambda _: [9, 7, 8, *unread[1:]], sha256=sha256,
+                             is_key_keeper=lambda pid: pid in names)
+                read = Path.read_bytes
+                with self.subTest(unread=unread, names=names), mock.patch.object(
+                        Path, "read_bytes", lambda path: commands[int(path.parts[2])] if path.parts[1] == "proc" else read(path)):
+                    if seen:
+                        self.assertEqual(BOX["find_boxed"](1, "a", "b")[0], {ENGINE: 7, PROVIDER: 8})
+                    else:
+                        with self.assertRaises(PermissionError):
+                            BOX["find_boxed"](1, "a", "b")
+
+    def test_the_key_keeper_is_known_by_its_command(self):
+        for command, keeper in ((b"/proc/self/exe\0__key-keeper\0", True), (b"llama\0-m\0__key-keeper\0", False),
+                                (b"__key-keeper\0", False), (b"", False)):
+            with mock.patch.object(Path, "read_bytes", return_value=command):
+                self.assertEqual(BOX["is_key_keeper"](7), keeper)
 
     @unittest.skipUnless(sys.platform == "darwin", "the macOS kernel is asked")
     def test_the_kernels_reason_is_kept(self):
@@ -803,7 +839,7 @@ class Answer(unittest.TestCase):
     DONE = {"status": "completed", "output": {"schema": "elastos.model.output.text/v1", "text": "OK"}}
 
     def test_only_the_prompt_that_was_sent_counts(self):
-        # Codex's case: run B grows, run A has no words yet.
+        # Run B grows, run A has no words yet.
         journal = {"A": (True, 0), "B": (True, 1)}
         with mock.patch.dict(BOX["during_an_answer"].__globals__, {"answers": lambda _: dict(journal)}):
             looks = iter([False] * 3 + [True])
@@ -829,7 +865,7 @@ class Answer(unittest.TestCase):
     def test_the_answer_must_have_begun_and_go_on(self):
         loading, one, two = {"r": (True, 0)}, {"r": (True, 1)}, {"r": (True, 2)}
         ended, more = {"r": (False, 1)}, {"r": (False, 2)}
-        # Codex's case: a warm engine and a prompt that only counts as running. Its box is not read yet.
+        # A warm engine and a prompt that only counts as running. Its box is not read yet.
         self.assertEqual(self.during(loading, loading, one, one, None, one, one, two), "receipt")
         self.assertEqual(self.during(one, one, None, one, more), "receipt")  # the last words came after the reading
         for journal, message in (((ended,), "no answer was growing"),
@@ -976,7 +1012,7 @@ class Observer(unittest.TestCase):
         for readings, status, why, done in (
                 (["read"], "passed", None, True),
                 ([early, gone, KeyError(7), StopIteration(), "read"], "passed", None, True),
-                ([Unsure("engine changed while it was read"), "read"], "passed", None, True),  # Codex's case
+                ([Unsure("engine changed while it was read"), "read"], "passed", None, True),
                 ([BoxError("open box"), "read"], "failed", "open box", True),
                 ([early, idle], "failed", str(early), False),
                 ([gone], "failed", "the system did not answer: ProcessLookupError", False),
@@ -1074,6 +1110,72 @@ class Wiring(unittest.TestCase):
         for name in ("CAPSULE_MODEL", "CAPSULE_AUTHORING", "INSTALL"):
             text = (ROOT / f"docs/{name}.md").read_text()
             self.assertFalse("model provider is partly confined" in text, name)
+
+
+class ReleaseApps(unittest.TestCase):
+    """Paths 8 and 14 lay out Assistant and Library as a release packs them."""
+
+    def setUp(self):
+        self.paths = ROOT / "scripts/v3-acceptance"
+        sys.path.insert(0, str(self.paths))
+        self.addCleanup(sys.path.remove, str(self.paths))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data = Path(temporary.name)
+        (self.data / "components.json").write_text('{"external": {}}')
+        (self.data / "capsules").mkdir()
+        self.home = mock.Mock(data=self.data)
+        self.packed = []
+        import people_app
+        import release_apps
+        for module, name, stand_in in ((release_apps, "install", self.pack), (people_app, "lay_out", lambda home: None)):
+            patched = mock.patch.object(module, name, stand_in)
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.engine = mock.Mock(add_engine=self.add_engine)
+
+    def pack(self, home, names):
+        place = home.data / "components.json"
+        installed = json.loads(place.read_text())
+        for name in names:
+            self.packed.append(name)
+            installed["external"][name] = {"install_path": f"capsules/{name}"}
+        place.write_text(json.dumps(installed))
+
+    def add_engine(self, data, archive, model):
+        config = data / "providers/model-provider/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"offers": [{"adapter": {"settings": {}}}]}))
+        return {"install_path": "bin/llama-server"}, {}
+
+    def helpers(self, number):
+        source = next(self.paths.glob(f"path-{number:02}-*.py"))
+        found = {"__name__": source.stem, "__file__": str(source)}
+        exec(compile(source.read_text().split("\nwith Case(")[0], str(source), "exec"), found)
+        return found
+
+    def rows(self):
+        return set(json.loads((self.data / "components.json").read_text())["external"])
+
+    def test_path_14_packs_assistant(self):
+        fourteen = self.helpers(14)
+        fourteen.update(box=self.engine, given=lambda *asked: self.data, pinned_engine=lambda: "")
+        fourteen["add_engine"](self.home, {})
+        self.assertEqual(self.packed, ["assistant"])
+        self.assertEqual(self.rows(), {"llama-server", "assistant"})
+
+    def test_path_8_packs_library_and_assistant(self):
+        eight = self.helpers(8)
+        eight.update(script=lambda name: self.engine, engine_inputs=lambda: [self.data, self.data])
+        eight["with_library"](self.home)
+        eight["with_model"](self.home)
+        self.assertEqual(self.packed, ["library", "assistant"])
+        self.assertEqual(self.rows(), {"library", "llama-server", "assistant"})
+
+    def test_the_admin_half_of_path_8_packs_library(self):
+        import admin_limits
+        admin_limits.with_library(self.home)
+        self.assertEqual(self.packed, ["library"])
 
 
 if __name__ == "__main__":

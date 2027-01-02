@@ -455,6 +455,7 @@ pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderH
     )
     .await
     .context("provider host Carrier plane failed to start")?;
+    elastos_server::carrier::wait_for_startup_relay(&carrier_node.endpoint).await;
     #[cfg(test)]
     let carrier_node = ObservedCarrierNode::new(carrier_node);
     let carrier_bound = carrier_node
@@ -541,7 +542,7 @@ pub(crate) async fn run(plan: ProviderHostPlan) -> anyhow::Result<()> {
                 None
             };
             if let Some(line) = refused {
-                eprintln!("{line}");
+                eprintln!("{}", elastos_server::words::again(line));
                 std::process::exit(1);
             }
             return Err(err);

@@ -35,6 +35,7 @@ index so the two do not drift into competing topology descriptions.
 | `elastos/crates/elastos-crosvm` | Linux KVM microVM adapter |
 | `elastos/crates/elastos-vz` | macOS Virtualization.framework adapter |
 | `elastos/crates/elastos-guest` | Capsule-side Runtime and Bus SDK |
+| `elastos/crates/elastos-abilities` | Parts that describe themselves; off by default, see [the page](../SELF_DESCRIBING_PARTS.md) |
 | `elastos/wit/elastos-bus-v1.wit` | Component Bus ABI |
 
 ## Home and product surfaces
@@ -42,10 +43,11 @@ index so the two do not drift into competing topology descriptions.
 | Surface | Primary path |
 | --- | --- |
 | Home host | `capsules/home` |
-| Desktop shell | `capsules/home-gui` |
 | Terminal shell | `capsules/home-cli` |
+| Desktop, a sealed view | `capsules/home-desk` |
 | System | `capsules/system` |
-| People and Profile UI | `capsules/people` |
+| Home's own page for passkeys, Recovery Kit and updates | `capsules/home/browser/settings` |
+| People and Profile UI | `capsules/_next/people` |
 | Inbox approvals | `capsules/inbox` |
 | Product Chat | `capsules/chat-room` |
 | Library and objects | `capsules/library`, `capsules/object-provider` |
@@ -65,9 +67,9 @@ each effect.
 | --- | --- |
 | Provider registry | `elastos/crates/elastos-runtime/src/provider/registry.rs` |
 | Runtime invoke | `elastos/crates/elastos-runtime/src/invoke/` |
-| Supervisor | `elastos/crates/elastos-server/src/supervisor.rs` |
+| Supervisor | `elastos/crates/elastos-server/src/supervisor.rs`, `elastos/crates/elastos-server/src/supervisor_capsule_launch.rs` |
 | Capsule Bus | `elastos/wit/elastos-bus-v1.wit`, `elastos/crates/elastos-guest/src/bus.rs` |
-| Carrier | `elastos/crates/elastos-server/src/carrier.rs` |
+| Carrier | `elastos/crates/elastos-server/src/carrier.rs`, `elastos/crates/elastos-server/src/carrier/receipt_summaries.rs`, `elastos/crates/elastos-server/src/carrier/holder_announcements.rs`, `elastos/crates/elastos-server/src/carrier/gossip_cursor.rs` |
 | Provider packages | `capsules/*-provider` and provider entries in `components.json` |
 
 Provider packages include typed boundaries for AI, chain, wallet, objects,
@@ -89,8 +91,8 @@ Paths below are under `elastos/crates/elastos-server/src/` unless stated.
 | Pool prepare, Wallet rights, release and buyer reads | `protected_content_pool_open.rs` |
 | Verified signed descriptor lookup, rollover preparation and consent | `custody_pool_descriptor.rs`, `custody_pool_resolver.rs`, `api/gateway_custody.rs` |
 | Server staging, proof checks and session delivery | `custody_pool_service.rs` |
-| Accepted copy obligations, ownership and Stop | `custody_consent.rs` |
-| Private content transport and active-copy announcements | `carrier.rs` |
+| Accepted copy obligations, ownership and Stop | `custody_consent.rs`, `custody_consent/member_copy_staging.rs` |
+| Private content transport and active-copy announcements | `carrier.rs`, `carrier/holder_announcements.rs` |
 | Validated metadata/cover publication and consent | `public_metadata_publisher.rs`, `public_metadata_consent.rs` |
 | Canonical authority and pool-session contracts | `elastos/crates/elastos-protected-content-contracts/` |
 | Pool-session state machine and transport types | `elastos/crates/elastos-protected-content-runtime/src/pool_session.rs` |
@@ -117,7 +119,7 @@ See [Protected content](../PROTECTED_CONTENT.md) for the workflow and
 | Discovery and presence | `elastos/crates/elastos-server/src/collaboration_discovery*.rs`, `collaboration_presence.rs` |
 | Contacts and direct messages | `elastos/crates/elastos-server/src/collaboration_contact_store.rs`, `collaboration_direct_messages/` |
 | Delivery and transport | `elastos/crates/elastos-server/src/collaboration_delivery.rs`, `collaboration_transport.rs` |
-| Product projections | `capsules/people`, `capsules/inbox`, `capsules/chat-room` |
+| Product projections | `capsules/_next/people`, `capsules/inbox`, `capsules/chat-room` |
 
 The signed Profile DID is person/contact identity. The local principal,
 passkey, device DID, and Profile DID remain separate authority claims. See

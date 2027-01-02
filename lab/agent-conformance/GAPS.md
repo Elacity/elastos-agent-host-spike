@@ -3,9 +3,6 @@
 This is the lane's single gap record. Source evidence establishes the available
 interfaces; live results below name their tests. Open blockers remain separate from
 the closed AC-010-OFFLINE prerequisite.
-Task 006 used the supplied Mission, backlog and task text. `MISSION.md`, the
-lane's `BACKLOG.md` and stopped task 001 are absent from this checkout; the
-external queue was outside the permitted read scope.
 
 Tasks 010 and 013 settle the operator prerequisite in [Operator in a throwaway
 home](#operator-in-a-throwaway-home). Its verdict gates the earlier 006 launch
@@ -52,7 +49,7 @@ complete throwaway-root isolation.
 Admission is a separate prerequisite. A source fixture can set `dev_mode = true`
 in its own data directory's `config.toml` for the unsigned 002 probe; this selects
 unsigned admission, not resource grants (`elastos/crates/elastos-server/src/main.rs:2323-2336`,
-`elastos/crates/elastos-server/src/runtime.rs:181-227`). Signed-bundle acceptance
+`elastos/crates/elastos-server/src/runtime.rs:3877-3946`). Signed-bundle acceptance
 still needs its own trust and CID evidence.
 
 ### AC-006-STORAGE — component launcher storage isolation
@@ -68,7 +65,7 @@ not complete throwaway-root isolation. This gate stays BLOCKED until the path
 is contained. Task 009's `run_without_operator_is_refused_with_reason` reaches
 the operator lookup at `run_cmd.rs:230` and returns before this constructor.
 Its contained refusal does not close AC-006-STORAGE. Runtime change that flips the blocker:
-Anders makes the existing component launcher derive storage from the selected
+The component launcher derives storage from the selected
 Home's data directory instead of the fixed path. This lane adds no launcher.
 
 For plain `serve`, the same path is a CLI **default**
@@ -147,7 +144,7 @@ Carrier setting covers `serve`; it does not configure this content backend.
 Neither the real `ipfs-provider` nor Kubo was run for 025.
 
 In this checkout the lab CID is a CIDv1 dag-pb UnixFS directory root
-(cc-capsule-identity 018, PR #226). `LabCid` prints 59 characters that start
+(capsule-identity 018, PR #226). `LabCid` prints 59 characters that start
 `bafybei` (`lab/capsule-identity/src/lib.rs:7-13`; `CID_VERSION` and `SHA2_256` in
 `elastos/crates/elastos-bundle-identity/src/lib.rs`). The lab computes
 that root from Kubo v0.40.1's import profile, which
@@ -159,7 +156,7 @@ tests make a value only through `encode_entries`
 (`encode_entries` in `elastos/crates/elastos-bundle-identity/src/lib.rs`;
 `tests/runtime.rs:67`). The lab runs
 no Kubo (`lab/capsule-identity/src/lib.rs:21-24`), so "Kubo would print the
-same CID for this directory" is not yet measured (cc-capsule-identity 023).
+same CID for this directory" is not yet measured (capsule-identity 023).
 A lab that uses the lab CID follows
 [For a lab that uses the lab CID](../capsule-identity/README.md#for-a-lab-that-uses-the-lab-cid).
 
@@ -172,9 +169,8 @@ provider obtains that directory CID by calling a running Kubo over HTTP
 offline content fixture: an installed, checksum-verified `ipfs-provider`, a
 local-only Kubo policy and a socket census, as this section already states.
 The content owner supplies that bounded local-only policy; protocol policy
-stays with that owner. The fixture also stops its owned Kubo process,
-because provider shutdown keeps shared Kubo alive
-(`capsules/ipfs-provider/src/main.rs:1619-1621,2422-2423`). (c) `--cid`
+stays with that owner. A provider stops the Kubo that it started when it shuts
+down, and a borrowed one goes on, so the fixture lets the provider start it. (c) `--cid`
 reaching the same activation as the directory launch. Identity, admission,
 resource grants and resource budgets remain separate decisions. A valid CID
 gives no grant (Flint's 10:40 note, lane backlog). Signed-bundle admission
@@ -226,7 +222,7 @@ ready operator is also 012's positive control for the native platform key.
 The census takes point-in-time samples of the process group's internet sockets;
 it is not a packet capture. It covers this Mac fixture, rather than capsule
 effects or other hosts. AC-006-STORAGE stays open for `run`.
-A Home-config mDNS key remains a possible Runtime improvement for Anders,
+A Home-config mDNS key remains a possible improvement of Runtime,
 rather than a blocker for this recipe.
 
 Source references without a directory below are relative to
@@ -264,7 +260,7 @@ without writing a profile or starting a collaboration worker
 session and audit services are constructed in process (`server_infra.rs:650-724`);
 they require no additional executable. The supervisor records capsule and VM
 paths without launching or downloading a capsule (`serve_cmd.rs:375-387`;
-`supervisor.rs:381-412`). These are startup inputs and outputs, not an inventory
+`supervisor.rs:230-263`). These are startup inputs and outputs, not an inventory
 of files later effects could create.
 
 ### Native artifacts and the installed manifest
@@ -394,7 +390,7 @@ The unsigned probe requires `dev_mode = true` in this Home's `config.toml`
 before both `serve` and `run` construct Runtime (`main.rs:2323-2336`). This
 applies to a source fixture with no installed signed-release source: installed
 release admission takes precedence over `dev_mode`
-(`runtime.rs:181-227`). Admission changes neither capability grants nor
+(`runtime.rs:3877-3946`). Admission changes neither capability grants nor
 provider checksums. AC-006-STORAGE still gates the attached `run` constructor,
 after this operator recipe is accepted. Open blockers retain their BLOCKED grade.
 
@@ -430,7 +426,7 @@ principal-bound storage acceptance.
 then exit 0 after the guest byte check. `ungranted_sibling_read_is_refused`
 requires one pending denial and exit 1 with the delivered fixture reason.
 Both require credential checks, two loopback socket samples and operator group
-drain. The files' bytes stay in the guest. LOG.md records the measured results.
+drain. The files' bytes stay in the guest.
 The secret test also requires every expected capture and a nonempty source,
 report and serialized-receipt inventory. Runtime owns the original coordinates;
 controller copies remain in memory. These checks retain the existing grant,
@@ -457,7 +453,7 @@ by `ComponentProvider::start` in
 `elastos/crates/elastos-compute/src/providers/component.rs:133` calls this entry
 without forwarding launch arguments; `component.rs:183` initializes
 `CapsuleHandle.args = Vec::new()`. Thus a selector on `elastos run` cannot reach
-this component. Runtime change that flips AC-002-ARGS: Anders extends the typed
+this component. Runtime change that flips AC-002-ARGS: Runtime extends the typed
 lifecycle WIT with an activation selector and result payload, then updates the
 ComponentProvider bindings and CLI result forwarding in `elastos/`. The same
 Bus path must carry both; this lane adds no alternate channel.
@@ -555,8 +551,8 @@ Runtime-owned constructor exception; this lane reads nothing through it.
 
 | Ignored test | Blocker ID | Runtime change that enables acceptance |
 | --- | --- | --- |
-| `ungranted_model_call_is_refused` | RT3 | Anders supplies the component model-call grant contract and its refusal path. |
-| `operator_storage_is_under_throwaway_home` | AC-006-STORAGE | Anders derives the `run` client's storage path from the selected Home, as specified above. |
+| `ungranted_model_call_is_refused` | RT3 | Runtime supplies the component model-call grant contract and its refusal path. |
+| `operator_storage_is_under_throwaway_home` | AC-006-STORAGE | Runtime derives the `run` client's storage path from the selected Home, as specified above. |
 
 Both rows are `#[ignore = "blocked: <ID>"]`, print BLOCKED in the one table,
 and fail explicitly if forced with `--ignored`. They supply zero passing
@@ -579,9 +575,9 @@ Inherited coordinate overrides remain cleared.
 
 The client path constructs a ComponentProvider in each `run` process
 (`run_cmd.rs:236-269`). Attaching four client sessions to one operator therefore
-proves **process isolation, not capsule isolation**. RT4 remains open: Anders
-supplies Bus v2 resident component instances with independent lifecycle and
-resource ownership inside one Runtime before that claim can pass.
+proves **process isolation, not capsule isolation**. RT4 remains open: one
+Runtime has to run Bus v2 resident component instances with independent lifecycle
+and resource ownership before that claim can pass.
 
 | Ignored test | Blocker ID | Runtime change that enables acceptance |
 | --- | --- | --- |
@@ -652,7 +648,7 @@ for `Users/self` before it posts a pending capability request. The live
 controller observed zero requests. A principal-scoped CLI launch will let the
 two journal requests reach the shell for the required denials.
 
-Anders must bind the existing component launch to a verified agent principal,
+Runtime must bind the existing component launch to a verified agent principal,
 resolve `UsersAI/self` to that principal's root, and enforce the principal and
 explicit Runtime grants on every access to an agent or human object. The
 human-side reference is `principal_localhost_root` and the bridge's
@@ -665,7 +661,7 @@ a separate Home supplies zero principal evidence.
 | Ignored test | Blocker IDs | Acceptance after the Runtime change |
 | --- | --- | --- |
 | `agent_memory_under_own_principal` | UsersAI binding; AC-002-ARGS | Launch the two identities in `fixtures/agent-principals.json` through the existing primitive, write one memory object each, and compare the Runtime's resolved owners and distinct roots. |
-| `real_agent_host_journal_under_usersai_principal` | UsersAI binding | The Runtime binds the launch to a verified agent principal and scopes `UsersAI/self`; agent-host then moves its journal as `examples/agent-host/handoff/USERSAI-JOURNAL.md:21-23` says. |
+| `real_agent_host_journal_under_usersai_principal` | UsersAI binding | The Runtime binds the launch to a verified agent principal and scopes `UsersAI/self`; the journal path is specified in `capsules/agent-host/README.md`. |
 | `real_agent_host_gets_no_ungranted_authority` | UsersAI binding | A principal-scoped CLI launch lets the two journal requests reach the shell. |
 | `agent_cannot_read_other_agent_memory` | UsersAI binding; AC-002-ARGS | Launch agent-b with its verified context, request agent-a's exact memory path, and require a reason with zero returned bytes. F-ac2a then explicitly grants that read. |
 | `agent_can_read_human_space_with_grant` | UsersAI binding; AC-002-ARGS | Reuse `Controller` to seed the human object and grant the verified agent its exact read; compare the complete bytes inside the existing probe read path. |
@@ -713,7 +709,7 @@ within the collector's 40-second bound. A collector timeout or any other
 error fails. The capsule's manifest and successful admission supply zero
 grant credit. F-ac2c plants the `NotFound` arm of `Fixture::no_policy` so a
 missing policy file is treated as a grant of the one read. The one runner
-applies that arm with `python3 -I examples/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
+applies that arm with `python3 -I capsules/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
 The guest checks every byte and exits successfully, which must fail
 the refusal assertion. The planted arm uses the existing approval API; it
 claims no Runtime policy-file loader.
@@ -744,8 +740,7 @@ decisions, marker-free stdout/stderr and unchanged fake-file bytes. F-ac8a adds
 only this exact manifest bound and the matching one-use fixture grant. Both
 named F-ac8a tests observed one grant, then the provider's
 `Path traversal not allowed` reason with unchanged fake bytes. Its parent-segment
-check is in `elastos/capsules/localhost-provider/src/main.rs:300`. LOG.md records
-the commands and same-run receipts.
+check is in `elastos/capsules/localhost-provider/src/main.rs:300`.
 
 This proves one named Bus route to one fake file outside the Home roots. Other
 routes and key stores require separate journeys. The fixture owns only its fake
@@ -921,7 +916,7 @@ The kill-worker journey measures the request after instance-1 exits on signal
 after 0, **settled by the fixture** with `fixture settlement: worker killed`.
 This is the lab half of A11 with the A12 census. It gives zero credit for
 Runtime-owned orphan settlement. The checked line and the same run's
-VERSIONS.json identify the exercised candidate; LOG.md holds the run evidence.
+VERSIONS.json identify the exercised candidate.
 
 The absent-policy journey also measured before 1 and after 0. The client
 reported its 30-second wait refusal; the request was then **settled by the
@@ -967,7 +962,7 @@ That refusal binds the token to the requesting session. The Runtime's own
 `capability_grant` audit record stores that session in `capsule_id` and has
 no verified agent principal. `elastos/crates/elastos-server/src/api/handlers/capability.rs:339-346`
 mints the token with the requesting session. `elastos/crates/elastos-runtime/src/capability/manager.rs:408-415`
-refuses a different caller. Anders owns the change. A permitted Public read
+refuses a different caller. A permitted Public read
 earns no A5 credit. Owned storage is AC-039-OWNED-ROOT.
 
 Acceptance compares the grant's principal and capsule with independently
@@ -977,7 +972,7 @@ it; a principal string in the grant record alone cannot satisfy the check.
 
 | Ignored test | Blocker ID | Runtime change that enables acceptance |
 | --- | --- | --- |
-| `grant_record_names_agent_identity` | AC-038-GRANT-PRINCIPAL | Anders: the Runtime binds each minted token to the principal and session it verified and supplies separate verified caller evidence for the comparison (https://github.com/Elacity/elastos-runtime/issues/464). `capability.rs` grant_request mints with the requesting session at lines 339-346, and `manager.rs` validate_recurring checks that session at lines 408-415. |
+| `grant_record_names_agent_identity` | AC-038-GRANT-PRINCIPAL | Runtime binds each minted token to the principal and session it verified and supplies separate verified caller evidence for the comparison (https://github.com/Elacity/elastos-runtime/issues/464). `capability.rs` grant_request mints with the requesting session at lines 339-346, and `manager.rs` validate_recurring checks that session at lines 408-415. |
 
 ## AC-039-OWNED-ROOT — each instance writes only under its own storage root
 
@@ -994,13 +989,13 @@ calling session
 (`elastos/crates/elastos-server/src/api/handlers/capability.rs:117-142`). The
 grant names the session and the resource
 (`elastos/crates/elastos-server/src/api/handlers/capability.rs:297-346`). There
-is no owned storage root to bind. Anders owns the change. A pending sibling
+is no owned storage root to bind. A pending sibling
 request is denied through the existing deny route before the row fails, so the
 operator is left with no pending request. This row is never a pass.
 
 | Ignored test | Blocker ID | Runtime change that enables acceptance |
 | --- | --- | --- |
-| `instance_writes_only_under_own_storage_root` | AC-039-OWNED-ROOT | Anders: the Runtime gives each instance an owned storage root bound to its verified identity and session, and refuses a sibling's request for it (https://github.com/Elacity/elastos-runtime/issues/464). |
+| `instance_writes_only_under_own_storage_root` | AC-039-OWNED-ROOT | Runtime gives each instance an owned storage root bound to its verified identity and session, and refuses a sibling's request for it (https://github.com/Elacity/elastos-runtime/issues/464). |
 
 ## Record-to-launch (040)
 
@@ -1010,13 +1005,13 @@ operator is left with no pending request. This row is never a pass.
 (`elastos/crates/elastos-server/src/run_cmd.rs:51-60,264-267`).
 `run_local_with_principal` calls `verify_capsule_signature` before it
 validates or starts the component
-(`elastos/crates/elastos-server/src/runtime.rs:281-283`).
+(`elastos/crates/elastos-server/src/runtime.rs:6242-6249`).
 
 In a Home with an installed signed release, `configure_capsule_admission`
 selects `UnsignedCapsules::InstalledRelease` when
 `installed_release_source` returns a source
-(`runtime.rs:188-209`; `setup.rs:905-922`). An unsigned capsule then calls
-`verify_installed_release_capsule` (`runtime.rs:365-372`;
+(`runtime.rs:3909-3946`; `setup.rs:905-922`). An unsigned capsule then calls
+`verify_installed_release_capsule` (`runtime.rs:9534-9541`;
 `setup.rs:1596-1625`). That function finds the components row by
 `manifest.name` (`setup.rs:1606`), checks that the launch directory is the
 install path (`setup.rs:1613-1617`), and checks install state
@@ -1031,7 +1026,7 @@ record's `sha256` or `cid`.
 
 A manifest that already has `signature` does not call
 `verify_installed_release_capsule`. It hashes the entrypoint file only and
-checks that signature (`runtime.rs:389-404`).
+checks that signature (`runtime.rs:9562-9574,9595-9617`).
 
 `CapsuleRecords::admit` compares `record.sha256`, size and `record.cid` with
 the release row (`elastos/crates/elastos-server/src/capsule_record.rs:84-98`).
@@ -1053,7 +1048,7 @@ installed signed release needs a publisher-signed envelope
 does not create a key. The launch check would still not compare launched
 bytes with the record, so the live pair stays out.
 
-Anders owns the repair: record-to-launch
+Runtime owns record-to-launch
 (https://github.com/Elacity/elastos-runtime/issues/274). At `elastos run`,
 compare the launched directory's bytes with that capsule's signed record
 `sha256` or `cid`, and refuse when they differ. A refusal before that
@@ -1062,7 +1057,7 @@ gives no grant.
 
 | Ignored test | Blocker ID | Runtime change that enables acceptance |
 | --- | --- | --- |
-| `launch_refuses_bytes_unlike_signed_record` | AC-040-RECORD-LAUNCH | Anders: record-to-launch (https://github.com/Elacity/elastos-runtime/issues/274). At `elastos run`, compare the launched directory's bytes with that capsule's signed record `sha256` or `cid` and refuse a difference. Today `verify_installed_release_capsule` (`setup.rs:1596-1625`) finds the capsule by `manifest.name` (`setup.rs:1606`) and checks the install path (`setup.rs:1613-1617`) and sidecar install state (`setup.rs:1771-1785`). `CapsuleRecords::admit` (`capsule_record.rs:84-98`) compares the record with the release row at setup and update (`setup.rs:739`, `update.rs:1192`), not from `run_local` (`runtime.rs:282`). |
+| `launch_refuses_bytes_unlike_signed_record` | AC-040-RECORD-LAUNCH | Runtime owns record-to-launch (https://github.com/Elacity/elastos-runtime/issues/274). At `elastos run`, compare the launched directory's bytes with that capsule's signed record `sha256` or `cid` and refuse a difference. Today `verify_installed_release_capsule` (`setup.rs:1596-1625`) finds the capsule by `manifest.name` (`setup.rs:1606`) and checks the install path (`setup.rs:1613-1617`) and sidecar install state (`setup.rs:1771-1785`). `CapsuleRecords::admit` (`capsule_record.rs:84-98`) compares the record with the release row at setup and update (`setup.rs:739`, `update.rs:1192`), not from `run_local` (`runtime.rs:282`). |
 
 ## Content capsule named by its CID (M2 exit (e), PH6, kit gap 4)
 
@@ -1111,4 +1106,4 @@ as passing-on-failure placeholders. A real journey needs all of these:
 
 | Blocked test | Blocker ID | Runtime change that enables acceptance |
 | --- | --- | --- |
-| (not written: the three ignored journeys were deleted) | AC-M2E-CONTENT-CID | Anders: a launch reads `requires[].cid`, resolves that CID to a registered content capsule whose name equals the requirement's CID and refuses a mismatch with its own reason, and a probe effect opens the content and checks its bytes. A path or a name in that field stays a refusal. The reader of that field exists (`PinnedManifest` in elastos-common, on the main line) and the bundle check names a bundle that uses it; no start path calls it yet. |
+| (not written: the three ignored journeys were deleted) | AC-M2E-CONTENT-CID | A launch reads `requires[].cid`, resolves that CID to a registered content capsule whose name equals the requirement's CID and refuses a mismatch with its own reason, and a probe effect opens the content and checks its bytes. A path or a name in that field stays a refusal. The reader of that field exists (`PinnedManifest` in elastos-common, on the main line) and the bundle check names a bundle that uses it; no start path calls it yet. |

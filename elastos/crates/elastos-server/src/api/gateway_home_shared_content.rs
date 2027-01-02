@@ -122,7 +122,7 @@ fn gets_in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<std::
 
 /// The CID an exact `elastos://<cid>` link names: a CID that parses and
 /// re-serialises to exactly the host, with no path, query or fragment.
-fn exact_shared_content_cid(uri: &str) -> anyhow::Result<String> {
+pub(crate) fn exact_shared_content_cid(uri: &str) -> anyhow::Result<String> {
     let cid = uri
         .strip_prefix("elastos://")
         .filter(|_| uri.len() <= MAX_SHARED_CONTENT_URI_BYTES)
@@ -234,7 +234,7 @@ fn trim_link_end(candidate: &str) -> &str {
 /// Scaled labels use decimal units, including stored posts with the same labels;
 /// old `N bytes` labels remain readable. Content retrieval verifies the CID
 /// independently of this rounded estimate.
-fn stated_post_size(body: &str, uri: &str) -> Option<u64> {
+pub(crate) fn stated_post_size(body: &str, uri: &str) -> Option<u64> {
     let mut parts = body.rsplitn(3, " · ");
     if parts.next()? != uri {
         return None;
@@ -420,7 +420,33 @@ pub(super) async fn home_shared_content_check(
     if app.id != CHAT_ROOM_CAPSULE_ID {
         return (StatusCode::FORBIDDEN, "this app cannot open shared files").into_response();
     }
-    let cid = match exact_shared_content_cid(&input.uri) {
+    shared_content_look(&state, &home, app.id, &input.uri, input.source).await
+}
+
+/// The same look for Home's own Chat app. `cited` names the conversation and
+/// the message that share the file.
+pub(super) async fn shared_content_look_for(
+    state: &GatewayState,
+    context: &HomeLaunchTokenContext,
+    cited: Option<(String, String)>,
+    uri: &str,
+) -> Response {
+    let source = cited.map(|(conversation_id, message_id)| HomeSharedContentSource {
+        conversation_id,
+        message_id,
+    });
+    let app = CHAT_ROOM_CAPSULE_ID.to_string();
+    shared_content_look(state, context, app, uri, source).await
+}
+
+async fn shared_content_look(
+    state: &GatewayState,
+    home: &HomeLaunchTokenContext,
+    app_id: String,
+    uri: &str,
+    source: Option<HomeSharedContentSource>,
+) -> Response {
+    let cid = match exact_shared_content_cid(uri) {
         Ok(cid) => cid,
         Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     };
@@ -440,9 +466,19 @@ pub(super) async fn home_shared_content_check(
         }
         Json(body).into_response()
     };
-    let Some(source) = input.source else {
-        let here = crate::content::content_readable_here(&registry, &cid).await;
-        return reply(if here { "local" } else { "not_here" }, json!({}));
+    // The file store does not know for whom of this Home the file is there.
+    let may_read = || crate::library::may_read_here(&state.data_dir, &cid, home.principal_id());
+    let Some(source) = source else {
+        let found = match crate::content::content_readable_here(&registry, &cid).await {
+            Some(true) => may_read(),
+            other => other,
+        };
+        let state = match found {
+            Some(true) => "local",
+            Some(false) => "not_here",
+            None => "check_failed",
+        };
+        return reply(state, json!({}));
     };
     let cited = {
         let (state, home, source) = (state.clone(), home.clone(), source.clone());
@@ -465,7 +501,11 @@ pub(super) async fn home_shared_content_check(
         extra["size_bytes"] = json!(size);
     }
     if crate::content::content_pinned_here(&registry, &cid).await {
-        return reply("local", extra);
+        match may_read() {
+            Some(true) => return reply("local", extra),
+            Some(false) => {}
+            None => return reply("check_failed", extra),
+        }
     }
     let Some((profile_did, peer_did)) = cited.contact else {
         return reply("not_contact", extra);
@@ -473,7 +513,7 @@ pub(super) async fn home_shared_content_check(
     let now = now_ts();
     let expires_at = match gateway_home_token::grant_bound_token_expiry(
         &state.data_dir,
-        &home,
+        home,
         HOME_CAPSULE_ID,
         now,
         SHARED_CONTENT_CHECK_TTL_SECS,
@@ -495,7 +535,7 @@ pub(super) async fn home_shared_content_check(
         SharedContentCheck {
             principal_id: home.principal_id().to_string(),
             session_id: home.session_id.clone(),
-            app_id: app.id,
+            app_id,
             cid: cid.clone(),
             peer_did,
             message: source,
@@ -524,13 +564,25 @@ pub(super) async fn home_shared_content_get(
         Ok(home) => home,
         Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
     };
+    shared_content_get_for(&state, &home, &input.check_id).await
+}
+
+pub(super) async fn shared_content_get_for(
+    state: &GatewayState,
+    home: &HomeLaunchTokenContext,
+    check_id: &str,
+) -> Response {
     let Some(registry) = state.provider_registry.clone() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "content is unavailable").into_response();
     };
     let Some(_in_flight) = GetInFlight::begin(&state.data_dir) else {
-        return (StatusCode::CONFLICT, "Another file is still being fetched.").into_response();
+        return (
+            StatusCode::CONFLICT,
+            say!("server.another_file_is_still_being_fetched"),
+        )
+            .into_response();
     };
-    let Some(check) = redeem_check(&input.check_id, &home, now_ts()) else {
+    let Some(check) = redeem_check(check_id, home, now_ts()) else {
         return (StatusCode::GONE, "this check has expired or was used").into_response();
     };
     tracing::debug!(
@@ -539,11 +591,19 @@ pub(super) async fn home_shared_content_get(
         message = %check.message.message_id,
         "shared content get"
     );
-    let outcome = if crate::content::content_pinned_here(&registry, &check.cid).await {
+    let here = crate::content::content_pinned_here(&registry, &check.cid).await
+        && crate::library::may_read_here(&state.data_dir, &check.cid, home.principal_id())
+            == Some(true);
+    let outcome = if here {
         Ok(crate::content::SharedContentGet::Local)
     } else {
+        let person = crate::content::ComesFor {
+            data_dir: &state.data_dir,
+            principal_id: &check.principal_id,
+        };
         crate::content::get_shared_content_from_peer(
             &registry,
+            person,
             &check.peer_did,
             &check.cid,
             "content.bin",

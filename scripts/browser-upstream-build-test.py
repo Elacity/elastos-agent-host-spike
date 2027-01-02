@@ -45,11 +45,11 @@ class BrowserUpstreamBuildTest(unittest.TestCase):
     def test_crosvm_lifecycle_recipe_changes_the_installed_identity(self):
         recipe = next(r for r in assets.selected_recipes('linux-arm64') if r['component'] == 'crosvm')
         component = json.loads((ROOT / 'components.json').read_bytes())['external']['crosvm']
-        self.assertEqual(recipe['version'], '0.1.0-2ac141082d17.elastos.2')
+        self.assertEqual(recipe['version'], '0.1.0-2ac141082d17.elastos.3')
         self.assertEqual(component['version'], recipe['version'])
         self.assertEqual(recipe['install_path'], 'libexec/browser/crosvm/' + recipe['version'] + '/linux-arm64')
         self.assertEqual(component['platforms']['linux-arm64']['install_path'], recipe['install_path'])
-        for earlier in ('0.1.0-2ac141082d17', '0.1.0-2ac141082d17.elastos.1'):
+        for earlier in ('0.1.0-2ac141082d17', '0.1.0-2ac141082d17.elastos.1', '0.1.0-2ac141082d17.elastos.2'):
             self.assertNotEqual(recipe['install_path'], 'libexec/browser/crosvm/' + earlier + '/linux-arm64')
 
     def test_crosvm_patch_applies_to_pinned_source_and_refuses_changed_context(self):
@@ -568,6 +568,8 @@ class BrowserUpstreamBuildTest(unittest.TestCase):
                 **crosvm_sources(),
                 'Cargo.lock': b'pinned lock fixture',
                 builder.CROSVM_AARCH64_BLOCK_POLICY: b'fstat: 1\npreadv: 1\npwrite64: 1\n',
+                builder.CROSVM_AARCH64_VSOCK_POLICY: b'ioctl: arg1 == 0x8008af00 || arg1 == 0x4008af00 || '
+                                                     b'arg1 == 0xc008af12 || arg1 == 0x4008af20\n',
                 'vendor/generic/crypto/Cargo.toml': b'workspace path crate'})
             recipe['build']['dependencies'][0]['source'] = source(recipe['build']['dependencies'][0]['root'], {
                 'rust/minijail-sys/build.rs': b'.arg(&jobs)\n            .status()?;',
@@ -609,6 +611,10 @@ class BrowserUpstreamBuildTest(unittest.TestCase):
                     # qcow2 overlay reads use pread64 in the sandboxed block device.
                     self.assertEqual((src / builder.CROSVM_AARCH64_BLOCK_POLICY).read_bytes(),
                                      b'fstat: 1\npread64: 1\npreadv: 1\npwrite64: 1\n')
+                    # musl hands an ioctl number with its highest bit set on as a negative one.
+                    self.assertEqual((src / builder.CROSVM_AARCH64_VSOCK_POLICY).read_bytes(),
+                                     b'ioctl: arg1 == 0x8008af00 || arg1 == 0xffffffff8008af00 || arg1 == 0x4008af00 || '
+                                     b'arg1 == 0xc008af12 || arg1 == 0xffffffffc008af12 || arg1 == 0x4008af20\n')
                     self.assertIn('--offline', args)
                     self.assertIn('let _lifecycle_fds = lifecycle_fds;',
                                   (src / 'devices/device_virtio_block/src/asynchronous.rs').read_text())

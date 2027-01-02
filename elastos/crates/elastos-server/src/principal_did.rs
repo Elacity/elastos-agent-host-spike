@@ -10,7 +10,9 @@
 
 use std::path::Path;
 
+use elastos_common::command_set;
 use elastos_common::localhost::{canonicalize_resource_uri, PERSON_IDENTITY_URI};
+use elastos_compute::providers::screen::words::Service;
 use elastos_runtime::auth::AuthSessionGrantV1;
 use elastos_runtime::capability::{Action, ResourceId};
 
@@ -19,7 +21,7 @@ use crate::collaboration_profile_authority as profile;
 
 /// The person's identity, or `None` for a local device session and for a
 /// person without a Profile.
-fn of_person(dir: &Path, principal_id: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn of_person(dir: &Path, principal_id: &str) -> anyhow::Result<Option<String>> {
     let root = ResolvedPrincipalRoot::resolve(dir, dir, principal_id)?;
     if root.kind() != Some(PrincipalKind::Human) {
         return Ok(None);
@@ -96,16 +98,87 @@ pub(crate) fn is_the_question(resource: &str) -> bool {
 /// thing an app may ask to do with it. That person answers for them, and nobody
 /// else. A new right belongs to the administrators until somebody puts it here
 /// on purpose.
-const ONLY_ABOUT_THE_PERSON: [(&str, Action); 3] = [
+const ONLY_ABOUT_THE_PERSON: [(&str, Action); 5] = [
     (PERSON_IDENTITY_URI, Action::Read),
     (MESSAGING_SEND, Action::Message),
     (MESSAGING_NEXT_EVENT, Action::Message),
+    (MESSAGING_SHOWN, Action::Message),
+    (MESSAGING_CHOOSE, Action::Message),
 ];
 
 /// To send messages to a person's contacts in their name, and to receive the
 /// messages that their contacts send.
 pub(crate) const MESSAGING_SEND: &str = "elastos://messaging/inbox/send";
 pub(crate) const MESSAGING_NEXT_EVENT: &str = "elastos://messaging/inbox/next_event";
+/// To tell a sender that this person was shown their message.
+pub(crate) const MESSAGING_SHOWN: &str = "elastos://messaging/inbox/shown";
+/// Under this name an app waits while the person chooses one of their contacts.
+/// The answer is that contact. No app gets a right with this name.
+pub(crate) const MESSAGING_CHOOSE: &str = "elastos://messaging/people/choose";
+
+/// The rights of `elastos:carrier/call`: to ask the apps of a person's contacts
+/// in their name, and to answer what those ask. Each is for one service.
+const CONNECTIONS: &str = "elastos://connections/";
+
+pub(crate) fn right_to_ask(service: &str) -> String {
+    format!("{CONNECTIONS}ask/{service}")
+}
+
+pub(crate) fn right_to_answer(service: &str) -> String {
+    format!("{CONNECTIONS}answer/{service}")
+}
+
+/// People read this name on a card, so it cannot look like anything else.
+pub(crate) fn is_service_name(name: &str) -> bool {
+    let inner =
+        |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte);
+    (1..=64).contains(&name.len())
+        && name.bytes().all(inner)
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with(['.', '-'])
+        && !name.contains("..")
+}
+
+/// One of the two rights, and its service. Only its one spelling counts.
+pub(crate) enum ConnectionRight<'a> {
+    Ask(&'a str),
+    Answer(&'a str),
+}
+
+pub(crate) fn connection_right(resource: &str) -> Option<ConnectionRight<'_>> {
+    let (part, service) = resource.strip_prefix(CONNECTIONS)?.split_once('/')?;
+    let right = match part {
+        "ask" => ConnectionRight::Ask(service),
+        "answer" => ConnectionRight::Answer(service),
+        _ => return None,
+    };
+    is_service_name(service).then_some(right)
+}
+
+/// What a right between two people's apps lets an app do, for the person who
+/// gives it or takes it back.
+pub(crate) fn connection_words(resource: &str) -> Option<String> {
+    Some(match connection_right(resource)? {
+        ConnectionRight::Ask(service) => {
+            format!("ask apps of your contacts for \u{201c}{service}\u{201d} as you")
+        }
+        ConnectionRight::Answer(service) => {
+            format!("answer when apps of your contacts ask for \u{201c}{service}\u{201d}")
+        }
+    })
+}
+
+/// Whether this names a connection in any spelling, or several.
+pub(crate) fn is_about_connections(resource: &str) -> bool {
+    let schemes = ["localhost://", "elastos://"];
+    let rest = schemes
+        .iter()
+        .find_map(|scheme| resource.strip_prefix(scheme));
+    let mut parts = rest.unwrap_or(resource).split('/');
+    parts
+        .find(|part| !matches!(part.trim(), "" | "."))
+        .is_some_and(|name| name.trim().eq_ignore_ascii_case("connections"))
+}
 
 /// Whether a grant for `asked` would answer the right `name`. The same function
 /// that checks a grant decides it, for `asked` as the app wrote it and in its
@@ -126,10 +199,93 @@ pub(crate) fn covers(asked: &str, name: &str) -> bool {
 }
 
 /// The right on that list that a grant for `asked` would answer.
-pub(crate) fn only_about_the_person(asked: &str) -> Option<(&'static str, Action)> {
+pub(crate) fn only_about_the_person(asked: &str) -> Option<(&str, Action)> {
+    if is_about_connections(asked) {
+        // Any other spelling than the one is not its own name.
+        let exact = connection_right(asked).map_or(CONNECTIONS, |_| asked);
+        return Some((exact, Action::Message));
+    }
     ONLY_ABOUT_THE_PERSON
         .into_iter()
         .find(|(name, _)| covers(asked, name))
+}
+
+/// The service of Home that a grant for `asked` would answer, if any. A star
+/// over everything is about files and answers for no service: the door compares
+/// what the person allowed with the exact name of the service.
+pub(crate) fn home_service(asked: &str) -> Option<Service> {
+    let named = ["localhost://", "elastos://"]
+        .into_iter()
+        .find_map(|scheme| asked.strip_prefix(scheme))
+        .unwrap_or(asked)
+        .split('/')
+        .find(|part| !matches!(*part, "" | "."));
+    if named != Some("home") {
+        return None;
+    }
+    Service::ALL
+        .into_iter()
+        .find(|service| covers(asked, &service.resource()))
+}
+
+/// The services that an app of Home's own release has from the start, because it
+/// is the place where Home shows them. Opening the app is the person's yes. No
+/// other app gets a service without a question.
+pub(crate) fn services_from_the_start(release_app: &str) -> &'static [Service] {
+    match release_app {
+        "assistant" => &[Service::Assistant, Service::Inbox, Service::Settings],
+        "inbox" => &[Service::Inbox],
+        "library" => &[Service::Library],
+        "marketplace" => &[Service::Catalog],
+        "people" => &[Service::Contacts, Service::Profile],
+        "system" => &[Service::Settings],
+        "wallet" | "wallet-walletconnect" => &[Service::Wallet],
+        _ => &[],
+    }
+}
+
+/// The saved record that an app of Home's own release has from the start: the
+/// conversations are Assistant's own, as they were its page's. Every other app
+/// asks the person for them.
+pub(crate) fn record_from_the_start(release_app: &str) -> Option<&'static str> {
+    (release_app == "assistant").then_some(crate::provider_resource::ASSISTANT_WORKSPACE)
+}
+
+/// The service of Home that only the Wallet of its own release and its
+/// WalletConnect app are answered by.
+pub(crate) fn is_wallet_service(resource: &str) -> bool {
+    let name = elastos_compute::providers::screen::words::Service::Wallet.resource();
+    canonicalize_resource_uri(resource) == canonicalize_resource_uri(&name)
+}
+
+/// Takes the wallet service out of the ceiling of every app that is not one of
+/// Home's own wallet apps.
+pub(crate) fn wallet_only_own(
+    ceiling: &mut Vec<elastos_common::AuthorityBound>,
+    name: &str,
+    own: bool,
+) {
+    if !own || !services_from_the_start(name).contains(&Service::Wallet) {
+        ceiling.retain(|bound| !is_wallet_service(&bound.resource));
+    }
+}
+
+/// The app of Home's own release that a wallet operation belongs to.
+#[cfg(unix)]
+pub(crate) fn wallet_app_of(operation: &str) -> &'static str {
+    match operation.starts_with("phone-") {
+        true => "wallet-walletconnect",
+        false => "wallet",
+    }
+}
+
+/// The app of Home's own release that this call of the wallet service belongs to.
+#[cfg(unix)]
+pub(crate) fn wallet_app_for(call: &crate::api::home_door::HomeCall) -> &'static str {
+    match call {
+        crate::api::home_door::HomeCall::Service(call) => wallet_app_of(&call.operation),
+        _ => "wallet",
+    }
 }
 
 /// The name of a person's own folder below `localhost://Users/`. It also names
@@ -156,7 +312,7 @@ pub(crate) enum Belongs<'a> {
 /// the app that asks for them was opened by somebody else. In Assistant and in
 /// Library an app acts for the person who opened it, so they answer for that.
 pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
-    if only_about_the_person(asked).is_some() {
+    if only_about_the_person(asked).is_some() || command_set::is_about_people(asked) {
         return Belongs::Asker;
     }
     let mut parts = ["localhost://", "elastos://"]
@@ -167,7 +323,9 @@ pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
         .filter(|part| !matches!(*part, "" | "."));
     match parts.next() {
         Some("Users") => {}
-        Some("assistant" | "object") => return Belongs::Asker,
+        // One of Home's own services, as this person has it. See the list in
+        // docs/UI_V03.md.
+        Some("assistant" | "object" | "home") => return Belongs::Asker,
         _ => return Belongs::Home,
     }
     match parts.next() {
@@ -178,6 +336,20 @@ pub(crate) fn belongs(asked: &str) -> Belongs<'_> {
         }
         _ => Belongs::Nobody,
     }
+}
+
+/// Whether `text` has an address in it that belongs to somebody other than the
+/// person whose folder is `own`. An address that names nobody, such as `self`,
+/// counts as somebody else's, because nobody can say whose it was.
+pub(crate) fn tells_of_somebody_else(text: &str, own: Option<&str>) -> bool {
+    text.match_indices("localhost://").any(|(at, _)| {
+        // A name may have spaces. The folder ends at the first slash after it.
+        match belongs(&text[at..]) {
+            Belongs::Home => false,
+            Belongs::Folder(folder) => own != Some(folder),
+            Belongs::Asker | Belongs::Nobody => true,
+        }
+    })
 }
 
 /// Why an app cannot ask for this. A request that reaches into the folders of
@@ -193,8 +365,27 @@ pub(crate) fn why_it_cannot_ask(
     if belongs(resource) == Belongs::Nobody {
         return Some("an app can ask for the folder of one person only, not for several at once");
     }
-    let (name, only) = only_about_the_person(resource)?;
-    if canonicalize_resource_uri(resource) != name || action != only {
+    if let Some(service) = home_service(resource) {
+        // The person reads which service it is and what the app may do there.
+        let exact = resource == service.resource();
+        if !exact || !matches!(action, Action::Read | Action::Write) {
+            return Some("a service of Home is asked for by its exact name, to read or to write");
+        }
+        if !service.needs_a_right() {
+            return Some(
+                "this service belongs to one app of Home, and no other app can ask for it",
+            );
+        }
+        return None;
+    }
+    let exact = match command_set::is_about_people(resource) {
+        true => command_set::Reach::named(resource).is_some() && action == Action::Message,
+        false => {
+            let (name, only) = only_about_the_person(resource)?;
+            canonicalize_resource_uri(resource) == name && action == only
+        }
+    };
+    if !exact {
         return Some("a right that is only about the person is asked by its exact name and action");
     }
     did.is_none()
@@ -208,12 +399,15 @@ pub(crate) fn why_an_agent_cannot_ask(
     resource: &str,
 ) -> Option<&'static str> {
     let agent = principal.is_some_and(|id| crate::auth::validate_agent_id(id).is_ok());
-    (agent && only_about_the_person(resource).is_some()).then_some(
-        match is_the_question(resource) {
-            true => "an agent knows its own identity and cannot ask for the person's",
-            false => "an agent cannot ask for what is only about a person",
-        },
-    )
+    if agent && home_service(resource).is_some() {
+        return Some("an agent cannot ask for one of Home's services");
+    }
+    let about_a_person =
+        only_about_the_person(resource).is_some() || command_set::is_about_people(resource);
+    (agent && about_a_person).then_some(match is_the_question(resource) {
+        true => "an agent knows its own identity and cannot ask for the person's",
+        false => "an agent cannot ask for what is only about a person",
+    })
 }
 
 /// Every other way to write "who are you?" that a grant would still answer.
@@ -260,6 +454,29 @@ mod tests {
     use super::{covers, odd_spellings, odd_spellings_of, why_it_cannot_ask, Action};
 
     #[test]
+    fn a_text_with_an_address_of_somebody_else_is_found() {
+        use super::tells_of_somebody_else as tells;
+        let anna = Some("anna");
+        assert!(!tells(
+            "Storage access failed — read localhost://Users/anna/a b.txt",
+            anna
+        ));
+        assert!(!tells("Runtime started (3.0.0)", anna));
+        assert!(!tells("denied localhost://ElastOS/System/x", anna));
+        for text in [
+            "Storage access failed — read localhost://Users/ben/my diary.txt",
+            "denied localhost://Users/anna/x and localhost://Users/ben/y",
+            "denied localhost://Users/self/x",
+            "denied localhost://Users/anna/../ben/x",
+            "denied localhost://Users/*",
+            "denied localhost://Users/annabel/x",
+        ] {
+            assert!(tells(text, anna), "{text}");
+        }
+        assert!(tells("denied localhost://Users/anna/x", None));
+    }
+
+    #[test]
     fn a_persons_messages_have_one_name_and_one_action_each() {
         let person = Some("did:key:person");
         for verb in ["send", "next_event"] {
@@ -288,6 +505,92 @@ mod tests {
                 assert!(refused.contains("exact name"), "{odd}: {refused}");
             }
         }
+    }
+
+    /// The rights of the command set, while it is on: one name for one service
+    /// and one person, `message` as the only action, and only for somebody who
+    /// has a public identity. Off, the same names say nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_right_to_reach_somebody_has_one_name_and_one_action() {
+        use super::{belongs, command_set, why_an_agent_cannot_ask, Belongs};
+        use crate::collaboration_direct_messages::commands::tests::alone;
+        let name = "a_right_to_reach_somebody_has_one_name_and_one_action";
+        if !alone(module_path!(), name) {
+            return;
+        }
+        let person = Some("did:key:person");
+        let agent = Some("agent:v2:0123456789abcdef0123456789abcdef");
+        let exact = [
+            "elastos://voicecall:self",
+            "elastos://email:did:key:z6MkAnn",
+            "elastos://streaming:did:key:z6MkAnn",
+        ];
+        for uri in exact {
+            assert!(belongs(uri) == Belongs::Home, "{uri}");
+            assert_eq!(why_an_agent_cannot_ask(agent, uri), None);
+        }
+        command_set::turn_on();
+        for uri in exact {
+            assert!(belongs(uri) == Belongs::Asker, "{uri}");
+            assert_eq!(why_it_cannot_ask(uri, Action::Message, person), None);
+            assert!(why_it_cannot_ask(uri, Action::Message, None).is_some());
+            assert!(why_it_cannot_ask(uri, Action::Read, person).is_some());
+            assert!(why_an_agent_cannot_ask(agent, uri).is_some());
+            assert_eq!(why_an_agent_cannot_ask(Some("person:a"), uri), None);
+        }
+        for odd in [
+            "elastos://voicecall:*",
+            "elastos://voicecall:did:key:*",
+            "elastos://VoiceCall:self",
+            "elastos://./voicecall:self",
+            "localhost://voicecall:self",
+        ] {
+            let why = why_it_cannot_ask(odd, Action::Message, person);
+            assert!(why.is_some(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_right_between_two_peoples_apps_is_for_one_service_by_its_one_name() {
+        use super::{connection_right, connection_words, only_about_the_person};
+        let person = Some("did:key:person");
+        for part in ["ask", "answer"] {
+            let exact = format!("elastos://connections/{part}/chess.example");
+            assert_eq!(why_it_cannot_ask(&exact, Action::Message, person), None);
+            let nobody = why_it_cannot_ask(&exact, Action::Message, None).unwrap();
+            assert!(nobody.contains("nobody"), "{nobody}");
+            assert!(why_it_cannot_ask(&exact, Action::Read, person).is_some());
+            let words = connection_words(&exact).unwrap();
+            assert!(words.contains("your contacts") && words.contains("chess.example"));
+            for odd in [
+                format!("localhost://connections/{part}/chess.example"),
+                format!("elastos://connections/{part}/*"),
+                format!("elastos://connections/{part}/chess.example/"),
+                format!("elastos://connections//{part}/chess.example"),
+                format!("elastos://./connections/{part}/chess.example"),
+                format!("elastos://Connections/{part}/chess.example"),
+                format!("elastos://connections/{part}/Chess"),
+                format!("elastos://connections/{part}/a b"),
+                format!("elastos://connections/{part}/-a"),
+                format!("elastos://connections/{part}/a..b"),
+                format!("elastos://connections/{part}/{}", "a".repeat(65)),
+                format!("elastos://connections/{part}/"),
+            ] {
+                assert!(connection_right(&odd).is_none(), "{odd}");
+                assert_eq!(connection_words(&odd), None, "{odd}");
+                let refused = why_it_cannot_ask(&odd, Action::Message, person)
+                    .unwrap_or_else(|| panic!("{odd} is let through"));
+                assert!(refused.contains("exact name"), "{odd}: {refused}");
+            }
+        }
+        for all in ["elastos://connections/*", "elastos://connections"] {
+            assert!(
+                why_it_cannot_ask(all, Action::Message, person).is_some(),
+                "{all}"
+            );
+        }
+        assert!(only_about_the_person("elastos://connectionsx/ask/a").is_none());
     }
 
     #[test]
@@ -339,6 +642,68 @@ mod tests {
         ] {
             let free = why_it_cannot_ask(unrelated, Action::Read, None);
             assert_eq!(free, None, "{unrelated}");
+        }
+    }
+
+    /// A service of Home is about the person who opened the app. They read
+    /// which one it is, so it is asked for by its own name, for one of two
+    /// things, and never by an agent.
+    #[test]
+    fn a_service_of_home_is_asked_for_by_its_own_name() {
+        use super::{belongs, home_service, why_an_agent_cannot_ask, Belongs, Service};
+        use elastos_common::localhost::{canonical_resource_name, HOME_SERVICE_NAMES};
+        assert_eq!(Service::ALL.map(Service::name), HOME_SERVICE_NAMES);
+        for service in Service::ALL {
+            let exact = service.resource();
+            assert_eq!(exact, format!("elastos://home/{}", service.name()));
+            // Home's bridge brings every name to its one spelling first.
+            assert_eq!(canonical_resource_name(&exact).unwrap(), exact);
+            assert_eq!(home_service(&exact), Some(service));
+            assert!(matches!(belongs(&exact), Belongs::Asker), "{exact}");
+            for action in [Action::Read, Action::Write] {
+                let refused = why_it_cannot_ask(&exact, action, None);
+                match service.needs_a_right() {
+                    true => assert_eq!(refused, None, "{exact}"),
+                    // Nobody can give it, so nobody is asked.
+                    false => assert!(refused.unwrap().contains("belongs to one app"), "{exact}"),
+                }
+            }
+            for other in [Action::Execute, Action::Admin, Action::Delete] {
+                assert!(why_it_cannot_ask(&exact, other, None).is_some());
+            }
+            for odd in [
+                format!("{exact}/"),
+                exact.replace("home/", "home//"),
+                exact.replace("home/", "./home/"),
+                exact.replace("elastos://", "localhost://"),
+            ] {
+                if home_service(&odd).is_some() {
+                    let refused = why_it_cannot_ask(&odd, Action::Read, None);
+                    assert!(refused.unwrap().contains("exact name"), "{odd}");
+                }
+            }
+            let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+            assert!(why_an_agent_cannot_ask(Some(agent), &exact).is_some());
+            assert!(why_an_agent_cannot_ask(Some("person:a"), &exact).is_none());
+        }
+        for several in [
+            "elastos://home/*",
+            "elastos://home/./*",
+            "elastos://./home//*",
+        ] {
+            assert!(why_it_cannot_ask(several, Action::Read, None).is_some());
+        }
+        // Everything is not a service: the door asks for the exact name.
+        for all in [
+            "elastos://*",
+            "elastos:///*",
+            "elastos://./*",
+            "localhost://*",
+        ] {
+            assert_eq!(home_service(all), None, "{all}");
+        }
+        for other in ["elastos://homes/contacts", "elastos://home/contacts/ann"] {
+            assert_eq!(home_service(other), None, "{other}");
         }
     }
 }

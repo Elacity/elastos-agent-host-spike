@@ -82,9 +82,9 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
 ) -> Response {
     let not_sent = input.not_sent;
     if not_sent && capsule_id != WALLET_CAPSULE_ID {
-        return system_error_response(anyhow::anyhow!(
-            "Only Wallet can end a payment as not sent. Open Activity there."
-        ));
+        return system_error_response(anyhow::anyhow!(say!(
+            "server.only_wallet_can_end_a_payment_as_not_sent"
+        )));
     }
     let reason = if not_sent {
         elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON.to_string()
@@ -144,10 +144,8 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
             let mut summary = system_wallet_approvals_summary(state, authority, false).await;
             if dismissed {
                 summary.receipt_status = Some("dismissed".to_string());
-                summary.note = Some(
-                    "Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request."
-                        .to_string(),
-                );
+                summary.note =
+                    Some(say!("server.request_dismissed_this_does_not_cancel_the").to_string());
             } else if not_sent {
                 summary.receipt_status = Some("not_sent".to_string());
             }
@@ -233,16 +231,17 @@ fn require_shown_request(
     if request.review.is_none() || request.review_hash.is_none() {
         anyhow::bail!(WALLET_CANNOT_SHOW_REQUEST);
     }
-    let shown_hash =
-        shown_hash.ok_or_else(|| anyhow::anyhow!("Reload Wallet and review the request again."))?;
+    let shown_hash = shown_hash.ok_or_else(|| {
+        anyhow::anyhow!(say!("server.reload_wallet_and_review_the_request_again"))
+    })?;
     if request.review_hash.as_deref() != Some(shown_hash) {
-        anyhow::bail!("This request changed. Review it again before you approve it.");
+        anyhow::bail!(say!("server.this_request_changed_review_it_again_before"));
     }
     Ok(())
 }
 
 const WALLET_CANNOT_SHOW_REQUEST: &str =
-    "Wallet cannot show what this would sign, so it cannot be approved.";
+    say!("server.wallet_cannot_show_what_this_would_sign_so_it");
 
 pub(in crate::api::gateway) struct WalletApprovalReviewOutcome {
     pub(in crate::api::gateway) message: String,
@@ -307,7 +306,7 @@ pub(in crate::api::gateway) async fn approve_pending_managed_wallet_request(
         },
     )?;
     Ok(WalletApprovalReviewOutcome {
-        message: "Approved and signed by built-in wallet.".to_string(),
+        message: say!("server.approved_and_signed_by_built_in_wallet").to_string(),
         handoff: None,
         approval_request: signed
             .get("approval_request")
@@ -316,7 +315,8 @@ pub(in crate::api::gateway) async fn approve_pending_managed_wallet_request(
     })
 }
 
-pub(in crate::api::gateway) const CONFIRM_IN_HOME_FIRST: &str = "Confirm in Home first";
+pub(in crate::api::gateway) const CONFIRM_IN_HOME_FIRST: &str =
+    say!("server.confirm_in_home_first");
 
 pub(in crate::api::gateway) async fn approve_external_wallet_request(
     state: &GatewayState,
@@ -378,8 +378,8 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
     )?;
     Ok(WalletApprovalReviewOutcome {
         message: format!(
-            "Approved. Continue in {}.",
-            wallet_connector_label(capsule_id)
+            say!("server.approved_continue_in_capsule_id"),
+            capsule_id = wallet_connector_label(capsule_id)
         ),
         handoff,
         approval_request: data.get("approval_request").cloned(),
@@ -502,7 +502,7 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
             request_id,
             result: receipt_status,
             reason: if late_receipt {
-                "Request dismissed. Your wallet reported this transaction as sent."
+                say!("server.request_dismissed_your_wallet_reported_this")
             } else {
                 audit_reason
             },
@@ -575,10 +575,15 @@ async fn read_wallet_approvals(
             let mut summary = system_wallet_approval_summary(record)?;
             // The chain answered, and Wallet's own record does not say so yet.
             if summary.signed_transaction_hash.is_some() {
-                match gateway_transaction_effects::chain_took_transaction(state, authority, record)
-                {
-                    Some(true) => summary.transaction_hash = summary.signed_transaction_hash.take(),
-                    Some(false) => summary.wallet_outcome = Some("number_used".to_string()),
+                use gateway_transaction_effects::{signed_payment_end, SignedPaymentEnd as End};
+                match signed_payment_end(state, authority, record) {
+                    Some(End::Sent) => {
+                        summary.transaction_hash = summary.signed_transaction_hash.take();
+                    }
+                    Some(End::NumberUsed) => {
+                        summary.wallet_outcome = Some("number_used".to_string());
+                    }
+                    Some(End::NotSent) => summary.wallet_outcome = Some("not_sent".to_string()),
                     None => {}
                 }
             }
@@ -859,6 +864,9 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
                     .and_then(|value| value.get("completed_at"))
                     .and_then(|value| value.as_u64())
             }),
+        rejected_at: (value["status"] == "rejected")
+            .then(|| value["resolved_at"].as_u64())
+            .flatten(),
         approved_at: value.get("approved_at").and_then(|value| value.as_u64()),
         transaction_hash: hash.clone().filter(|_| !unconfirmed),
         signed_transaction_hash: hash.filter(|_| unconfirmed),
@@ -1021,7 +1029,7 @@ fn wallet_account_access_review(value: &serde_json::Value) -> Option<serde_json:
     }
     let grant_expires_at = payload.get("grant_expires_at")?.as_u64()?;
     let now = wallet_approval_review_now();
-    if grant_expires_at <= now || grant_expires_at > now.saturating_add(12 * 60 * 60) {
+    if !gateway_browser::account_access_grant_holds(value, grant_expires_at, now) {
         return None;
     }
     Some(serde_json::json!({
@@ -1041,7 +1049,7 @@ fn wallet_account_access_review(value: &serde_json::Value) -> Option<serde_json:
 mod tests {
     use super::*;
 
-    fn account_access_approval(grant_expires_at: u64) -> serde_json::Value {
+    fn account_access_approval(asked: u64, grant_expires_at: u64) -> serde_json::Value {
         let account_id = "wallet:eip155:20:0x1111111111111111111111111111111111111111";
         let address = "0x1111111111111111111111111111111111111111";
         serde_json::json!({
@@ -1053,6 +1061,7 @@ mod tests {
             "account_id": account_id,
             "chain_namespace": "eip155:20",
             "address": address,
+            "created_at": asked,
             "payload": {
                 "schema": "elastos.browser.account-access-request/v1",
                 "permission": "eth_accounts",
@@ -1075,10 +1084,8 @@ mod tests {
     #[test]
     fn account_access_review_reads_the_clock_once_under_a_backward_step() {
         let first = 1_800_000_000u64;
-        // Ten seconds inside the 12 h ceiling at `first`: a second read 30 s
-        // earlier would lower the ceiling below the grant.
-        let grant_expires_at = first + 12 * 60 * 60 - 10;
-        let value = account_access_approval(grant_expires_at);
+        let grant_expires_at = first + 12 * 60 * 60;
+        let value = account_access_approval(first, grant_expires_at);
         let clock = crate::test_clock::arm(first, first.saturating_sub(30));
         let review = wallet_account_access_review(&value);
         let reads = crate::test_clock::reads();
@@ -1086,6 +1093,31 @@ mod tests {
         assert_eq!(reads, 1, "the review must read the clock once");
         let review = review.expect("a grant inside the 12 h ceiling stays valid");
         assert_eq!(review["grant_expires_at"].as_u64(), Some(grant_expires_at));
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_after_the_site_asked_hides_no_request() {
+        let asked = 1_800_000_000u64;
+        let whole = asked + 12 * 60 * 60;
+        let shown = |value: &serde_json::Value, now: u64| {
+            let _clock = crate::test_clock::arm(now, now);
+            wallet_account_access_review(value).is_some()
+        };
+        let value = account_access_approval(asked, whole);
+        for now in [asked, asked - 2, asked - 60 * 60, whole - 1] {
+            assert!(shown(&value, now), "asked at {asked}, looked at {now}");
+        }
+        assert!(!shown(&value, whole), "the grant has ended");
+        for now in [asked - 60 * 60 - 1, asked - 24 * 60 * 60] {
+            assert!(!shown(&value, now), "it would last far longer than it may");
+        }
+        let long = account_access_approval(asked, whole + 1);
+        for now in [asked - 2, asked, asked + 60 * 60] {
+            assert!(!shown(&long, now), "a longer grant than one may be");
+        }
+        let mut unknown = value;
+        unknown["created_at"] = serde_json::Value::Null;
+        assert!(!shown(&unknown, asked), "nobody knows when it was asked");
     }
 }
 
@@ -1254,6 +1286,7 @@ mod wallet_display_tests {
         let mut record = browser_request("https://shop.example", "https://shop.example/private");
         record["intent"] = json!("browser_account_access");
         record["launch_id"] = json!("launch:browser");
+        record["created_at"] = json!(now_ts());
         let payload = record["payload"].as_object_mut().unwrap();
         payload.insert(
             "schema".into(),

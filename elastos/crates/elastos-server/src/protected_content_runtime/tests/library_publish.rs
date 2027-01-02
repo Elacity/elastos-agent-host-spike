@@ -1622,6 +1622,7 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
     )
     .unwrap();
     let (device_key, _) = elastos_identity::load_or_create_did(home.path()).unwrap();
+    let device_key = elastos_identity::DidSigner::from(device_key);
     let now = crate::auth::now_ts();
     let bundle = pool_bundle(xwing_public_key_bytes, now);
     let member_did = |n: u8| elastos_identity::derive_did(&[n; 32]).1;
@@ -1712,13 +1713,17 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
             use elastos_protected_content_contracts::{
                 PoolMintShareStatementV1, SignedPoolMintShareV1,
             };
-            let issuer =
-                RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes()).unwrap();
+            let issuer = RuntimeOperationIssuerKeyV1::new(crate::crypto::DomainSigner::public_key(
+                &device_key,
+            ))
+            .unwrap();
             let statement =
                 PoolMintShareStatementV1::new(*descriptor.pool(), issuer, envelope, kid).unwrap();
-            let sig = device_key
-                .sign(&statement.canonical_bytes().unwrap())
-                .to_bytes();
+            let sig = crate::crypto::DomainSigner::sign_statement(
+                &device_key,
+                &statement.canonical_bytes().unwrap(),
+            )
+            .unwrap();
             let v1 = SignedPoolMintShareV1::new(statement, sig.to_vec()).unwrap();
             let expected = super::super::RuntimePoolMintRecordV2 {
                 schema: super::super::RUNTIME_POOL_MINT_SHARE_SCHEMA_V1.to_owned(),
@@ -1797,7 +1802,8 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
         let before_retry = fs::read(&path).unwrap();
         let _ = prepare();
         assert_eq!(before_retry, fs::read(&path).unwrap());
-        let other_key = elastos_identity::derive_did(&[99; 32]).0;
+        let other_key =
+            elastos_identity::DidSigner::from(elastos_identity::derive_did(&[99; 32]).0);
         assert!(PreparedPoolMint::prepare(
             home.path(),
             &registry,

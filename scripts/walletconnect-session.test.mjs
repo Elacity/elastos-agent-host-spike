@@ -18,6 +18,7 @@ for (const [name,approved,rejection] of [['Base only',['eip155:8453']],['unsuppo
     const files = new Map([
       ['/fixture.mjs','scripts/lib/walletconnect-session-fixture.mjs'],
       ['/walletconnect-client.mjs','capsules/wallet-walletconnect/browser/walletconnect-client.mjs'],
+      ['/words.js','capsules/wallet-walletconnect/browser/words.js'],
       ['/vendor/reown-appkit.js','capsules/wallet-walletconnect/vendor/reown-appkit.js'],
     ]);
     const server = http.createServer((req,res) => {

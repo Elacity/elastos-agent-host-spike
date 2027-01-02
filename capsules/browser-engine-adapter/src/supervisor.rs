@@ -237,6 +237,22 @@ fn kill_and_reap(child: &mut HeldChild) {
     let _ = child.wait();
 }
 
+pub(super) fn prewarms_control_service(supervisor: &EngineSupervisorConfig) -> bool {
+    let name = "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE";
+    supervisor.env.get(name).map(String::as_str) == Some("1")
+}
+
+/// Starts the control service again when nobody listens where it should. The
+/// one of an earlier Home can end after this Home found it at its own start.
+pub(super) fn replace_ended_control_service(supervisor: &EngineSupervisorConfig) {
+    let socket = supervisor.control_socket_path.as_deref();
+    if prewarms_control_service(supervisor) && socket.is_some_and(nobody_listens) {
+        if let Err(error) = run_supervisor_prewarm(supervisor) {
+            eprintln!("browser-engine-adapter: Browser control service: {error}");
+        }
+    }
+}
+
 pub(super) fn run_supervisor_prewarm(supervisor: &EngineSupervisorConfig) -> Result<Value, String> {
     // Node and bash would load another file named here before their own script.
     let mut command = Command::new(&supervisor.program);
@@ -291,13 +307,61 @@ pub(super) fn run_supervisor_prewarm(supervisor: &EngineSupervisorConfig) -> Res
     Ok(result)
 }
 
+/// How long a question may take in all. The asked program ends its own questions
+/// sooner, also a start, so only one that stands still reaches this.
+const CONTROL_LIMIT: Duration = Duration::from_millis(if cfg!(test) {
+    3_000
+} else {
+    MAX_SUPERVISOR_TIMEOUT_MS
+});
+/// How long one wait lasts before the time of the whole question is looked at.
+const CONTROL_WAIT: Duration = Duration::from_millis(5);
+
 pub(super) fn supervisor_control_json(
     socket_path: &str,
     method: &str,
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    supervisor_control_json_inner(socket_path, method, path, body, None, None)
+    supervisor_control_json_inner(socket_path, method, path, body, CONTROL_LIMIT, None)
+}
+
+/// Whether no program listens here. The queue of one that has stood still for long
+/// is full. Linux says so, but a Mac refuses a question then as if nobody were there.
+/// There a socket of another kind tells: while a program listens, it is refused in a
+/// way of its own. Where the box of this helper allows no such socket, the first
+/// answer stands.
+fn nobody_listens(socket_path: &str) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+    let asked = |kind| -> std::io::Result<()> {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, kind, None)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&socket2::SockAddr::unix(socket_path)?)
+    };
+    let usual = asked(socket2::Type::STREAM)
+        .is_err_and(|err| matches!(err.kind(), ConnectionRefused | NotFound));
+    usual
+        && asked(socket2::Type::DGRAM)
+            .is_err_and(|err| matches!(err.kind(), ConnectionRefused | NotFound | PermissionDenied))
+}
+
+/// Whether the control service has ended or does not hold this page any more.
+pub(super) fn control_service_lost_page(socket_path: &str, page_id: &str) -> bool {
+    let Ok(status) = supervisor_control_json_bounded(
+        socket_path,
+        "GET",
+        "/status",
+        None,
+        BROWSER_ENGINE_RECONCILIATION_TIMEOUT,
+        MAX_BROWSER_ENGINE_RECONCILIATION_RESPONSE_BYTES,
+    ) else {
+        // One that stands still can hold the page still: not known is not gone.
+        return nobody_listens(socket_path);
+    };
+    if let Some(page_ids) = status.get("page_ids").and_then(|value| value.as_array()) {
+        return !page_ids.iter().any(|value| value.as_str() == Some(page_id));
+    }
+    status.get("active_pages").and_then(|value| value.as_u64()) == Some(0)
 }
 
 pub(super) fn supervisor_control_json_bounded(
@@ -313,7 +377,7 @@ pub(super) fn supervisor_control_json_bounded(
         method,
         path,
         body,
-        Some(timeout),
+        timeout,
         Some(max_response_bytes),
     )
 }
@@ -323,30 +387,33 @@ fn supervisor_control_json_inner(
     method: &str,
     path: &str,
     body: Option<Value>,
-    timeout: Option<Duration>,
+    timeout: Duration,
     max_response_bytes: Option<usize>,
 ) -> Result<Value, String> {
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    // The place in the queue, the question and the answer spend one budget. A
+    // limit on silence alone lets a trickling peer hold the serial provider.
+    let deadline = Instant::now() + timeout;
     validate_control_socket_path(socket_path)?;
     let body_bytes = body
         .map(|body| serde_json::to_vec(&body).map_err(|err| err.to_string()))
         .transpose()?
         .unwrap_or_default();
-    let mut stream = if let Some(remaining) = control_exchange_remaining(deadline)? {
-        let address = socket2::SockAddr::unix(socket_path).map_err(|err| err.to_string())?;
-        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-            .map_err(|err| err.to_string())?;
-        socket
-            .connect_timeout(&address, remaining)
-            .map_err(|err| format!("browser engine control socket unavailable: {err}"))?;
-        std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(socket))
-    } else {
-        std::os::unix::net::UnixStream::connect(socket_path)
-            .map_err(|err| format!("browser engine control socket unavailable: {err}"))?
-    };
-    stream
-        .set_nonblocking(deadline.is_some())
+    let address = socket2::SockAddr::unix(socket_path).map_err(|err| err.to_string())?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
         .map_err(|err| err.to_string())?;
+    // Set before the connection: a Mac refuses it once the other side has closed.
+    // On Linux it also ends the wait for a place in a full queue.
+    socket
+        .set_read_timeout(Some(CONTROL_WAIT))
+        .and_then(|()| socket.set_write_timeout(Some(CONTROL_WAIT)))
+        .map_err(|err| err.to_string())?;
+    while let Err(err) = socket.connect(&address) {
+        if !control_waits(&err) {
+            return Err(format!("browser engine control socket unavailable: {err}"));
+        }
+        control_exchange_in_time(deadline)?;
+    }
+    let mut stream = std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(socket));
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: browser-engine\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()
@@ -354,22 +421,17 @@ fn supervisor_control_json_inner(
     request.extend_from_slice(&body_bytes);
     let mut written = 0;
     while written < request.len() {
-        control_exchange_remaining(deadline)?;
+        control_exchange_in_time(deadline)?;
         match stream.write(&request[written..]) {
             Ok(0) => return Err("browser engine control request write stopped".to_string()),
             Ok(size) => written += size,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && deadline.is_some() => {
-                wait_control_exchange(deadline)?;
-            }
+            Err(err) if control_waits(&err) => continue,
             Err(err) => return Err(err.to_string()),
         }
     }
     let mut response = Vec::new();
     loop {
-        // An inactivity timeout alone lets a trickling peer hold the serial
-        // provider indefinitely. Every partial read/write spends the same budget.
-        control_exchange_remaining(deadline)?;
+        control_exchange_in_time(deadline)?;
         let mut buffer = [0; 8192];
         let limit = max_response_bytes.map_or(buffer.len(), |max| {
             max.saturating_sub(response.len())
@@ -379,36 +441,28 @@ fn supervisor_control_json_inner(
         match stream.read(&mut buffer[..limit]) {
             Ok(0) => break,
             Ok(size) => response.extend_from_slice(&buffer[..size]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && deadline.is_some() => {
-                wait_control_exchange(deadline)?;
-            }
+            Err(err) if control_waits(&err) => continue,
             Err(err) => return Err(err.to_string()),
         }
         if max_response_bytes.is_some_and(|max| response.len() > max) {
             return Err("browser engine control response exceeded its byte limit".to_string());
         }
     }
-    control_exchange_remaining(deadline)?;
+    control_exchange_in_time(deadline)?;
     parse_http_json_response(&response)
 }
 
-fn control_exchange_remaining(deadline: Option<Instant>) -> Result<Option<Duration>, String> {
-    deadline
-        .map(|deadline| {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or_else(|| "browser engine control exchange timed out".to_string())
-        })
-        .transpose()
+/// Nothing came yet, or a signal ended the wait.
+fn control_waits(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    matches!(err.kind(), Interrupted | TimedOut | WouldBlock)
 }
 
-fn wait_control_exchange(deadline: Option<Instant>) -> Result<(), String> {
-    if let Some(remaining) = control_exchange_remaining(deadline)? {
-        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+fn control_exchange_in_time(deadline: Instant) -> Result<(), String> {
+    if Instant::now() < deadline {
+        return Ok(());
     }
-    Ok(())
+    Err("browser engine control exchange timed out".to_string())
 }
 
 pub(super) fn cleanup_isolated_session(

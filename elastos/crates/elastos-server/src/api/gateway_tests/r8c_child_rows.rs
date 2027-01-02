@@ -12,9 +12,9 @@
 //! The sign-in store. A real child reads the parent's: the parent sets
 //! `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR` when it starts the child
 //! (runtime_control.rs:1336-1339) and `home_launch_auth_data_dir` reads it
-//! (gateway_home_token.rs:1253). The child fixture sets no process variable;
+//! (gateway_home_token.rs:2555). The child fixture sets no process variable;
 //! it points the test-only thread-local that function checks first (lines
-//! 1249-1252) at the parent's data directory, which only the test thread
+//! 2525-2528) at the parent's data directory, which only the test thread
 //! sees. The control reads its own store, as before.
 
 use super::*;

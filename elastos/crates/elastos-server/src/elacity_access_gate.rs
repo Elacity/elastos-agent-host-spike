@@ -1,14 +1,20 @@
 //! Home rights adapter. The Runtime supplies the principal, never a guest-selected wallet.
 use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery, DenyAllAccessGate};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::paid_witness::{self, Kept, Question, WitnessAsk, WitnessYes};
 use crate::protected_content_runtime::load_runtime_custody_profile_did;
 use async_trait::async_trait;
 use elastos_common::AccessPolicy;
 use elastos_runtime::provider::{ProviderInvocation, ProviderRegistry, ProviderTransfer};
-use elastos_wallet_contract::{WalletProviderOperationV2::ListAccounts, *};
+use elastos_wallet_contract::{
+    WalletProviderOperationV2 as Operation, WalletProviderOperationV2::ListAccounts, *,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use AccessDenial::*;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use Operation::ListApprovals;
 
 /// A Runtime keeps it, so it does not keep Home's providers.
 struct ElacityAccessGate {
@@ -31,12 +37,15 @@ pub(crate) async fn provider_access_gate(
 
 async fn local_gate(registry: Arc<ProviderRegistry>, data_dir: PathBuf) -> Arc<dyn AccessGate> {
     let ready = registry.sub_provider_schemes().await;
-    if ready.iter().any(|s| s == "wallet") && ready.iter().any(|s| s == "chain") {
-        let registry = Arc::downgrade(&registry);
-        Arc::new(ElacityAccessGate { registry, data_dir })
-    } else {
-        Arc::new(DenyAllAccessGate)
-    }
+    let home = data_dir.clone();
+    let chains: Arc<dyn AccessGate> =
+        if ready.iter().any(|s| s == "wallet") && ready.iter().any(|s| s == "chain") {
+            let registry = Arc::downgrade(&registry);
+            Arc::new(ElacityAccessGate { registry, data_dir })
+        } else {
+            Arc::new(DenyAllAccessGate)
+        };
+    crate::owned_copies::gate(chains, home)
 }
 
 pub(crate) fn decimal_uint256_to_hex_quantity(id: &str) -> Option<String> {
@@ -92,16 +101,13 @@ fn success(mut reply: Value) -> Option<Value> {
 
 impl ElacityAccessGate {
     // A read-only Runtime query. Before launch there is no guest session.
-    async fn accounts(&self, query: &AccessQuery) -> Option<Value> {
+    async fn wallet(&self, query: &AccessQuery, operation: Operation) -> Option<Value> {
         let now = crate::auth::now_ts();
         let id = format!("wallet-request:{:032x}", rand::random::<u128>());
         let person = &query.principal_id;
         let session = query.session.as_ref().unwrap_or(&id);
         let ctx = VerifiedWalletInvocationContext::new(person, session, None, &id, "runtime", &id)
             .ok()?;
-        let operation = ListAccounts {
-            include_revoked: false,
-        };
         let end = now.checked_add(MAX_INVOCATION_TTL_SECS)?;
         let request = WalletProviderRequestV2::new(&ctx, id, now, end, operation).ok()?;
         let call = ProviderInvocation {
@@ -122,6 +128,94 @@ impl ElacityAccessGate {
             WalletResultV2::Ok { data } => Some(data),
             _ => None,
         }
+    }
+
+    /// The person's wallets that can hold an item on this chain, at most 16.
+    /// One EOA can have a row per chain. The first eligible spelling and order
+    /// stay. The set holds at most 17 validated 42-byte addresses.
+    async fn wallets(
+        &self,
+        q: &AccessQuery,
+        chain_id: u64,
+    ) -> Result<Vec<(String, Value)>, AccessDenial> {
+        let target = format!("eip155:{chain_id}");
+        let operation = ListAccounts {
+            include_revoked: false,
+        };
+        let accounts = self.wallet(q, operation).await;
+        let rows = list(&accounts, "accounts", "the wallet list could not be read")?;
+        let mut seen = std::collections::HashSet::new();
+        let wallets = rows
+            .iter()
+            .filter_map(|row| Some((wallet(row, &q.principal_id, &target)?, row)))
+            .filter(|(address, _)| seen.insert(address.to_ascii_lowercase()))
+            .map(|(address, row)| (address.to_string(), row.clone()))
+            .take(17)
+            .collect::<Vec<_>>();
+        if wallets.is_empty() {
+            return Err(NoVerifiedWallet);
+        }
+        if wallets.len() > 16 {
+            return Err(Unavailable("over 16 eligible wallets".into()));
+        }
+        Ok(wallets)
+    }
+
+    /// The number of the one chain with this name that answers for items.
+    async fn chain_id(&self, p: &AccessPolicy) -> Result<u64, AccessDenial> {
+        let chains = self.chain(&json!({"op":"networks"})).await;
+        let rows = list(&chains, "networks", "the chain list could not be read")?;
+        let mut found = rows.iter().filter(|r| r["id"] == p.chain);
+        found
+            .next()
+            .filter(|r| {
+                r["kind"] == "evm_json_rpc"
+                    && r["configured"] == true
+                    && r["rights_methods"].as_array().is_some_and(|methods| {
+                        // Use the same 256-row bound as the enclosing list.
+                        if methods.len() > 256 {
+                            return false;
+                        }
+                        let mut rights = methods
+                            .iter()
+                            .filter(|m| m["id"] == "has_access_by_content_id");
+                        rights.next().is_some_and(|m| m["configured"] == true)
+                            && rights.next().is_none()
+                    })
+                    && found.next().is_none()
+            })
+            .and_then(|r| r["chain_id"].as_u64())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| UnsupportedChain(p.chain.clone()))
+    }
+
+    /// The first of the person's wallets that holds the item, with its row, the
+    /// block and the second of the look. When it has to sign, a wallet that is a
+    /// contract is passed over: others could not check its signature without
+    /// asking that contract.
+    async fn holding(
+        &self,
+        q: &AccessQuery,
+        signs: bool,
+    ) -> Result<(String, Value, u64, u64), AccessDenial> {
+        let p = &q.policy;
+        let token = token_of(p)?;
+        let chain_id = self.chain_id(p).await?;
+        let mut denial = OwnershipDenied;
+        for (address, row) in self.wallets(q, chain_id).await? {
+            match self.ownership(p, chain_id, &token, &address).await {
+                Ok((true, ..)) if signs && row["proof_type"] == "siwe_erc1271" => {
+                    // A look that failed stays unknown: that wallet may do.
+                    if denial == OwnershipDenied {
+                        denial = ContractWallet;
+                    }
+                }
+                Ok((true, block, checked_at)) => return Ok((address, row, block, checked_at)),
+                Ok((false, ..)) => {}
+                Err(unavailable) => denial = unavailable,
+            }
+        }
+        Err(denial)
     }
 
     async fn chain(&self, request: &Value) -> Option<Value> {
@@ -179,72 +273,151 @@ fn owned(
 #[async_trait]
 impl AccessGate for ElacityAccessGate {
     async fn check_access(&self, q: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
-        let p = &q.policy;
-        let token = decimal_uint256_to_hex_quantity(&p.item_id)
-            .ok_or_else(|| Unavailable("the item number is invalid".into()))?;
+        // Read at every check, so the owner's switch counts at once. Without a
+        // word of theirs the chains that this Home knows decide below.
+        match crate::paid_apps::paid_apps_word(&self.data_dir) {
+            Ok(Some(false)) => return Err(NotConfigured),
+            Ok(_) => {}
+            Err(_) => return Err(Unavailable("Home's settings could not be read".into())),
+        }
+        token_of(&q.policy)?;
         let home = self.data_dir.clone();
         let person = q.principal_id.clone();
         let profile = move || load_runtime_custody_profile_did(&home, &person);
         let Ok(Ok(holder_did)) = tokio::task::spawn_blocking(profile).await else {
             return Err(Unavailable("the signed profile could not be read".into()));
         };
-        let chains = self.chain(&json!({"op":"networks"})).await;
-        let rows = list(&chains, "networks", "the chain list could not be read")?;
-        let mut found = rows.iter().filter(|r| r["id"] == p.chain);
-        let chain_id = found
-            .next()
-            .filter(|r| {
-                r["kind"] == "evm_json_rpc"
-                    && r["configured"] == true
-                    && r["rights_methods"].as_array().is_some_and(|methods| {
-                        // Use the same 256-row bound as the enclosing list.
-                        if methods.len() > 256 {
-                            return false;
-                        }
-                        let mut rights = methods
-                            .iter()
-                            .filter(|m| m["id"] == "has_access_by_content_id");
-                        rights.next().is_some_and(|m| m["configured"] == true)
-                            && rights.next().is_none()
-                    })
-                    && found.next().is_none()
-            })
-            .and_then(|r| r["chain_id"].as_u64())
-            .filter(|id| *id > 0)
-            .ok_or_else(|| UnsupportedChain(p.chain.clone()))?;
-        let target = format!("eip155:{chain_id}");
-        let accounts = self.accounts(q).await;
-        let rows = list(&accounts, "accounts", "the wallet list could not be read")?;
-        // One EOA can have a row per chain. Keep the first eligible spelling
-        // and order. The set holds at most 17 validated 42-byte addresses.
-        let mut seen = std::collections::HashSet::new();
-        let wallets = rows
-            .iter()
-            .filter_map(|r| wallet(r, &q.principal_id, &target))
-            .filter(|address| seen.insert(address.to_ascii_lowercase()))
-            .take(17)
-            .collect::<Vec<_>>();
-        if wallets.is_empty() {
-            return Err(NoVerifiedWallet);
-        }
-        if wallets.len() > 16 {
-            return Err(Unavailable("over 16 eligible wallets".into()));
-        }
-        let mut denial = OwnershipDenied;
-        let grant = |block, checked_at| AccessGrant {
+        let (_, _, block, checked_at) = self.holding(q, false).await?;
+        Ok(AccessGrant {
             holder_did,
             block,
             checked_at,
+            copy: None,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn ask_witnesses(
+        &self,
+        q: &AccessQuery,
+        ask: Option<&WitnessAsk>,
+    ) -> Result<Vec<WitnessYes>, AccessDenial> {
+        let unreadable = || Unavailable("the yes of the wallet could not be read".into());
+        let (home, item) = (&self.data_dir, q.policy.canonical_item_id());
+        let key = elastos_identity::existing_runtime_signer(home).map_err(|_| unreadable())?;
+        let now = crate::auth::now_ts();
+        let read = || paid_witness::kept(home, &q.principal_id, &item).map_err(|_| unreadable());
+        if let Some(ask) = ask {
+            // The app runs, so Home had the yes when it started. It may have
+            // ended since, and then the next start asks the wallet again.
+            let yes = read()?.and_then(|kept| kept.yes(&kept.address, key.did(), now));
+            let session = q.session.as_deref().unwrap_or_default();
+            let question = Question::sign(home, &q.policy, ask, session, yes.ok_or(WalletYes)?)
+                .ok_or_else(unreadable)?;
+            let list = crate::chain_web_access::owner_home(home);
+            return paid_witness::ask(&list, &q.policy, &question).await;
+        }
+        let (address, row, ..) = self.holding(q, true).await?;
+        let _one = paid_witness::RECORDS.lock().await;
+        let before = read()?;
+        let mut kept = match before.clone() {
+            Some(kept) if kept.address == address && kept.home == key.did() => kept,
+            _ => wanted(q, &item, address.clone(), &row, key.did()).ok_or_else(unreadable)?,
         };
-        for address in wallets {
-            match self.ownership(p, chain_id, &token, address).await {
-                Ok((true, block, checked_at)) => return Ok(grant(block, checked_at)),
-                Ok((false, ..)) => {}
-                Err(unavailable) => denial = unavailable,
+        if kept.yes(&address, key.did(), now).is_some() {
+            return Ok(Vec::new());
+        }
+        if kept.signature.is_some() {
+            // It is over. Another one is asked for.
+            (kept.signature, kept.request) = (None, None);
+        } else if let Some(request) = kept.request.clone() {
+            kept.signature = self.signed(q, &request).await?;
+            if kept.signature.is_some() && kept.yes(&address, key.did(), now).is_none() {
+                (kept.signature, kept.request) = (None, None);
             }
         }
-        Err(denial)
+        if before.as_ref() != Some(&kept) {
+            paid_witness::keep(home, &kept).map_err(|_| unreadable())?;
+        }
+        let given = kept.yes(&address, key.did(), now);
+        given.map(|_| Vec::new()).ok_or(WalletYes)
     }
+}
+
+/// The record of a yes that nobody asked the wallet for yet.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wanted(q: &AccessQuery, item: &str, address: String, row: &Value, home: &str) -> Option<Kept> {
+    Some(Kept {
+        person: q.principal_id.clone(),
+        item: item.into(),
+        address,
+        account_id: row["account_id"].as_str()?.into(),
+        chain_namespace: row["chain_namespace"].as_str()?.into(),
+        witness: q.policy.witnesses.first()?.address.clone(),
+        home: home.into(),
+        until: 0,
+        request: None,
+        signature: None,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ElacityAccessGate {
+    /// The signature that Wallet has for this request, when the person gave it.
+    async fn signed(&self, q: &AccessQuery, request: &str) -> Result<Option<String>, AccessDenial> {
+        let operation = ListApprovals {
+            include_resolved: true,
+        };
+        let data = self.wallet(q, operation).await;
+        let rows = data
+            .as_ref()
+            .and_then(|it| it["approval_requests"].as_array());
+        let rows =
+            rows.ok_or_else(|| Unavailable("Wallet did not say whether it has the yes".into()))?;
+        let row = rows.iter().find(|row| row["request_id"] == request);
+        let row = row.filter(|row| row["status"] == "completed");
+        let signature = row.and_then(|row| row["signed_result"]["signature"].as_str());
+        Ok(signature.map(str::to_owned))
+    }
+
+    /// This Home as a witness: it looks at its own chain for somebody else.
+    async fn look(
+        &self,
+        item: &AccessPolicy,
+        wallet: &str,
+    ) -> Result<(bool, u64, u64), AccessDenial> {
+        let chain_id = self.chain_id(item).await?;
+        self.ownership(item, chain_id, &token_of(item)?, wallet)
+            .await
+    }
+}
+
+/// The answer of this Home to another one's question, when its owner made it a
+/// witness. `None` when it is none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn answer_as_witness(
+    registry: &Arc<ProviderRegistry>,
+    data_dir: PathBuf,
+    question: Question,
+) -> Option<Result<paid_witness::WitnessSaid, paid_witness::No>> {
+    if !paid_witness::enabled(&data_dir) {
+        return None;
+    }
+    let gate = ElacityAccessGate {
+        registry: Arc::downgrade(registry),
+        data_dir,
+    };
+    let now = crate::auth::now_ts();
+    let look = |item, wallet: String| {
+        let gate = &gate;
+        async move { gate.look(&item, &wallet).await }
+    };
+    Some(paid_witness::answer(&gate.data_dir, question, now, look).await)
+}
+
+fn token_of(p: &AccessPolicy) -> Result<String, AccessDenial> {
+    decimal_uint256_to_hex_quantity(&p.item_id)
+        .ok_or_else(|| Unavailable("the item number is invalid".into()))
 }
 
 #[cfg(test)]
@@ -295,14 +468,31 @@ pub(crate) mod managed {
         NoVerifiedWallet,
         UnsupportedChain(String),
         OwnershipDenied,
+        NoCopy,
         WebAccess(String),
+        WalletYes,
+        ContractWallet,
         Unavailable(String),
+    }
+
+    /// What the second process wants to know, beside who, what and where.
+    #[derive(Serialize, Deserialize)]
+    enum Step {
+        Check,
+        /// Whether the witnesses of the app can be asked.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Ready,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Witnesses(WitnessAsk),
     }
 
     #[derive(Serialize, Deserialize)]
     enum Decision {
-        Grant(String, u64, u64),
+        /// The holder, the block, the time of the check, and the numbered copy.
+        Grant(String, u64, u64, Option<String>),
         Deny(#[serde(with = "Refusal")] AccessDenial),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Witnesses(Vec<WitnessYes>),
     }
 
     // Derive a separate channel key for this gateway generation. The attach
@@ -382,7 +572,7 @@ pub(crate) mod managed {
                 PATH,
                 post(move |packet: Bytes| async move {
                     let key = key.as_deref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-                    let (principal_id, policy, session) =
+                    let (principal_id, policy, session, step) =
                         open(key, &packet, PATH.as_bytes()).ok_or(StatusCode::FORBIDDEN)?;
                     let query = AccessQuery {
                         principal_id,
@@ -390,10 +580,23 @@ pub(crate) mod managed {
                         session,
                     };
                     let gate = local_gate(registry.clone(), home).await;
-                    let decision = match gate.check_access(&query).await {
-                        Ok(g) => Decision::Grant(g.holder_did, g.block, g.checked_at),
-                        Err(e) => Decision::Deny(e),
+                    let decision = match step {
+                        Step::Check => gate.check_access(&query).await.map(|g| {
+                            let copy = g.copy.map(|copy| copy.to_string());
+                            Decision::Grant(g.holder_did, g.block, g.checked_at, copy)
+                        }),
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        Step::Ready => gate
+                            .ask_witnesses(&query, None)
+                            .await
+                            .map(Decision::Witnesses),
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        Step::Witnesses(ask) => gate
+                            .ask_witnesses(&query, Some(&ask))
+                            .await
+                            .map(Decision::Witnesses),
                     };
+                    let decision = decision.unwrap_or_else(Decision::Deny);
                     seal(key, decision, &packet).ok_or(StatusCode::SERVICE_UNAVAILABLE)
                 }),
             )
@@ -413,6 +616,28 @@ pub(crate) mod managed {
             q: &AccessQuery,
             send: impl AsyncFnOnce(url::Url, Vec<u8>) -> Option<reqwest::Response>,
         ) -> Option<Result<AccessGrant, AccessDenial>> {
+            Some(match self.decide(q, Step::Check, send).await? {
+                Decision::Grant(holder_did, block, checked_at, copy) => Ok(AccessGrant {
+                    holder_did,
+                    block,
+                    checked_at,
+                    copy: match copy {
+                        Some(copy) => Some(copy.parse().ok()?),
+                        None => None,
+                    },
+                }),
+                Decision::Deny(e) => Err(e),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                Decision::Witnesses(_) => return None,
+            })
+        }
+
+        async fn decide(
+            &self,
+            q: &AccessQuery,
+            step: Step,
+            send: impl AsyncFnOnce(url::Url, Vec<u8>) -> Option<reqwest::Response>,
+        ) -> Option<Decision> {
             let path = control::gateway_runtime_coord_path(&self.0);
             let bytes = tokio::task::spawn_blocking(move || {
                 control::read_private_runtime_coord_bytes(&path)
@@ -427,21 +652,14 @@ pub(crate) mod managed {
             let key = cipher(&coords.attach_secret)?;
             let request = seal(
                 &key,
-                (&q.principal_id, &q.policy, &q.session),
+                (&q.principal_id, &q.policy, &q.session, step),
                 PATH.as_bytes(),
             )?;
             let response = send(base.join(PATH).ok()?, request.clone()).await?;
             if response.status() != StatusCode::OK || response.content_length()? > LIMIT as u64 {
                 return None;
             }
-            Some(match open(&key, &response.bytes().await.ok()?, &request)? {
-                Decision::Grant(holder_did, block, checked_at) => Ok(AccessGrant {
-                    holder_did,
-                    block,
-                    checked_at,
-                }),
-                Decision::Deny(e) => Err(e),
-            })
+            open(&key, &response.bytes().await.ok()?, &request)
         }
     }
 
@@ -458,6 +676,10 @@ pub(crate) mod managed {
         // `InstalledGate::check` ends the whole check: both lists and all
         // wallet reads share the launch's budget.
         Some(CLIENT.as_ref()?.post(url).body(request))
+    }
+
+    fn no_answer() -> AccessDenial {
+        Unavailable(say!("server.home_could_not_answer_the_rights_check").into())
     }
 
     async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
@@ -535,15 +757,28 @@ pub(crate) mod managed {
     #[async_trait]
     impl AccessGate for Gateway {
         async fn check_access(&self, q: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
-            self.ask(q, post_check).await.unwrap_or_else(|| {
-                Err(Unavailable("Home could not answer the rights check".into()))
-            })
+            let answer = self.ask(q, post_check).await;
+            answer.unwrap_or_else(|| Err(no_answer()))
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        async fn ask_witnesses(
+            &self,
+            q: &AccessQuery,
+            ask: Option<&WitnessAsk>,
+        ) -> Result<Vec<WitnessYes>, AccessDenial> {
+            let step = ask.map_or(Step::Ready, |ask| Step::Witnesses(ask.clone()));
+            match self.decide(q, step, post_check).await {
+                Some(Decision::Witnesses(yes)) => Ok(yes),
+                Some(Decision::Deny(e)) => Err(e),
+                _ => Err(no_answer()),
+            }
         }
     }
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::collaboration_profile_authority::tests::write_test_profile;
     use elastos_runtime::capability::{CapabilityManager, PendingRequestStore};
@@ -708,6 +943,52 @@ mod tests {
         }
     }
 
+    /// Whose yes the witnesses of an app get. An ordinary wallet that holds the
+    /// item gives it, wherever it stands in the list. A look that failed is no
+    /// answer about any wallet.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_contract_wallet_is_named_and_does_not_hide_an_ordinary_one() {
+        let home = home_with_profile();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let mut ordinary = pair().accounts[0].clone();
+        ordinary["account_id"] = json!("account:1");
+        let mut contract = ordinary.clone();
+        contract["proof_type"] = json!("siwe_erc1271");
+        contract["address"] = json!(LEDGER);
+        let mut query = paid_query();
+        query.policy.witnesses = vec![elastos_common::access_witness::AccessWitness {
+            key: "did:key:one".into(),
+            address: "https://one.example".into(),
+        }];
+        for (accounts, answers, expected) in [
+            (json!([contract]), json!([true]), ContractWallet),
+            (json!([contract]), json!([false]), OwnershipDenied),
+            (
+                json!([contract, ordinary]),
+                json!([true, false]),
+                ContractWallet,
+            ),
+            (json!([contract, ordinary]), json!([true, null]), outage()),
+            (json!([ordinary, contract]), json!([null, true]), outage()),
+            (json!([contract, ordinary]), json!([true, true]), WalletYes),
+        ] {
+            let case = format!("{accounts} {answers}");
+            let p = Pair {
+                accounts,
+                answers,
+                ..pair()
+            };
+            let registry = registered_pair(&Arc::new(p), BOTH).await;
+            let gate = local_gate(registry.clone(), home.path().into()).await;
+            let answer = gate.ask_witnesses(&query, None).await;
+            assert_eq!(answer, Err(expected), "{case}");
+        }
+        let item = query.policy.canonical_item_id();
+        let kept = paid_witness::kept(home.path(), PERSON, &item).unwrap();
+        assert_eq!(kept.unwrap().address, ADDRESS);
+    }
+
     fn home_with_profile() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         let parent = tempfile::tempdir().unwrap();
@@ -752,6 +1033,7 @@ mod tests {
                 chain: "base".into(),
                 contract: LEDGER.into(),
                 item_id: "42".into(),
+                witnesses: Vec::new(),
             },
         }
     }
@@ -833,6 +1115,7 @@ mod tests {
             holder_did,
             block: 9001,
             checked_at: 1800000000,
+            copy: None,
         }
     }
 
@@ -1247,5 +1530,94 @@ mod tests {
         let p = wallets(17);
         let limit = Unavailable("over 16 eligible wallets".into());
         assert_eq!(check(p, BOTH).await, Err(limit));
+    }
+
+    /// A stand-in for the chain and Wallet of a Home, for the tests that open a
+    /// real paid app.
+    pub(crate) mod world {
+        use super::*;
+        use elastos_runtime::provider::{
+            Provider, ProviderError, ResourceRequest, ResourceResponse,
+        };
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        /// The chain and the wallet of one Home. The wallet is the real signature of a
+        /// key made for the test. Two Homes share a chain when they share `holders`.
+        pub(crate) struct World {
+            pub(crate) holders: Arc<Mutex<BTreeSet<String>>>,
+            pub(crate) person: &'static str,
+            pub(crate) wallet: String,
+            /// The answer of Wallet to the request with this number.
+            pub(crate) given: Mutex<Option<(String, String)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for World {
+            fn name(&self) -> &'static str {
+                "test-world"
+            }
+
+            fn schemes(&self) -> Vec<&'static str> {
+                vec![]
+            }
+
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                unreachable!()
+            }
+
+            async fn send_raw(&self, asked: &Value) -> Result<Value, ProviderError> {
+                let data = match asked["op"].as_str().unwrap() {
+                    "networks" => json!({"networks": [{"id": "local-test", "kind": "evm_json_rpc",
+                    "configured": true, "chain_id": 31337,
+                    "rights_methods": [{"id": "has_access_by_content_id", "configured": true}]}]}),
+                    WALLET_BUS_OPERATION => {
+                        let request: WalletProviderRequestV2 =
+                            serde_json::from_value(asked["request"].clone()).unwrap();
+                        let data = match &request.operation {
+                            Operation::ListAccounts { .. } => json!({"accounts": [{
+                            "principal_id": self.person, "chain_namespace": "eip155:31337",
+                            "address": self.wallet, "account_id": "account:1",
+                            "proof_type": "managed_evm", "proof_binding_id": "proof:1",
+                            "revoked_at": null}]}),
+                            Operation::ListApprovals { .. } => {
+                                let given = self.given.lock().unwrap().clone();
+                                let rows = given.map(|(request, signature)| {
+                                    json!({"request_id": request, "status": "completed",
+                                    "signed_result": {"signature": signature}})
+                                });
+                                json!({"approval_requests": Vec::from_iter(rows)})
+                            }
+                            other => panic!("{other:?}"),
+                        };
+                        let result = WalletResultV2::Ok { data };
+                        json!(WalletProviderResponseV2::for_request(&request, result))
+                    }
+                    "resolve_protected_content_item_access" => {
+                        let wallet = asked["wallet"].as_str().unwrap().to_ascii_lowercase();
+                        let held = self.holders.lock().unwrap().contains(&wallet);
+                        json!({"schema": "elastos.chain.protected-content-item-access/v1",
+                        "request_id": asked["request_id"], "network": "local-test",
+                        "chain_id": 31337, "ledger": asked["ledger"], "wallet": wallet,
+                        "token_id": asked["token_id"], "has_access": held,
+                        "finalized_block_number": 9001, "observed_at": crate::auth::now_ts()})
+                    }
+                    other => panic!("{other}"),
+                };
+                Ok(json!({"status": "ok", "data": data}))
+            }
+        }
+
+        pub(crate) async fn registry_of(world: Arc<World>) -> Arc<ProviderRegistry> {
+            let registry = Arc::new(ProviderRegistry::new());
+            for name in ["wallet", "chain"] {
+                let provider = world.clone();
+                registry
+                    .register_sub_provider(name, provider)
+                    .await
+                    .unwrap();
+            }
+            registry
+        }
     }
 }

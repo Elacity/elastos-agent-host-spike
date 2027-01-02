@@ -204,6 +204,8 @@ function walletViewDocument() {
       tagName: tag.toUpperCase(), children: [], childNodes: [], parentNode: null, hidden: false, dataset: {}, tabIndex: 0, dir: '', textContent: '',
       classList: { _c: [], add(...items) { this._c.push(...items); }, contains(item) { return this._c.includes(item); } },
       append(...items) { for (const item of items) { item.parentNode = this; this.children.push(item); this.childNodes.push(item); } },
+      get lastChild() { return this.childNodes.at(-1); },
+      get lastElementChild() { return this.children.findLast(child => child.tagName); },
       appendChild(item) { this.append(item); },
       replaceChildren(...items) { this.children = []; this.childNodes = []; this.append(...items); },
       insertBefore(item, ref) { const index = this.children.indexOf(ref); item.parentNode = this; if (index < 0) this.children.push(item); else this.children.splice(index, 0, item); },
@@ -222,6 +224,16 @@ function walletViewDocument() {
   };
   return doc;
 }
+
+test('MetaMask explains who sends the payment before Continue', () => {
+  const view = fixtureView(states.find(row => row.designState === 'metamask/transaction-waiting'));
+  const root = renderConnection(walletViewDocument(), view);
+  const card = root.querySelector('.connection-request');
+  const note = card.querySelector('.connection-payment-route');
+  assert.match(note?.textContent || '', /your wallet uses its own connection/i);
+  assert.match(note.textContent, /Web access.*cannot stop/i);
+  assert.ok(card.children.indexOf(note) < card.children.indexOf(card.querySelector('.connection-approval-unit')));
+});
 
 test('signing windows expose sr-only page titles and no visible connection-heading', () => {
   const document = walletViewDocument();

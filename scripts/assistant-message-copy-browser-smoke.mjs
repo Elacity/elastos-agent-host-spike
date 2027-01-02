@@ -9,8 +9,9 @@
 // pasted text. A cancelled or oversized copy says so instead of doing nothing,
 // and under a Home page from before the update (its Clipboard does not know
 // the message purpose yet) Copy says to reload Home.
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { once } from "node:events";
 import { readFile, mkdir } from "node:fs/promises";
 import { extname, resolve } from "node:path";
@@ -19,6 +20,7 @@ import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
 import { closeSmokeServer, waitForVisible } from "./lib/browser-smoke-ready.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const schema = "elastos.assistant.workspace/v2";
@@ -35,7 +37,9 @@ const reply = [
   "",
   "- blue scatters ~5.5× more than red",
 ].join("\n");
-const oversized = "x".repeat(65_537);
+// One letter more than Home copies, in words as people write them. As one single word of this length it held the engine
+// in this page's layout for more than 30 seconds, about once in ten openings. Home's own screens draw such a word at once.
+const oversized = `${"word ".repeat(13_107)}xx`;
 const streamed = ["**Streaming** reply, ", "first part."];
 const pasted = `Pasted notes ${"π and ✓ ".repeat(1500)}END`;
 
@@ -156,7 +160,7 @@ const server = createServer(async (req, res) => {
         if (req.method === "GET") { json(fixture.stored); return; }
         assert.equal(req.method, "PUT");
         if (input.if_revision !== fixture.stored.revision) { json({ error: "workspace revision conflict" }, 409); return; }
-        fixture.stored = { schema, revision: fixture.stored.revision + 1, document: input.document };
+        fixture.stored = { schema, revision: fixture.stored.revision + 1, document: savedDocument(input, fixture.stored.document) };
         json(fixture.stored); return;
       }
       if (url.pathname === "/api/provider/model/offers_list") { json({ offers: [textOffer] }); return; }
@@ -180,7 +184,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     const match = url.pathname.match(/^\/apps\/(assistant|home|home-before-update)\/(.*)$/);
     assert.ok(match, `Unexpected asset: ${url.pathname}`);
-    const base = resolve(root, "capsules", match[1] === "assistant" ? "assistant" : "home", "browser");
+    const base = resolve(root, pageFolder(match[1] === "home-before-update" ? "home" : match[1]));
     const path = resolve(base, match[2] || "index.html");
     assert.ok(path.startsWith(`${base}/`));
     let content = await readFile(path);

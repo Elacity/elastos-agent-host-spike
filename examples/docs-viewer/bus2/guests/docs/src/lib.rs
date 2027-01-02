@@ -1,31 +1,10 @@
-//! The documents reader on the DRAFT Bus v2: a resident guest that shows each
-//! document it is pointed at, until its events close.
-//!
-//! The host sends a document's URI as a `message` event. The guest:
-//! - names the kind from the name (`.md`, `.markdown`, `.txt`);
-//! - asks for a read grant on exactly that URI, and reads it through
-//!   `providers.invoke`, asking for at most 16 KiB and refusing more even if
-//!   more arrives;
-//! - uses the bytes only once the read's trailing future says `ok`;
-//! - checks they are text and parses them into blocks (`docs-model`, the same
-//!   model as the Bus v1 core);
-//! - draws one frame with `ui.present`, cut to the host caps. Each limit it
-//!   exceeds gets one final "more" line, and a list is never drawn empty.
-//!
-//! A refused grant or a denied read ends the run with its reason (pattern 1:
-//! authority stops). A document that is not shown (the wrong kind, not text,
-//! too long, a read that fails another way) gets a frame that says so, and
-//! the reader goes on (content is skipped). It stops when its events close;
-//! it does not look at `stop-requested`.
-
-wit_bindgen::generate!({ path: "../../../../bus2-proof/wit", world: "product-capsule-v2" });
-
 use capsule_kit_guest::v2::{self, read_bounded, resident};
 use docs_model::text;
 use docs_model::{Block, Kind, ModelError, Span, Style};
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block as UiBlock, Image, Item, Nested, Span as UiSpan};
-use elastos::bus::{capabilities, providers, ui};
+use elastos::core::types::{BusError, Event, InvokeRequest};
+use elastos::core::{capabilities, providers};
+use elastos::ui::ui;
+use elastos::ui::ui::{Block as UiBlock, Image, Item, Nested, Span as UiSpan};
 use wit_bindgen::{StreamReader, StreamResult};
 use UiBlock::{Card, FilePickerIntent, MediaSurface, ModalConfirm, StatusBadge, Table, Tabs};
 
@@ -592,7 +571,7 @@ impl resident::Resident for Reader {
     fn cleanup(&mut self) {}
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Reader {
+impl exports::elastos::core::lifecycle::Guest for Reader {
     async fn run(events: StreamReader<Event>) -> Result<(), BusError> {
         resident::run(Events(events), &mut Reader).await?;
         Ok(())
@@ -619,10 +598,6 @@ struct TestGrant {
     actions: Vec<String>,
     expires_at_ms: Option<u64>,
 }
-#[cfg(test)]
-#[path = "../../../../../bus2-proof/host/src/ui/document.rs"]
-mod host_validator;
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2469,9 +2469,9 @@ fn chain_evidence_with_window_at(
         elastos_protected_content_contracts::AuthenticatedRuntimeReleaseOperationAnyV1::V2(
             operation,
         ) => (
-            operation.statement().policy_body(),
-            operation.statement().evidence_request(),
-            operation.statement().issued_at(),
+            operation.policy_body(),
+            operation.evidence_request(),
+            operation.issued_at(),
         ),
     };
     let (evidence_issued_at, evidence_expires_at) = chain_rights_evidence_window(
@@ -3027,6 +3027,7 @@ impl ProcessChainEvidenceProvider {
         let issued_at = match operation {
             RuntimeReleaseOperationAnyV1::V1(operation) => operation.statement().issued_at(),
             RuntimeReleaseOperationAnyV1::V2(operation) => operation.statement().issued_at(),
+            RuntimeReleaseOperationAnyV1::V2Direct(operation) => operation.statement().issued_at(),
         };
         // Evidence observes the operation even if the wall clock steps back.
         // Keep request validation on the real clock so expiry still fails.
@@ -3674,6 +3675,7 @@ pub(super) fn protected_content_decrypt_provider_status() -> Value {
             "supported_operations": PROTECTED_CONTENT_DECRYPT_PROVIDER_OPERATIONS,
             "request_schema": DECRYPT_PROVIDER_REQUEST_SCHEMA_V1,
             "response_schema": DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
+            "isolation_tier": "native_sandboxed",
         }
     })
 }
@@ -4381,6 +4383,9 @@ impl HostShareWriteFixture {
             .trim()
             .parse()
             .unwrap();
+        if signal == nix::sys::signal::Signal::SIGSTOP {
+            return crate::key_keeper::tests::stop_child(pid as u32);
+        }
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).unwrap();
     }
 }
@@ -5789,6 +5794,19 @@ pub(super) async fn register_test_decrypt_provider(
     .unwrap();
 }
 
+/// Starts the decrypt provider of `buyer`, as Runtime starts it.
+#[cfg(all(
+    feature = "product-bundle",
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) async fn start_test_decrypt_provider(buyer_dir: &Path, buyer: &Arc<ProviderRegistry>) {
+    let (device, _) = elastos_identity::load_existing_did(buyer_dir).unwrap();
+    let issuer = RuntimeOperationIssuerKeyV1::new(device.verifying_key().to_bytes()).unwrap();
+    register_test_decrypt_provider(buyer, issuer).await;
+}
+
 #[cfg(unix)]
 pub(crate) struct RuntimeCustodyProcessProviderFixture {
     pub(super) _nodes_temp: Arc<tempfile::TempDir>,
@@ -5826,9 +5844,38 @@ pub(crate) async fn connect_viewer_test_pool(
     buyer: &Arc<ProviderRegistry>,
     content: Arc<dyn Provider>,
 ) {
+    connect_viewer_test_nodes(fixture, descriptor, buyer, content, None).await;
+}
+
+/// As [`connect_viewer_test_pool`], and the nodes describe their pool. The
+/// count of those answers comes back.
+#[cfg(all(unix, feature = "product-bundle"))]
+pub(crate) async fn connect_describing_test_pool(
+    fixture: &RuntimeCustodyProcessProviderFixture,
+    descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    buyer: &Arc<ProviderRegistry>,
+    content: Arc<dyn Provider>,
+) -> Arc<AtomicUsize> {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let described = Some((canonical_b64(descriptor), asked.clone()));
+    connect_viewer_test_nodes(fixture, descriptor, buyer, content, described).await;
+    asked
+}
+
+#[cfg(unix)]
+async fn connect_viewer_test_nodes(
+    fixture: &RuntimeCustodyProcessProviderFixture,
+    descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    buyer: &Arc<ProviderRegistry>,
+    content: Arc<dyn Provider>,
+    described: Option<(String, Arc<AtomicUsize>)>,
+) {
     use crate::custody_pool_resolver::tests::DescriptorDispatchCarrier;
 
-    struct ViewerPoolCarrier(BTreeMap<String, DescriptorDispatchCarrier>);
+    struct ViewerPoolCarrier(
+        BTreeMap<String, DescriptorDispatchCarrier>,
+        Option<(String, Arc<AtomicUsize>)>,
+    );
 
     #[async_trait::async_trait]
     impl ProviderCarrierInvoker for ViewerPoolCarrier {
@@ -5841,15 +5888,25 @@ pub(crate) async fn connect_viewer_test_pool(
             let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
                 return Err(ProviderError::Provider("expected a pool peer DID".into()));
             };
-            self.0
+            let node = self
+                .0
                 .get(peer_did)
-                .ok_or_else(|| ProviderError::Unavailable("unknown fixture node".into()))?
-                .invoke_carrier_provider(route, invocation, request)
+                .ok_or_else(|| ProviderError::Unavailable("unknown fixture node".into()))?;
+            // The fixture's nodes keep no membership record to describe from.
+            if let Some((described, asked)) = self.1.as_ref() {
+                if invocation.op == elastos_protected_content_runtime::POOL_OP_DESCRIBE {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    return Ok(json!({"status": "ok", "data": {"descriptor_b64": described}}));
+                }
+            }
+            node.invoke_carrier_provider(route, invocation, request)
                 .await
         }
     }
 
-    let verified = descriptor.verify(crate::auth::now_ts()).unwrap();
+    let verified = descriptor
+        .verify_for_release_continuity(crate::auth::now_ts())
+        .unwrap();
     let [issuer] = verified.mint_policy().admitted_minters.as_slice() else {
         panic!("fixture pool needs exactly one creator");
     };
@@ -5893,7 +5950,7 @@ pub(crate) async fn connect_viewer_test_pool(
             .is_none());
     }
     buyer
-        .set_carrier_invoker(Arc::new(ViewerPoolCarrier(routes)))
+        .set_carrier_invoker(Arc::new(ViewerPoolCarrier(routes, described)))
         .await;
 }
 
@@ -6491,7 +6548,7 @@ pub(crate) fn marketplace_listing_consumer_for_test(payload: &Value) -> Value {
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-const { parseRuntimeCustodyListings } = await import(pathToFileURL(`${process.argv[1]}/capsules/marketplace/browser/src/listing.js`));
+const { parseRuntimeCustodyListings } = await import(pathToFileURL(`${process.argv[1]}/scripts/fixtures/former-pages/marketplace/browser/src/listing.js`));
 const payload = JSON.parse(readFileSync(0, 'utf8'));
 const parsed = parseRuntimeCustodyListings(payload);
 assert.equal(parsed.rejected, 0, 'shipping Marketplace must accept every valid Runtime-produced row');
@@ -6630,7 +6687,7 @@ pub(super) fn media_listing_package_for_shared_test() -> super::super::RuntimePo
 }
 
 /// An adopted record (origin `Asset`) of the fixture's own package.
-pub(super) fn adopted_listing_record_for_test() -> super::super::RuntimeCustodyListingRecord {
+pub(crate) fn adopted_listing_record_for_test() -> super::super::RuntimeCustodyListingRecord {
     let mut record = runtime_custody_listing_record_for_test(
         Digest32::new([0x76; 32]),
         "person:local:adopted",
@@ -8875,4 +8932,119 @@ pub(crate) async fn install_toggleable_object_escrow_for_test(
             registry: Arc::downgrade(registry),
         }))
         .await;
+}
+
+/// Starts the custody nodes that an earlier version kept in `kept`, and the
+/// decrypt provider of `buyer`. The pool's owner signs its next descriptor.
+#[cfg(all(unix, feature = "product-bundle"))]
+pub(crate) async fn restart_kept_custody_nodes_for_test(
+    kept: &Path,
+    buyer_dir: &Path,
+    buyer: &Arc<ProviderRegistry>,
+) -> (
+    RuntimeCustodyProcessProviderFixture,
+    elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+) {
+    use elastos_protected_content_contracts::{
+        PoolDescriptorStatementV3, SignedPoolDescriptorAnyV1, SignedPoolDescriptorV3,
+    };
+    let permit = crate::test_support::enter_heavy_test().await;
+    let nodes_temp = Arc::new(tempfile::tempdir().unwrap());
+    let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
+    let [SignedPoolDescriptorAnyV1::V3(old)] = <[_; 1]>::try_from(
+        crate::custody_pool_resolver::resolved_pool_descriptors(buyer_dir),
+    )
+    .unwrap() else {
+        panic!("the buyer keeps one pool");
+    };
+    let old = old.statement();
+    let now = crate::auth::now_ts();
+    let statement = PoolDescriptorStatementV3::new(
+        *old.pool(),
+        old.sequence() + 1,
+        old.epochs().to_vec(),
+        old.members().to_vec(),
+        *old.serve_policy(),
+        old.mint_policy().clone(),
+        now.saturating_sub(1),
+        now + 300,
+        old.trust_mode(),
+    )
+    .unwrap();
+    let signature = SigningKey::from_bytes(&[0x71; 32])
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes()
+        .to_vec();
+    let descriptor = SignedPoolDescriptorV3::new(statement, signature).unwrap();
+    descriptor.verify(now).unwrap();
+
+    let mut nodes = Vec::new();
+    for index in 1..=3 {
+        let data_dir = kept.join(format!("node-{index}"));
+        let text =
+            fs::read_to_string(inactive_custody_state_root(&data_dir).join("node-signing-key"))
+                .unwrap();
+        let seed = hex::decode(text.trim().trim_start_matches("0x")).unwrap();
+        let signing = SigningKey::from_bytes(&seed.try_into().unwrap());
+        let node = NodePublicKey::new(signing.verifying_key().to_bytes()).unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        settle_registry_on_test_release(
+            &permit,
+            &registry,
+            &nodes_temp,
+            &[PROTECTED_CONTENT_DECRYPT_PROVIDER_ID, CUSTODY_PROVIDER_ID],
+        );
+        registry
+            .register_sub_provider(
+                CHAIN_PROVIDER_ID,
+                Arc::new(AllowingProcessChainEvidenceProvider { node }),
+            )
+            .await
+            .unwrap();
+        crate::host_trust::seed_wci_host_for_test(&data_dir);
+        crate::test_support::on_provider_runtime(register_custody_provider(
+            &registry,
+            &custody_binary,
+            &data_dir,
+        ))
+        .await
+        .unwrap();
+        nodes.push((node, registry));
+    }
+    settle_registry_on_test_release(
+        &permit,
+        buyer,
+        &nodes_temp,
+        &[PROTECTED_CONTENT_DECRYPT_PROVIDER_ID],
+    );
+    let (device, _) = elastos_identity::load_existing_did(buyer_dir).unwrap();
+    let issuer = RuntimeOperationIssuerKeyV1::new(device.verifying_key().to_bytes()).unwrap();
+    register_test_decrypt_provider(buyer, issuer).await;
+
+    let bundle = &old.epochs()[0];
+    let composition = RuntimeCustodyCompositionConfigFile {
+        schema: CUSTODY_COMPOSITION_SCHEMA_V1.to_string(),
+        expected_policy_authority_base64: raw_b64_32(*old.pool().issuer().as_bytes()),
+        expected_committee_authorization_identity_base64: canonical_b64(
+            &bundle
+                .signed_committee_authorization()
+                .authorization_identity()
+                .unwrap(),
+        ),
+        signed_pool_base64: canonical_b64(bundle.signed_pool()),
+        signed_epoch_base64: canonical_b64(bundle.signed_epoch()),
+        signed_committee_authorization_base64: canonical_b64(
+            bundle.signed_committee_authorization(),
+        ),
+        routes: Vec::new(),
+    };
+    let fixture = RuntimeCustodyProcessProviderFixture {
+        _nodes_temp: nodes_temp,
+        nodes,
+        composition,
+        node_refusals: Arc::default(),
+        built_refusals: Arc::default(),
+        _permit: permit,
+    };
+    (fixture, descriptor.into())
 }

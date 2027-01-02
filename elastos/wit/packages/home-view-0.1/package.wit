@@ -1,0 +1,19 @@
+// Home's desktop view. Only a view of Home may name this package: an app that
+// a person installs is refused with it. docs/HOME_DESK.md is its contract.
+//
+// The view hears what happened through `message` of its lifecycle, one JSON
+// object `{"home_desk": …}` for each turn. It answers with a scene.
+//
+// This file may change until ElastOS 3.0 is released. After that release it is
+// frozen: a change gets a new version beside it.
+
+package elastos:home-view@0.1.0;
+
+interface desk {
+  use elastos:core/types@0.1.0.{bus-error};
+
+  // The whole scene, as the JSON of crates/elastos-home-desk. Home checks it
+  // and keeps the newest one. A scene that breaks a rule is refused, and the
+  // one before it stays.
+  show: async func(scene: list<u8>) -> result<_, bus-error>;
+}

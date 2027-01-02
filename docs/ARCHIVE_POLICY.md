@@ -4,15 +4,22 @@ Archive enables a family only when `object-provider` provides bounded support.
 
 ## Runtime Boundary
 
-- Archive is a sealed app, a Bus v2 Component without a page of its own. It
-  never gets the archive.
+- Archive is a sealed app with the larger screen, `elastos:ui@0.3`, without a
+  page of its own. It never gets the archive.
 - Opening an archive in Library is the permission, for that file, that person
   and that sign-in. Home keeps the record and answers three questions about the
   file: `archive_entries`, `archive_preview_entry` and `archive_extract_entries`
   (`elastos/crates/elastos-server/src/api/opened_archives.rs`).
+- The list comes in parts and has up to 10,000 items, as many as Library
+  extracts from one archive. The app names items by their number in that list.
 - Home copies items out only after the person confirmed it on Home's page, once
-  for each confirmation. The app names a folder by its short name in the list
-  that Home gave it.
+  for each confirmation. Each archive has a window of its own, and a confirmation
+  counts only in the window where the person gave it. The app names a folder by
+  its short name in the list that Home gave it, or any other folder of the person
+  by its address in Library, and a new folder in it, but none of Home's own.
+- Home copies in at most 20 steps, says how far it is, and stops between two
+  steps when the person says so. When the archive changed since the person saw
+  the list, Home copies nothing.
 - `object-provider` owns archive byte reads, path normalization, unsafe-entry
   rejection, selected writes, conflict policy, progress/cancel receipts, and
   WebSpace write-back policy.

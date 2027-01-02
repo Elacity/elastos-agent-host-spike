@@ -1,6 +1,6 @@
 # capsule-identity lab: one lab CID over a whole bundle
 
-Lab tooling for the cc-capsule-identity lane (ci-1: tasks 001 and 005; ci-2:
+Lab tooling for the capsule-identity lane (ci-1: tasks 001 and 005; ci-2:
 task 003; ci-8: task 009; ci-3: task 004). It names a capsule bundle by one
 deterministic **lab CID** over all of its bytes: the manifest and every
 payload file (PRINCIPLES 13 and 15). It checks a claimed name against the
@@ -34,8 +34,7 @@ sign that printed lab CID, and a check can say whether that key did.
 
 ## The encoding
 
-The lab CID is the CID of the bundle's UnixFS root directory, made the way
-Anders's answer (Q3) asks: CIDv1, SHA-256, the model package profile. The
+The lab uses CIDv1 and SHA-256 for the UnixFS directory root under the model package profile (Q3). The
 profile is Kubo v0.40.1's import flags as
 `capsules/ipfs-provider/src/directory_hash.rs` sends them (`ADD_OPTIONS`,
 lines 21-43, and the HAMT defaults at lines 507-517): CIDv1, `sha2-256`, raw
@@ -261,8 +260,8 @@ dir.
 ### The cross-implementation check
 
 `readme_python_recomputes_every_lab_cid_pin` (`tests/cross_implementation.rs`)
-makes the Python block above a second implementation under test (Rong's DR-2:
-"one non-Kubo checker that recomputes the CID"; Anders's Q2 and Q3:
+makes the Python block above a second implementation under test (DR-2:
+"one non-Kubo checker that recomputes the CID"; Q2 and Q3:
 cross-implementation tests). The code that runs it is in `tests/common/mod.rs`:
 
 1. `readme_python_block` takes the one ```` ```python ```` block of this
@@ -305,7 +304,7 @@ cross-implementation tests). The code that runs it is in `tests/common/mod.rs`:
 | It runs isolated | `readme_python_recomputes_every_lab_cid_pin` | F-CI19i (no `-I`) |
 | It runs from a fresh, empty folder | `readme_python_recomputes_every_lab_cid_pin` | F-CI19j (the lane folder) |
 
-Task 020 runs README's two digest blocks the same way (Anders's Q2: the
+Task 020 runs README's two digest blocks the same way (Q2: the
 record encoding and the signature domain under cross-implementation tests):
 the block under "Pinned message digest" in
 [the test-key signature](#test-key-publisher-signature-lab-proposal) and the
@@ -657,7 +656,7 @@ lab/wasm-capsule/Cargo.toml  both
 lab/wasm-capsule/tools/Cargo.toml  pins
 ```
 
-- `lab/agent-conformance` (cx-agent-conformance) reads `bundle_lab_cid` with
+- `lab/agent-conformance` reads `bundle_lab_cid` with
   `parse::<LabCid>()` (`src/report.rs`), makes its synthetic values with
   `encode_entries`, and names bundles with `checked_bundle`. It pins no lab
   CID.
@@ -702,7 +701,7 @@ or from this README's block run as it is. The script is checked first on
 print a different value. Only then is it run on the consumer's bundle and
 compared with the code's output for the same folder, and only then is the
 value pinned. A pin is never copied from the code's output. A mismatch is a
-`FINDING: lab CID mismatch` for this lane, cc-capsule-identity; the consumer
+`FINDING: lab CID mismatch` for this lane, capsule-identity; the consumer
 never edits its pin to fit the code.
 
 **The change rule.** A task in this lane that changes what `lab_cid` prints,
@@ -768,8 +767,7 @@ text says to name such a file with `encode_entries` (or `lab_cid`), which take
 the bytes; `ListedFile` keeps its three fields. There is no hex form: a caller
 decodes its own hex.
 
-It is for the photo lane (Flint's 28 Oct note; Rong's DR-1, one identity rule;
-Anders's Q3). On `spike/spike/photo-viewer` at `d047a069a`, the photo bundle
+The photo viewer uses the same identity rule. At `d047a069a`, the photo bundle
 tool names a closure by a second rule, a raw CIDv1 over a JSON listing of
 `{path, size, sha256}` (`examples/photo-viewer/bundle/src/listing.rs:478-485`,
 `cid.rs:5`), so one bundle gets two lab names. The photo lane switches its
@@ -849,7 +847,7 @@ one marked copy, `domain_separated_digest(domain, payload)`, and calls the
 copy a lab proposal. `name_signature_message` is that digest with the
 name-signature domain; the package record (below) uses the same digest with
 its own domain. Moving the form next to `decode_did_key` in
-`elastos-identity` is a question for Anders. Signing and verifying both call
+`elastos-identity` is an integration decision. Signing and verifying both call
 `name_signature_message`. Nothing else builds the message.
 
 **In memory only.** `NameSignature` is a plain struct: `name`, `signer_did`
@@ -964,7 +962,7 @@ restores after a killed run, so F-CI4z's edit cannot outlive its run.
 fixed bytes (such as a constant array) fails it. F-CI4h drops `*.seed` from this
 lane's `.gitignore`. F-CI4i appends a private-key header line to this file.
 Neither file is in the runner's recovery list
-(`examples/agent-host/falsify.py`, `PROVIDER_TARGETS`). The runner still runs
+(`capsules/agent-host/falsify.py`, `PROVIDER_TARGETS`). The runner still runs
 them. The provider lane adds those two recovery lines after this task merges.
 
 ## Verify is not admit (M1 check B1)
@@ -1067,7 +1065,7 @@ Claim scope: one Mac, these fixtures, test keys only.
 
 ## Lab package record (outside the bundle)
 
-Anders's answer splits the package CID from the publisher. The CID names
+The format separates the package CID from the publisher. The CID names
 the bytes. A separate signed record names the signer and binds that CID.
 `PackageRecord` is that record, in the lab. It stays outside the bundle.
 The record binds a lab CID however it was computed: a folder walk
@@ -1220,7 +1218,7 @@ Claim scope: one Mac, these fixtures, test keys only.
 
 ## Three kinds share the package rules
 
-Anders's Q10 asks whether the package rules hold for more than one capsule
+Q10 asks whether the package rules hold for more than one capsule
 kind. Task 012 tries them on three small kinds: an app (`web-app`, a
 web-projection app: role `app`, type `web-projection`), a provider
 (`provider`: role `provider`, type `microvm`) and a model (`model`: role
@@ -1289,7 +1287,7 @@ capsule kind.
 
 ## Lab variant binding (outside the bundles)
 
-Anders's Q4 asks for one closure per platform variant, and an authenticated
+Q4 asks for one closure per platform variant, and an authenticated
 binding that groups the variant CIDs, with a pinned build recipe (issue 285,
 https://github.com/Elacity/elastos-runtime/issues/285). Task 015 builds that
 binding in the lab. It is the lab's own proposal, not the Runtime's format.
@@ -1420,7 +1418,7 @@ given, and then the checked form. It holds no check of its own, so a bundle
 the walk refuses is refused first, with the walk's reason. `Ok(())` grants
 nothing: it is no trust, admission or launch value.
 
-**A WASM app has one variant (task 016).** Rong's 26 Oct note says a WASM
+**A WASM app has one variant (task 016).** A WASM
 app gets exactly one variant. `*` is the portable label, and it stands alone
 in a binding (check (c)). A bundle whose manifest `type` is `wasm` is bound
 only under `*` (check (e2), and signing refuses the same with the same
@@ -1436,7 +1434,7 @@ payload like any other label. Only "`*` for `wasm`" is a rule; other capsule
 types get no rule here.
 
 **What it does not do.** The binding groups CIDs. It defines no shared
-capsule identity: Rong's 26 Oct note says that phrase is still undefined, so
+capsule identity: that phrase is still undefined, so
 the lab does not define it. It holds no group name, and no grant, token,
 admission, launch, rotation or delegation. It runs no build.
 
@@ -1578,7 +1576,7 @@ session and finds it listed with all six keys and the seeded values. Task 007's
 approval; this shows the stand-in's launch adds no grant. Both stay.
 
 Each route, field and state, and where it comes from. #309 is draft PR #309,
-`lab/runtime-asks/` at `513988ebd` (branch `cursor/runtime-asks-ad52`);
+`lab/runtime-asks/` at `513988ebd`;
 `routes.rs` is `elastos/crates/elastos-server/src/api/routes.rs`, read only.
 
 | Route, field or state | Source |
@@ -1689,14 +1687,14 @@ folder entries, normalized modes and symbolic links. Lines read at
 a delivery check of those archive bytes, not this CID.
 
 This harness names the bundle's own files instead: the CIDv1 SHA-256 UnixFS
-directory root of the model package profile (Anders's answer, Q3; see
+directory root of the model package profile (Q3; see
 [the encoding](#the-encoding)), over the regular files alone. Modes, mtimes,
 owners, the folder's name and symlink targets stay outside it, and a symlink
 is refused by the walk, never named as a UnixFS symlink. So its value never
 equals the archive's CID, and it does not try to reproduce it. It is printed
 as the `bafybei...` text and called "lab CID" (a lab package CID) in code,
 output and docs. It is a prototype, not an admission: no Runtime code reads
-it, and it defines no shared capsule identity. Rong's DR-1 put the swap from
+it, and it defines no shared capsule identity. DR-1 put the swap from
 the old framed `lab-cid:sha256:` value inside the one `lab_cid` path, so no
 second identity scheme sits beside it (task 018, the carry of blocked task
 010).
@@ -1843,7 +1841,7 @@ falsifiers.json          planted bugs, each caught by named tests
 
 ## Falsifiers
 
-`falsifiers.json` holds 276 planted bugs in the provider format: round 1's
+`falsifiers.json` holds 276 planted bugs in the provider format: the initial set
 F-CI1a to F-CI1u, task 005's F-CI5a to F-CI5k, task 003's F-CI3a to F-CI3p
 (no F-CI3e or F-CI3f: see
 [above](#what-the-lab-cid-ignores-and-what-it-covers)), task 009's F-CI9a
@@ -1893,7 +1891,7 @@ F-CI49a to F-CI49c (see
 Each has `"command": "capsule-identity"` and `expect: "caught"`, and counts
 only when every named test fails for its stated reason, never from a build
 error. Every entry edits a file the runner restores after a killed run. Its
-recovery list (`PROVIDER_TARGETS` in `examples/agent-host/falsify.py`) names
+recovery list (`PROVIDER_TARGETS` in `capsules/agent-host/falsify.py`) names
 five files of this lane: `src/lib.rs`, `tests/common/mod.rs`,
 `fixtures/wc001-core/capsule.json`, `.gitignore` and `README.md`, and a sixth
 outside it: `elastos/crates/elastos-bundle-identity/src/lib.rs`, where the
@@ -2058,7 +2056,7 @@ holds them, and the first sentence of this section gives the number of
 entries. `the_falsifier_inventory_matches_the_list` (`tests/inventory.rs`)
 checks both against the list's ids, so neither drifts when a task adds
 entries. An id's task is the number after `F-CI`, as three digits (`F-CI1a` is
-round 1 of task 001, which 005 carried). `falsifier_inventory_findings` in
+the initial list, which 005 carried). `falsifier_inventory_findings` in
 `tests/common/mod.rs` reads one form only: one "(tasks NNN, NNN and NNN)" list
 of three-digit items, ids `F-CI<n><letters>` (one to three digits, no leading
 zero, lowercase letters), and one "holds N planted bugs" here, read word by
@@ -2068,7 +2066,7 @@ named without entries, `about`'s tasks must come in the order the list first
 holds each task's entries, or that is finding (d), which gives both orders.
 A task named twice in `about` is refused, not read as a mismatch. A repeated
 id is not this check's: the runner's loader refuses the whole list with "an
-id is used twice" (`examples/agent-host/falsify.py`), so the lane keeps no
+id is used twice" (`capsules/agent-host/falsify.py`), so the lane keeps no
 second check for it (P10). It does not check the per-task paragraph above or
 the tables row by row. Task 029's entries all edit `tests/common/mod.rs`, in
 that helper, each anchor found exactly once; no entry edits
@@ -2172,11 +2170,11 @@ tests `lab/capsule-identity/Cargo.toml`, runs each named test alone with
 `--exact`, and puts each file back byte for byte:
 
 ```bash
-python3 -I examples/agent-host/falsify.py --from lab/capsule-identity/falsifiers.json
+python3 -I capsules/agent-host/falsify.py --from lab/capsule-identity/falsifiers.json
 ```
 
 At task 009, on this Mac, it reported `summary: 56 CAUGHT of 56` (at task 003:
-46 of 46). At task 004's round 1 it reported `summary: 81 CAUGHT of 81`; the repair
+46 of 46). In the initial measurement it reported `summary: 81 CAUGHT of 81`; the repair
 that followed added F-CI4z, so 004 merged 82 entries. At task 007
 it reported `summary: 86 CAUGHT of 86` (with the id prefix `F-CI7`: 4 of 4).
 At task 013 it reported `summary: 89 CAUGHT of 89`. At task 014 it reported

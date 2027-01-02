@@ -494,10 +494,94 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The second Linux Runtime, which can load a connection module. It uses the
+  # system's C library, so it is linked where that is oldest: in the engine's
+  # Ubuntu 22.04 container with glibc 2.35. It starts there and on newer systems.
+  glibc-runtime:
+    name: ${{ matrix.platform }} Runtime for glibc 2.35, N and N+1
+    if: github.repository == 'elastos/elastos-runtime'
+    needs: admit
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: X64
+            platform: x86_64-linux
+            target: x86_64-unknown-linux-gnu
+            image: ubuntu@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
+          - os: ubuntu-24.04-arm
+            arch: ARM64
+            platform: aarch64-linux
+            target: aarch64-unknown-linux-gnu
+            image: ubuntu@sha256:1cc7bb38a74c0e126716646e47c0b3c5c139547d386d5ff7a64cf3ea316ca523
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
+      RELEASE_PLATFORM: ${{ matrix.platform }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+      DEBIAN_FRONTEND: noninteractive
+      ENGINE_BUILD_TOOLS: build-essential cmake git ca-certificates curl binutils file python3
+    steps:
+      # The container has no Git. The first checkout brings CI's APT helper, the
+      # second one the Git metadata that the build reads.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_commit }}
+          path: source
+          persist-credentials: false
+      - name: install the engine's build tools
+        timeout-minutes: 13
+        run: bash scripts/ci-apt-prerequisites.sh
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_commit }}
+          path: source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+      - name: build N and N+1 for glibc 2.35, each in fresh Cargo directories
+        timeout-minutes: 150
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" == "github-hosted/Linux/$RELEASE_ARCH" ]]
+          [[ "$(git rev-parse HEAD)/$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_COMMIT/$SOURCE_TREE" ]]
+          home=$(mktemp -d)
+          # Fresh Cargo directories for each version; removed after each build.
+          for build in "N $INSTALL_VERSION" "N1 $UPDATE_VERSION"; do
+            read -r name version <<< "$build"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/release-cargo-target" CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/release-cargo-build"
+            [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
+            output="$RUNNER_TEMP/glibc-runtime/$name"
+            bash scripts/build-glibc-runtime.sh --version "$version" --output "$output"
+            [[ "$(HOME="$home" "$output/elastos-$RELEASE_PLATFORM-glibc" --version 2>&1)" == "elastos $version" ]] \
+              || { echo "the second Runtime does not start as $version" >&2; exit 1; }
+            rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
+          done
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v4
+        with:
+          name: release-glibc-${{ matrix.platform }}-${{ inputs.source_commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glibc-runtime
+          if-no-files-found: error
+          retention-days: 14
+
   linux:
     name: ${{ matrix.platform }} N and N+1
     if: github.repository == 'elastos/elastos-runtime'
-    needs: [admit, apps, engine-llama-arm64, engine-llama-amd64]
+    needs: [admit, apps, engine-llama-arm64, engine-llama-amd64, glibc-runtime]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     permissions:
@@ -558,6 +642,11 @@ jobs:
         with:
           name: ${{ needs.engine-llama-arm64.outputs.artifact }}
           path: ${{ runner.temp }}/llama-arm64-bundle
+      - name: download the Runtime for glibc 2.35
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: release-glibc-${{ matrix.platform }}-${{ inputs.source_commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glibc-runtime
       - name: download Home's compiled apps
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
@@ -589,13 +678,15 @@ jobs:
             [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
             reuse=(--components "$RUNNER_TEMP/release-components")
             [[ "$name" == N ]] || reuse=(--reuse-support "$inputs/N")
+            # Preparation refuses a second Runtime of another source, version or compiler.
+            second=(--glibc-runtime "$RUNNER_TEMP/glibc-runtime/$name")
             # ARM64 Linux (Jetson) and the Mac ship the same admitted guest
             # archive from this run's inputs; x86-64 Linux takes no image.
             image=()
             [[ "$name" != N || "$RELEASE_PLATFORM" != aarch64-linux ]] \
               || image=(--browser-vm-image-cid "$BROWSER_IMAGE_CID" --browser-vm-image-sha256 "$BROWSER_IMAGE_SHA256" --browser-vm-image-size "$BROWSER_IMAGE_SIZE")
             HOME="$RELEASE_ROOT/home" scripts/prepare-release-platform.sh \
-              --version "$version" --output "$inputs/$name" "${reuse[@]}" ${image[@]+"${image[@]}"}
+              --version "$version" --output "$inputs/$name" "${second[@]}" "${reuse[@]}" ${image[@]+"${image[@]}"}
             python3 -I -S scripts/release-platform-input.py verify "$inputs/$name" > /dev/null
             rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
           done
@@ -608,10 +699,21 @@ jobs:
             read -r name version <<< "$build"
             [[ "$(jq -r '[.source.commit, .source.tree, .platform, .version] | join(" ")' "$inputs/$name/platform-input.json")" \
               == "$SOURCE_COMMIT $SOURCE_TREE $RELEASE_PLATFORM $version" ]]
-            [[ "$(HOME="$RELEASE_ROOT/home" "$inputs/$name/artifacts/elastos-$RELEASE_PLATFORM" --version 2>&1)" == "elastos $version" ]]
+            # Both Runtimes start here; the second one was linked with an older C library than this host has.
+            for program in "elastos-$RELEASE_PLATFORM" "elastos-$RELEASE_PLATFORM-glibc"; do
+              [[ "$(HOME="$RELEASE_ROOT/home" "$inputs/$name/artifacts/$program" --version 2>&1)" == "elastos $version" ]]
+            done
           done
           [[ "$(git rev-parse HEAD)/$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_COMMIT/$SOURCE_TREE" ]]
           [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+      - name: install both Runtimes with this source's installer
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # This system gets the second Runtime, --static the first one, and the installer changes back.
+          python3 scripts/linux-runtimes-install-journey.py \
+            --static "$RELEASE_ROOT/inputs/N/artifacts/elastos-$RELEASE_PLATFORM" \
+            --glibc "$RELEASE_ROOT/inputs/N/artifacts/elastos-$RELEASE_PLATFORM-glibc"
       - name: verify Jetson release compatibility
         if: matrix.platform == 'aarch64-linux'
         run: |

@@ -1,18 +1,48 @@
 {
   "schema": "elastos.capsule/v1",
   "name": "gba-emulator",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Play GBA games",
   "role": "viewer",
   "window_policy": "hybrid",
   "type": "wasm",
-  "runtime_abi": "elastos.runtime-projection/v1",
-  "bus_contract": "elastos.runtime-projection/v1",
-  "execution": "web-projection",
-  "projections": ["web", "facts", "affordances", "gates"],
+  "runtime_abi": "elastos.component/v1",
+  "execution": "component",
   "author": "elastos",
-  "entrypoint": "browser/index.html",
-  "icon": "browser/icons",
+  "entrypoint": "gba-emulator.component.wasm",
+  "icon": "icons",
+  "wit_interfaces": {
+    "elastos:core@0.1": "0debcb613a5885b67cdd6cfc38dc176b7322cad5d199e2d044089d5fb5bfe8b5",
+    "elastos:ui@0.3": "29779ab894ee0abd256fa24571644732544955b918634d14a849470e37c0468c"
+  },
+  "asks": [
+    {
+      "resource": "localhost://launch/opened",
+      "actions": [
+        "read"
+      ]
+    },
+    {
+      "resource": "localhost://launch/saved/*",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://Users/self/.AppData/LocalHost/GBA/*",
+      "actions": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "resource": "localhost://Users/self/*",
+      "actions": [
+        "read"
+      ]
+    }
+  ],
   "interfaces": [
     {
       "id": "elastos.gba.emulator",
@@ -21,7 +51,7 @@
       "methods": [
         {
           "id": "game.open",
-          "description": "Open a compatible GBA game",
+          "description": "Start the game Home supplies. The player can replace saved progress on this Home. Opening is free and sends nothing to others.",
           "risk": "launch",
           "approval": "runtime_policy",
           "audit": "event",
@@ -30,31 +60,85 @@
           "input_schema": {
             "schema": "elastos.gba.rom-open/v1",
             "accepts": [
-              {
-                "kind": "content_capsule",
-                "role": "content",
-                "type": "data",
-                "viewer": "gba-emulator"
-              },
+              {"kind": "content_capsule", "role": "content", "type": "data", "viewer": "gba-emulator"},
               {
                 "kind": "file",
                 "extensions": [".gba"],
                 "mime": ["application/x-gba-rom", "application/octet-stream"]
               }
-            ]
-          }
+            ],
+            "type": "object",
+            "properties": {
+              "game": {
+                "type": "object",
+                "properties": {
+                  "id": {"type": "string"},
+                  "name": {"type": "string"},
+                  "about": {"type": "string"},
+                  "saves": {"type": ["string", "null"]},
+                  "file": {
+                    "type": "object",
+                    "properties": {
+                      "grant": {"type": "string"},
+                      "resource": {"type": "string"},
+                      "name": {"type": "string"},
+                      "size": {"type": "integer", "minimum": 1, "maximum": 67108864},
+                      "sha256": {"type": ["string", "null"]}
+                    },
+                    "required": ["size"],
+                    "anyOf": [{"required": ["grant"]}, {"required": ["resource"]}],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["file"],
+                "additionalProperties": false
+              },
+              "games": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "about": {"type": "string"},
+                    "saves": {"type": ["string", "null"]},
+                    "file": {
+                      "type": ["object", "null"],
+                      "properties": {
+                        "grant": {"type": "string"},
+                        "resource": {"type": "string"},
+                        "name": {"type": "string"},
+                        "size": {"type": "integer", "minimum": 1, "maximum": 67108864},
+                        "sha256": {"type": ["string", "null"]}
+                      },
+                      "required": ["size"],
+                      "anyOf": [{"required": ["grant"]}, {"required": ["resource"]}],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [],
+                  "additionalProperties": false
+                }
+              },
+              "more": {"type": "integer", "minimum": 0},
+              "now": {
+                "type": ["object", "null"],
+                "properties": {"unix_ms": {"type": "number"}, "minutes_east": {"type": "integer"}},
+                "required": ["unix_ms", "minutes_east"],
+                "additionalProperties": false
+              },
+              "problem": {"type": ["string", "null"]}
+            },
+            "required": ["game"],
+            "additionalProperties": false
+          },
+          "output_schema": {"type": "null"}
         }
       ]
     }
   ],
-  "permissions": {
-    "storage": ["localhost://Users/self/.AppData/LocalHost/GBA/*"]
-  },
-  "requires": [
-    { "name": "object-provider", "kind": "capsule" }
-  ],
   "resources": {
-    "memory_mb": 192,
+    "memory_mb": 128,
     "gpu": false
   }
 }

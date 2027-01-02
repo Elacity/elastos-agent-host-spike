@@ -99,6 +99,11 @@ assert_contains() {
     fi
 }
 
+# The page's script with its English sentences in it, which stand in words/ (docs/WORDS.md).
+in_english() {
+    node --input-type=module -e 'import { readFileSync } from "node:fs"; const { spoken } = await import(process.argv[2]); process.stdout.write(spoken(readFileSync(0, "utf8")));' in_english "$SCRIPT_DIR/words.mjs"
+}
+
 assert_not_contains() {
     local label="$1"
     local text="$2"
@@ -122,8 +127,8 @@ verify_public_library_assets() {
     local state_js
     shell="$(get "/apps/library/")"
     library_css="$(get "/apps/library/library.css")"
-    app_js="$(get "/apps/library/src/app.js")"
-    api_js="$(get "/apps/library/src/api.js")"
+    app_js="$(get "/apps/library/src/app.js" | in_english)"
+    api_js="$(get "/apps/library/src/api.js" | in_english)"
     actions_js="$(get "/apps/library/src/actions.js")"
     events_js="$(get "/apps/library/src/events.js")"
     render_js="$(get "/apps/library/src/render.js")"

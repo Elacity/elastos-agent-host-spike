@@ -1,0 +1,15 @@
+{
+  "schema": "elastos.webspace/v1",
+  "name": "@NAME@",
+  "title": "@TITLE@",
+  "about": "Say in one line what people do here.",
+  "places": [
+    {
+      "name": "files",
+      "kind": "folder",
+      "title": "Files",
+      "rules": "Each member may have ten things here."
+    },
+    { "name": "talk", "kind": "channel", "title": "Talk" }
+  ]
+}

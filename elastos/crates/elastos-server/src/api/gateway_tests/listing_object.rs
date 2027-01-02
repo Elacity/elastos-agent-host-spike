@@ -125,6 +125,8 @@ pub(super) struct ListingChainFixture {
     pub(super) transaction_unseen: bool,
     /// Every transaction receipt reads as mined and reverted (`status` 0x0).
     pub(super) revert_receipt: bool,
+    /// The payment that another wallet sent, as the chain has it.
+    pub(super) sent_elsewhere: Option<Value>,
     /// The chain refuses every payment and knows none of them.
     pub(super) refuses_payments: bool,
     /// How many payments the buyer's address had made, long before the head.
@@ -165,14 +167,113 @@ pub(super) struct ListingChainFixture {
     /// This op is recorded and then never answered, the way a stalled RPC
     /// leaves a read hanging.
     pub(super) never_answers: Option<&'static str>,
+    /// The next one of this op waits until somebody lets it go on.
+    pub(super) waits_once: Option<(&'static str, Arc<tokio::sync::Notify>)>,
     /// What `balance` answers, when not the shared mock's one coin.
     pub(super) balance: Option<&'static str>,
+    pub(super) funds_balance: Option<&'static str>,
+    /// An explicit null means Base could not quote the fee.
+    pub(super) data_fee: Option<Value>,
     /// The purchase plan has the market's own instructions, as the chain
     /// provider writes them, and not the stand-ins for them.
     pub(super) real_instructions: bool,
     /// This Home has the settings to check who holds an item on Base.
     pub(super) checks_rights: bool,
+    /// What the chain says about the passes that this Home makes. `None`
+    /// delegates to `MockChainProvider`.
+    pub(super) sells: Option<PassSaleFixture>,
+    /// The settings list no currencies, so the chain's own coin is the one there is.
+    pub(super) only_native: bool,
+    /// The chain helper takes the chain that Home has saved.
+    pub(super) takes_saved_chain: bool,
     pub(super) requests: Vec<Value>,
+}
+
+/// The chain of a maker who puts the pass of an app up for sale.
+#[derive(Default)]
+pub(super) struct PassSaleFixture {
+    /// The code that the receipt read refuses with, or no code: the item is there.
+    pub(super) receipt_refusal: Option<&'static str>,
+    /// The same for the read that writes the instruction.
+    pub(super) instruction_refusal: Option<&'static str>,
+    /// Fields of the receipt that differ from what was asked for.
+    pub(super) made: Value,
+    /// Fields of the instruction that differ from what was asked for.
+    pub(super) instruction: Value,
+}
+
+pub(super) const PASS_TOKEN_ID: &str = "0x1f";
+
+/// `mint(string,uint16,bytes,bytes)` as the chain provider writes it, with the
+/// parts that Wallet reads.
+pub(super) fn pass_sale_data(request: &Value) -> String {
+    let word = |hex: &str| format!("{:0>64}", hex.trim_start_matches("0x"));
+    let number = |number: usize| format!("{number:064x}");
+    let text = |key: &str| request[key].as_str().unwrap_or_default();
+    let bytes = |hex: String| {
+        let length = hex.len() / 2;
+        let padding = "0".repeat((64 - hex.len() % 64) % 64);
+        format!("{}{hex}{padding}", number(length))
+    };
+    let uri = bytes(hex::encode(format!("{}/metadata.json", text("token_uri"))));
+    let how = bytes(word(text("content_access_id")));
+    let sale = [text("copies"), text("price"), text("pay_token")].map(word);
+    let sale = bytes(sale.concat());
+    let second = 128 + uri.len() / 2;
+    let third = second + how.len() / 2;
+    let head = [128, 1, second, third].map(number).concat();
+    format!("0x47cbeeb4{head}{uri}{how}{sale}")
+}
+
+impl PassSaleFixture {
+    fn answer(&self, request: &Value) -> Option<Value> {
+        let changed = |mut answer: Value, other: &Value| {
+            for (field, value) in other.as_object().into_iter().flatten() {
+                answer[field] = value.clone();
+            }
+            json!({"status": "ok", "data": answer})
+        };
+        match request["op"].as_str()? {
+            "resolve_protected_content_creator_mint" => {
+                if let Some(code) = self.instruction_refusal {
+                    return Some(listing_stub_error(code));
+                }
+                let answer = json!({
+                    "schema": "elastos.chain.protected-content-creator-mint/v1",
+                    "network": "base-mainnet",
+                    "chain_namespace": "eip155:8453",
+                    "function": "mint(string,uint16,bytes,bytes)",
+                    "ledger": request["ledger"],
+                    "pay_token": request["pay_token"],
+                    "pay_token_decimals": 6,
+                    "to": request["ledger"],
+                    "data": pass_sale_data(request),
+                    "value": "0x0",
+                    "content_access_id": request["content_access_id"],
+                    "op_type_code": request["op_type_code"],
+                    "signed": false,
+                });
+                Some(changed(answer, &self.instruction))
+            }
+            "resolve_protected_content_mint_receipt" => {
+                if let Some(code) = self.receipt_refusal {
+                    return Some(listing_stub_error(code));
+                }
+                let answer = json!({
+                    "schema": "elastos.chain.protected-content-mint-receipt/v1",
+                    "network": request["network"],
+                    "chain_id": 8453,
+                    "token_id": PASS_TOKEN_ID,
+                    "operative": LISTING_OPERATIVE,
+                    "quantity": "0x64",
+                    "price": "0x4c4b40",
+                    "pay_token": LISTING_PAY_TOKEN,
+                });
+                Some(changed(answer, &self.made))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ListingChainFixture {
@@ -365,6 +466,14 @@ impl Provider for ListingChainStub {
         if hangs {
             std::future::pending::<()>().await;
         }
+        let waits = {
+            let mut fixture = self.0.lock().unwrap();
+            let op = request["op"].as_str();
+            fixture.waits_once.take_if(|(it, _)| op == Some(*it))
+        };
+        if let Some((_, goes_on)) = waits {
+            goes_on.notified().await;
+        }
         // Everything a Wallet effect needs from the chain (gas, nonce,
         // broadcast, receipt) is the shared mock's; this stub owns only what
         // the market itself says.
@@ -373,8 +482,17 @@ impl Provider for ListingChainStub {
             None => {
                 let mut answer = MockChainProvider.send_raw(request).await?;
                 if request.get("op").and_then(Value::as_str) == Some("prepare_transaction") {
-                    if let Some(nonce) = self.0.lock().unwrap().next_transaction_nonce {
+                    let fixture = self.0.lock().unwrap();
+                    if let Some(nonce) = fixture.next_transaction_nonce {
                         answer["data"]["nonce"] = json!(format!("0x{nonce:x}"));
+                    }
+                    if request["with_funds"] == true {
+                        if let Some(balance) = fixture.funds_balance {
+                            answer["data"]["funds"]["balance"] = json!(balance);
+                        }
+                        if let Some(fee) = &fixture.data_fee {
+                            answer["data"]["funds"]["data_fee"] = fee.clone();
+                        }
                     }
                 }
                 Ok(answer)
@@ -401,7 +519,15 @@ impl ListingChainStub {
                 .unwrap_or_default()
                 .to_string()
         };
+        if let Some(answer) = fixture.sells.as_ref().and_then(|it| it.answer(request)) {
+            return Some(answer);
+        }
         Some(match request.get("op").and_then(Value::as_str) {
+            Some("use_saved_chain") if fixture.takes_saved_chain => {
+                fixture.checks_rights = true;
+                json!({ "status": "ok" })
+            }
+            Some("use_saved_chain") => listing_stub_error("chain_not_in_use"),
             Some("networks") if fixture.checks_rights => json!({
                 "status": "ok",
                 "data": { "networks": [{
@@ -425,6 +551,21 @@ impl ListingChainStub {
             Some("resolve_protected_content_purchase") => fixture.purchase_answer(request),
             Some("prepare_transaction") if fixture.prepare_unavailable => {
                 listing_stub_error("upstream_rpc_error")
+            }
+            Some("transaction")
+                if fixture
+                    .sent_elsewhere
+                    .as_ref()
+                    .is_some_and(|sent| sent["hash"] == request["hash"]) =>
+            {
+                json!({
+                    "status": "ok",
+                    "data": {
+                        "network": text("network"),
+                        "hash": text("hash"),
+                        "transaction": fixture.sent_elsewhere,
+                    }
+                })
             }
             Some("receipt" | "transaction") if fixture.transaction_unseen => json!({
                 "status": "ok",
@@ -510,7 +651,11 @@ impl ListingChainStub {
                     "schema": "elastos.chain.protected-content-creator-mint-source/v1",
                     "network": "base-mainnet",
                     "chain_namespace": "eip155:8453",
-                    "pay_tokens": [{ "symbol": "USDC", "address": LISTING_PAY_TOKEN, "decimals": 6 }],
+                    "pay_tokens": if fixture.only_native {
+                        json!([{ "symbol": "native", "address": LISTING_NATIVE_PAY_TOKEN, "decimals": 18 }])
+                    } else {
+                        json!([{ "symbol": "USDC", "address": LISTING_PAY_TOKEN, "decimals": 6 }])
+                    },
                     "abi": "elacity_mint_v1",
                     "function": "mint(string,uint16,bytes,bytes)"
                 }
@@ -1438,6 +1583,58 @@ async fn an_entitled_market_card_does_not_wait_for_sale_offers() {
     assert_eq!(answer, json!({ "code": "unavailable" }));
 }
 
+/// A card that can say Buy shows no offers, so the chain is not asked for them.
+/// One whose access the chain could not tell shows this answer to whoever
+/// presses View, and gets them.
+#[tokio::test]
+async fn a_market_card_that_says_buy_does_not_ask_the_chain_for_offers() {
+    let env = ListingEnv::new(
+        chain_with_item(LISTING_FOLDER, LISTING_KID),
+        content_with(
+            LISTING_FOLDER,
+            "metadata.json",
+            &elastos_v1_metadata(LISTING_KID),
+        ),
+    )
+    .await;
+    let asked = |op: &str| {
+        let chain = env.chain.lock().unwrap();
+        chain.requests.iter().filter(|r| r["op"] == op).count()
+    };
+    let mut card = item_start();
+    card["card_access"] = json!(true);
+    card["without_offers"] = json!(true);
+    let (status, answer) = env.post(card.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["schema"], "elastos.marketplace.card-no-access/v1");
+    assert_eq!(answer["access_state"], "available");
+    assert!(answer["access_subject"].is_string());
+    assert!(answer.get("offers").is_none() && answer.get("source").is_none());
+    assert_eq!(asked("resolve_protected_content_item_offers"), 0);
+
+    env.chain.lock().unwrap().access_unanswered = true;
+    let (status, answer) = env.post(card.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["schema"], "elastos.marketplace.listing/v1");
+    assert_eq!(answer["access_unknown"], true);
+    assert_eq!(answer["offers"].as_array().unwrap().len(), 2);
+    assert_eq!(asked("resolve_protected_content_item_offers"), 1);
+
+    env.chain.lock().unwrap().access_unanswered = false;
+    let accounts = std::mem::take(&mut *env.wallet.accounts.lock().await);
+    let (status, answer) = env.post(card.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["schema"], "elastos.marketplace.card-no-access/v1");
+    assert_eq!(answer["access_unknown"], true);
+    assert!(answer.get("access_subject").is_none());
+    assert_eq!(asked("resolve_protected_content_item_offers"), 1);
+
+    *env.wallet.accounts.lock().await = accounts;
+    card["card_access"] = json!(false);
+    let (status, answer) = env.post(card).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_entitled_market_card_uses_item_rights_when_metadata_holders_refuse() {
     let mut chain = chain_with_item(LISTING_FOLDER, LISTING_KID);
@@ -1967,8 +2164,7 @@ async fn listing_object_caps_the_shared_document_read() {
 }
 
 /// DEMO-ISSUES B: the creator's Share link names the listing package folder,
-/// which holds `listing.json` and no `metadata.json`. Live (Home-6,
-/// 2026-11-16T17:45:14Z, mint 44fe1c5a, old build ce0339465) the holder's
+/// which holds `listing.json` and no `metadata.json`. In an installed Home the holder's
 /// Kubo answered "no link named" as a bare 500, its Carrier answer was
 /// reduced to `ticket[0] invoke failed` and the read was classed
 /// `carrier_fetch_in_transit`, so the link ended in "The market couldn't be
@@ -3289,7 +3485,7 @@ async fn listing_object_writes_the_capsule_parser_variants_fixture() {
     variants.insert("unknown".into(), parser_fixture_object(object));
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../capsules/marketplace/browser/src/fixtures/market-listing-variants.json");
+        .join("../../../scripts/fixtures/former-pages/marketplace/browser/src/fixtures/market-listing-variants.json");
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(variants)).unwrap();
     bytes.push(b'\n');
     std::fs::write(&path, bytes).unwrap();
@@ -3312,7 +3508,7 @@ async fn listing_object_writes_the_capsule_parser_fixture() {
     let (status, object) = env.post(item_start()).await;
     assert_eq!(status, StatusCode::OK, "{object}");
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../capsules/marketplace/browser/src/fixtures/market-listing.json");
+        .join("../../../scripts/fixtures/former-pages/marketplace/browser/src/fixtures/market-listing.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut bytes = serde_json::to_vec_pretty(&parser_fixture_object(object)).unwrap();
     bytes.push(b'\n');

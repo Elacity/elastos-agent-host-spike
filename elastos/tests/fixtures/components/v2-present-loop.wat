@@ -1,7 +1,7 @@
 ;; Pending events read, then a counted loop of ui.present.
 ;; Each present is one image block, so the host call waits inside present.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -18,7 +18,7 @@
     (export "event" (type (eq $event)))))
   (alias export $types "bus-error" (type $error))
   (alias export $types "event" (type $event))
-  (import "elastos:bus/ui@2.0.0" (instance $ui
+  (import "elastos:ui/ui@0.2.0" (instance $ui
     (type $span-record (variant
       (case "plain" string) (case "strong" string)
       (case "emphasis" string) (case "code" string)))
@@ -183,4 +183,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

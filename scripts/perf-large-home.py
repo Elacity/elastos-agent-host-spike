@@ -67,10 +67,8 @@ def notices(count):
 
 class Browser:
     def __init__(self, home, slow):
-        import v3home
-        gate = v3home.script("perf-gate")
         self.log = (home.folder / "browser.log").open("ab")
-        self.program = subprocess.Popen([gate.node(), str(Path(__file__).with_name("perf-large-home.mjs")), str(slow)],
+        self.program = subprocess.Popen([os.environ["V3_NODE"], str(Path(__file__).with_name("perf-large-home.mjs")), str(slow)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True,
                                         env=dict(os.environ, HOME=os.environ["V3_REAL_HOME"]))
 
@@ -114,7 +112,11 @@ def main():
     import run
     import v3home
     gate = v3home.script("perf-gate")
-    pages, _ = gate.standard_parts()
+    gate.find_browser(run)
+    pages, _ = gate.standard_parts(old_pages=True)
+    if missing := parts - set(pages):
+        raise SystemExit(f"{', '.join(sorted(missing))}: a sealed app without a page now, and this tool drives pages only. "
+                         "Name the others with --only.")
     v3home.PAGES = tuple(pages)
     rows, folder = {}, work / "home"
     folder.mkdir(mode=0o700)

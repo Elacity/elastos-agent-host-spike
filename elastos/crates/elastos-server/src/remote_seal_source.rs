@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use crate::crypto::DomainSigner;
 use elastos_protected_content_contracts::{
     CanonicalContract, ClearLayoutV1, ClearPartIndexV1, Digest32, MintPieceAadV1, MintRequestV1,
     RecipientPublicKeyBytesV1, RuntimeOperationIssuerKeyV1, SignedMintRequestV1,
@@ -28,7 +28,7 @@ pub fn prepare_remote_object_mint(
     request_id: Digest32,
     content_type: &str,
     descriptor: &SignedPoolDescriptorAnyV1,
-    device_key: &SigningKey,
+    device_key: &impl DomainSigner,
     local: RemoteSealLocalIdentity<'_>,
     now: u64,
 ) -> anyhow::Result<RuntimeMintIntent> {
@@ -57,11 +57,11 @@ pub(super) fn prepare_remote_mint(
     intent: RuntimeMintIntent,
     clear_layout: ClearLayoutV1,
     descriptor: &SignedPoolDescriptorAnyV1,
-    device_key: &SigningKey,
+    device_key: &impl DomainSigner,
     local: RemoteSealLocalIdentity<'_>,
     now: u64,
 ) -> anyhow::Result<RuntimeMintIntent> {
-    let minter = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())?;
+    let minter = RuntimeOperationIssuerKeyV1::new(device_key.public_key())?;
     if let Some(recorded) = intent.remote_seal_request() {
         let request = recorded.request().statement();
         anyhow::ensure!(
@@ -86,7 +86,7 @@ pub(super) fn prepare_remote_mint(
             .saturating_add(SEAL_SESSION_GRACE_SECS)
             .min(descriptor.expires_at()),
     };
-    let signature = device_key.sign(&request.canonical_bytes()?).to_bytes();
+    let signature = device_key.sign_statement(&request.canonical_bytes()?)?;
     let request = SignedMintRequestV1::new(request, signature)?;
     Ok(prepare_remote_seal_upload(
         journal,

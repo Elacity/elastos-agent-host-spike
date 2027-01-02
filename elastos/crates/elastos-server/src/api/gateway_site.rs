@@ -740,14 +740,49 @@ async fn signed_release_response(
         .into_response()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum HomeDownload {
+    Page,
+    Listing,
+    Other,
+}
+
+impl HomeDownload {
+    fn for_file(path: &str, bytes: &[u8]) -> Self {
+        if matches!(path, "" | "index.html")
+            && bytes == include_bytes!("../../../../../website/elastos/index.html")
+        {
+            Self::Page
+        } else if path == "downloads/home.js"
+            && bytes.starts_with(b"offer({")
+            && std::str::from_utf8(bytes).is_ok_and(|s| s.contains("\"elastos.home-downloads/v1\""))
+        {
+            Self::Listing
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn permits_home_downloads(response: &Response) -> bool {
+    response.headers().contains_key("x-elastos-site-origin")
+        && response.extensions().get::<HomeDownload>() == Some(&HomeDownload::Page)
+}
+
 pub(super) async fn sandbox_content_response(mut response: Response) -> Response {
     // User content has an opaque origin and keeps its scripts and form controls.
     // Its scripts cannot use the gateway's opaque-app CORS path to read APIs.
+    let content = "sandbox allow-scripts allow-forms allow-popups; connect-src 'none'";
+    // The initiating document needs download permission. Only the site's
+    // shipped Home page gets it, including when served from a published bundle.
+    let policy = if permits_home_downloads(&response) {
+        "sandbox allow-scripts allow-forms allow-popups allow-downloads; connect-src 'none'"
+    } else {
+        content
+    };
     response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "sandbox allow-scripts allow-forms allow-popups; connect-src 'none'",
-        ),
+        HeaderValue::from_static(policy),
     );
     response
 }
@@ -843,7 +878,7 @@ pub(super) async fn serve_public_root(
         Ok(response) => response,
         Err(StatusCode::SERVICE_UNAVAILABLE) => site_not_available(),
         Err(status) if resolved.explicit_binding => (status, "Not found").into_response(),
-        Err(_) => landing_page().await.into_response(),
+        Err(_) => landing_page(&headers).await.into_response(),
     }
 }
 
@@ -965,6 +1000,24 @@ pub(super) async fn serve_public_site_path(
         Err(status) => return (status, "Bad gateway binding").into_response(),
     };
     match serve_site_file(&state, &resolved.target, &path).await {
+        Ok(response)
+            if response.extensions().get::<HomeDownload>() == Some(&HomeDownload::Listing) =>
+        {
+            // The site can change independently of Runtime. Without the list,
+            // the page keeps its Install link instead of offering blocked files.
+            let index = serve_site_file(&state, &resolved.target, "").await;
+            if index.as_ref().is_ok_and(permits_home_downloads) {
+                return response;
+            }
+            tracing::warn!(
+                "Home downloads disabled. Stage and activate the website/elastos directory shipped with this Runtime."
+            );
+            (
+                StatusCode::CONFLICT,
+                say!("server.use_the_install_command_on_the_home_page"),
+            )
+                .into_response()
+        }
         Ok(response) => response,
         Err(StatusCode::SERVICE_UNAVAILABLE) => site_not_available(),
         Err(status) => (status, "Not found").into_response(),
@@ -1014,7 +1067,7 @@ pub(super) async fn serve_cid_root(
     if !is_valid_cid(&cid) {
         return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
     }
-    let Some(reader) = cid_route_admitted(&state, &headers) else {
+    let Some(reader) = cid_route_admitted(&state, &headers, &cid).await else {
         return cid_route_refused();
     };
 
@@ -1107,7 +1160,7 @@ pub(super) async fn serve_ipfs_cid_root(
     if !is_valid_cid(&cid) {
         return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
     }
-    let Some(reader) = cid_route_admitted(&state, &headers) else {
+    let Some(reader) = cid_route_admitted(&state, &headers, &cid).await else {
         return cid_route_refused();
     };
 
@@ -1142,18 +1195,33 @@ enum CidReader {
 /// Home reads its local store over HTTP only for its own signed-in sessions
 /// and apps: it shares files with others over Carrier, with its contacts,
 /// never over open HTTP, so a file that stops being shared is never served
-/// here either. A node that serves publisher content (a seed) keeps its
-/// public CID gateway. A published site is served through its own route.
-fn cid_route_admitted(state: &GatewayState, headers: &HeaderMap) -> Option<CidReader> {
-    if super::gateway_home_token::require_gateway_launch(&state.data_dir, headers).is_ok() {
+/// here either. A file that is here for other people of this Home alone is not
+/// here for this one. What is not here at all is kept from nobody. A node that
+/// serves publisher content (a seed) keeps its public CID gateway. A published
+/// site is served through its own route.
+async fn cid_route_admitted(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    cid: &str,
+) -> Option<CidReader> {
+    let data_dir = &state.data_dir;
+    if let Ok(reader) = super::gateway_home_token::require_gateway_launch(data_dir, headers) {
         // A person's own files wait for the unlock like the rest of Home.
         #[cfg(unix)]
-        if crate::home_key_custody::apps_locked(&state.data_dir) {
+        if crate::home_key_custody::apps_locked(data_dir) {
             return None;
         }
-        return Some(CidReader::App);
+        let look = || crate::library::may_read_here(data_dir, cid, reader.principal_id());
+        let mut may_read = look();
+        if let (Some(false), Some(registry)) = (may_read, &state.provider_registry) {
+            crate::library::forget_what_is_not_here(data_dir, registry, cid).await;
+            may_read = look();
+        }
+        if may_read == Some(true) {
+            return Some(CidReader::App);
+        }
     }
-    crate::carrier::is_trusted_source_runtime(&state.data_dir).then_some(CidReader::Public)
+    crate::carrier::is_trusted_source_runtime(data_dir).then_some(CidReader::Public)
 }
 
 fn cid_route_refused() -> Response {
@@ -1181,6 +1249,7 @@ async fn serve_cid_path_result(
             let ct = content_type(file_path);
             Ok((
                 StatusCode::OK,
+                Extension(HomeDownload::for_file(file_path, &bytes)),
                 [
                     ("content-type", ct),
                     ("cross-origin-resource-policy", CID_CONTENT_CORP),
@@ -1307,6 +1376,7 @@ async fn serve_site_file(
             .unwrap_or("index.html");
         let mut response = (
             StatusCode::OK,
+            Extension(HomeDownload::for_file(requested, &bytes)),
             [("content-type", content_type(path_for_type))],
             bytes,
         )
@@ -1326,7 +1396,7 @@ pub(super) async fn serve_cid_file(
     if !is_valid_cid(&cid) {
         return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
     }
-    let Some(reader) = cid_route_admitted(&state, &headers) else {
+    let Some(reader) = cid_route_admitted(&state, &headers, &cid).await else {
         return cid_route_refused();
     };
     match serve_cid_path_result(&state, &cid, &file_path, reader).await {
@@ -1430,6 +1500,41 @@ pub(in crate::api) fn content_type(path: &str) -> &'static str {
 // CID validation (one-liner, avoids depending on main.rs)
 // ---------------------------------------------------------------------------
 
-fn is_valid_cid(s: &str) -> bool {
+pub(super) fn is_valid_cid(s: &str) -> bool {
     cid::Cid::try_from(s).is_ok()
+}
+
+const LANDING_PAGE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title data-say="server.elastos_home">ElastOS Home</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; box-sizing: border-box; font-family: system-ui, sans-serif; line-height: 1.5; background: #ffffff; color: #1a1a1a; }
+    main { max-width: 32rem; }
+    h1 { font-size: 1.5rem; margin: 0 0 0.5rem; }
+    a { color: #0b57d0; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #121212; color: #ececec; }
+      a { color: #8ab4f8; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 data-say="server.elastos_home">ElastOS Home</h1>
+    <p data-say="server.this_is_an_elastos_home">This is an ElastOS Home. No public website is available here.</p>
+    <p><a href="https://elastos.elacitylabs.com/" data-say="server.about_elastos">About ElastOS</a></p>
+  </main>
+</body>
+</html>
+"#;
+
+async fn landing_page(headers: &HeaderMap) -> Html<String> {
+    let languages = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
+    Html(crate::words::page(LANDING_PAGE_HTML, languages))
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 import { readFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { PHONE_VIEWPORT, setPhoneFormFactor } from "./lib/phone-drawer-assert.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const browserRoot = join(repoRoot, "capsules/inbox/browser");
+const browserRoot = join(repoRoot, "scripts/fixtures/former-pages/inbox/browser");
 const { chromium } = requireProductSmokePlaywright();
 
 function assert(condition, message, details = undefined) {

@@ -9,9 +9,8 @@
 //! ```
 //!
 //! Unknown fields are refused, like manifest parsing. `show` is optional: the
-//! indexes of entries to check for a preview, in this order. The Bus v1
-//! Component ABI has no input argument, so the request is an object at a fixed
-//! path.
+//! indexes of entries to check for a preview, in this order. Each run reads
+//! the request from a fixed path.
 
 use capsule_kit_guest::uri::check_object_uri;
 use serde_json::Value;

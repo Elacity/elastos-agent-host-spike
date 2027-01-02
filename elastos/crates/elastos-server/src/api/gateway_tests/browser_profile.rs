@@ -272,12 +272,94 @@ async fn browser_profile_reset_refuses_native_writer_without_registry_session() 
         let place = disk.strip_prefix(dir.path()).unwrap();
         dir.path().join("browser-profiles").join(place)
     };
-    assert!(acquire_profile_reset(dir.path().to_path_buf(), disk)
-        .await
-        .unwrap()
-        .remove()
-        .await
-        .unwrap());
+    // A program that another test starts just now holds the writer's file for the
+    // moment between its fork and its exec.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let reset = loop {
+        match acquire_profile_reset(dir.path().to_path_buf(), disk.clone()).await {
+            Err(ProfileResetError::Busy) if std::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            taken => break taken.unwrap(),
+        }
+    };
+    assert!(reset.remove().await.unwrap());
+}
+
+/// A person's own file in the folder that Browser uses stays where they put it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_disk_moves_beside_users_without_what_a_person_put_there() {
+    use crate::api::browser_profile_reset::profile_disk;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = "localhost://Users/ada/BrowserProfiles/default/profile.ext4";
+    let old = dir.path().join("Users/ada");
+    let beside = dir.path().join("browser-profiles/Users/ada");
+    std::fs::create_dir_all(profile_test_disk(&old).parent().unwrap()).unwrap();
+    std::fs::write(profile_test_disk(&old), b"sign-ins").unwrap();
+    std::fs::write(old.join("BrowserProfiles/plan.txt"), b"mine").unwrap();
+    // The second time finds what the first one left.
+    for _ in 0..2 {
+        let disk = profile_disk(dir.path(), uri).unwrap();
+        assert_eq!(disk, profile_test_disk(&beside));
+        assert_eq!(std::fs::read(&disk).unwrap(), b"sign-ins");
+        let plan = old.join("BrowserProfiles/plan.txt");
+        assert_eq!(std::fs::read(plan).unwrap(), b"mine");
+        assert!(!beside.join("BrowserProfiles/plan.txt").exists());
+        // Nothing of Browser's stays among theirs, no link and no empty folder.
+        assert!(!old.join("BrowserProfiles/default").exists());
+    }
+
+    // Theirs is there before Browser was ever opened: a file, and an empty folder with the name of Browser's part.
+    let old = dir.path().join("Users/bea");
+    std::fs::create_dir_all(old.join("BrowserProfiles/default")).unwrap();
+    std::fs::write(old.join("BrowserProfiles/plan.txt"), b"mine").unwrap();
+    let disk = profile_disk(dir.path(), &uri.replace("ada", "bea")).unwrap();
+    assert!(old.join("BrowserProfiles/plan.txt").is_file());
+    assert!(old.join("BrowserProfiles/default").is_dir());
+    assert!(!disk.exists() && disk.ancestors().nth(3).unwrap().is_dir());
+
+    // Among Browser's own files too: those go, and theirs stays. The second time finds what the first one left.
+    let old = dir.path().join("Users/fay");
+    let own = old.join("BrowserProfiles/default/plan.txt");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(profile_test_disk(&old), b"fays").unwrap();
+    std::fs::write(own.with_file_name("choice.json"), b"{}").unwrap();
+    std::fs::write(&own, b"mine").unwrap();
+    for _ in 0..2 {
+        let disk = profile_disk(dir.path(), &uri.replace("ada", "fay")).unwrap();
+        assert!(disk.starts_with(dir.path().join("browser-profiles")));
+        assert_eq!(std::fs::read(&disk).unwrap(), b"fays");
+        assert!(disk.with_file_name("choice.json").is_file());
+        assert!(!disk.with_file_name("plan.txt").exists() && !own.is_symlink());
+        assert_eq!(std::fs::read(&own).unwrap(), b"mine");
+        assert!(std::fs::symlink_metadata(profile_test_disk(&old)).is_err());
+    }
+
+    // Their own folder, or a file, with the name of Browser's part stays where it is.
+    for (person, own) in [("dea", "default/plan.txt"), ("eva", "default")] {
+        let own = dir
+            .path()
+            .join("Users")
+            .join(person)
+            .join("BrowserProfiles")
+            .join(own);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, b"mine").unwrap();
+        let disk = profile_disk(dir.path(), &uri.replace("ada", person)).unwrap();
+        assert!(disk.starts_with(dir.path().join("browser-profiles")));
+        assert_eq!(std::fs::read(&own).unwrap(), b"mine", "{person}");
+        assert!(!own.is_symlink() && !disk.parent().unwrap().exists());
+    }
+
+    // With nothing of the person's in it the whole folder moves, as before.
+    let old = dir.path().join("Users/cem");
+    std::fs::create_dir_all(profile_test_disk(&old).parent().unwrap()).unwrap();
+    std::fs::write(profile_test_disk(&old), b"others").unwrap();
+    let disk = profile_disk(dir.path(), &uri.replace("ada", "cem")).unwrap();
+    assert_eq!(std::fs::read(disk).unwrap(), b"others");
+    let link = std::fs::symlink_metadata(old.join("BrowserProfiles")).unwrap();
+    assert!(link.is_symlink());
 }
 
 #[cfg(unix)]
@@ -453,6 +535,9 @@ async fn browser_profile_reset_cancelled_request_keeps_worker_lease_until_unlink
         !disk.exists(),
         "the lease releases only after unlink finishes"
     );
+    // A program that another test starts at this moment holds a copy of the file until it runs. So the lock is given back
+    // and not only closed.
+    assert_eq!(unsafe { libc::flock(waiter.as_raw_fd(), libc::LOCK_UN) }, 0);
     drop(waiter);
     assert!(!acquire_profile_reset(dir.path().to_path_buf(), disk)
         .await

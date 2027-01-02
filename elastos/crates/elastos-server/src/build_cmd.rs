@@ -1,21 +1,21 @@
-//! Build a Bus v2 capsule as a clean bundle or write the legacy component in place.
+//! Build an app as a clean bundle, or write its component in place.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
-};
+use elastos_common::{CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi};
 use elastos_module_record::ModuleDependency;
 #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 use elastos_module_record::MAX_DEPENDENCIES;
 use elastos_server::build_list;
 use sha2::{Digest, Sha256};
 
+mod c_lang;
 mod encode;
 mod hermetic;
 mod modules;
 mod parts;
+mod size;
 #[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
 use modules::module_name;
 use modules::{path_text, scan_forbidden_host_paths, Modules};
@@ -25,29 +25,27 @@ use modules::{path_text, scan_forbidden_host_paths, Modules};
 mod sign;
 mod source_digest;
 
-const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
-const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
 
 #[derive(clap::Args, Default)]
 pub struct BuildOptions {
-    /// Capsule directory
+    #[arg(help = say!("cli.capsule_directory"))]
     #[arg(default_value = ".")]
     pub dir: PathBuf,
 
-    /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
+    #[arg(help = say!("cli.use_a_new_directory_outside_the_capsule_or"))]
     #[arg(long)]
     pub out: Option<PathBuf>,
 
-    /// Print bundle_cid, bundle_dir and component_sha256 as JSON
+    #[arg(help = say!("cli.print_bundle_cid_bundle_dir_and_component"))]
     #[arg(long)]
     pub json: bool,
 
-    /// Build this app again over its earlier build
+    #[arg(help = say!("cli.build_this_app_again_over_its_earlier_build"))]
     #[arg(long)]
     pub replace: bool,
 
-    /// Sign the component and its dependency pins with a 32-byte key file
+    #[arg(help = say!("cli.sign_the_component_and_its_dependency_pins"))]
     #[arg(long)]
     pub sign_key_file: Option<PathBuf>,
 
@@ -59,11 +57,11 @@ pub struct BuildOptions {
     )]
     inline_key: Option<std::ffi::OsString>,
 
-    /// Build offline with a pinned linux/amd64 image in Docker or Podman
+    #[arg(help = say!("cli.build_offline_with_a_pinned_linux_amd64_image"))]
     #[arg(long)]
     pub hermetic: bool,
 
-    /// Vendored dependencies for the offline build (default <DIR>/vendor)
+    #[arg(help = say!("cli.vendored_dependencies_for_the_offline_build"))]
     #[arg(long, requires = "hermetic", value_name = "DIR")]
     pub vendor: Option<PathBuf>,
 
@@ -81,10 +79,16 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
-    let contract = checked_contract(&dir, &manifest)?;
-    let program = build_core(&dir, Path::new(""))?;
-    let component = encode_and_scan(&program.wasm, &contract, &program.forbidden_paths)?;
-    let out = write_component(&dir, entry, &component)?;
+    let contract = checked_packages(&dir, &manifest)?;
+    let mut records = c_lang::Records::default();
+    let program = build_core(&dir, Path::new(""), &mut records)?;
+    let component = encode_and_scan(
+        &program.wasm,
+        &contract,
+        &manifest,
+        &program.forbidden_paths,
+    )?;
+    let out = records.publish(&dir, || write_component(&dir, entry, &component))?;
     println!(
         "{}  {}",
         hex::encode(Sha256::digest(&component)),
@@ -98,14 +102,16 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
 /// first. It is deleted only at the end, and only when it is exactly what an
 /// earlier build and signature of this app made.
 ///
-/// A build locks nothing. Whoever puts a folder at the bundle's name between the
-/// check here and the move may find it under its kept name; it is never deleted.
+/// C builds guard their project record. A folder put at the bundle's name
+/// between the check and the move can end up under its kept name.
+/// The build preserves it.
 fn publish(
     staging: tempfile::TempDir,
     dir: &Path,
     dest: &Path,
     app: &str,
     replace: bool,
+    records: c_lang::Records,
 ) -> anyhow::Result<()> {
     let list = build_list::BuildList::of(app, staging.path())?.prepare(dest)?;
     // The rule from before the build, asked again for what is there now.
@@ -116,18 +122,17 @@ fn publish(
         Ok(_) if !replace => None, // It appeared just now; the move below fails.
         found => found.map(|_| free_name(dest))?.map(Some)?,
     };
-    swap(staging, list, dest, aside.as_deref())?;
+    records.publish(dir, || swap(staging, list, dest, aside.as_deref()))?;
     let Some(aside) = aside else {
         return Ok(());
     };
     if earlier.is_some_and(|earlier| earlier.matches(app, &aside)) {
         std::fs::remove_dir_all(&aside)?;
     } else {
-        eprintln!(
-            "{} was not exactly what the last build made, so nothing in it was deleted. \
-             It is now {}",
-            dest.display(),
-            aside.display()
+        tell_error!(
+            "cli.dest_was_not_exactly_what_the_last_build_made",
+            dest = dest.display(),
+            aside = aside.display()
         );
     }
     Ok(())
@@ -178,10 +183,18 @@ fn put_back(new: &Path, aside: Option<&Path>, dest: &Path, error: std::io::Error
         Some(aside) if std::fs::rename(aside, dest).is_err() => aside,
         _ => dest,
     };
-    let mut said = format!("cannot put the new build at {}: {error}.", dest.display());
+    let mut said = format!(
+        say!("cli.cannot_put_the_new_build_at_dest_error"),
+        dest = dest.display(),
+        error = error
+    );
     for (what, place) in [("earlier", earlier), ("new", new)] {
         if place.exists() {
-            said += &format!(" The {what} one is at {}.", place.display());
+            said += &format!(
+                say!("cli.the_what_one_is_at_place"),
+                what = what,
+                place = place.display()
+            );
         }
     }
     anyhow::anyhow!(said)
@@ -190,7 +203,7 @@ fn put_back(new: &Path, aside: Option<&Path>, dest: &Path, error: std::io::Error
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     anyhow::ensure!(
         options.inline_key.is_none(),
-        "pass the signing key in a file with --sign-key-file"
+        say!("cli.pass_the_signing_key_in_a_file_with_sign_key")
     );
     let image = if options.hermetic {
         let image = hermetic::builder_image(options.builder_image)?;
@@ -206,11 +219,11 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     let dir = options.dir.canonicalize()?;
     let out = options.out.unwrap_or_else(|| dir.join("dist/bundle"));
     if options.json && out.to_str().is_none() {
-        anyhow::bail!("JSON output requires a UTF-8 bundle path");
+        anyhow::bail!(say!("cli.json_output_requires_a_utf_8_bundle_path"));
     }
     // First, because an app with an older interface is refused right after it.
     if let Some(hint) = elastos_server::app_library::renewal_hint(&dir)? {
-        eprintln!("{hint}");
+        eprintln!("{}", elastos_server::words::again(hint));
     }
     let (manifest, bytes) = checked_entry(&dir)?;
     // Check before Cargo and again at assembly in case the path changed.
@@ -224,11 +237,24 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         parts::check_module(bytes).map_err(|error| error.context(format!("the part {name}")))?;
     }
     let parts = parts::names(&dir)?;
+    for part in manifest.part_makers.keys() {
+        anyhow::ensure!(
+            modules.contains_key(part) || parts.contains(part),
+            say!("server.app_part_missing"),
+            part = part
+        );
+    }
+    if image.is_some() {
+        refuse_c_in_the_builder(&dir, &parts)?;
+    }
     if let Some(name) = parts.iter().find(|name| modules.contains_key(*name)) {
-        anyhow::bail!("the part {name} is in parts/ and in modules/; keep one of them");
+        anyhow::bail!(
+            say!("cli.the_part_name_is_in_parts_and_in_modules_keep"),
+            name = name
+        );
     }
     let key = options.sign_key_file.as_deref();
-    let mut seed = key.map(sign::read_seed_file).transpose()?;
+    let mut seed = key.map(parts::seed_in).transpose()?;
     let entry = Path::new(&manifest.entrypoint);
     let scratch;
     let mut inputs = dir.clone();
@@ -250,30 +276,46 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
             "parts/ changed during staging"
         );
         let (dir, vendor) = (dir.clone(), options.vendor);
-        Box::new(move |krate| {
+        Box::new(move |krate, _| {
             hermetic::run_hermetic_cargo(&dir, &root, vendor.as_deref(), &image, krate)
         })
     } else {
         let dir = dir.clone();
-        Box::new(move |krate| build_core(&dir, krate))
+        Box::new(move |krate, records| build_core(&dir, krate, records))
     };
-    let contract = checked_contract(&inputs, &manifest)?;
+    let contract = checked_packages(&inputs, &manifest)?;
+    let compiled = parts.clone();
+    let mut records = c_lang::Records::default();
     for name in parts {
         // A part that does not compile is named too.
-        let part = core(&Path::new("parts").join(&name)).and_then(parts::check);
+        let part = core(&Path::new("parts").join(&name), &mut records).and_then(parts::check);
         let part = part.map_err(|error| error.context(format!("the part {name}")))?;
         modules.insert(name, part);
     }
     modules::check_sizes(&modules)?;
-    let program = core(Path::new(""))?;
+    let program = core(Path::new(""), &mut records)?;
     modules::check_paths(&modules, &program.forbidden_paths)?;
-    let mut component = encode_and_scan(&program.wasm, &contract, &program.forbidden_paths)?;
+    let mut component = encode_and_scan(
+        &program.wasm,
+        &contract,
+        &manifest,
+        &program.forbidden_paths,
+    )?;
     if seed.is_none() && !modules.is_empty() {
         // Home installs parts only under a signed record inside the app.
         seed = Some(parts::own_seed()?);
-        eprintln!("Signed the app together with its parts, with your own key.");
+        tell_error!("cli.signed_the_app_together_with_its_parts_with");
     }
     if let Some(seed) = seed {
+        // The parts first: the app's record pins them with their signatures.
+        for (name, part) in modules
+            .iter_mut()
+            .filter(|(name, _)| compiled.contains(name))
+        {
+            *part = parts::sign_own(&seed, name, part)?;
+        }
+        parts::check_signatures(&seed, &modules, &manifest.part_makers)?;
+        modules::check_sizes(&modules)?;
         let deps: Vec<_> = modules
             .iter()
             .map(|(name, bytes)| ModuleDependency { name, bytes })
@@ -287,6 +329,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         inputs: &inputs,
         component: &component,
         modules: &modules,
+        records,
     };
     let cid = assemble_clean_bundle(&dir, &manifest, &bytes, built, &out, options.replace)?;
     if options.json {
@@ -303,53 +346,50 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         }
         println!("{receipt}");
     } else {
-        println!("bundle_cid: {cid}\nbundle_dir: {}", out.display());
+        tell!(
+            "cli.bundle_cid_cid_bundle_dir_out",
+            cid = cid,
+            out = out.display()
+        );
     }
     Ok(())
 }
 
-fn check_legacy_wit(dir: &Path) -> anyhow::Result<()> {
-    // One byte past the embedded contract is enough to tell a longer file
-    // from a match, and the read stops there.
-    // A missing file is a contract mismatch. Permission errors and other I/O
-    // failures stay visible; masking them would hide a file the build could
-    // not read.
-    match read_wit(&dir.join(WIT_FILE), BUS_V2_WIT.len()) {
-        Ok(bytes) if bytes.as_slice() == BUS_V2_WIT => {}
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-        Ok(_) | Err(_) => {
-            anyhow::bail!(
-                "{WIT_FILE} does not match the embedded Bus v2 WIT; \
-                 if you did not edit it, run elastos capsule renew"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The contract this app is built for: its pinned packages, or the whole bus.
-/// Each interface file in the folder must be the published one.
-fn checked_contract(dir: &Path, manifest: &CapsuleManifest) -> anyhow::Result<String> {
+/// The packages this app is built for, joined by `+`. Each interface file in
+/// the folder must be the published one.
+fn checked_packages(dir: &Path, manifest: &CapsuleManifest) -> anyhow::Result<String> {
     let mut pins = Vec::new();
     for id in manifest.wit_interfaces.keys() {
         let pkg = elastos_common::pinned_wit_package(id).expect("validated pin");
         let path = pkg.project_path();
-        let bytes = read_wit(&dir.join(&path), pkg.wit_bytes.len())
-            .map_err(|e| anyhow::anyhow!("Cannot read {path} for {id} ({})", e.kind()))?;
+        // A missing file is one answer. Permission errors and other I/O
+        // failures stay visible: the build could not read the file.
+        let bytes = read_wit(&dir.join(&path), pkg.wit_bytes.len()).map_err(|error| {
+            let why = match error.kind() {
+                kind @ std::io::ErrorKind::NotFound => kind.to_string(),
+                _ => error.to_string(),
+            };
+            anyhow::anyhow!(
+                say!("cli.cannot_read_path_for_id_kind"),
+                path = path,
+                id = id,
+                kind = why
+            )
+        })?;
         if bytes != pkg.wit_bytes {
-            anyhow::bail!("{path} does not match {id}");
+            anyhow::bail!(
+                say!("cli.path_does_not_match_id_if_you_did_not_edit_it"),
+                path = path,
+                id = id
+            );
         }
         pins.push(id.as_str());
-    }
-    if pins.is_empty() {
-        check_legacy_wit(dir)?;
-        pins.push(ELASTOS_BUS_V2_CONTRACT);
     }
     Ok(pins.join("+"))
 }
 
 /// Compiles the crate at a path inside the project, here or in the pinned builder.
-type CompileCrate = dyn Fn(&Path) -> anyhow::Result<Core>;
+type CompileCrate = dyn Fn(&Path, &mut c_lang::Records) -> anyhow::Result<Core>;
 
 /// One crate of the project, compiled to a core module.
 struct Core {
@@ -358,8 +398,24 @@ struct Core {
     forbidden_paths: Vec<String>,
 }
 
+/// The pinned builder has Rust only.
+fn refuse_c_in_the_builder(dir: &Path, parts: &[String]) -> anyhow::Result<()> {
+    let folders = parts.iter().map(|name| dir.join("parts").join(name));
+    for folder in std::iter::once(dir.to_owned()).chain(folders) {
+        anyhow::ensure!(
+            !elastos_server::c_apps::is_c(&folder)?,
+            say!("cli.folder_is_written_in_c_and_the_builder_of"),
+            folder = folder.display()
+        );
+    }
+    Ok(())
+}
+
 /// Compile the crate at `krate` inside the project `dir`; empty is the app itself.
-fn build_core(dir: &Path, krate: &Path) -> anyhow::Result<Core> {
+fn build_core(dir: &Path, krate: &Path, records: &mut c_lang::Records) -> anyhow::Result<Core> {
+    if elastos_server::c_apps::is_c(&dir.join(krate))? {
+        return c_lang::compile(dir, krate, records);
+    }
     let krate = dir.join(krate);
     let cdylib = one_cdylib(&krate)?;
     let scratch = tempfile::tempdir()?;
@@ -398,20 +454,29 @@ fn build_core(dir: &Path, krate: &Path) -> anyhow::Result<Core> {
     })
 }
 
-fn encode_and_scan(core: &[u8], contract: &str, forbidden: &[String]) -> anyhow::Result<Vec<u8>> {
+fn encode_and_scan(
+    core: &[u8],
+    contract: &str,
+    manifest: &CapsuleManifest,
+    forbidden: &[String],
+) -> anyhow::Result<Vec<u8>> {
     // Encoding nests the core, hiding its record from the outer section scan.
     if elastos_module_record::module_record_sections(core)? != 0 {
         return Err(elastos_module_record::ModuleRecordError::DuplicateRecordSection.into());
     }
     let component =
         encode::componentize_core(core, Some(contract)).map_err(name_the_missing_pin)?;
-    // The Runtime's own check, so a build never reports a component that Home would refuse.
-    if contract == ELASTOS_BUS_V2_CONTRACT {
-        elastos_server::validate_component_imports_for_contract(&component, contract)
-            .map_err(anyhow::Error::msg)?;
-    }
+    as_home_checks_it(&component, manifest)?;
     scan_forbidden_host_paths(&component, forbidden)?;
     Ok(component)
+}
+
+/// The Runtime's own check, so a build never reports a component that Home would
+/// refuse. It reads the manifest as Home does: only an app that names a paid
+/// item in `access` may ask for the proof of it.
+fn as_home_checks_it(component: &[u8], manifest: &CapsuleManifest) -> anyhow::Result<()> {
+    elastos_server::validate_component_imports_for_manifest(component, manifest)
+        .map_err(anyhow::Error::msg)
 }
 
 /// An app that uses an interface its manifest does not name: say what to add.
@@ -427,8 +492,10 @@ fn name_the_missing_pin(error: anyhow::Error) -> anyhow::Error {
     };
     let digest = elastos_common::wit_interface_sha256(id).expect("a pinned package");
     anyhow::anyhow!(
-        "{said}. If the app needs it, add this line to wit_interfaces in capsule.json: \
-         \"{id}\": \"{digest}\""
+        say!("cli.said_if_the_app_needs_it_add_this_line_to_wit"),
+        said = said,
+        id = id,
+        digest = digest
     )
 }
 
@@ -575,15 +642,15 @@ fn bundle_place(
     };
     if !replace {
         anyhow::bail!(
-            "bundle directory {} already exists; add --replace to build this app again",
-            out.display()
+            say!("cli.bundle_directory_out_already_exists_add"),
+            out = out.display()
         );
     }
     let built = || build_list::read(&dest).is_some_and(|list| list.matches(app, &dest));
     anyhow::ensure!(
         meta.is_dir() && (dest == dir.join("dist/bundle") || built()),
-        "{} is not what a build of this app made there, so --replace leaves it as it is",
-        out.display()
+        say!("cli.out_is_not_what_a_build_of_this_app_made"),
+        out = out.display()
     );
     Ok((root, relative))
 }
@@ -594,11 +661,12 @@ fn bundle_destination(dir: &Path, out: &Path, app: &str, replace: bool) -> anyho
     Ok(root.join(relative))
 }
 
-/// What one build made, and the tree its icons come from.
+/// What one build made, and the tree its icons and screenshots come from.
 struct Built<'a> {
     inputs: &'a Path,
     component: &'a [u8],
     modules: &'a Modules,
+    records: c_lang::Records,
 }
 
 fn assemble_clean_bundle(
@@ -610,21 +678,13 @@ fn assemble_clean_bundle(
     replace: bool,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
-    use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
+    use elastos_server::marketplace_capsule_publish::{
+        encode_screenshot, SCREENSHOT_BUDGET, SCREENSHOT_SLOTS,
+    };
     use std::io::{Read, Write};
 
     let dest = bundle_destination(dir, out_dir, &manifest.name, replace)?;
-    let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
-    let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
-    for (path, bytes) in [
-        ("capsule.json", manifest_bytes),
-        (&manifest.entrypoint, built.component),
-    ] {
-        left = left
-            .checked_sub(bytes.len() as u64)
-            .context("bundle exceeds byte budget")?;
-        bundle_file(staging.path(), Path::new(path), true)?.write_all(bytes)?;
-    }
+    let mut icons = Vec::new();
     if let Some(icon) = &manifest.icon {
         for size in [32, 64, 128, 256] {
             let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
@@ -632,23 +692,56 @@ fn assemble_clean_bundle(
                 .with_context(|| format!("cannot open icon {}", path.display()))?;
             let meta = file.metadata()?;
             anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
-            left = left
-                .checked_sub(meta.len())
-                .context("bundle exceeds byte budget")?;
-            let mut output = bundle_file(staging.path(), &path, true)?;
-            let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut output)?;
-            anyhow::ensure!(copied == meta.len(), "icon size changed during build");
+            icons.push((path, file, meta.len()));
         }
     }
+    let mut screenshots = Vec::new();
+    let mut left = SCREENSHOT_BUDGET;
+    for index in SCREENSHOT_SLOTS {
+        let path = format!("screenshots/{index}.png");
+        match std::fs::symlink_metadata(built.inputs.join(&path)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            meta => anyhow::ensure!(meta?.is_file(), "{path} is not a regular file"),
+        }
+        let file = bundle_file(built.inputs, Path::new(&path), false)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "{path} is not a regular file");
+        // Three bytes take four characters in the offer. Read one byte past the limit.
+        let mut bytes = Vec::new();
+        file.take((left / 4 * 3 + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        encode_screenshot(index, &bytes, &mut left)?;
+        screenshots.push((path, bytes));
+    }
+    let mut files = vec![("capsule.json".to_owned(), manifest_bytes)];
+    files.extend(
+        screenshots
+            .iter()
+            .map(|(path, bytes)| (path.clone(), bytes.as_slice())),
+    );
+    files.push((manifest.entrypoint.clone(), built.component));
     for (name, bytes) in built.modules {
-        left = left
-            .checked_sub(bytes.len() as u64)
-            .context("bundle exceeds byte budget")?;
-        let path = Path::new("modules").join(format!("{name}.wasm"));
-        bundle_file(staging.path(), &path, true)?.write_all(bytes)?;
+        files.push((format!("modules/{name}.wasm"), bytes));
+    }
+    // Every file is weighed before the first one is written.
+    let weights = files
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.len() as u64));
+    let icon_weights = icons
+        .iter()
+        .map(|(path, _, len)| (path.display().to_string(), *len));
+    size::check(weights.chain(icon_weights).collect())?;
+
+    let staging = tempfile::tempdir_in(dest.parent().unwrap())?;
+    for (path, bytes) in files {
+        bundle_file(staging.path(), Path::new(&path), true)?.write_all(bytes)?;
+    }
+    for (path, file, len) in icons {
+        let mut output = bundle_file(staging.path(), &path, true)?;
+        let copied = std::io::copy(&mut file.take(len + 1), &mut output)?;
+        anyhow::ensure!(copied == len, "icon size changed during build");
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
-    publish(staging, dir, &dest, &manifest.name, replace)?;
+    publish(staging, dir, &dest, &manifest.name, replace, built.records)?;
     Ok(cid)
 }
 
@@ -692,9 +785,20 @@ fn wit_not_file(path: &Path) -> std::io::Error {
     )
 }
 
+/// A paid app before its pass exists.
+const ITEM_MISSING: &str = say!("cli.this_app_has_no_pass_yet_so_nothing_was_built");
+
 fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
-    let bytes = elastos_common::capsule_manifest_file::read(&dir.join("capsule.json"))?;
-    let manifest: CapsuleManifest = serde_json::from_slice(&bytes)?;
+    let bytes = elastos_common::capsule_manifest_file::read(&dir.join("capsule.json")).map_err(
+        |error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::Error::from(error).context(say!("cli.build_in_project_folder"))
+            }
+            _ => error.into(),
+        },
+    )?;
+    let manifest: CapsuleManifest = serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!(say!("cli.fix_capsule_json"), error = error))?;
     if manifest.runtime_abi != Some(CapsuleRuntimeAbi::ElastosComponentV1) {
         anyhow::bail!("manifest runtime_abi must be elastos.component/v1");
     }
@@ -702,13 +806,12 @@ fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
         anyhow::bail!("manifest execution must be component");
     }
     if !manifest.uses_bounded_bus() {
-        anyhow::bail!(
-            "manifest must pin wit_interfaces or name bus_contract {ELASTOS_BUS_V2_CONTRACT}"
-        );
+        // A project of a test version of 3.0 hears what to do.
+        manifest.validate().map_err(anyhow::Error::msg)?;
+        anyhow::bail!(say!("cli.the_manifest_must_name_each_interface_in_wit"));
     }
     let entry = Path::new(&manifest.entrypoint);
-    let outside = !manifest.entrypoint.ends_with(".component.wasm")
-        || entry.is_absolute()
+    let outside = entry.is_absolute()
         || entry
             .components()
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir));
@@ -718,7 +821,22 @@ fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
             manifest.entrypoint
         );
     }
-    manifest.validate().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        manifest.entrypoint.ends_with(".component.wasm"),
+        say!("cli.component_file_name"),
+        entry = format_args!("{:?}", manifest.entrypoint)
+    );
+    manifest.validate().map_err(|why| match why {
+        why if why == elastos_common::ACCESS_PACKAGE_WITHOUT_ITEM => {
+            anyhow::anyhow!("{}", ITEM_MISSING)
+        }
+        why => anyhow::anyhow!(why),
+    })?;
+    // Home's own apps that have not moved yet are not built with this command.
+    let earlier = manifest.form() == elastos_common::Form::Earlier;
+    if manifest.uses_bounded_bus() && earlier {
+        anyhow::bail!(elastos_common::MADE_FOR_A_TEST_VERSION);
+    }
     Ok((manifest, bytes))
 }
 
@@ -1087,9 +1205,7 @@ fn home_folder() -> anyhow::Result<String> {
         Ok(value) => Some(value).filter(|value| !value.is_empty()),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!(
-                "HOME is not UTF-8; refusing to build a capsule that could embed a home path"
-            )
+            anyhow::bail!(say!("cli.home_is_not_utf_8_refusing_to_build_a_capsule"))
         }
     };
     home_folder_with(home, account_home)
@@ -1099,9 +1215,9 @@ fn home_folder_with(
     env_home: Option<String>,
     fallback: impl FnOnce() -> Option<String>,
 ) -> anyhow::Result<String> {
-    env_home.or_else(fallback).ok_or_else(|| {
-        anyhow::anyhow!("HOME is unset; refusing to build a capsule that could embed a home path")
-    })
+    env_home
+        .or_else(fallback)
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.home_is_unset_refusing_to_build_a_capsule")))
 }
 
 fn account_home() -> Option<String> {
@@ -1146,11 +1262,19 @@ fn rustc_sysroot(dir: &Path) -> anyhow::Result<String> {
         .env("RUSTUP_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| anyhow::anyhow!("rustc --print sysroot failed to start: {err}"))?;
+        .map_err(|err| {
+            anyhow::anyhow!(
+                say!("cli.rustc_print_sysroot_failed_to_start_err"),
+                err = err
+            )
+        })?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         let detail = detail.trim();
-        anyhow::bail!("rustc --print sysroot failed: {detail}");
+        anyhow::bail!(
+            say!("cli.rustc_print_sysroot_failed_detail"),
+            detail = detail
+        );
     }
     let sysroot = String::from_utf8(output.stdout)
         .map_err(|_| anyhow::anyhow!("rustc sysroot is not utf-8"))?;
@@ -1181,21 +1305,6 @@ fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
     anyhow::anyhow!("cargo {verb} failed: {detail}")
 }
 
-/// The project as it was before the interface packages: one file, one digest.
-/// The committed test program is built for that interface.
-#[cfg(test)]
-pub(crate) fn pin_whole(dir: &Path) {
-    let file = dir.join("capsule.json");
-    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    m.as_object_mut().unwrap().remove("wit_interfaces");
-    m["bus_contract"] = ELASTOS_BUS_V2_CONTRACT.into();
-    m["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
-    std::fs::write(file, m.to_string()).unwrap();
-    std::fs::remove_dir_all(dir.join("wit")).unwrap();
-    std::fs::create_dir(dir.join("wit")).unwrap();
-    std::fs::write(dir.join(WIT_FILE), BUS_V2_WIT).unwrap();
-}
-
 #[cfg(test)]
 pub(crate) fn pin_core(dir: &Path) {
     let file = dir.join("capsule.json");
@@ -1211,10 +1320,14 @@ pub(crate) fn pin_core(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use elastos_common::test_process::TestCommand as _;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{run, WIT_FILE};
+    use super::run;
+
+    /// An interface file of the generated project.
+    const WIT_FILE: &str = "wit/core-0.1/package.wit";
 
     /// A build reads PATH and HOME, which belong to the whole test program. So
     /// builds take turns, also with the tests that set another HOME.
@@ -1233,8 +1346,66 @@ mod tests {
         // The working folder belongs to every test of this program.
         elastos_server::init::init_bus2_capsule_in(dir.path(), "hello").unwrap();
         let project = dir.path().join("hello");
-        super::pin_whole(&project);
         (dir, project)
+    }
+
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
+    #[test]
+    fn paid_app_project_screenshots_are_in_the_build_receipt() -> anyhow::Result<()> {
+        use base64::Engine;
+        use std::fs;
+        let work = tempfile::tempdir()?;
+        elastos_server::init::init_paid_capsule_in(work.path(), "hello")?;
+        let project = work.path().join("hello").canonicalize()?;
+        // `elastos capsule pass` writes which pass opens the app.
+        let paid = include_str!("../../../tests/fixtures/components/bus-v2-paid/capsule.json");
+        let paid: serde_json::Value = serde_json::from_str(paid)?;
+        let file = project.join("capsule.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        manifest["access"] = paid["access"].clone();
+        fs::write(&file, manifest.to_string())?;
+        let (manifest, bytes) = super::checked_entry(&project)?;
+        let names = "elastos:access@0.1+elastos:core@0.1+elastos:ui@0.2";
+        let component = super::encode::componentize_core(&starter_core(), Some(names))?;
+        let out = project.join("dist/bundle");
+        let build = || {
+            let built = super::Built {
+                inputs: &project,
+                component: &component,
+                modules: &super::Modules::new(),
+                records: Default::default(),
+            };
+            super::assemble_clean_bundle(&project, &manifest, &bytes, built, &out, true)
+        };
+        let before = build()?;
+        let pictures = project.join("screenshots");
+        fs::create_dir(&pictures)?;
+        let png = base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        )?;
+        for index in [1, 3, 4] {
+            fs::write(pictures.join(format!("{index}.png")), &png)?;
+        }
+        let after = build()?;
+        assert_ne!(before, after);
+        assert_eq!(after, elastos_server::stage_cmd::bundle_cid(&out)?);
+        for index in [1, 3] {
+            assert_eq!(fs::read(out.join(format!("screenshots/{index}.png")))?, png);
+        }
+        assert!(!out.join("screenshots/4.png").exists());
+        fs::write(pictures.join("2.png"), b"not a picture")?;
+        assert!(build().is_err());
+        for end in [24, png.len() - 1] {
+            fs::write(pictures.join("2.png"), &png[..end])?;
+            assert!(build().is_err());
+            assert_eq!(after, elastos_server::stage_cmd::bundle_cid(&out)?);
+        }
+        let mut large = png;
+        large.resize(24576, 0);
+        fs::write(pictures.join("2.png"), large)?;
+        assert!(build().is_err());
+        assert_eq!(after, elastos_server::stage_cmd::bundle_cid(&out)?);
+        Ok(())
     }
 
     fn refuses(edit: impl FnOnce(&Path), needles: &[&str]) {
@@ -1266,14 +1437,28 @@ mod tests {
             .map(|pkg| {
                 let (package, version) = pkg.package_name.split_once('@').unwrap();
                 let name = |interface: &&str| format!("{package}/{interface}@{version}");
-                (pkg.pin_id, pkg.imports.iter().map(name).collect())
+                let mut names: Vec<_> = pkg.imports.iter().map(name).collect();
+                // The builder does not look at digests. Until the earlier form
+                // is gone it takes the names of both, and Home tells them apart.
+                let earlier = pkg.earlier.map_or(&[][..], |it| it.imports);
+                names.extend(earlier.iter().map(name));
+                names.sort();
+                names.dedup();
+                (pkg.pin_id, names)
             })
             .collect();
         let encoder: Vec<(&str, Vec<String>)> = super::encode::PINNED_INTERFACES
             .iter()
-            .map(|(pin, names)| (*pin, names.iter().map(|name| name.to_string()).collect()))
+            .map(|(pin, names)| {
+                let mut names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+                names.sort();
+                (*pin, names)
+            })
             .collect();
         assert_eq!(encoder, registry);
+        use elastos_common::command_set;
+        let commands = (command_set::PIN, &command_set::INTERFACES[..]);
+        assert_eq!(super::encode::COMMAND_SET, commands);
     }
 
     #[test]
@@ -1282,6 +1467,7 @@ mod tests {
         let (_dir, project) = generated();
         super::pin_core(&project);
         let path = project.join("wit/core-0.1");
+        std::fs::remove_dir_all(&path).unwrap();
         assert_eq!(
             run(project.clone()).unwrap_err().to_string(),
             "Cannot read wit/core-0.1/package.wit for elastos:core@0.1 (entity not found)"
@@ -1292,8 +1478,40 @@ mod tests {
         std::fs::write(&file, wit).unwrap();
         assert!(super::checked_entry(&project).is_ok());
         std::fs::write(file, &wit[1..]).unwrap();
-        let expected = "wit/core-0.1/package.wit does not match elastos:core@0.1";
+        let expected = "wit/core-0.1/package.wit does not match elastos:core@0.1. \
+                        If you did not edit it, run elastos capsule renew";
         assert_eq!(run(project).unwrap_err().to_string(), expected);
+    }
+
+    /// The maker of an app from before rights became handles reads what to do,
+    /// and not which digest differs.
+    #[test]
+    fn an_app_for_a_test_version_is_told_to_renew_itself() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        super::pin_core(&project);
+        let file = project.join("capsule.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let core = "elastos:core@0.1";
+        let earlier = elastos_common::earlier_wit_interface_sha256(core).unwrap();
+        manifest["wit_interfaces"] = serde_json::json!({ core: earlier });
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        let refused = run(project).unwrap_err().to_string();
+        assert_eq!(refused, elastos_common::MADE_FOR_A_TEST_VERSION);
+        assert!(refused.contains("elastos capsule renew"), "{refused}");
+    }
+
+    /// The first build of a paid app comes before its pass more often than not.
+    #[test]
+    fn a_paid_app_without_a_pass_is_told_how_to_get_one() {
+        let temp = tempfile::tempdir().unwrap();
+        elastos_server::init::init_paid_capsule_in(temp.path(), "paid").unwrap();
+        let refused = run(temp.path().join("paid")).unwrap_err().to_string();
+        assert_eq!(refused, super::ITEM_MISSING);
+        for word in ["Internet", "network", "Carrier", "DID"] {
+            assert!(!refused.contains(word), "{word}");
+        }
     }
 
     #[test]
@@ -1321,15 +1539,37 @@ mod tests {
     }
 
     #[test]
+    fn only_an_app_that_names_a_paid_item_is_built_with_the_proof_interface() {
+        let paid = include_bytes!(
+            "../../../tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm"
+        );
+        let manifest =
+            include_bytes!("../../../tests/fixtures/components/bus-v2-paid/capsule.json");
+        let mut manifest: super::CapsuleManifest = serde_json::from_slice(manifest).unwrap();
+        super::as_home_checks_it(paid, &manifest).unwrap();
+        manifest.access = None;
+        let refused = super::as_home_checks_it(paid, &manifest).unwrap_err();
+        let why = elastos_common::ACCESS_PACKAGE_WITHOUT_ITEM;
+        assert_eq!(refused.to_string(), why);
+        manifest
+            .wit_interfaces
+            .remove(elastos_common::ACCESS_WIT_PIN);
+        let refused = super::as_home_checks_it(paid, &manifest).unwrap_err();
+        let proof = "component import \"elastos:access/proof@0.1.0\" is not allowed";
+        assert!(refused.to_string().starts_with(proof), "{refused}");
+    }
+
+    #[test]
     fn wit_read_stops_one_byte_past_the_embedded_contract() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("elastos-bus-v2.wit");
-        let mut bytes = super::BUS_V2_WIT.to_vec();
+        let path = dir.path().join("package.wit");
+        let wit = include_bytes!("../../../wit/packages/core-0.1/package.wit");
+        let mut bytes = wit.to_vec();
         bytes.extend_from_slice(&[b'x'; 64]);
         std::fs::write(&path, &bytes).unwrap();
-        let read = super::read_wit(&path, super::BUS_V2_WIT.len()).unwrap();
-        assert_eq!(read.len(), super::BUS_V2_WIT.len() + 1);
-        assert_eq!(&read[..super::BUS_V2_WIT.len()], super::BUS_V2_WIT);
+        let read = super::read_wit(&path, wit.len()).unwrap();
+        assert_eq!(read.len(), wit.len() + 1);
+        assert_eq!(&read[..wit.len()], wit);
         assert_eq!(read.last().copied(), Some(b'x'));
     }
 
@@ -1342,7 +1582,7 @@ mod tests {
                 bytes.push(b'x');
                 std::fs::write(wit, bytes).unwrap();
             },
-            &["elastos-bus-v2.wit"],
+            &[WIT_FILE],
         );
     }
 
@@ -1352,11 +1592,11 @@ mod tests {
         refuses(
             |project| {
                 let wit = project.join(WIT_FILE);
-                let real = project.join("wit/real.wit");
+                let real = project.join("wit/core-0.1/real.wit");
                 std::fs::rename(&wit, &real).unwrap();
                 std::os::unix::fs::symlink(&real, &wit).unwrap();
             },
-            &["elastos-bus-v2.wit", "not a regular file"],
+            &[WIT_FILE, "not a regular file"],
         );
     }
 
@@ -1386,7 +1626,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("elastos-bus-v2.wit") && err.contains("not a regular file"),
+            err.contains(WIT_FILE) && err.contains("not a regular file"),
             "{err}"
         );
     }
@@ -1418,6 +1658,35 @@ mod tests {
         assert!(
             !err.contains("does not match"),
             "permission error was masked: {err}"
+        );
+    }
+
+    #[test]
+    fn a_build_names_the_manifest_and_how_to_repair_it() {
+        refuses(
+            |dir| std::fs::remove_file(dir.join("capsule.json")).unwrap(),
+            &["capsule.json", "project folder"],
+        );
+        for (input, cause) in [
+            ("{\n  \"name\": }", "line 2 column"),
+            (r#"{"versoin":"1.0.0"}"#, "versoin"),
+        ] {
+            refuses(
+                |dir| std::fs::write(dir.join("capsule.json"), input).unwrap(),
+                &["Fix capsule.json", cause],
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_entry_with_the_wrong_suffix_gets_the_required_suffix() {
+        refuses(
+            |project| set_entrypoint(project, "hello.wasm"),
+            &["capsule.json", "hello.wasm", ".component.wasm"],
+        );
+        refuses(
+            |project| set_entrypoint(project, ""),
+            &["capsule.json", "from \"\" to", ".component.wasm"],
         );
     }
 
@@ -1473,7 +1742,7 @@ mod tests {
             (true, true, false),
             (true, true, true),
         ] {
-            with_fake_cargo(&bus_v2_core(), |project| {
+            with_fake_cargo(&starter_core(), |project| {
                 let dir = project.canonicalize().unwrap();
                 let stray = dir.join("hello.component.wasm");
                 std::os::unix::fs::symlink("capsule.json", &stray).unwrap();
@@ -1504,7 +1773,7 @@ mod tests {
                     .arg("build_cmd::tests::capsule_build_cli_prints_the_selected_bundle_receipt")
                     .args(["--exact", "--nocapture"])
                     .env(CHILD, serde_json::to_string(&args).unwrap())
-                    .output()
+                    .test_output()
                     .unwrap();
                 assert!(result.status.success(), "{args:?}: {result:?}");
                 assert!(stray.is_symlink());
@@ -1621,7 +1890,7 @@ mod tests {
                 use std::fs;
                 let (_root, project) = generated();
                 // Reuse the WIT metadata so the only dependency is local.
-                let core = bus_v2_core();
+                let core = starter_core();
                 let world = wasmparser::Parser::new(0)
                     .parse_all(&core)
                     .find_map(|item| match item.unwrap() {
@@ -1675,7 +1944,7 @@ generated = { path = "generated" }
 #[used]
 #[link_section = "component-type:hello"]
 static WORLD: [u8; include_bytes!("world").len()] = *include_bytes!("world");
-#[export_name = "[async-lift]elastos:bus/lifecycle@2.0.0#run"]
+#[export_name = "[async-lift]elastos:core/lifecycle@0.1.0#run"]
 pub fn run(_: i32) -> i32 {
     use std::{any::TypeId, hash::{DefaultHasher, Hash, Hasher}};
     struct Local;
@@ -1684,7 +1953,7 @@ pub fn run(_: i32) -> i32 {
     std::hint::black_box(generated::ORIGIN).hash(&mut h);
     h.finish() as i32
 }
-#[export_name = "[callback][async-lift]elastos:bus/lifecycle@2.0.0#run"]
+#[export_name = "[callback][async-lift]elastos:core/lifecycle@0.1.0#run"]
 pub fn callback(_: i32, _: i32, _: i32) -> i32 { 0 }
 #[no_mangle]
 pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
@@ -1694,7 +1963,7 @@ pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
                 assert!(Command::new("cargo")
                     .current_dir(&project)
                     .args(["generate-lockfile", "--offline"])
-                    .status()
+                    .test_status()
                     .unwrap()
                     .success());
                 let build = |dir: &Path, base: &Path| {
@@ -1737,7 +2006,7 @@ pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
                 std::env::set_var("CARGO_PROFILE_RELEASE_LTO", "false");
                 std::env::set_var("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16");
                 std::env::set_var("RUSTC_WORKSPACE_WRAPPER", "other-wrapper");
-                with_fake_cargo(&bus_v2_core(), |project| {
+                with_fake_cargo(&starter_core(), |project| {
                     let dir = project.canonicalize().unwrap();
                     let fake = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                         .next()
@@ -1794,7 +2063,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             "ELASTOS_TEST_HOST_PATH_CHILD",
             "build_cmd::tests::build_refuses_component_containing_unremapped_host_path",
             || {
-                with_fake_cargo(&bus_v2_core(), |project| {
+                with_fake_cargo(&starter_core(), |project| {
                     use wasm_encoder::Section;
                     let fake = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                         .next()
@@ -1903,7 +2172,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
+        fs::write(root.join("core.wasm"), starter_core()).unwrap();
         fs::write(root.join("deps/vendor-marker"), "vendored").unwrap();
         for tool in ["cargo", "rustc"] {
             let trap = bin.join(tool);
@@ -1936,7 +2205,7 @@ exit 1
             for (key, value) in extra {
                 command.env(key, value);
             }
-            let result = command.output().unwrap();
+            let result = command.test_output().unwrap();
             assert!(!bin.join("cargo.called").exists());
             assert!(!bin.join("rustc.called").exists());
             result
@@ -2008,7 +2277,7 @@ exit 1
         // Inject one sibling directory at a time so each scan has to catch its own path.
         let refuse_leak = |dir: &str| {
             use wasm_encoder::Section;
-            let mut core = bus_v2_core();
+            let mut core = starter_core();
             wasm_encoder::CustomSection {
                 name: "host-path".into(),
                 data: root.join(dir).as_os_str().as_encoded_bytes().into(),
@@ -2025,7 +2294,7 @@ exit 1
         };
         refuse_leak("cargo-home");
         // The build puts the one record in, so a program that brings its own is refused.
-        let mut records = bus_v2_core();
+        let mut records = starter_core();
         for _ in 1..=2 {
             use wasm_encoder::Section;
             wasm_encoder::CustomSection {
@@ -2036,7 +2305,7 @@ exit 1
             fs::write(root.join("core.wasm"), &records).unwrap();
             refuse(&image, "duplicate elastos.module.v1 custom section");
         }
-        fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
+        fs::write(root.join("core.wasm"), starter_core()).unwrap();
         // Without --builder-image the command asks for the embedded pin.
         refuse(
             "",
@@ -2176,7 +2445,7 @@ exit 1
             ])
             .env(CHILD, root.path())
             .env("PATH", "")
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2282,7 +2551,7 @@ else:
             .unwrap();
             return;
         }
-        with_fake_cargo_files(&bus_v2_core(), |project, fake| {
+        with_fake_cargo_files(&starter_core(), |project, fake| {
             std::fs::write(fake.join("plant"), r#"{"kind":"manifest"}"#).unwrap();
             let project = project.canonicalize().unwrap();
             let out = project.with_file_name("out");
@@ -2293,7 +2562,7 @@ else:
                 .arg("build_cmd::tests::capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid")
                 .args(["--exact", "--nocapture"])
                 .env(CHILD, &project)
-                .output()
+                .test_output()
                 .unwrap();
             assert!(result.status.success(), "{result:?}");
             assert!(
@@ -2338,7 +2607,7 @@ else:
     #[cfg(unix)]
     fn check_default_bundle() {
         use std::fs;
-        with_fake_cargo(&bus_v2_core(), |dir| {
+        with_fake_cargo(&starter_core(), |dir| {
             let path = dir.join("capsule.json");
             let mut manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -2392,9 +2661,141 @@ else:
 
     #[cfg(unix)]
     #[test]
+    fn an_app_over_the_limit_is_refused_with_its_largest_files_and_the_earlier_build_stays() {
+        use std::fs;
+        with_fake_cargo(&starter_core(), |project| {
+            let dir = project.canonicalize().unwrap();
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("capsule.json")).unwrap()).unwrap();
+            manifest["icon"] = "icons".into();
+            fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+            fs::create_dir_all(dir.join("icons")).unwrap();
+            fs::create_dir_all(dir.join("modules")).unwrap();
+            for size in [32, 64, 128, 256] {
+                fs::write(dir.join(format!("icons/icon-{size}.png")), [7]).unwrap();
+            }
+            fs::write(dir.join("modules/helper.wasm"), real_part("helper")).unwrap();
+            let out = dir.join("dist/bundle");
+            let build = || {
+                super::run_with_options(super::BuildOptions {
+                    dir: dir.clone(),
+                    replace: true,
+                    ..Default::default()
+                })
+            };
+            let size_of = |name: &str| fs::metadata(out.join(name)).unwrap().len();
+            build().unwrap();
+            // Every file of the app counts, its parts too.
+            let all = |folder: &str| -> u64 {
+                let files = fs::read_dir(out.join(folder)).unwrap();
+                let sizes = files.map(|file| file.unwrap().metadata().unwrap());
+                sizes
+                    .filter(|file| file.is_file())
+                    .map(|file| file.len())
+                    .sum()
+            };
+            let rest = all("") + all("icons") + all("modules") - size_of("icons/icon-32.png");
+            let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../perf-budgets.json");
+            let table: serde_json::Value =
+                serde_json::from_slice(&fs::read(table).unwrap()).unwrap();
+            let limit = table["standard_app_package_mib"].as_u64().unwrap() * 1024 * 1024;
+            assert_eq!(limit, 2 * 1024 * 1024);
+            let icon = |bytes: u64| {
+                let file = fs::File::create(dir.join("icons/icon-32.png")).unwrap();
+                file.set_len(bytes).unwrap();
+            };
+
+            icon(limit - rest);
+            build().unwrap();
+            assert_eq!(size_of("icons/icon-32.png"), limit - rest);
+            let earlier = elastos_server::stage_cmd::bundle_cid(&out).unwrap();
+
+            icon(limit - rest + 1);
+            let error = build().unwrap_err().to_string();
+            for words in [
+                "This app is too large",
+                "2,097,153 bytes",
+                "1 byte more than",
+                "2 MiB",
+                "2,097,152 bytes",
+                &format!(
+                    "icons/icon-32.png {}",
+                    super::size::grouped(limit - rest + 1)
+                ),
+                "hello.component.wasm",
+            ] {
+                assert!(error.contains(words), "{words}: {error}");
+            }
+            let place = |name: &str| error.find(name).unwrap();
+            assert!(
+                place("icon-32.png") < place("hello.component.wasm"),
+                "{error}"
+            );
+            // Nothing was written, and the app that was built before is still there.
+            assert_eq!(
+                elastos_server::stage_cmd::bundle_cid(&out).unwrap(),
+                earlier
+            );
+            assert_eq!(
+                fs::read_dir(dir.join("dist")).unwrap().count(),
+                2,
+                "the build left something beside the bundle and its list"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_needs_every_named_part_even_when_the_last_one_is_gone() {
+        use std::fs;
+        with_fake_cargo(&starter_core(), |dir| {
+            let file = dir.join("capsule.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let seed = super::sign::SecretSeed::new([7; 32]);
+            let key = ed25519_dalek::SigningKey::from_bytes(seed.bytes()).verifying_key();
+            let maker = elastos_module_record::encode_ed25519_did_key(key.as_bytes()).unwrap();
+            manifest["part_makers"] = serde_json::json!({"helper": maker});
+            fs::write(file, manifest.to_string()).unwrap();
+            fs::create_dir(dir.join("modules")).unwrap();
+            let helper = dir.join("modules/helper.wasm");
+            let bytes = super::parts::sign_own(&seed, "helper", &real_part("helper")).unwrap();
+            fs::write(&helper, bytes).unwrap();
+            let signer = dir.with_file_name("seed");
+            fs::write(&signer, [8; 32]).unwrap();
+            let build = |sign_key_file| {
+                super::run_with_options(super::BuildOptions {
+                    dir: dir.to_owned(),
+                    sign_key_file,
+                    replace: true,
+                    ..Default::default()
+                })
+            };
+            let cid = || elastos_server::stage_cmd::bundle_cid(&dir.join("dist/bundle")).unwrap();
+            build(Some(signer.clone())).unwrap();
+            let before = cid();
+            fs::remove_file(&helper).unwrap();
+            for other in [false, true] {
+                if other {
+                    fs::write(dir.join("modules/other.wasm"), real_part("other")).unwrap();
+                }
+                let reason = build(other.then(|| signer.clone()))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    reason.contains("helper") && reason.contains("missing"),
+                    "{reason}"
+                );
+                assert_eq!(cid(), before);
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn replace_deletes_only_what_the_last_build_made() {
         use std::fs;
-        with_fake_cargo(&bus_v2_core(), |project| {
+        with_fake_cargo(&starter_core(), |project| {
             let dir = project.canonicalize().unwrap();
             let build_at = |out: Option<&Path>, replace| {
                 super::run_with_options(super::BuildOptions {
@@ -2549,7 +2950,7 @@ else:
                         if found == SecondBuild {
                             put("second");
                         }
-                        super::publish(staging, &dir, &dest, "demo", replace)
+                        super::publish(staging, &dir, &dest, "demo", replace, Default::default())
                     });
                     // Outside the project only an unchanged build of this app may go.
                     let works = match (replace, own_place) {
@@ -2694,12 +3095,14 @@ else:
     #[test]
     fn componentize_core_on_bus_v2_core_matches_pinned_sha256() {
         use sha2::{Digest, Sha256};
-        let bytes =
-            super::encode::componentize_core(&bus_v2_core(), Some(super::ELASTOS_BUS_V2_CONTRACT))
-                .unwrap();
+        let bytes = super::encode::componentize_core(
+            &bus_v2_core(),
+            Some("elastos:core@0.1+elastos:ui@0.2"),
+        )
+        .unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
-            "829ca3705f8d988ce4e96e256e46fda73c25d32704685dc9fe19763b22aac774"
+            "fc542e3708ad0706f2ef620366a300974174e691284dc1577784092b754520ad"
         );
     }
 
@@ -2708,6 +3111,12 @@ else:
             .join("../../tests/fixtures/components/bus-v2/bus-v2-core.wasm");
         std::fs::read(&path)
             .unwrap_or_else(|err| panic!("checked-in Bus v2 core {}: {err}", path.display()))
+    }
+
+    /// What cargo makes of the project that `capsule init` writes. The stand-in
+    /// for cargo hands it over, so it speaks the interfaces that the project names.
+    fn starter_core() -> Vec<u8> {
+        include_bytes!("../../../tests/fixtures/components/starter/starter-core.wasm").to_vec()
     }
 
     /// `build-capsule` runs `cargo` from `PATH`. These tests put a stand-in
@@ -2732,7 +3141,7 @@ else:
 
     #[cfg(unix)]
     fn install_fake_cargo(core: &[u8]) -> FakeCargo {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = elastos_common::ProgramDir::new().unwrap();
         let script = dir.path().join("cargo");
         crate::test_support::write_from_child(&script, FAKE_CARGO, 0o755);
         let core_path = dir.path().join("core.wasm");
@@ -2801,7 +3210,7 @@ else:
     #[cfg(unix)]
     struct FakeCargo {
         _path: RestoreEnv,
-        dir: tempfile::TempDir,
+        dir: elastos_common::ProgramDir,
     }
 
     #[cfg(unix)]
@@ -3043,7 +3452,6 @@ if command == "build":
 fail("unexpected cargo command " + command)
 "#;
 
-    #[cfg(unix)]
     fn set_entrypoint(project: &Path, entrypoint: &str) {
         let manifest_path = project.join("capsule.json");
         let mut manifest: serde_json::Value =
@@ -3067,7 +3475,7 @@ fail("unexpected cargo command " + command)
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim.wasm");
         std::fs::write(&victim, b"keep these exact bytes").unwrap();
-        with_fake_cargo(&bus_v2_core(), |project| {
+        with_fake_cargo(&starter_core(), |project| {
             std::os::unix::fs::symlink(&victim, project.join("hello.component.wasm")).unwrap();
             let err = run(project.to_path_buf()).unwrap_err().to_string();
             assert!(
@@ -3093,7 +3501,7 @@ fail("unexpected cargo command " + command)
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("app.component.wasm");
         std::fs::write(&victim, b"keep these exact bytes").unwrap();
-        with_fake_cargo(&bus_v2_core(), |project| {
+        with_fake_cargo(&starter_core(), |project| {
             std::os::unix::fs::symlink(outside.path(), project.join("out")).unwrap();
             set_entrypoint(project, "out/app.component.wasm");
             let err = run(project.to_path_buf()).unwrap_err().to_string();
@@ -3125,7 +3533,7 @@ fail("unexpected cargo command " + command)
         if let Some(home) = home {
             command.env("HOME", home);
         }
-        let output = command.output().unwrap();
+        let output = command.test_output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}{stderr}");
@@ -3148,7 +3556,7 @@ fail("unexpected cargo command " + command)
             format!("--remap-path-prefix={home}=/home/builder")
         );
         #[cfg(unix)]
-        with_fake_cargo(&bus_v2_core(), |project| {
+        with_fake_cargo(&starter_core(), |project| {
             run(project.to_path_buf()).unwrap()
         });
     }
@@ -3241,7 +3649,7 @@ fail("unexpected cargo command " + command)
             .env("HOME", &home)
             .env("ELASTOS_TEST_REMAP_HOME", &home)
             .env("CARGO_NET_OFFLINE", "true")
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3272,7 +3680,7 @@ fail("unexpected cargo command " + command)
                 let outside = tempfile::tempdir().unwrap();
                 let victim = outside.path().join("victim.wasm");
                 std::fs::write(&victim, b"keep these exact bytes").unwrap();
-                with_fake_cargo_files(&bus_v2_core(), |project, fake| {
+                with_fake_cargo_files(&starter_core(), |project, fake| {
                     let plant = serde_json::json!({
                         "kind": "entrypoint", "entry": "hello.component.wasm", "victim": victim
                     });
@@ -3312,7 +3720,7 @@ fail("unexpected cargo command " + command)
                 let outside = tempfile::tempdir().unwrap();
                 let victim = outside.path().join("app.component.wasm");
                 std::fs::write(&victim, b"keep these exact bytes").unwrap();
-                with_fake_cargo_files(&bus_v2_core(), |project, fake| {
+                with_fake_cargo_files(&starter_core(), |project, fake| {
                     set_entrypoint(project, "out/app.component.wasm");
                     let plant = serde_json::json!({
                         "kind": "parent", "entry": "out/app.component.wasm", "outside": outside.path()
@@ -3349,7 +3757,7 @@ fail("unexpected cargo command " + command)
                 "build_capsule_writes_an_entrypoint_in_a_missing_subfolder"
             ),
             || {
-                with_fake_cargo(&bus_v2_core(), |project| {
+                with_fake_cargo(&starter_core(), |project| {
                     assert!(!project.join("nested").exists());
                     set_entrypoint(project, "nested/app.component.wasm");
                     run(project.to_path_buf()).unwrap();
@@ -3380,7 +3788,7 @@ fail("unexpected cargo command " + command)
             || {
                 with_fake_cargo(b"\0asm\x01\0\0\0", |project| {
                     let err = run(project.to_path_buf()).unwrap_err().to_string();
-                    assert!(err.contains("elastos:bus/lifecycle@2.0.0"), "{err}");
+                    assert!(err.contains("elastos:core/lifecycle@0.1.0"), "{err}");
                     assert!(!project.join("hello.component.wasm").is_file());
                 });
             },
@@ -3403,9 +3811,8 @@ fail("unexpected cargo command " + command)
             std::env::set_var("CARGO_INCREMENTAL", "1");
             std::env::set_var("SOURCE_DATE_EPOCH", "1");
             std::env::set_var("CARGO_TARGET_DIR", "not-a-temporary-target");
-            let _cargo = install_fake_cargo(&bus_v2_core());
+            let _cargo = install_fake_cargo(&starter_core());
             elastos_server::init::init_bus2_capsule("hello").unwrap();
-            super::pin_whole(Path::new("hello"));
             run(PathBuf::from("hello")).unwrap();
             let wasm = std::fs::read("hello/hello.component.wasm").unwrap();
             assert_eq!(&wasm[..8], b"\0asm\x0d\x00\x01\x00");
@@ -3433,7 +3840,7 @@ fail("unexpected cargo command " + command)
             .env("CARGO_NET_OFFLINE", "true")
             .env_remove("ELASTOS_SOURCE")
             .current_dir(dir.path())
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3451,9 +3858,8 @@ fail("unexpected cargo command " + command)
     fn build_capsule_refuses_a_tmpdir_inside_the_capsule() {
         const CHILD: &str = "ELASTOS_BUILD_CAPSULE_TMPDIR_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let _cargo = install_fake_cargo(&bus_v2_core());
+            let _cargo = install_fake_cargo(&starter_core());
             elastos_server::init::init_bus2_capsule("hello").unwrap();
-            super::pin_whole(Path::new("hello"));
             let project = std::fs::canonicalize("hello").unwrap();
             let scratch = project.join("scratch");
             std::fs::create_dir(&scratch).unwrap();
@@ -3480,7 +3886,7 @@ fail("unexpected cargo command " + command)
             .env(CHILD, "1")
             .env("CARGO_NET_OFFLINE", "true")
             .current_dir(dir.path())
-            .output()
+            .test_output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3506,11 +3912,63 @@ fail("unexpected cargo command " + command)
         part
     }
 
+    /// The signature and the hash are part of the
+    /// module itself. Falsifiers: leave a compiled part as it came and the first
+    /// look finds no record; keep any record that is there and the last three
+    /// are taken.
+    #[cfg(unix)]
+    #[test]
+    fn each_part_carries_its_makers_signature_and_nobody_elses() {
+        use super::{
+            parts::{check_signatures, sign_own},
+            sign::SecretSeed,
+            Modules,
+        };
+        use elastos_module_record as record;
+        let maker = SecretSeed::new([7; 32]);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let did = record::encode_ed25519_did_key(key.as_bytes()).unwrap();
+
+        let part = real_part("a");
+        let signed = sign_own(&maker, "helper", &part).unwrap();
+        record::verify_signed_part(&signed, "helper", &[&did]).unwrap();
+        assert_eq!(record::split_module_record(&signed).unwrap().0, part);
+
+        // Ready-made: without a signature inside it may be somebody else's, so
+        // nobody signs it here. With one it has to be this maker's, or that of
+        // the maker whom the app names for it.
+        type Makers = std::collections::BTreeMap<String, String>;
+        let ready = |maker: &SecretSeed, name: &str, part: &[u8], makers: &Makers| {
+            let modules = Modules::from([(name.to_owned(), part.to_vec())]);
+            check_signatures(maker, &modules, makers)
+        };
+        let nobody = Makers::new();
+        let named = Makers::from([("helper".to_owned(), did.clone())]);
+        let stranger = SecretSeed::new([8; 32]);
+        ready(&maker, "helper", &part, &nobody).unwrap();
+        ready(&maker, "helper", &signed, &nobody).unwrap();
+        ready(&stranger, "helper", &signed, &named).unwrap();
+        let mut damaged = signed.clone();
+        let digit = damaged.len() - 3;
+        damaged[digit] = if damaged[digit] == b'0' { b'1' } else { b'0' };
+        for (maker, name, part, makers) in [
+            (&stranger, "helper", &signed, &nobody),
+            (&maker, "reader", &signed, &nobody),
+            (&maker, "helper", &damaged, &nobody),
+            (&stranger, "helper", &damaged, &named),
+            (&stranger, "helper", &part, &named),
+        ] {
+            let refused = ready(maker, name, part, makers).unwrap_err().to_string();
+            let words = format!("the part {name} ");
+            assert!(refused.starts_with(&words), "{refused}");
+        }
+    }
+
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_copies_modules_and_refuses_a_symlink_by_name() {
         use std::fs;
-        with_fake_cargo(&bus_v2_core(), |project| {
+        with_fake_cargo(&starter_core(), |project| {
             let dir = project.canonicalize().unwrap();
             let out = dir.with_file_name("out");
             let helper = dir.join("modules/helper.wasm");
@@ -3599,7 +4057,7 @@ fail("unexpected cargo command " + command)
     #[test]
     fn capsule_build_refuses_a_record_before_nesting_the_core() {
         let signed =
-            super::sign::sign_validated_wasm(&[7; 32], "hello", &bus_v2_core(), &[]).unwrap();
+            super::sign::sign_validated_wasm(&[7; 32], "hello", &starter_core(), &[]).unwrap();
         with_fake_cargo(&signed.wasm, |dir| {
             let key = dir.with_file_name("seed");
             std::fs::write(&key, [7; 32]).unwrap();
@@ -3632,7 +4090,7 @@ fail("unexpected cargo command " + command)
     fn capsule_build_refuses_linked_and_fifo_signing_keys() {
         use nix::sys::stat::Mode;
         use std::fs;
-        with_fake_cargo(&bus_v2_core(), |dir| {
+        with_fake_cargo(&starter_core(), |dir| {
             let seed = dir.with_file_name("seed");
             fs::write(&seed, [7; 32]).unwrap();
             let link = dir.with_file_name("link");
@@ -3664,7 +4122,7 @@ fail("unexpected cargo command " + command)
     #[test]
     fn capsule_build_checks_modules_before_publication() {
         use std::fs;
-        with_fake_cargo(&bus_v2_core(), |project| {
+        with_fake_cargo(&starter_core(), |project| {
             let dir = project.canonicalize().unwrap();
             let out = dir.with_file_name("out");
             let root = dir.join("modules");

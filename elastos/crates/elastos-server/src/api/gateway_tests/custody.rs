@@ -537,7 +537,7 @@ async fn custody_remove_local_node_refusals_spend_no_passkey_approval() {
     assert_eq!(answer["code"], "no_local_node");
     assert!(!tombstone.exists());
 
-    // Plan B T2.2 (removal approved 2026-11-12 10:35): a served node is not
+    // Plan B T2.2: a served node is not
     // this Home's own; with no own node there is nothing to remove.
     crate::collaboration_config::create_owner_only_file(
         &crate::protected_content_config::custody_node_descriptor_path(&fixture.data_dir),
@@ -1180,6 +1180,11 @@ async fn custody_messages_enable_requires_step_up() {
 /// A Home whose custody message plane runs, so an Inbox approval reaches
 /// provisioning; it has no custody provider binary, so provisioning refuses.
 async fn custody_inbox_fixture() -> (CustodyFixture, Router) {
+    let (fixture, state) = custody_inbox_state().await;
+    (fixture, gateway_router(state))
+}
+
+async fn custody_inbox_state() -> (CustodyFixture, GatewayState) {
     let fixture = custody_fixture();
     let (device, _) = elastos_identity::load_or_create_did(&fixture.data_dir).unwrap();
     let (trusted, _) = elastos_runtime::signature::generate_keypair();
@@ -1196,7 +1201,67 @@ async fn custody_inbox_fixture() -> (CustodyFixture, Router) {
         .await
         .unwrap(),
     );
-    (fixture, gateway_router(state))
+    (fixture, state)
+}
+
+#[tokio::test]
+async fn startup_custody_approval_waits_before_reading_the_ticket() {
+    let (fixture, mut state) = custody_inbox_state().await;
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .bind()
+        .await
+        .unwrap();
+    state.carrier_endpoint = Some(endpoint.clone());
+    let app = gateway_router(state);
+    let now = crate::auth::now_ts();
+    let request_id = hex::encode([0x18; 16]);
+    let expected = crate::custody_consent::tests::plant_request(
+        &fixture.data_dir,
+        &admin_profile_did(&fixture.data_dir, &fixture.admin),
+        &request_id,
+        &crate::crypto::encode_signing_key_did(&elastos_runtime::signature::generate_keypair().0),
+        now - 5,
+        now + 3_600,
+    );
+    let inbox = app_token_for_authority(&fixture.data_dir, "inbox", &fixture.admin);
+    let token = step_up_token_for_app_context(
+        &fixture.data_dir,
+        "inbox",
+        &inbox,
+        APPROVE_REQUEST_OPERATION,
+        &expected,
+    );
+    let body = json!({
+        "action_id": format!("custody-approve-request:{request_id}"),
+        "step_up_token": token,
+        "step_up_request": expected,
+    });
+    tokio::time::pause();
+    crate::carrier::start_relay_wait(&endpoint);
+    let mut approve = std::pin::pin!(custody_call(
+        &app,
+        &inbox,
+        "POST",
+        "/api/apps/inbox/actions",
+        Some(body)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut approve)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        consumed_passkey_step_up_count_for_test(&fixture.data_dir),
+        0
+    );
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    // This fixture has no signing context. It reaches that check only after
+    // the bounded wait gives it a ticket.
+    let (status, answer) = approve.await;
+    tokio::time::resume();
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["code"], "messages_unavailable", "{answer}");
+    endpoint.close().await;
 }
 
 /// Find nodes and node requests answer through the custody message plane.

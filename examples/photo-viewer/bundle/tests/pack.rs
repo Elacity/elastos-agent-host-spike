@@ -230,7 +230,7 @@ fn pack_refuses_a_symlinked_folder_anywhere_on_the_path() {
     write(&r.join("outside/deep/c/x.component.wasm"), b"\0asm outside");
     let shipped_nothing = |into: &Path| assert!(!into.exists(), "{} was written", into.display());
 
-    // Codex's case: the entrypoint under a linked folder (component).
+    // The entrypoint under a linked folder (component).
     let core = component_source(&r.join("c1"));
     symlink("../../outside", core.join("linked")).unwrap();
     write(

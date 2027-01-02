@@ -1,15 +1,6 @@
 {
   "schema": "elastos.components/v1",
   "capsules": {
-    "shell": {
-      "cid": "",
-      "sha256": "",
-      "size": 0,
-      "platforms": [
-        "x86_64-linux",
-        "aarch64-linux"
-      ]
-    },
     "localhost-provider": {
       "cid": "",
       "sha256": "",
@@ -82,45 +73,6 @@
         "aarch64-linux"
       ]
     },
-    "wallet-walletconnect": {
-      "cid": "",
-      "sha256": "",
-      "size": 0,
-      "platforms": [
-        "any"
-      ],
-      "install_path": "capsules/wallet-walletconnect",
-      "entrypoint": "browser/index.html",
-      "entrypoint_sha256": "sha256:f7e3c08e4e6b2a49fc153d18e4e0a1ffd17965e4d904314d387200e7115d706a",
-      "entrypoint_size": 1670,
-      "runtime_abi": "elastos.runtime-projection/v1",
-      "execution": "web-projection",
-      "bus_contract": "elastos.runtime-projection/v1",
-      "wit_world_sha256": null,
-      "projections": [
-        "web",
-        "facts",
-        "affordances",
-        "gates"
-      ],
-      "browser_assets": [
-        {
-          "path": "browser/index.html",
-          "sha256": "sha256:f7e3c08e4e6b2a49fc153d18e4e0a1ffd17965e4d904314d387200e7115d706a",
-          "size": 1670
-        },
-        {
-          "path": "browser/style.css",
-          "sha256": "sha256:4a0374a4dc24d660c3cef462159de484aaaba9ad97f9f2d802fdee2083e1452c",
-          "size": 4704
-        },
-        {
-          "path": "browser/wallet-walletconnect.js",
-          "sha256": "sha256:c2a0c0e1c49d88cf64c7094ebf7cf77ed94d4c56a729eadbdb4fe3e30d43ccf3",
-          "size": 14583
-        }
-      ]
-    },
     "content-block-graph-provider": {
       "cid": "",
       "sha256": "",
@@ -159,33 +111,6 @@
     }
   },
   "external": {
-    "shell": {
-      "install_path": "bin/shell",
-      "description": "Host shell binary required for managed chat runtime and service startup",
-      "platforms": {
-        "linux-amd64": {
-          "cid": "",
-          "checksum": "",
-          "size": 0,
-          "release_path": "shell-linux-amd64",
-          "install_path": "bin/shell"
-        },
-        "linux-arm64": {
-          "cid": "",
-          "checksum": "",
-          "size": 0,
-          "release_path": "shell-linux-arm64",
-          "install_path": "bin/shell"
-        },
-        "darwin-arm64": {
-          "cid": "",
-          "checksum": "sha256:dc364259e67025eec040cf8bccb59e80b687abfbe2f4f8ece1d6cd0fcac57c6d",
-          "size": 0,
-          "release_path": "shell-darwin-arm64",
-          "install_path": "bin/shell"
-        }
-      }
-    },
     "elastos-component-worker": {
       "install_path": "bin/elastos-component-worker",
       "description": "Runs an app in a separate process",
@@ -210,6 +135,33 @@
           "size": 0,
           "release_path": "elastos-component-worker-darwin-arm64",
           "install_path": "bin/elastos-component-worker"
+        }
+      }
+    },
+    "elastos-home-icon": {
+      "install_path": "bin/elastos-home-icon",
+      "description": "Home as a program with an icon: starts, shows, stops and removes Home",
+      "platforms": {
+        "linux-amd64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-home-icon-linux-amd64",
+          "install_path": "bin/elastos-home-icon"
+        },
+        "linux-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-home-icon-linux-arm64",
+          "install_path": "bin/elastos-home-icon"
+        },
+        "darwin-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-home-icon-darwin-arm64",
+          "install_path": "bin/elastos-home-icon"
         }
       }
     },
@@ -834,17 +786,17 @@
         }
       }
     },
-    "home-gui": {
-      "install_path": "capsules/home-gui",
-      "description": "First-party Home GUI capsule required for the default elastos surface",
+    "home-desk": {
+      "install_path": "capsules/home-desk",
+      "description": "First-party desktop view of Home that runs as a sealed app",
       "platforms": {
         "*": {
           "cid": "",
           "checksum": "",
           "size": 0,
-          "release_path": "home-gui.tar.gz",
-          "extract_path": "home-gui",
-          "install_path": "capsules/home-gui"
+          "release_path": "home-desk.tar.gz",
+          "extract_path": "home-desk",
+          "install_path": "capsules/home-desk"
         }
       }
     },
@@ -876,6 +828,21 @@
         }
       }
     },
+    "agent-host": {
+      "install_path": "capsules/agent-host",
+      "description": "Agent that does a written task and shows you its plan first",
+      "agent_app": true,
+      "platforms": {
+        "*": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "agent-host.tar.gz",
+          "extract_path": "agent-host",
+          "install_path": "capsules/agent-host"
+        }
+      }
+    },
     "system": {
       "install_path": "capsules/system",
       "description": "Runtime-launched System capsule for identity, runtime, storage, and appearance state",
@@ -890,20 +857,6 @@
         }
       }
     },
-    "services": {
-      "install_path": "capsules/services",
-      "description": "Sharing Bus v2 component, which System opens to show and change what a person shares",
-      "platforms": {
-        "*": {
-          "cid": "",
-          "checksum": "",
-          "size": 0,
-          "release_path": "services.tar.gz",
-          "extract_path": "services",
-          "install_path": "capsules/services"
-        }
-      }
-    },
     "people": {
       "install_path": "capsules/people",
       "description": "People capsule for contacts, profile details, and local discovery",
@@ -915,34 +868,6 @@
           "release_path": "people.tar.gz",
           "extract_path": "people",
           "install_path": "capsules/people"
-        }
-      }
-    },
-    "wallet-metamask": {
-      "install_path": "capsules/wallet-metamask",
-      "description": "Optional MetaMask approval-method connector capsule",
-      "platforms": {
-        "*": {
-          "cid": "",
-          "checksum": "",
-          "size": 0,
-          "release_path": "wallet-metamask.tar.gz",
-          "extract_path": "wallet-metamask",
-          "install_path": "capsules/wallet-metamask"
-        }
-      }
-    },
-    "wallet-unisat": {
-      "install_path": "capsules/wallet-unisat",
-      "description": "Optional UniSat Bitcoin approval-method connector capsule",
-      "platforms": {
-        "*": {
-          "cid": "",
-          "checksum": "",
-          "size": 0,
-          "release_path": "wallet-unisat.tar.gz",
-          "extract_path": "wallet-unisat",
-          "install_path": "capsules/wallet-unisat"
         }
       }
     },
@@ -1209,6 +1134,20 @@
         }
       }
     },
+    "file-viewer": {
+      "install_path": "capsules/file-viewer",
+      "description": "Viewer capsule for PDFs, pictures, films, tables and office files, one file at a time",
+      "platforms": {
+        "*": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "file-viewer.tar.gz",
+          "extract_path": "file-viewer",
+          "install_path": "capsules/file-viewer"
+        }
+      }
+    },
     "inbox": {
       "install_path": "capsules/inbox",
       "description": "Inbox capsule for reviewing Home requests",
@@ -1237,17 +1176,17 @@
         }
       }
     },
-    "gba-ucity": {
-      "install_path": "capsules/gba-ucity",
-      "description": "Bundled uCity demo cartridge for the browser GBA viewer",
+    "media-viewer": {
+      "install_path": "capsules/media-viewer",
+      "description": "Media Viewer Bus v2 component for pictures, comics, books and plain sounds from Library",
       "platforms": {
         "*": {
           "cid": "",
           "checksum": "",
           "size": 0,
-          "release_path": "gba-ucity.tar.gz",
-          "extract_path": "gba-ucity",
-          "install_path": "capsules/gba-ucity"
+          "release_path": "media-viewer.tar.gz",
+          "extract_path": "media-viewer",
+          "install_path": "capsules/media-viewer"
         }
       }
     },
@@ -1280,14 +1219,14 @@
       }
     },
     "crosvm": {
-      "version": "0.1.0-2ac141082d17.elastos.2",
+      "version": "0.1.0-2ac141082d17.elastos.3",
       "description": "Browser Linux VM monitor from the signed release",
       "platforms": {
         "linux-arm64": {
           "strategy": "source-build",
           "release_path": "crosvm-linux-arm64.tar.gz",
           "extract_path": "crosvm-2ac141082d171e76a39cdabf98f6e48a377a126b",
-          "install_path": "libexec/browser/crosvm/0.1.0-2ac141082d17.elastos.2/linux-arm64",
+          "install_path": "libexec/browser/crosvm/0.1.0-2ac141082d17.elastos.3/linux-arm64",
           "binary_path": "bin/crosvm"
         }
       }
@@ -1602,8 +1541,8 @@
     "home": {
       "description": "Managed Home",
       "components": [
-        "shell",
         "elastos-component-worker",
+        "elastos-home-icon",
         "localhost-provider",
         "did-provider",
         "chain-provider",
@@ -1614,13 +1553,10 @@
         "webspace-provider",
         "wallet-provider",
         "home-cli",
-        "home-gui",
+        "home-desk",
         "home",
         "system",
-        "services",
         "people",
-        "wallet-metamask",
-        "wallet-unisat",
         "wallet-walletconnect",
         "wallet",
         "object-provider",
@@ -1632,9 +1568,14 @@
         "library",
         "marketplace",
         "archive-manager",
+        "file-viewer",
+        "media-viewer",
+        "gba-emulator",
+        "gba-nonogram",
         "inbox",
         "chat-room",
         "assistant",
+        "agent-host",
         "model-provider",
         "creator",
         "elacity-player",

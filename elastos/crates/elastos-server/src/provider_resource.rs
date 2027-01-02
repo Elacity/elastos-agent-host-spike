@@ -7,7 +7,9 @@
 //! Localhost operations live in one table in this file. The resource builder
 //! and the action map both read that table. Webspace reads the same actions.
 
-use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTPUT};
+use crate::resource_bridge::{
+    LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OPENED, LAUNCH_OUTPUT, LAUNCH_SAVED,
+};
 use elastos_common::localhost::{
     canonical_provider_resource_prefix, canonicalize_resource_uri, rooted_localhost_uri,
 };
@@ -21,10 +23,44 @@ pub const WALLET_STATUS_RESOURCE: &str = "localhost://wallet/meta/status";
 /// The calls of Home's own People app, and the one right to them all.
 pub(crate) const PEOPLE_APP: &str = "localhost://people/app/";
 pub(crate) const PEOPLE_APP_PATTERN: &str = "localhost://people/app/*";
+/// The same for Home's own Chat app.
+pub(crate) const CHAT_APP: &str = "localhost://chat/app/";
+pub(crate) const CHAT_APP_PATTERN: &str = "localhost://chat/app/*";
 /// What a person shares with their contacts, and what they asked their contacts
 /// for. Only the Sharing app of this Home's own release asks for it, and Home's
 /// first process answers.
 pub(crate) const SHARING_OFFERS: &str = "localhost://services/offers";
+/// How this Home is set up. Only the System app of this Home's own release asks
+/// for it, and Home's first process answers.
+pub(crate) const SYSTEM_HOME: &str = "localhost://system/home";
+
+/// The names that Home itself answers for an app of its own release. Opening
+/// the app is the person's yes to them, and no other app can get one.
+pub(crate) fn names_of_home_app(app: &str) -> &'static [&'static str] {
+    match app {
+        crate::api::gateway::SHARING_APP => &[SHARING_OFFERS],
+        crate::api::gateway::SYSTEM_CAPSULE_ID => &[SYSTEM_HOME, SHARING_OFFERS],
+        _ => &[],
+    }
+}
+
+/// Everything that one of Home's own apps has from the moment it opens: its own
+/// names, its own record, and Home's services that it shows. Any other app may
+/// ask for such a service or record too, and its person gets a card.
+pub(crate) fn rights_of_home_app(app: &str) -> Vec<String> {
+    let names = names_of_home_app(app).iter().copied();
+    let names = names.chain(crate::principal_did::record_from_the_start(app));
+    let names = names.map(str::to_owned);
+    let services = crate::principal_did::services_from_the_start(app).iter();
+    names.chain(services.map(|it| it.resource())).collect()
+}
+
+/// The name of Home's own apps that `pattern` covers, if any.
+pub(crate) fn home_app_name(pattern: &str) -> Option<&'static str> {
+    [SHARING_OFFERS, SYSTEM_HOME]
+        .into_iter()
+        .find(|name| crate::principal_did::covers(pattern, name))
+}
 
 /// Build the capability resource string for a provider request.
 ///
@@ -117,7 +153,9 @@ pub fn build_capability_resource(
             ],
         ),
         "messaging" => messaging_resource(op),
-        "people" => people_resource(op),
+        "connections" => connections_resource(op, request),
+        "people" => own_app_resource(scheme, PEOPLE_APP, op),
+        "chat" => own_app_resource(scheme, CHAT_APP, op),
         "tunnel" => simple_elastos_resource("tunnel", op, &["start", "stop", "status", "ping"]),
         "content" => content_resource(op),
         "inspect" => inspect_resource(op),
@@ -146,10 +184,17 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
             "change" => Some(Action::Write),
             _ => None,
         },
+        "system" => match op {
+            "look" => Some(Action::Read),
+            "change" => Some(Action::Write),
+            _ => None,
+        },
         "launch" => match op {
             "read" => Some(Action::Read),
             "digest" => Some(Action::Read),
+            "load" => Some(Action::Read),
             "write" => Some(Action::Write),
+            "keep" => Some(Action::Write),
             _ => None,
         },
         "did" => execute_op_required_action(op),
@@ -208,14 +253,25 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
             | "gossip_recv" => Some(Action::Message),
             _ => None,
         },
-        "messaging" => matches!(op, "send" | "next_event").then_some(Action::Message),
+        "messaging" => {
+            matches!(op, "send" | "next_event" | "look_up" | "shown").then_some(Action::Message)
+        }
+        "connections" => matches!(op, "ask" | "next" | "answer").then_some(Action::Message),
         "people" => match op {
             "summary" => Some(Action::Read),
             // `look` changes nothing. It belongs to adding somebody, and who may only
             // read asks nobody about an ID.
-            "profile" | "public" | "refresh" | "request" | "look" | "add" | "remove" => {
-                Some(Action::Write)
-            }
+            "profile" | "public" | "refresh" | "request" | "look" | "add" | "remove"
+            | "unblock" | "confirm" => Some(Action::Write),
+            _ => None,
+        },
+        "chat" => match op {
+            "news" | "rows" | "person_id" | "file_look" | "file_read" | "shared_look"
+            | "access" | "unsent" | "find" | "place" => Some(Action::Read),
+            "send" | "add_contact" | "show_me" | "file_start" | "file_part" | "file_send"
+            | "file_post" | "shared_get" | "web_door" | "access_change" | "access_link"
+            | "refuse_guest" | "remove_guest" | "cancel_invite" | "keep_text" | "mark_unread"
+            | "delete_message" | "quiet_hours" | "friend_file" | "file_keep" => Some(Action::Write),
             _ => None,
         },
         "tunnel" => {
@@ -553,14 +609,31 @@ fn validate_chain_network(network: &str) -> Result<(), String> {
 /// as the pattern: the bridge's matching folds a trailing slash away, so the
 /// bare text would be covered by nothing, and it is the one request for all
 /// of it. The content is read only, and a digest names one of its files, whole.
+/// A viewer reads the game or the file it was opened with by a name of its own,
+/// and a viewer of games loads and keeps saved games below another.
 /// No other text is a launch name.
 fn launch_resource(op: &str, request: &Value) -> Result<String, String> {
-    ensure_supported_operation("launch", op, &["read", "write", "digest"])?;
+    ensure_supported_operation("launch", op, &["read", "write", "digest", "load", "keep"])?;
     let raw = request
         .get("path")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
     let name = canonicalize_resource_uri(raw);
+    if name == LAUNCH_OPENED {
+        return match op {
+            "read" => Ok(name.into_owned()),
+            _ => Err("the file that a window was opened with is read only".to_string()),
+        };
+    }
+    if name.starts_with(LAUNCH_SAVED) || matches!(op, "load" | "keep") {
+        let saved = crate::game_launch::saved_name(&name).is_some();
+        return match saved && matches!(op, "load" | "keep") {
+            true => Ok(name.into_owned()),
+            false => Err(format!(
+                "a saved game is loaded and kept by its name under {LAUNCH_SAVED}"
+            )),
+        };
+    }
     if let Some(path) = name.strip_prefix(LAUNCH_OUTPUT) {
         return match path {
             "" => Err(format!(
@@ -599,7 +672,14 @@ fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Resu
 }
 
 pub(crate) fn folds_to_segment(segment: &str, target: &str) -> bool {
-    segment.to_uppercase().to_lowercase() == target
+    folded(segment) == target
+}
+
+/// A name as a disk compares it that ignores capital letters. To a Mac's disk
+/// both the small and the capital sharp s are "ss"; the capital one becomes
+/// small first, for it has no larger form.
+pub(crate) fn folded(name: &str) -> String {
+    name.to_lowercase().to_uppercase().to_lowercase()
 }
 
 #[cfg(test)]
@@ -614,7 +694,7 @@ pub(crate) fn localhost_operation_inputs(
 /// data directory may sit on a filesystem that folds case and Unicode (APFS)
 /// and drops empty and `.` segments, so the area is found that way: under
 /// `localhost://Users/<root>/`, the first two segments, ignoring empty and `.`
-/// ones, fold to `.appdata/agents` under `to_uppercase().to_lowercase()`. The
+/// ones, fold to `.appdata/agents` under [`folded`]. The
 /// rule does not depend on whose root it is.
 ///
 /// The input is canonicalised here first, the same way the filesystem path is
@@ -651,7 +731,7 @@ fn usersai_named_segments(rooted: &str) -> Option<Vec<&str>> {
 /// An agent's signing key lives at `UsersAI/<root>/.AppData/ElastOS/Agent`.
 /// The directory is found the same way as the Agents journal area: empty and
 /// `.` segments are ignored, and each name is compared after
-/// `to_uppercase().to_lowercase()`, because the data directory may sit on a
+/// [`folded`], because the data directory may sit on a
 /// filesystem that folds case. The rule does not depend on which agent root
 /// it is. A person's `Users` root is a different tree.
 pub(crate) fn in_agent_signing_custody(path: &str) -> bool {
@@ -699,13 +779,13 @@ pub(crate) fn agent_signing_custody_refusal(
     if in_agent_signing_custody(rooted) {
         return Some((
             "operation_not_allowed",
-            "Runtime protects this agent's signing key",
+            say!("server.runtime_protects_this_agents_signing_key"),
         ));
     }
     if operation.eq_ignore_ascii_case("delete") && is_agent_signing_custody_ancestor(rooted) {
         return Some((
             "operation_not_allowed",
-            "This folder holds an agent's signing key and cannot be deleted",
+            say!("server.this_folder_holds_an_agents_signing_key_and_8"),
         ));
     }
     None
@@ -721,10 +801,21 @@ pub(crate) fn agent_signing_custody_refusal(
 /// refuses any path that is not already canonical, because surrounding
 /// whitespace or a trailing slash makes a bad or empty segment. Returns the
 /// refusal code and message.
+///
+/// The same routes lead to the files that Browser keeps among a person's own.
+/// They are no app's, whatever part of the person's files it may use. Taking a
+/// folder around them away would take them too.
 pub(crate) fn agents_area_refusal(
     rooted: &str,
     operation: &str,
 ) -> Option<(&'static str, &'static str)> {
+    use crate::library::browsers_files::{is_around, is_one};
+    if is_one(rooted) || operation.eq_ignore_ascii_case("delete") && is_around(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "Browser keeps this file, and no app reaches it",
+        ));
+    }
     if !in_agents_area(rooted) {
         return None;
     }
@@ -861,15 +952,30 @@ fn object_resource(op: &str) -> Result<String, String> {
 }
 
 fn messaging_resource(op: &str) -> Result<String, String> {
-    ensure_supported_operation("messaging", op, &["send", "next_event"])?;
-    Ok(format!("elastos://messaging/inbox/{op}"))
+    ensure_supported_operation("messaging", op, &["send", "next_event", "look_up", "shown"])?;
+    // What became of a message is one of the events that this right brings.
+    let right = if op == "look_up" { "next_event" } else { op };
+    Ok(format!("elastos://messaging/inbox/{right}"))
 }
 
-/// What Home's own People app asks of Home. No provider answers these names.
-fn people_resource(op: &str) -> Result<String, String> {
-    match provider_operation_action("people", op) {
-        Some(_) => Ok(format!("{PEOPLE_APP}{op}")),
-        None => Err(format!("Unsupported people operation: {op}")),
+/// A right between two people's apps is for one service.
+fn connections_resource(op: &str, request: &Value) -> Result<String, String> {
+    ensure_supported_operation("connections", op, &["ask", "next", "answer"])?;
+    let service = request["service"].as_str().unwrap_or_default();
+    if !crate::principal_did::is_service_name(service) {
+        return Err("this is not the name of a service".to_string());
+    }
+    if op == "ask" {
+        return Ok(crate::principal_did::right_to_ask(service));
+    }
+    Ok(crate::principal_did::right_to_answer(service))
+}
+
+/// What one of Home's own apps asks of Home. No provider answers these names.
+fn own_app_resource(app: &str, names: &str, op: &str) -> Result<String, String> {
+    match provider_operation_action(app, op) {
+        Some(_) => Ok(format!("{names}{op}")),
+        None => Err(format!("Unsupported {app} operation: {op}")),
     }
 }
 
@@ -946,9 +1052,10 @@ fn wallet_resource(op: &str) -> Result<String, String> {
 }
 
 pub(crate) const BROWSER_INTERNET_DENIAL: &str =
-    "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+    say!("server.an_admin_of_this_home_can_allow_browser_to");
 
-pub(crate) const OPENED_ARCHIVE_DENIAL: &str = "Only Archive can look into an archive you opened.";
+pub(crate) const OPENED_ARCHIVE_DENIAL: &str =
+    say!("server.only_archive_can_look_into_an_archive_you");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestTarget {
@@ -959,7 +1066,18 @@ pub(crate) enum RequestTarget {
     Wallet,
     /// Only for Home's own People app.
     PeopleApp,
+    /// Only for Home's own Chat app.
+    ChatApp,
     Other,
+}
+
+/// Which of Home's own apps has the names below `<name>/app/`.
+fn own_app_target(name: &str) -> Option<RequestTarget> {
+    match name.to_ascii_lowercase().as_str() {
+        "people" => Some(RequestTarget::PeopleApp),
+        "chat" => Some(RequestTarget::ChatApp),
+        _ => None,
+    }
 }
 
 /// Classify both spellings before asking for approval. Only the original
@@ -978,12 +1096,14 @@ pub(crate) fn request_target(resource: &str) -> RequestTarget {
         RequestTarget::Launch
     } else if name.eq_ignore_ascii_case("wallet") {
         RequestTarget::Wallet
-    } else if name.eq_ignore_ascii_case("people")
-        && ResourceId::path_segments(path)
+    } else if let (Some(own), true) = (
+        own_app_target(name),
+        ResourceId::path_segments(path)
             .nth(1)
-            .is_some_and(|part| part.eq_ignore_ascii_case("app"))
-    {
-        RequestTarget::PeopleApp
+            // A star in this place covers all of them.
+            .is_some_and(|part| part == "*" || part.eq_ignore_ascii_case("app")),
+    ) {
+        own
     } else if name.eq_ignore_ascii_case("browser")
         && segments
             .next()

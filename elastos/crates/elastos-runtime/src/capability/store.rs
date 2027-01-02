@@ -154,7 +154,7 @@ pub struct CapabilityStore {
 
     /// Individually revoked token IDs. A token with no use left is not one of
     /// them, though the saved list names it too.
-    revoked_tokens: RwLock<HashSet<TokenId>>,
+    pub(super) revoked_tokens: RwLock<HashSet<TokenId>>,
 
     /// Path for persistence (optional)
     storage_path: Option<PathBuf>,

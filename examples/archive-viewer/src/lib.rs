@@ -406,8 +406,10 @@ fn push_str(out: &mut String, text: &str) {
 struct ArchiveViewer;
 
 #[cfg(all(feature = "wit", target_arch = "wasm32"))]
-impl capsule_kit_guest::wit::exports::elastos::bus::lifecycle::Guest for ArchiveViewer {
-    fn run() -> Result<(), capsule_kit_guest::wit::elastos::bus::types::BusError> {
+impl capsule_kit_guest::wit::exports::elastos::core::lifecycle::Guest for ArchiveViewer {
+    async fn run(
+        _events: capsule_kit_guest::component::Events,
+    ) -> Result<(), capsule_kit_guest::wit::elastos::core::types::BusError> {
         capsule_kit_guest::component::lifecycle_run(&APP, |bus| run(bus).map(|_| ()))
     }
 }

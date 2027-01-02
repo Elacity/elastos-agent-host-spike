@@ -1,3 +1,4 @@
+import "./words-client.js";
 import {
   HOME_CLIPBOARD_CANCEL_SCHEMA,
   HOME_CLIPBOARD_CANCEL_TYPE,
@@ -57,7 +58,7 @@ export function homeClipboardRequestId(cryptoRef = globalThis.crypto) {
       (byte) => byte.toString(16).padStart(2, "0"),
     ).join("")}`;
   }
-  throw new Error("Clipboard requires browser crypto");
+  throw new Error(say.english("home.clipboard_requires_browser_crypto"));
 }
 
 export function createHomeClipboardClient({
@@ -104,7 +105,7 @@ export function createHomeClipboardClient({
   // pressed in this window. The app cannot set that itself.
   function post(message, { pressed = false } = {}) {
     if (!canReachHome()) {
-      throw new Error("Trusted Home Clipboard is unavailable.");
+      throw new Error(say.english("home.trusted_home_clipboard_is_unavailable"));
     }
     if (pressed) {
       targetWindow.postMessage(message, { targetOrigin: homeOrigin, includeUserActivation: true });
@@ -153,7 +154,7 @@ export function createHomeClipboardClient({
   }
 
   function invalidResult(record) {
-    const error = new Error("Home returned an invalid Clipboard result.");
+    const error = new Error(say.english("home.home_returned_an_invalid_clipboard_result"));
     error.code = "malformed";
     clearPending(record, error);
   }
@@ -180,7 +181,7 @@ export function createHomeClipboardClient({
       return;
     }
     if (pending && generation && data.generation !== generation) {
-      const error = new Error("Home Clipboard lifecycle changed.");
+      const error = new Error(say.english("home.home_clipboard_lifecycle_changed"));
       error.code = "retired";
       clearPending(pending, error);
     }
@@ -251,7 +252,7 @@ export function createHomeClipboardClient({
         invalidResult(record);
         return true;
       }
-      const error = new Error(`Home Clipboard request failed: ${data.error}.`);
+      const error = new Error(say.english("home.home_clipboard_request_failed_error", { error: data.error }));
       error.code = purposeUnknown ? "unknown_purpose" : data.error;
       clearPending(record, error);
       return true;
@@ -323,7 +324,7 @@ export function createHomeClipboardClient({
     }
     if (!canReachHome()) {
       return Promise.reject(
-        new Error("Trusted Home Clipboard is unavailable."),
+        new Error(say.english("home.trusted_home_clipboard_is_unavailable")),
       );
     }
     const startedNow = !started && start();
@@ -333,15 +334,12 @@ export function createHomeClipboardClient({
     if (readyWait) {
       return readyWait.promise;
     }
-    return new Promise((resolve, reject) => {
-      const record = {
-        resolve,
-        reject,
-        timeoutId: 0,
-      };
+    const record = { timeoutId: 0 };
+    record.promise = new Promise((resolve, reject) => {
+      Object.assign(record, { resolve, reject });
       readyWait = record;
       record.timeoutId = setTimeoutFn(() => {
-        const error = new Error("Trusted Home Clipboard is unavailable.");
+        const error = new Error(say.english("home.trusted_home_clipboard_is_unavailable"));
         error.code = "unavailable";
         clearReadyWait(error);
       }, timeoutMs);
@@ -353,12 +351,13 @@ export function createHomeClipboardClient({
         }
       }
     });
+    return record.promise;
   }
 
   function request(operation, purpose, text, requestId) {
     const sendRequest = () => {
       if (pending) {
-        throw new Error("A Clipboard request is already active.");
+        throw new Error(say.english("home.a_clipboard_request_is_already_active"));
       }
       const resolvedRequestId = requestId || homeClipboardRequestId(cryptoRef);
       if (
@@ -367,10 +366,10 @@ export function createHomeClipboardClient({
           MAX_HOME_CLIPBOARD_REQUEST_ID_BYTES,
         )
       ) {
-        throw new Error("Clipboard request id is invalid.");
+        throw new Error(say.english("home.clipboard_request_id_is_invalid"));
       }
       if (!homeClipboardValidPayload(targetId, purpose, operation, text)) {
-        throw new Error("Clipboard operation or payload is denied.");
+        throw new Error(say.english("home.clipboard_operation_or_payload_is_denied"));
       }
       return new Promise((resolve, reject) => {
         const record = {
@@ -384,7 +383,7 @@ export function createHomeClipboardClient({
         };
         pending = record;
         record.timeoutId = setTimeoutFn(() => {
-          const error = new Error("Home Clipboard request timed out.");
+          const error = new Error(say.english("home.home_clipboard_request_timed_out"));
           error.code = "timeout";
           clearPending(record, error);
         }, timeoutMs);
@@ -434,7 +433,7 @@ export function createHomeClipboardClient({
         generation,
       });
     } catch (_error) {}
-    const error = new Error("Clipboard request was cancelled.");
+    const error = new Error(say.english("home.clipboard_request_was_cancelled"));
     error.code = "cancelled";
     clearPending(record, error);
     return true;
@@ -446,12 +445,12 @@ export function createHomeClipboardClient({
     }
     const record = pending;
     if (record) {
-      const error = new Error("Clipboard frame retired.");
+      const error = new Error(say.english("home.clipboard_frame_retired"));
       error.code = "retired";
       clearPending(record, error);
     }
     if (readyWait) {
-      const error = new Error("Clipboard frame retired.");
+      const error = new Error(say.english("home.clipboard_frame_retired"));
       error.code = "retired";
       clearReadyWait(error);
     }

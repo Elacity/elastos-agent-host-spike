@@ -151,7 +151,7 @@ test("error-state redaction covers frame fragments and direct token fields", () 
   const redactString = harnessFunction("redactSensitiveString");
   const redact = harnessFunction("redactSensitive", { redactSensitiveString: redactString });
   const serialized = JSON.stringify(redact({
-    activeShellFrameSrc: "http://localhost/apps/home-gui/#home_token=secret-value",
+    activeShellFrameSrc: "http://localhost/apps/home/gui/#home_token=secret-value",
     nested: { homeToken: "secret-value", home_token: "secret-value" },
   }));
   assert.ok(!serialized.includes("secret-value"));
@@ -175,13 +175,13 @@ test("launcher reuses the selected Browser through exact focus without toggling 
   const identity = { token: "selected-token" };
   const open = harnessFunction("openDesktopAppWindow", {
     HOME_URL: "http://localhost/apps/home/", waitForSignedHome: async () => {},
-    waitForCapsuleFrame: async () => gui, assert: (condition, message) => assert.ok(condition, message),
+    homeGuiFrameForPage: async () => gui, assert: (condition, message) => assert.ok(condition, message),
     captureBrowserWindowIdentity: async actual => { assert.equal(actual, frame); return identity; },
     focusCapturedBrowserWindow: async (actual, selectedFrame, token) => {
       assert.equal(actual, identity); assert.equal(selectedFrame, frame); assert.equal(token, identity.token); actions.push("focus-exact");
     },
   });
-  const page = { url: () => "http://localhost/apps/home/", goto: async () => actions.push("reload-home") };
+  const page = { url: () => "http://localhost/apps/home/", goto: async () => actions.push("reload-home"), mainFrame: () => null };
   assert.equal(await open(page, "browser", actual => { assert.equal(actual, frame); actions.push("captured"); }), frame);
   assert.deepEqual(actions, ["captured", "focus-exact"]);
 });
@@ -223,11 +223,11 @@ test("controlled journey opens a fresh Home Browser and leaves hidden leftovers 
   const open = harnessFunction("openDesktopAppWindow", {
     CHECK_BROWSER_CONTROLLED_JOURNEY: true,
     HOME_URL: "http://localhost/apps/home/", waitForSignedHome: async () => {},
-    waitForCapsuleFrame: async () => gui, assert: (condition, message) => assert.ok(condition, message),
+    homeGuiFrameForPage: async () => gui, assert: (condition, message) => assert.ok(condition, message),
     captureBrowserWindowIdentity: async actual => { assert.equal(actual, frame); return identity; },
     focusCapturedBrowserWindow: async () => { actions.push("focus-exact"); },
   });
-  const page = { url: () => "http://localhost/apps/home/", goto: async () => actions.push("reload-home") };
+  const page = { url: () => "http://localhost/apps/home/", goto: async () => actions.push("reload-home"), mainFrame: () => null };
   assert.equal(await open(page, "browser", actual => { assert.equal(actual, frame); actions.push("captured"); }), frame);
   assert.deepEqual(actions, ["show-desktop", "shelf-menu", "new-window", "fresh-src", "captured", "focus-exact"]);
 });
@@ -238,7 +238,7 @@ function closeHarnessSurface() {
   const timers = new Map();
   const actions = [];
   const source = {};
-  const gui = { origin: "null", url: () => "http://localhost/apps/home-gui/#home_token=parent-secret",
+  const gui = { origin: "null", url: () => "http://localhost/apps/home/gui/#home_token=parent-secret",
     evaluateHandle: async (callback, args) => {
       const observer = vm.runInNewContext(`(${callback.toString()})(args)`, { args, performance,
         setTimeout: callback => { timers.set(callback, callback); return callback; },
@@ -402,6 +402,7 @@ test("launcher visibility failure retains exact Frame B for caller cleanup while
   const a = { node: { isConnected: true } }, c = { node: { isConnected: true } };
   surface.sections.set("browser--1", a);
   surface.page.url = () => "http://localhost/apps/home/";
+  surface.page.mainFrame = () => null; // the desktop of a released Home stands in a frame
   const original = new Error("selected Browser B visibility failed");
   surface.iframe.contentFrame = async () => surface.frame;
   surface.iframe.waitForElementState = async state => {
@@ -434,7 +435,7 @@ test("launcher visibility failure retains exact Frame B for caller cleanup while
   const globals = browserIdentityGlobals();
   const open = harnessFunction("openDesktopAppWindow", { ...globals,
     captureBrowserWindowIdentity: harnessFunction("captureBrowserWindowIdentity", globals),
-    waitForSignedHome: async () => {}, waitForCapsuleFrame: async () => surface.gui,
+    waitForSignedHome: async () => {}, homeGuiFrameForPage: async () => surface.gui,
   });
   const empty = { schema: "elastos.browser.session-capacity/v1", status: "configured", recoverable_page: null,
     lifecycle: { sessions: [] }, active_sessions: 0, principal_sessions: 0, total_sessions: 0,

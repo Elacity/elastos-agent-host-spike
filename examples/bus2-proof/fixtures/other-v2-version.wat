@@ -1,3 +1,3 @@
-;; A different 2.x version: refused (outside_bus_v2); only @2.0.0 is allowed.
+;; Another version of a package: refused (outside_bus_v2).
 (component
-  (import "elastos:bus/runtime@2.0.1" (instance)))
+  (import "elastos:core/runtime@0.1.1" (instance)))

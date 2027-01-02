@@ -8,12 +8,13 @@ import vm from "node:vm";
 import { runtimePageOwner, sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
 import { DATACHANNEL_INPUT_SETTLE_MS, selkiesMessagesForInput } from "../capsules/browser/browser/browser-input.js";
 import { createBrowserClipboardBridge } from "../capsules/browser/browser/browser-clipboard.js";
+import { spoken } from "./words.mjs";
 
 // An explicit ref runs the unchanged behavioral gate as a negative control.
 const source = process.env.BROWSER_INPUT_ORDERING_SOURCE_REF
   ? execFileSync("git", ["show", `${process.env.BROWSER_INPUT_ORDERING_SOURCE_REF}:capsules/browser/browser/browser.js`],
     { cwd: new URL("../", import.meta.url), encoding: "utf8" })
-  : readFileSync(new URL("../capsules/browser/browser/browser.js", import.meta.url), "utf8");
+  : spoken(readFileSync(new URL("../capsules/browser/browser/browser.js", import.meta.url), "utf8"));
 const sourceHash = createHash("sha256").update(source).digest("hex");
 function declaration(name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));

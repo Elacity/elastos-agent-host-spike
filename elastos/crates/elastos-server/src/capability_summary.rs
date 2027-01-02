@@ -37,18 +37,55 @@ pub(crate) fn summarize_app_asks(name: &str, asks: &[ManifestAsk]) -> HumanCapab
         });
     }
     if out.lines.is_empty() {
-        out.push("This app declares no asks.");
+        out.push(say!("server.this_app_declares_no_asks"));
     }
     out
 }
 
 fn describe_ask(resource: &str, actions: &[&str]) -> String {
+    use elastos_common::command_set;
+    if command_set::is_about_people(resource) && actions == ["message"] {
+        if let Some(words) = command_set::in_plain_words(resource) {
+            return format!("{words}.");
+        }
+    }
     let lead = lead_words(actions);
+    if let Some(does) = crate::principal_did::connection_words(resource) {
+        if actions == ["message"] {
+            return format!("{}{}.", does[..1].to_uppercase(), &does[1..]);
+        }
+    }
+    if let Some(service) = outside_service_phrase(resource) {
+        return format!("{lead} {service}.");
+    }
     match resource_phrase(resource) {
         Some(phrase) => format!("{lead} {phrase}."),
-        None if resource.is_empty() => format!("{lead} the requested resource (empty)."),
-        None => format!("{lead} the requested resource {}.", esc(resource)),
+        None if resource.is_empty() => format!(
+            say!("server.lead_the_requested_resource_empty"),
+            lead = lead
+        ),
+        None => format!(
+            say!("server.lead_the_requested_resource_resource"),
+            lead = lead,
+            resource = esc(resource)
+        ),
     }
+}
+
+/// What a service of another maker is asked for. Its name has the maker's key,
+/// which a person compares, and no number that nobody can read.
+pub(crate) fn outside_service_phrase(resource: &str) -> Option<String> {
+    let name = elastos_common::outside_service::of_resource(resource)?;
+    let (key, word) = crate::outside_services::told_name(name)?;
+    let whole = elastos_common::localhost::canonicalize_resource_uri(resource);
+    let rest = whole.strip_prefix(&format!("localhost://{name}"))?;
+    let what = match rest.trim_start_matches('/') {
+        "" | "*" => "everything".to_owned(),
+        operation => format!("\"{}\"", esc(&operation.replace('_', " "))),
+    };
+    Some(format!(
+        "{what} with the service \"{word}\" of the publisher with the key {key}"
+    ))
 }
 
 /// The word for one action, the same in Marketplace and on a card of Inbox.
@@ -116,6 +153,25 @@ mod tests {
         describe_ask(resource, &["read"])
     }
 
+    /// What the command set lets an app ask for, before the person installs it.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_set_is_told_in_plain_words() {
+        use crate::collaboration_direct_messages::commands::tests::alone;
+        if !alone(module_path!(), "the_command_set_is_told_in_plain_words") {
+            return;
+        }
+        let ask = |resource: &str| describe_ask(resource, &["message"]);
+        let words = "Call a contact, after you allow that contact.";
+        assert_ne!(ask("elastos://voicecall:*"), words, "switched off");
+        elastos_common::command_set::turn_on();
+        assert_eq!(ask("elastos://voicecall:*"), words);
+        let me = ask("elastos://messaging:self");
+        assert_eq!(me, "Receive the messages that your contacts write.");
+        let other = describe_ask("elastos://voicecall:*", &["read"]);
+        assert_ne!(other, words, "only this one action means it");
+    }
+
     #[test]
     fn an_apps_own_folder_is_named_as_such() {
         let asks: Vec<ManifestAsk> = serde_json::from_value(serde_json::json!([
@@ -166,6 +222,22 @@ elastos://*|Read the requested resource elastos://*.
             summarize_app_asks("notes", &[all]).render(),
             "Read, write, run, message, delete, administer and buy through the n/p service."
         );
+    }
+
+    #[test]
+    fn a_service_of_another_publisher_is_named_with_its_key() {
+        let name = "x-ab12cd34ef567890abcd-weather";
+        let from =
+            "with the service \"weather\" of the publisher with the key ab12-cd34-ef56-7890.";
+        for scheme in ["localhost", "elastos"] {
+            let whole = one(&format!("{scheme}://{name}/*"));
+            assert_eq!(whole, format!("Read everything {from}"));
+            let single = one(&format!("{scheme}://{name}/next_day"));
+            assert_eq!(single, format!("Read \"next day\" {from}"));
+        }
+        // A name that only looks like one is told as it is written.
+        let odd = one("localhost://x-ab12-weather/now");
+        assert!(odd.contains("x-ab12-weather"), "{odd}");
     }
 
     #[test]

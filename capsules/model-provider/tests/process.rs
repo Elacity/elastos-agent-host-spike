@@ -610,13 +610,14 @@ fn production_provider_refuses_every_external_adapter_before_socket_and_after_re
                 .unwrap();
             assert_eq!(offer["input_schemas"], expected);
         }
-        // Trace the production offer reply through the canonical Assistant selector.
+        // Trace the production offer reply through the selector of Assistant's former page.
         // Load as a data module so this fixture also works on older Node runtimes.
         let ui = Command::new("node")
             .args(["--input-type=module", "-e", r#"
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-const source = readFileSync('../assistant/browser/model-contract.js', 'utf8');
+const { spoken } = await import('../../scripts/words.mjs');
+const source = spoken(readFileSync('../../scripts/fixtures/former-pages/assistant/browser/model-contract.js', 'utf8'));
 const contract = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const reply = JSON.parse(process.argv[1]);
 const messages = [{role:'system',content:'Be concise.'},{role:'user',content:'first'},
@@ -1011,10 +1012,8 @@ fn shell_view_lists_live_grant(grants: &Mutex<StandIn>, request_id: &str) -> boo
 }
 
 /// Stand-in for the Runtime-owned hosted effect socket that `init` names in
-/// `runtime_hosted_socket`. It stays in this file because
-/// `tests/confine/main.rs` is cc-model-confine's file in another test binary,
-/// and `src/test_support.rs` is under `src/`, where a change needs a fresh
-/// Sasha note. It counts each connection when `accept` returns it, reads that
+/// `runtime_hosted_socket`. This fixture belongs to this test binary.
+/// It counts each connection when `accept` returns it, reads that
 /// connection's one request to its end, records the request, and answers as the
 /// Runtime refuses before dispatch, or, when asked at `bind_streaming`, with
 /// the Runtime's accepted head and the backend stream. `hold_answer` keeps that
@@ -1732,9 +1731,7 @@ fn serve_local_relay_request(stream: TcpStream, sender: &mpsc::Sender<RecordedRe
 /// saying why. This test pins the four headers, the contract run id, and the
 /// absent key.
 ///
-/// The stand-in lives in this file: `tests/confine/main.rs` is cc-model-confine's
-/// file in another test binary, and `src/test_support.rs` is under `src/`, where
-/// a change needs a fresh Sasha note.
+/// Keep the stand-in local to this test binary.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn hosted_run_posts_the_runtime_effect_headers_with_the_contract_run_id_and_no_key() {
@@ -2047,7 +2044,7 @@ const HOSTED_FIXTURE_RUNTIME_MS_LIMIT: u64 = 30_000;
 /// key that a hosted run must never put on the Runtime socket. Every hosted
 /// test calls `hosted_effect_init`, so there is one copy of this offer. The
 /// model id and the run limit are parameters because the opt-in real turn pins
-/// the DeepSeek selector and needs a longer run limit than the fixture.
+/// the configured selector and needs a longer run limit than the fixture.
 fn hosted_effect_offer(model: &str, runtime_ms_limit: u64) -> Value {
     let policy = json!({
         "concurrency_limit": 1, "input_bytes_limit": 8192,
@@ -2076,7 +2073,7 @@ fn hosted_effect_offer(model: &str, runtime_ms_limit: u64) -> Value {
 /// The `init` request every hosted test sends: the shared offer and the
 /// stand-in's socket, with the fixture root as `base_path` and its `journal`
 /// folder as `journal_dir`. The offer's model id and run limit are parameters,
-/// so the opt-in real turn pins the DeepSeek selector through this one init.
+/// so the opt-in real turn pins the configured selector through this one init.
 fn hosted_effect_init(
     root: &Path,
     stand_in: &HostedEffectStandIn,
@@ -2890,17 +2887,17 @@ fn hosted_run_with_no_grant_is_refused_before_any_send() {
     provider.shutdown();
 }
 
-/// The model id the Sparks engine serves and the agent-host opt-in tests pin
-/// (`examples/agent-host/src/lib.rs:10153`, `:10161`).
+/// The model id the configured engine serves and the agent-host opt-in tests pin
+/// (`capsules/agent-host/src/lib.rs:10153`, `:10161`).
 const REAL_TURN_MODEL: &str = "deepseek-v4-flash";
 
-/// The real turn's budget. A Sparks prefill and decode are slower than the
+/// The real turn's budget. A real prefill and decode are slower than the
 /// fixture backend, so the offer's run limit, the relay's backend timeout and
 /// this test's settle deadline share one longer value.
 const REAL_TURN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A settled run's status and its error code, for a failure message that names
-/// what happened without printing the run's answer text (049 review). A
+/// what happened without printing the run's answer text. A
 /// completed run carries no error, so its code prints as `null`.
 fn run_status_and_error_code(run: &Value) -> String {
     format!(
@@ -3479,7 +3476,7 @@ fn a_hosted_tool_call_or_reasoning_never_reaches_the_caller() {
 /// This is stand-in lab evidence for M1's A4 only: the stand-ins are not the
 /// Runtime, the loopback backend is not a hosted connection, and it books no
 /// M1 check and no grade point. The Runtime's own grant, its budget
-/// reservation and an approved hosted connection stay with Anders.
+/// reservation and an approved hosted connection need separate tests.
 ///
 /// Off macOS the provider refuses every hosted run before any socket, so the
 /// test prints one `SKIP` line and returns.
@@ -3664,7 +3661,7 @@ fn a_model_turn_is_reached_only_through_an_ra1_grant() {
 ///
 /// This is stand-in lab evidence for M1's A4 only: the stand-ins are not the
 /// Runtime, the loopback backend is not a hosted connection, and it books no M1
-/// check and no grade point. The Runtime's own grant check stays with Anders.
+/// check and no grade point. The Runtime's own grant check needs a separate test.
 ///
 /// Off macOS the provider refuses every hosted run before any socket, so the
 /// test prints one `SKIP` line and returns.
@@ -4190,45 +4187,43 @@ fn relay_reports_a_closed_provider_socket_as_unreachable() {
 
 /// The opt-in real model turn through the provider's hosted half. The stand-in
 /// plays the Runtime: it accepts the hosted effect, relays the provider's body
-/// unchanged to the Sparks engine at `SPARKS_MODEL_URL`, and answers in the
-/// Runtime's own stream framing. The test shows that the provider's hosted half
-/// carries one real model turn end to end. It is lab evidence only: the
-/// stand-in is not the Runtime, and a Sparks engine reached by URL is not
-/// Anders's A4 path
-/// (`examples/agent-host/handoff/reports/provider-a4-deepseek-turn-gaps.md`,
-/// "The A4 path, as Anders states it"). The relay itself is checked on every
-/// gate by `hosted_relay_forwards_the_provider_body_unchanged_and_no_key`
-/// (`MP30`, `MP31`, `MP33`, `MP34`); this test is the real Sparks run only.
+/// unchanged to the engine at `OPT_IN_MODEL_URL`, and answers in the
+/// Runtime's own stream framing. This tests one real turn through the
+/// provider. A stand-in and a direct URL leave the Runtime's grant, budget
+/// reservation and approved connection untested, so this cannot prove A4.
+/// Every gate checks the relay separately with
+/// `hosted_relay_forwards_the_provider_body_unchanged_and_no_key`
+/// (`MP30`, `MP31`, `MP33`, `MP34`).
 ///
 /// Its failure messages print the run's status and error code, never the run,
-/// so a failed real turn prints no answer text (049 review).
+/// so a failed real turn prints no answer text.
 ///
 /// It needs the network, so it is ignored by default and no falsifier runs it.
 /// Its paired falsifier is 048's `MP29`: a run with no grant is refused before
 /// any send.
 #[test]
-#[ignore = "opt-in: needs SPARKS_MODEL_URL and the DeepSeek model on the Sparks"]
-fn opt_in_real_deepseek_turn_through_the_runtime_socket_completes_with_text_and_usage() {
+#[ignore = "opt-in: needs OPT_IN_MODEL_URL and the configured model"]
+fn opt_in_real_model_turn_through_the_runtime_socket_completes_with_text_and_usage() {
     if !cfg!(target_os = "macos") {
         eprintln!(
-            "SKIP model-provider real DeepSeek turn: off macOS the provider \
+            "SKIP model-provider real model turn: off macOS the provider \
              refuses every hosted run before any socket"
         );
         return;
     }
-    let Some(backend_url) = std::env::var("SPARKS_MODEL_URL")
+    let Some(backend_url) = std::env::var("OPT_IN_MODEL_URL")
         .ok()
         .filter(|url| !url.is_empty())
     else {
         eprintln!(
-            "SKIP model-provider real DeepSeek turn: SPARKS_MODEL_URL is unset, \
+            "SKIP model-provider real model turn: OPT_IN_MODEL_URL is unset, \
              so no real model is called"
         );
         return;
     };
 
     let turn = run_granted_hosted_turn_through_relay(
-        "real-deepseek-turn",
+        "real-model-turn",
         &backend_url,
         REAL_TURN_MODEL,
         REAL_TURN_TIMEOUT.as_millis() as u64,
@@ -4247,11 +4242,11 @@ fn opt_in_real_deepseek_turn_through_the_runtime_socket_completes_with_text_and_
             status,
             first_bytes,
         } => panic!(
-            "the Sparks backend answered {status}, not 200: {}",
+            "the configured backend answered {status}, not 200: {}",
             String::from_utf8_lossy(first_bytes)
         ),
         RelayOutcome::Unreachable { reason } => {
-            panic!("the Sparks backend is unreachable: {reason}")
+            panic!("the configured backend is unreachable: {reason}")
         }
     }
 
@@ -4273,7 +4268,7 @@ fn opt_in_real_deepseek_turn_through_the_runtime_socket_completes_with_text_and_
         .expect("the completed run carries text");
     assert!(
         !text.trim().is_empty(),
-        "the DeepSeek answer must not be empty: {}",
+        "the model answer must not be empty: {}",
         run_status_and_error_code(&settled)
     );
     let report = &settled["data"]["terminal"]["backend_report"];
@@ -4324,11 +4319,11 @@ fn opt_in_real_deepseek_turn_through_the_runtime_socket_completes_with_text_and_
         .expect("the provider's hosted body is the JSON text request");
     assert_eq!(
         forwarded["model"], REAL_TURN_MODEL,
-        "the forwarded body must pin the DeepSeek selector: {forwarded}"
+        "the forwarded body must pin the configured selector: {forwarded}"
     );
 
     eprintln!(
-        "real DeepSeek turn: answer {} bytes, usage input_tokens {input_tokens}, \
+        "real model turn: answer {} bytes, usage input_tokens {input_tokens}, \
          output_tokens {output_tokens}, total_tokens {total_tokens}",
         text.len()
     );

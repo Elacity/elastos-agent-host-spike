@@ -1,8 +1,8 @@
 # Internal audit protocol
 
-Claude (`claude`), Codex (`codex`), DeepSeek (`deepseek`), Gemini (`gemini`), GLM (`glm`) and Grok (`grok`) may review. Those that take part each start from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
+Each reviewer family registered in `audit_record.rs` starts from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
 
-In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating `REVIEWED`, the scope digest in `audit_record.rs`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
+In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating `REVIEWED`, the scope digest in `audit_record.rs`. The digest covers the compact JSON array `[surfaces, outside]`. The first element contains the six path lists in the surface order below. The second is an object sorted by reason. Each list in both elements is sorted by path. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
 
 | Surface | Decision to verify |
 | --- | --- |
@@ -15,7 +15,7 @@ In wave 1, check the code present on the selected tree. In wave 2, review each f
 
 The program carries the digest of these file lists and refuses a record with other lists. No surface contains messages between Homes, and `outside` in the scope names every other trusted file that no surface covers, each under its reason. A review does not speak for either. A trusted file that stands in neither list is refused.
 
-A file leaves the scope only when it is deleted or moved in the code; a moved file is listed at its new place. It never leaves because a record grew too large. Then the record says things more briefly, or its limit, `MAX_REVIEW_BYTES` in `signature_envelope.rs`, is raised with a reason. That limit is for the signed review only: app catalogs and all other signed envelopes keep their smaller ones. Today it is 104 KiB, enough for every file of the scope, six families and 60 findings in long words, with about a quarter to spare.
+A file leaves the scope only when it is deleted or moved in the code; a moved file is listed at its new place. It never leaves because a record grew too large. Then the record says things more briefly, or its limit, `MAX_REVIEW_BYTES` in `signature_envelope.rs`, is raised with a reason. That limit is for the signed review only: app catalogs and all other signed envelopes keep their smaller ones. Today it is 133 KiB, because the scope has grown to 436 entries: enough for every file of the scope, six families and 60 findings in long words, with about a quarter to spare.
 
 ## Checklist for every family and surface
 

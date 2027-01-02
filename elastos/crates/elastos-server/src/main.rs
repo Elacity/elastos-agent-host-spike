@@ -1,7 +1,11 @@
 //! ElastOS Runtime CLI
 
+#[macro_use]
+extern crate elastos_server;
+
 use elastos_server::binaries::checked_native_provider;
 
+mod abilities_cmd;
 mod app_cmd;
 mod build_cmd;
 mod capsule_cmd;
@@ -10,6 +14,7 @@ mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
 mod dev_cmd;
+mod edition_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -17,6 +22,7 @@ mod init_cmd;
 #[cfg(test)]
 #[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
 mod isolated_test_subscriber;
+mod lasting_cmd;
 mod localhost_file_migration;
 mod node_cmd;
 #[cfg(all(test, unix))]
@@ -28,6 +34,7 @@ mod room_cmd;
 mod run_cmd;
 mod security_cmd;
 mod serve_cmd;
+mod service_cmd;
 #[cfg(all(
     test,
     not(elastos_unsupported_os_check),
@@ -50,6 +57,7 @@ mod site_cmd;
 #[cfg(all(test, unix))]
 mod test_support;
 mod trust_cmd;
+mod webspace_built_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -68,7 +76,7 @@ pub(crate) use elastos_server::binaries::{
     find_installed_provider_binary, resolve_verified_native_provider_binary,
     resolve_verified_provider_binary, verify_component_binary,
 };
-use elastos_server::{api, runtime, setup};
+use elastos_server::{api, runtime, setup, words};
 pub(crate) use elastos_server::{runtime_control, sources};
 
 use runtime::Runtime;
@@ -103,7 +111,7 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "security")
         && matches!(
             argv.get(1).map(String::as_str),
-            Some("unlock" | "wrap-keys" | "sign-review")
+            Some("unlock" | "wrap-keys" | "change-passphrase" | "key-store" | "sign-review")
         )
     {
         return std::io::stdin().is_terminal();
@@ -121,6 +129,11 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
 #[cfg(unix)]
 fn should_isolate_process_group(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "__update-controller") {
+        return false;
+    }
+    // Ctrl+C at the terminal stops every part of a household. Each one ends
+    // what it started itself, and a person's Home has a group of its own.
+    if argv.first().is_some_and(|arg| arg == "household") {
         return false;
     }
     // The preview runs its app in this process and removes its own store on
@@ -158,7 +171,7 @@ fn process_group_grace(argv: &[String]) -> std::time::Duration {
 enum CatalogCommand {
     #[command(flatten)]
     Publisher(capsule_publish_cmd::CatalogCommand),
-    /// Fetch a trusted publisher's updates and withdrawals
+    #[command(about = say!("cli.fetch_a_trusted_publishers_updates_and"))]
     Refresh {
         #[arg(long)]
         publisher: String,
@@ -167,12 +180,10 @@ enum CatalogCommand {
 
 #[derive(Parser)]
 #[command(name = "elastos")]
-#[command(about = "ElastOS - sovereign Home and runtime\n\n\
-    Run `elastos home --browser` to open Home.\n\
-    All resource access is capability-gated by the local control plane.")]
+#[command(about = say!("cli.elastos_sovereign_home_and_runtime_run_2"))]
 #[command(version = ELASTOS_VERSION, after_help = elastos_server::ASK_FOR_HELP)]
 struct Cli {
-    /// Override the ElastOS data directory for commands that support it.
+    #[arg(help = say!("cli.override_the_elastos_data_directory_for"))]
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
@@ -193,23 +204,17 @@ enum HostTrustArg {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Power-user path: run an arbitrary capsule from a local directory or IPFS
-    /// CID, or host a native provider (e.g. `custody-provider`) standalone
+    #[command(about = say!("cli.power_user_path_run_an_arbitrary_capsule_from"))]
     Run {
-        /// Capsule directory, or a signed native provider's name or installed bin path
+        #[arg(help = say!("cli.capsule_directory_or_a_signed_native"))]
         #[arg(required_unless_present_any = ["cid", "bundle"])]
         path: Option<PathBuf>,
 
-        /// IPFS CID of the capsule to run
+        #[arg(help = say!("cli.ipfs_cid_of_the_capsule_to_run"))]
         #[arg(long, conflicts_with = "path")]
         cid: Option<String>,
 
-        /// CID of a bundle this Home's store holds (put there by
-        /// `stage-bundle`). The slot and its signature are checked again and
-        /// nothing is fetched. It is another path than `--cid` and cannot be
-        /// combined with it, with a folder or with a provider host. Like
-        /// `--cid`, it takes no capsule arguments: the first word after it
-        /// would be read as the folder.
+        #[arg(help = say!("cli.cid_of_a_bundle_this_homes_store_holds_put"))]
         #[arg(
             long,
             hide = true,
@@ -217,25 +222,24 @@ enum Commands {
         )]
         bundle: Option<String>,
 
-        /// Additional signed native provider, by name or installed bin path (repeatable)
+        #[arg(help = say!("cli.additional_signed_native_provider_by_name_or"))]
         #[arg(long = "with", value_name = "NAME_OR_PATH")]
         with: Vec<String>,
 
-        /// Carrier bind address for a native provider host
+        #[arg(help = say!("cli.carrier_bind_address_for_a_native_provider"))]
         #[arg(long, value_name = "ADDR")]
         carrier_addr: Option<String>,
 
-        /// Run an unsigned local Component in a source or CI Home with
-        /// dev_mode=true. Installed signed releases refuse this path.
+        #[arg(help = say!("cli.run_an_unsigned_local_component_in_a_source"))]
         #[arg(long, hide = true, conflicts_with_all = ["cid", "bundle", "with", "carrier_addr"])]
         dev_unsigned_component: bool,
 
-        /// Arguments to pass to the capsule (after --)
+        #[arg(help = say!("cli.arguments_to_pass_to_the_capsule_after"))]
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         capsule_args: Vec<String>,
     },
 
-    /// List or answer access requests from this Home's standalone web preview
+    #[command(about = say!("cli.list_or_answer_access_requests_from_this"))]
     #[command(hide = true)]
     Inbox {
         #[arg(long, conflicts_with = "deny")]
@@ -244,232 +248,235 @@ enum Commands {
         deny: Option<String>,
     },
 
-    /// Start the runtime daemon with HTTP API
+    #[command(about = say!("cli.start_the_runtime_daemon_with_http_api"))]
     #[command(hide = true)]
     Serve {
-        /// Address to bind. Content may use 0.0.0.0, [::], or a LAN IP.
-        /// Preview Inbox attaches on its own loopback port.
+        #[arg(help = say!("cli.address_to_bind_content_may_use_0_0_0_0_or_a"))]
         #[arg(short, long, default_value = "0.0.0.0:3000")]
         addr: String,
 
-        /// Storage directory (default: storage under the Home data directory)
+        #[arg(help = say!("cli.storage_directory_default_storage_under_the"))]
         #[arg(long, default_value_os_t = default_data_dir().join("storage"))]
         storage_path: PathBuf,
 
-        /// Capsule directory to serve (web capsule or MicroVM)
+        #[arg(help = say!("cli.capsule_directory_to_serve_web_capsule_or"))]
         #[arg(long, conflicts_with = "cid")]
         capsule: Option<PathBuf>,
 
-        /// IPFS CID of capsule to serve
+        #[arg(help = say!("cli.ipfs_cid_of_capsule_to_serve"))]
         #[arg(long, conflicts_with = "capsule")]
         cid: Option<String>,
     },
 
-    /// Key management commands
+    #[command(about = say!("cli.key_management_commands"))]
     #[command(subcommand, hide = true)]
     Keys(KeysCommand),
 
-    /// Sign a capsule with a private key
+    #[command(about = say!("cli.sign_a_capsule_with_a_private_key"))]
     Sign {
-        /// Path to capsule directory
+        #[arg(help = say!("cli.path_to_capsule_directory"))]
         path: PathBuf,
 
-        /// Path to private key file (hex-encoded)
+        #[arg(help = say!("cli.path_to_private_key_file_hex_encoded"))]
         #[arg(short, long)]
         key: PathBuf,
     },
 
-    /// Verify a capsule's signature or provenance attestation
+    #[command(about = say!("cli.verify_a_capsules_signature_or_provenance"))]
     Verify {
-        /// Path to capsule directory (capsule signature mode)
+        #[arg(help = say!("cli.path_to_capsule_directory_capsule_signature"))]
         #[arg(required_unless_present = "cid")]
         path: Option<PathBuf>,
 
-        /// Path to public key file (capsule signature mode)
+        #[arg(help = say!("cli.path_to_public_key_file_capsule_signature"))]
         #[arg(short = 'k', long, required_unless_present = "cid")]
         public_key: Option<PathBuf>,
 
-        /// CID to verify provenance for (provenance mode)
+        #[arg(help = say!("cli.cid_to_verify_provenance_for_provenance_mode"))]
         #[arg(long, conflicts_with_all = &["path", "public_key"])]
         cid: Option<String>,
 
-        /// Provenance CID (if not in local catalog)
+        #[arg(help = say!("cli.provenance_cid_if_not_in_local_catalog"))]
         #[arg(long, requires = "cid")]
         provenance: Option<String>,
     },
 
-    /// Publish a capsule through the content availability provider
+    #[command(about = say!("cli.publish_a_capsule_through_the_content"))]
     Publish {
-        /// Path to capsule directory
+        #[arg(help = say!("cli.path_to_capsule_directory"))]
         path: PathBuf,
-        /// Offer this app from your Home. Home signs a copy with your key and leaves the folder as it is
+        #[arg(help = say!("cli.offer_this_app_or_service_from_your_home_home"))]
         #[arg(long)]
         bundle: bool,
-        #[arg(long, requires = "bundle", help = "Home's signing.key, not needed")]
+        #[arg(long, requires = "bundle", help = say!("cli.homes_signing_key_not_needed"))]
         key: Option<PathBuf>,
     },
 
-    /// Publish or refresh signed app catalogs
+    #[command(about = say!("cli.publish_or_refresh_signed_app_catalogs"))]
     #[command(subcommand)]
     Catalog(CatalogCommand),
 
-    /// Publish a signed runtime release
+    #[command(about = say!("cli.make_a_service_for_the_apps_on_other_homes_or"))]
+    #[command(subcommand)]
+    Service(service_cmd::ServiceCommand),
+
+    #[command(about = say!("cli.publish_a_signed_runtime_release"))]
     #[command(name = "publish-release", hide = true)]
     PublishRelease {
-        /// Semantic version for this release
+        #[arg(help = say!("cli.semantic_version_for_this_release"))]
         #[arg(long)]
         version: String,
 
-        /// Release channel name
+        #[arg(help = say!("cli.release_channel_name"))]
         #[arg(long, default_value = "stable")]
         channel: String,
 
-        /// Publish profile name (used when --capsules is not set)
+        #[arg(help = say!("cli.publish_profile_name_used_when_capsules_is"))]
         #[arg(long, default_value = "home")]
         profile: String,
 
-        /// Skip rebuilding binaries
+        #[arg(help = say!("cli.skip_rebuilding_binaries"))]
         #[arg(long)]
         skip_build: bool,
 
-        /// Reuse existing capsule artifacts in artifacts/
+        #[arg(help = say!("cli.reuse_existing_capsule_artifacts_in_artifacts"))]
         #[arg(long)]
         skip_rootfs: bool,
 
-        /// Also publish for another architecture (for example: aarch64)
+        #[arg(help = say!("cli.also_publish_for_another_architecture_for"))]
         #[arg(long)]
         cross: Option<String>,
 
-        /// Capsule names to publish (comma-separated)
+        #[arg(help = say!("cli.capsule_names_to_publish_comma_separated"))]
         #[arg(long, value_delimiter = ',')]
         capsules: Vec<String>,
 
-        /// Prepared native inputs (at least two platforms, or one explicit canary preview)
+        #[arg(help = say!("cli.prepared_native_inputs_at_least_two_platforms"))]
         #[arg(long = "platform-input", value_name = "PLATFORM=DIR",
               conflicts_with_all = &["skip_build", "skip_rootfs", "cross", "capsules"])]
         platform_inputs: Vec<String>,
 
-        /// Inspect one Apple silicon Mac input on canary before operator publication
+        #[arg(help = say!("cli.inspect_one_apple_silicon_mac_input_on_canary"))]
         #[arg(long, value_name = "PLATFORM", value_parser = ["aarch64-darwin"],
               requires = "platform_inputs")]
         preview_platform: Option<String>,
 
-        /// Prepare unsigned native inputs for the separately installed custodian signer
+        #[arg(help = say!("cli.prepare_unsigned_native_inputs_for_the"))]
         #[arg(long, value_name = "DIR", requires_all = &["platform_inputs", "publisher_did"],
               conflicts_with_all = &["public_url", "public_with_sudo", "signed_publication", "allow_signer_rotation"])]
         prepare_only: Option<PathBuf>,
 
-        /// Frozen output from the separately installed custodian signer
+        #[arg(help = say!("cli.frozen_output_from_the_separately_installed"))]
         #[arg(long, value_name = "DIR", requires = "publisher_did",
               conflicts_with_all = &["prepare_only", "platform_inputs", "preview_platform", "skip_build", "skip_rootfs", "cross", "capsules", "public_url", "public_with_sudo"])]
         signed_publication: Option<PathBuf>,
 
-        /// Independently approved public signer DID
+        #[arg(help = say!("cli.independently_approved_public_signer_did"))]
         #[arg(long, value_name = "DID")]
         publisher_did: Option<String>,
 
-        /// Confirm an operator-approved change to the saved public signer pin
+        #[arg(help = say!("cli.confirm_an_operator_approved_change_to_the"))]
         #[arg(long, requires = "signed_publication")]
         allow_signer_rotation: bool,
 
-        /// Show the publish plan without building or uploading
+        #[arg(help = say!("cli.show_the_publish_plan_without_building_or"))]
         #[arg(long)]
         dry_run: bool,
 
-        /// Validate publish prerequisites without building or uploading
+        #[arg(help = say!("cli.validate_publish_prerequisites_without"))]
         #[arg(long)]
         preflight_only: bool,
 
-        /// Also start the public gateway/tunnel installer URL flow
+        #[arg(help = say!("cli.also_start_the_public_gateway_tunnel"))]
         #[arg(long)]
         public_url: bool,
 
-        /// Run the public gateway/tunnel step via sudo
+        #[arg(help = say!("cli.run_the_public_gateway_tunnel_step_via_sudo"))]
         #[arg(long)]
         public_with_sudo: bool,
 
-        /// Gateway listen address for the public URL flow
+        #[arg(help = say!("cli.gateway_listen_address_for_the_public_url"))]
         #[arg(long, default_value = "127.0.0.1:8090")]
         gateway_addr: String,
 
-        /// Seconds to wait for the public installer URL
+        #[arg(help = say!("cli.seconds_to_wait_for_the_public_installer_url"))]
         #[arg(long, default_value_t = 60)]
         public_timeout: u64,
 
-        /// Override ipfs-provider binary path
+        #[arg(help = say!("cli.override_ipfs_provider_binary_path"))]
         #[arg(long)]
         ipfs_provider_bin: Option<PathBuf>,
     },
 
-    /// Share a file or directory through content availability
+    #[command(about = say!("cli.share_a_file_or_directory_through_content"))]
     Share {
-        /// File or directory to share (e.g., README.md, docs/)
+        #[arg(help = say!("cli.file_or_directory_to_share_e_g_readme_md_docs"))]
         path: PathBuf,
 
-        /// Channel name for versioned sharing (default: derived from path)
+        #[arg(help = say!("cli.channel_name_for_versioned_sharing_default"))]
         #[arg(long)]
         channel: Option<String>,
 
-        /// Skip provenance attestation
+        #[arg(help = say!("cli.skip_provenance_attestation"))]
         #[arg(long)]
         no_attest: bool,
 
-        /// Skip signed channel head publication
+        #[arg(help = say!("cli.skip_signed_channel_head_publication"))]
         #[arg(long)]
         no_head: bool,
 
-        /// Share again on a channel that you revoked, and make it active
+        #[arg(help = say!("cli.share_again_on_a_channel_that_you_revoked_and"))]
         #[arg(long)]
         reactivate: bool,
 
-        /// Keep an immediate public link alive until Ctrl+C
+        #[arg(help = say!("cli.keep_an_immediate_public_link_alive_until"))]
         #[arg(long)]
         public: bool,
 
-        /// Seconds to wait for the immediate public link
+        #[arg(help = say!("cli.seconds_to_wait_for_the_immediate_public_link"))]
         #[arg(long, default_value_t = 60)]
         public_timeout: u64,
     },
 
-    /// Content availability operator commands
+    #[command(about = say!("cli.content_availability_operator_commands"))]
     #[command(subcommand, hide = true)]
     Content(content_cmd::ContentCommand),
 
-    /// TLS certificate management
+    #[command(about = say!("cli.tls_certificate_management"))]
     #[command(subcommand, hide = true)]
     Tls(TlsCommand),
 
-    /// Legacy native P2P chat (#general gossip topic); developer smoke tests only
+    #[command(about = say!("cli.legacy_native_p2p_chat_general_gossip_topic"))]
     #[command(hide = true)]
     Chat {
-        /// Nickname to use
+        #[arg(help = say!("cli.nickname_to_use"))]
         #[arg(long)]
         nick: Option<String>,
 
-        /// Connect to a peer via ticket for instant P2P
+        #[arg(help = say!("cli.connect_to_a_peer_via_ticket_for_instant_p2p"))]
         #[arg(long)]
         connect: Option<String>,
     },
 
-    /// Launch Home
+    #[command(about = say!("cli.launch_home"))]
     Home {
-        /// Start local Home and open it in the default web browser
+        #[arg(help = say!("cli.start_local_home_and_open_it_in_the_default"))]
         #[arg(long, conflicts_with_all = &["status", "json", "cli_launch_token"])]
         browser: bool,
 
-        /// Run Home in this terminal without opening a web browser
+        #[arg(help = say!("cli.run_home_in_this_terminal_without_opening_a"))]
         #[arg(long, requires = "browser")]
         no_open: bool,
 
-        /// Print a local Home-state probe without opening the home-cli surface
+        #[arg(help = say!("cli.print_a_local_home_state_probe_without"))]
         #[arg(long)]
         status: bool,
 
-        /// Emit the local Home-state probe as machine-readable JSON
+        #[arg(help = say!("cli.emit_the_local_home_state_probe_as_machine"))]
         #[arg(long)]
         json: bool,
 
-        /// Refuse an exported Home CLI grant. The process environment is not a mint
+        #[arg(help = say!("cli.refuse_an_exported_home_cli_grant_the_process"))]
         #[arg(long, conflicts_with_all = &["status", "json"])]
         cli_launch_token: bool,
     },
@@ -480,306 +487,315 @@ enum Commands {
         receipt: std::path::PathBuf,
     },
 
-    /// Manage runtime configuration
+    #[command(about = say!("cli.manage_runtime_configuration"))]
     #[command(subcommand)]
     Config(ConfigCommand),
 
-    /// Offline signed collaboration-network configuration authority
+    #[command(about = say!("cli.keep_apps_that_need_nobody_to_be_opened_again"))]
+    #[command(subcommand, hide = true)]
+    Lasting(lasting_cmd::LastingCommand),
+
+    #[command(about = say!("cli.offline_signed_collaboration_network"))]
     #[command(subcommand, hide = true)]
     CollaborationConfig(elastos_server::collaboration_config::CollaborationConfigCommand),
 
-    /// Offline operator provisioning for protected-content custody and chain prerequisites
+    #[command(about = say!("cli.offline_operator_provisioning_for_protected"))]
     #[command(subcommand, hide = true)]
     ProtectedContentConfig(elastos_server::protected_content_config::ProtectedContentConfigCommand),
 
-    /// Inspect and configure custody hosts, nodes, and pools.
+    #[command(about = say!("cli.inspect_and_configure_custody_hosts_nodes_and"))]
     #[command(subcommand)]
     Custody(elastos_server::custody_cmd::CustodyCommand),
 
-    /// Stage a large Recovery Kit for Home or System, or enable local archive export.
+    #[command(about = say!("cli.stage_a_large_recovery_kit_for_home_or_system"))]
     #[command(subcommand)]
     RecoveryKit(elastos_server::recovery_kit_transfer::Command),
 
-    /// Show and manage the local DID-backed profile
+    #[command(about = say!("cli.show_and_manage_the_local_did_backed_profile"))]
     #[command(subcommand)]
     Identity(IdentityCommand),
 
-    /// Emergency operations (key compromise response)
+    #[command(about = say!("cli.emergency_operations_key_compromise_response"))]
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
 
-    /// Lock, unlock, and wrap this Home's key vault, or verify a signed audit record
+    #[command(about = say!("cli.lock_unlock_and_wrap_this_homes_key_vault_or"))]
     #[command(subcommand)]
     Security(SecurityCommand),
 
-    /// Initialize a new capsule project
+    #[command(about = say!("cli.several_people_on_this_computer_each_with_a"), long_about = say!("cli.several_people_on_this_computer_each_with_a_2"))]
+    Household(elastos_server::household::HouseholdArgs),
+    #[command(about = say!("cli.parts_that_explain_themselves_a_first_version"))]
+    #[command(subcommand, hide = true)]
+    Abilities(abilities_cmd::AbilitiesCommand),
+
+    #[command(about = say!("cli.initialize_a_new_capsule_project"))]
     Init {
-        /// Name of the capsule to create
+        #[arg(help = say!("cli.name_of_the_capsule_to_create"))]
         name: String,
 
-        /// Capsule type: bus2 (default, as `elastos capsule init`), content, or wasm (Bus v1)
+        #[arg(help = say!("cli.capsule_type_bus2_default_as_elastos_capsule"))]
         #[arg(long, default_value = "bus2")]
         r#type: String,
     },
 
-    /// Build a Bus v2 capsule in a directory
+    #[command(about = say!("cli.build_a_bus_v2_capsule_in_a_directory"))]
     #[command(name = "build-capsule")]
     BuildCapsule {
-        /// Capsule directory
+        #[arg(help = say!("cli.capsule_directory"))]
         dir: PathBuf,
     },
 
-    /// Open a shared capsule by URI through content availability
+    #[command(about = say!("cli.open_a_shared_capsule_by_uri_through_content"))]
     Open {
-        /// elastos://<cid>, bare CID, https://gateway/ipfs/<cid>/, or localhost://MyWebSite
+        #[arg(help = say!("cli.elastos_bare_cid_https_gateway_ipfs_or"))]
         uri: String,
-        /// Open in browser automatically
+        #[arg(help = say!("cli.open_in_browser_automatically"))]
         #[arg(long)]
         browser: bool,
-        /// Port to serve on (default: find free port)
+        #[arg(help = say!("cli.port_to_serve_on_default_find_free_port"))]
         #[arg(long)]
         port: Option<u16>,
     },
 
-    /// Launch a packaged capsule, create a Bus v2 project, or build its bundle
+    #[command(about = say!("cli.launch_a_packaged_capsule_create_a_bus_v2"))]
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Capsule {
         #[command(subcommand)]
         command: Option<CapsuleSubcommand>,
 
-        /// Name of an installed elastos.component/v1 WASM or microVM capsule. Home apps
-        /// open through Home and native providers start on demand; neither runs here.
+        #[arg(help = say!("cli.name_of_an_installed_elastos_component_v1"))]
         #[arg(required = true)]
         name: Option<String>,
 
-        /// JSON object passed to the capsule as its config (for example: '{"key":"value"}')
+        #[arg(help = say!("cli.json_object_passed_to_the_capsule_as_its"))]
         #[arg(long)]
         config: Option<String>,
 
-        /// Lifecycle mode: oneshot, interactive, or daemon
+        #[arg(help = say!("cli.lifecycle_mode_oneshot_interactive_or_daemon"))]
         #[arg(long, default_value = "oneshot")]
         lifecycle: String,
 
-        /// Mark target as interactive (attach crosvm serial to stdio)
+        #[arg(help = say!("cli.mark_target_as_interactive_attach_crosvm"))]
         #[arg(long)]
         interactive: bool,
     },
 
-    /// Create a provenance attestation for an existing CID
+    #[command(about = say!("cli.create_a_provenance_attestation_for_an"))]
     Attest {
-        /// CID to attest (validates with cid crate)
+        #[arg(help = say!("cli.cid_to_attest_validates_with_cid_crate"))]
         cid: String,
 
-        /// Private key file (hex-encoded). Default: auto share signing key.
+        #[arg(help = say!("cli.private_key_file_hex_encoded_default_auto"))]
         #[arg(short, long)]
         key: Option<PathBuf>,
 
-        /// Content digest override (sha256:...). Default: fetched from _share.json in CID.
+        #[arg(help = say!("cli.content_digest_override_sha256_default"))]
         #[arg(long)]
         content_digest: Option<String>,
     },
 
-    /// Manage shared content channels
+    #[command(about = say!("cli.manage_shared_content_channels"))]
     #[command(subcommand)]
     Shares(SharesCommand),
 
-    /// Stage and serve the local browser-facing site from localhost://MyWebSite
+    #[command(about = say!("cli.stage_and_serve_the_local_browser_facing_site"))]
     #[command(subcommand)]
     Site(SiteCommand),
 
-    /// Inspect and resolve dynamic localhost://WebSpaces/<moniker>/... handles and typed mounted views
+    #[command(about = say!("cli.inspect_and_resolve_dynamic_localhost"))]
     #[command(subcommand)]
     Webspace(WebspaceCommand),
 
-    /// Manage Chat conversation access
+    #[command(about = say!("cli.manage_chat_conversation_access"))]
     #[command(subcommand)]
     Room(RoomCommand),
 
-    /// Manage operator peers and safe remote node actions
+    #[command(about = say!("cli.manage_operator_peers_and_safe_remote_node"))]
     #[command(subcommand, hide = true)]
     Node(NodeCommand),
 
-    /// Sign a payload from stdin with domain-separated Ed25519
+    #[command(about = say!("cli.sign_a_payload_from_stdin_with_domain"))]
     #[command(name = "sign-payload", hide = true)]
     SignPayload {
-        /// Domain separator (e.g. "elastos.release.v1")
+        #[arg(help = say!("cli.domain_separator_e_g_elastos_release_v1"))]
         #[arg(long)]
         domain: String,
-        /// Path to Ed25519 signing key (hex-encoded). If omitted, uses default share key.
-        /// When --key is provided, the file MUST exist (no auto-generation).
+        #[arg(help = say!("cli.path_to_ed25519_signing_key_hex_encoded_if"))]
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
 
-    /// Sign a bundle's CID with this Home's publisher key
+    #[command(about = say!("cli.sign_a_bundles_cid_with_this_homes_publisher"))]
     #[command(name = "sign-bundle", hide = true)]
     SignBundle {
-        /// The bundle's folder
+        #[arg(help = say!("cli.the_bundles_folder"))]
         folder: PathBuf,
-        /// Signature file to write. It must sit outside the folder.
+        #[arg(help = say!("cli.signature_file_to_write_it_must_sit_outside"))]
         #[arg(long)]
         out: Option<PathBuf>,
     },
 
-    /// Put a signed bundle into this Home's store of bundles named by CID
+    #[command(about = say!("cli.put_a_signed_bundle_into_this_homes_store_of"))]
     #[command(name = "stage-bundle", hide = true)]
     StageBundle {
-        /// The bundle's folder
+        #[arg(help = say!("cli.the_bundles_folder"))]
         folder: std::path::PathBuf,
-        /// The publisher's signature file for the bundle's CID. Without it
-        /// the command only prints that CID, the text a publisher signs.
+        #[arg(help = say!("cli.the_publishers_signature_file_for_the_bundles"))]
         #[arg(long)]
         signature: Option<std::path::PathBuf>,
     },
 
-    /// Start the public ElastOS edge for MyWebSite, publisher objects, and CID content
+    #[command(about = say!("cli.start_the_public_elastos_edge_for_mywebsite"))]
     #[command(hide = true)]
     Gateway {
-        /// Address to bind to (use 0.0.0.0 for public, or use --public)
+        #[arg(help = say!("cli.address_to_bind_to_use_0_0_0_0_for_public_or"))]
         #[arg(short, long, default_value = "127.0.0.1:8090")]
         addr: String,
-        /// Start a public tunnel via tunnel-provider capsule
+        #[arg(help = say!("cli.start_a_public_tunnel_via_tunnel_provider"))]
         #[arg(long)]
         public: bool,
-        /// Local cache directory for fetched content
+        #[arg(help = say!("cli.local_cache_directory_for_fetched_content"))]
         #[arg(long)]
         cache_dir: Option<PathBuf>,
-        /// File to publish via IPFS at startup (prints full URL)
+        #[arg(help = say!("cli.file_to_publish_via_ipfs_at_startup_prints"))]
         #[arg(long)]
         publish: Option<PathBuf>,
     },
 
-    /// Install Home
+    #[command(about = say!("cli.install_home"))]
     Setup {
-        /// Turn on Browser on a supported Linux host (asks for administrator access)
+        #[arg(help = say!("cli.turn_on_browser_on_a_supported_linux_host"))]
         #[arg(long, conflicts_with_all = ["profile", "with", "without", "list", "prerequisites_only", "media_tools_dir", "isolated"])]
         browser: bool,
 
-        /// Developer: install a named components.json profile instead of `home`
+        #[arg(help = say!("cli.developer_install_a_named_components_json"))]
         #[arg(long, hide = true)]
         profile: Option<String>,
 
-        /// Developer: additional components to install (comma-separated)
+        #[arg(help = say!("cli.developer_additional_components_to_install"))]
         #[arg(long, hide = true, value_delimiter = ',')]
         with: Vec<String>,
 
-        /// Developer: components to exclude (comma-separated)
+        #[arg(help = say!("cli.developer_components_to_exclude_comma"))]
         #[arg(long, hide = true, value_delimiter = ',')]
         without: Vec<String>,
 
-        /// List available components and profiles
+        #[arg(help = say!("cli.list_available_components_and_profiles"))]
         #[arg(long)]
         list: bool,
 
-        /// Prepare selected component prerequisites without installing the remaining components
+        #[arg(help = say!("cli.prepare_selected_component_prerequisites"))]
         #[arg(long, hide = true)]
         prerequisites_only: bool,
 
-        /// Developer-supplied directory containing ffmpeg and ffprobe
+        #[arg(help = say!("cli.developer_supplied_directory_containing"))]
         #[arg(long, hide = true, requires = "prerequisites_only")]
         media_tools_dir: Option<PathBuf>,
 
-        /// Keep this Home out of the shared Community room. Choose this
-        /// before the Home first starts; a Home keeps a network it joined.
+        #[arg(help = say!("cli.keep_this_home_out_of_the_shared_community"))]
         #[arg(long)]
         isolated: bool,
 
-        /// Operator: whether this host is WCI-operated (#388). Only a
-        /// WCI-operated host serves custody, pool sessions or seals for
-        /// others. Takes effect at the next clean start.
+        #[arg(help = say!("cli.operator_whether_this_host_is_wci_operated"))]
         #[arg(long, hide = true, value_enum, conflicts_with = "browser")]
         host_trust: Option<HostTrustArg>,
 
-        /// Operator: the most bytes of other parties' custody data this
-        /// WCI-operated host keeps, across all its pools. Required with
-        /// `--host-trust wci-operated`.
+        #[arg(help = say!("cli.operator_the_most_bytes_of_other_parties"))]
         #[arg(long, hide = true, requires = "host_trust")]
         max_storage_bytes: Option<u64>,
     },
 
-    /// Manage trusted release sources
+    #[command(about = say!("cli.manage_trusted_release_sources"))]
     #[command(subcommand)]
     Source(sources::SourceCommand),
 
-    /// Migrate explicitly selected principal-root objects while the Runtime is offline
+    #[command(about = say!("cli.migrate_explicitly_selected_principal_root"))]
     #[command(name = "principal-root-migrate", hide = true)]
     PrincipalRootMigrate {
-        /// Exact Runtime data root; the command fails if a live host owns it
+        #[arg(help = say!("cli.exact_runtime_data_root_the_command_fails_if"))]
         #[arg(long)]
         data_dir: PathBuf,
-        /// Owner-only secret-free plan with hash-bound object selections
+        #[arg(help = say!("cli.owner_only_secret_free_plan_with_hash_bound"))]
         #[arg(long)]
         plan: PathBuf,
-        /// Fresh directory for owner-only encrypted rollback copies
+        #[arg(help = say!("cli.fresh_directory_for_owner_only_encrypted"))]
         #[arg(long)]
         backup_dir: PathBuf,
     },
 
-    /// Upgrade every configured protected root from canonical declared plaintext while offline
+    #[command(about = say!("cli.upgrade_every_configured_protected_root_from"))]
     #[command(name = "principal-root-upgrade", hide = true)]
     PrincipalRootUpgrade {
-        /// Exact Runtime data root; the command fails if a live host owns it
+        #[arg(help = say!("cli.exact_runtime_data_root_the_command_fails_if"))]
         #[arg(long)]
         data_dir: PathBuf,
-        /// Fresh owner-only rollback backup under data-dir/backups
+        #[arg(help = say!("cli.fresh_owner_only_rollback_backup_under_data"))]
         #[arg(long)]
         backup_dir: PathBuf,
     },
 
-    /// Remove verified migration rollback payload after exact installed Home acceptance
+    #[command(about = say!("cli.remove_verified_migration_rollback_payload"))]
     #[command(name = "principal-root-cleanup", hide = true)]
     PrincipalRootCleanup {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long)]
         binary: PathBuf,
-        /// Original owner-only plan for a legacy manual backup
+        #[arg(help = say!("cli.original_owner_only_plan_for_a_legacy_manual"))]
         #[arg(long, requires = "backup_dir")]
         plan: Option<PathBuf>,
-        /// Exact legacy manual backup directory to reconcile
+        #[arg(help = say!("cli.exact_legacy_manual_backup_directory_to"))]
         #[arg(long, requires = "plan")]
         backup_dir: Option<PathBuf>,
     },
 
-    /// Admit and install the installer's verified release through the shared writer
+    #[command(about = say!("cli.admit_and_install_the_installers_verified"))]
     #[command(name = "install-release", hide = true)]
     InstallRelease {
-        /// Runtime data root of this installation
+        #[arg(help = say!("cli.runtime_data_root_of_this_installation"))]
         #[arg(long)]
         data_dir: PathBuf,
-        /// Installed Runtime binary path
+        #[arg(help = say!("cli.installed_runtime_binary_path"))]
         #[arg(long)]
         binary: PathBuf,
-        /// Verified candidate Runtime, trusted sources, release head and release
+        #[arg(help = say!("cli.verified_candidate_runtime_trusted_sources"))]
         #[arg(long, num_args = 4, value_names = ["RUNTIME", "SOURCES", "HEAD", "RELEASE"])]
         candidate: Vec<PathBuf>,
-        /// Admit only; change nothing
+        #[arg(help = say!("cli.admit_only_change_nothing"))]
         #[arg(long)]
         check: bool,
     },
 
-    /// Show runtime version
+    #[command(about = say!("cli.show_runtime_version"))]
     Version,
 
-    /// Check for and install runtime updates from a trusted source
+    #[command(about = say!("cli.show_how_fast_and_how_big_this_running_home"), long_about = say!("cli.show_how_fast_and_how_big_this_running_home_2"))]
+    Speed {
+        #[arg(help = say!("cli.print_the_readings_for_a_program_instead_of"))]
+        #[arg(long)]
+        json: bool,
+    },
+
+    #[command(about = say!("cli.check_for_and_install_runtime_updates_from_a"))]
     Update {
-        /// Only check for updates, don't install
+        #[arg(help = say!("cli.only_check_for_updates_dont_install"))]
         #[arg(long)]
         check: bool,
 
-        /// HEAD CID (bypasses discovery — operator override)
+        #[arg(help = say!("cli.head_cid_bypasses_discovery_operator_override"))]
         #[arg(long)]
         head_cid: Option<String>,
 
-        /// Skip confirmation prompt and install immediately
+        #[arg(help = say!("cli.skip_confirmation_prompt_and_install"))]
         #[arg(long)]
         yes: bool,
 
-        /// Rollback to a specific release head CID (forces install even if same version)
+        #[arg(help = say!("cli.rollback_to_a_specific_release_head_cid"))]
         #[arg(long)]
         rollback_to: Option<String>,
 
-        /// Repair an invalid installed version with a verified same or newer release
+        #[arg(help = say!("cli.repair_an_invalid_installed_version_with_a"))]
         #[arg(long)]
         force: bool,
     },
@@ -787,173 +803,209 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum CapsuleSubcommand {
-    /// Create a Bus v2 capsule project
-    Init {
-        /// Name of the new capsule and its project directory
-        name: String,
+    #[command(about = say!("cli.create_a_bus_v2_capsule_project"))]
+    Init(init_cmd::ProjectOptions),
 
-        /// Parent directory for the project (defaults to the current directory)
-        #[arg(long)]
-        dir: Option<PathBuf>,
-
-        /// Start with an app that runs a part of its own
-        #[arg(long)]
-        with_part: bool,
-    },
-
-    /// Replace a project's copy of the app library with the one of this elastos
+    #[command(about = say!("cli.replace_a_projects_copy_of_the_app_library"))]
     Renew {
-        /// Capsule directory
+        #[arg(help = say!("cli.capsule_directory"))]
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
 
-    /// Build a clean Bus v2 capsule bundle and print its CID and directory
+    #[command(about = say!("cli.name_the_item_of_an_apps_pass_in_its_capsule"))]
+    Pass {
+        #[arg(help = say!("cli.capsule_directory"))]
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+
+    #[command(about = say!("cli.build_a_clean_bus_v2_capsule_bundle_and_print"))]
     Build(build_cmd::BuildOptions),
 
-    /// Sign a built capsule with your own publisher key
+    #[command(about = say!("cli.sign_a_built_capsule_with_your_own_publisher"))]
     Sign {
-        /// Folder made by `elastos capsule build`
+        #[arg(help = say!("cli.folder_made_by_elastos_capsule_build"))]
         #[arg(default_value = "dist/bundle")]
         folder: PathBuf,
 
-        /// Signature file to write, outside the folder (defaults to <FOLDER>.sig.json)
+        #[arg(help = say!("cli.signature_file_to_write_outside_the_folder"))]
         #[arg(long)]
         out: Option<PathBuf>,
 
-        /// Print cid, signer_did, fingerprint and signature_file as JSON
+        #[arg(help = say!("cli.print_cid_signer_did_fingerprint_and"))]
         #[arg(long)]
         json: bool,
     },
 
-    /// Preview a capsule you built and signed, on this computer only
+    #[command(about = say!("cli.give_a_capsule_numbered_copies_that_people"))]
+    #[command(hide = true)]
+    Edition {
+        #[arg(help = say!("cli.capsule_directory"))]
+        #[arg(default_value = ".")]
+        folder: PathBuf,
+
+        #[arg(help = say!("cli.how_many_copies_there_will_ever_be"))]
+        #[arg(long)]
+        copies: u32,
+
+        #[arg(help = say!("cli.test_coins_for_a_copy_that_nobody_had_yet"))]
+        #[arg(long, default_value_t = 0)]
+        price: u64,
+
+        #[arg(help = say!("cli.what_people_read_defaults_to_the_capsules"))]
+        #[arg(long)]
+        title: Option<String>,
+
+        #[arg(help = say!("cli.an_owner_may_give_a_copy_away"))]
+        #[arg(long)]
+        give: bool,
+
+        #[arg(help = say!("cli.an_owner_may_lend_a_copy_for_up_to_this_many"))]
+        #[arg(long, default_value_t = 0)]
+        lend_days: u16,
+
+        #[arg(help = say!("cli.an_owner_may_sell_a_copy_on"))]
+        #[arg(long)]
+        sell: bool,
+
+        #[arg(help = say!("cli.your_percent_of_the_price_when_an_owner_sells"))]
+        #[arg(long, default_value_t = 0)]
+        maker_share: u8,
+    },
+
+    #[command(about = say!("cli.your_editions_how_many_copies_have_an_owner"))]
+    #[command(hide = true)]
+    Editions,
+
+    #[command(about = say!("cli.preview_a_capsule_you_built_and_signed_on"))]
     Dev {
-        /// Folder made by `elastos capsule build`
+        #[arg(help = say!("cli.folder_made_by_elastos_capsule_build"))]
         #[arg(default_value = "dist/bundle")]
         bundle: PathBuf,
 
-        /// Signature file (defaults to <BUNDLE>.sig.json)
+        #[arg(help = say!("cli.signature_file_defaults_to_sig_json"))]
         #[arg(long)]
         signature: Option<PathBuf>,
 
-        /// Local port (defaults to any free port)
+        #[arg(help = say!("cli.local_port_defaults_to_any_free_port"))]
         #[arg(long, default_value_t = 0)]
         port: u16,
 
-        /// Print the address without opening a browser
+        #[arg(help = say!("cli.print_the_address_without_opening_a_browser"))]
         #[arg(long)]
         no_open: bool,
 
-        /// Print the address and what was verified as one JSON line
+        #[arg(help = say!("cli.print_the_address_and_what_was_verified_as"))]
         #[arg(long)]
         json: bool,
     },
 
-    /// Install a staged app in the running Home, or update to it
+    #[command(about = say!("cli.install_a_staged_app_in_the_running_home_or"))]
     Install {
-        /// The content ID that stage-bundle printed
+        #[arg(help = say!("cli.the_content_id_that_stage_bundle_printed"))]
         cid: String,
     },
 
-    /// Remove an installed app from the running Home and keep its saved data
+    #[command(about = say!("cli.remove_an_installed_app_from_the_running_home"))]
     Remove {
-        /// Name of the installed app
+        #[arg(help = say!("cli.name_of_the_installed_app"))]
         name: String,
 
-        /// Its publisher, when two installed apps have the same name
+        #[arg(help = say!("cli.its_publisher_when_two_installed_apps_have"))]
         #[arg(long)]
         publisher: Option<String>,
     },
 
-    /// Remove a service you approved in Inbox and keep its saved data
+    #[command(about = say!("cli.remove_a_service_you_approved_in_inbox_and"))]
     RemoveService {
-        /// The content ID that stage-bundle printed
+        #[arg(help = say!("cli.the_content_id_that_stage_bundle_printed"))]
         cid: String,
     },
 }
 
 #[derive(Subcommand)]
 enum SharesCommand {
-    /// List all share channels
+    #[command(about = say!("cli.list_all_share_channels"))]
     List,
-    /// Show version history for a channel
+    #[command(about = say!("cli.show_version_history_for_a_channel"))]
     History {
-        /// Channel name
+        #[arg(help = say!("cli.channel_name"))]
         channel: String,
     },
-    /// Remove a channel from local catalog only
+    #[command(about = say!("cli.remove_a_channel_from_local_catalog_only"))]
     DeleteLocal {
-        /// Channel name
+        #[arg(help = say!("cli.channel_name"))]
         channel: String,
     },
-    /// Mark a channel as archived. It stays in the list, and a new share makes it active again
+    #[command(about = say!("cli.mark_a_channel_as_archived_it_stays_in_the"))]
     Archive {
-        /// Channel name
+        #[arg(help = say!("cli.channel_name"))]
         channel: String,
     },
-    /// Restore an archived channel to active status
+    #[command(about = say!("cli.restore_an_archived_channel_to_active_status"))]
     Unarchive {
-        /// Channel name
+        #[arg(help = say!("cli.channel_name"))]
         channel: String,
     },
-    /// Mark a channel as revoked in this Home, with a reason. Other Homes are not told
+    #[command(about = say!("cli.mark_a_channel_as_revoked_in_this_home_with_a"))]
     Revoke {
-        /// Channel name
+        #[arg(help = say!("cli.channel_name"))]
         channel: String,
-        /// Reason for revocation
+        #[arg(help = say!("cli.reason_for_revocation"))]
         #[arg(long)]
         reason: String,
     },
-    /// Set the default author DID for all shares
+    #[command(about = say!("cli.set_the_default_author_did_for_all_shares"))]
     SetDid {
-        /// DID to set (e.g. did:key:z6Mk...)
+        #[arg(help = say!("cli.did_to_set_e_g_did_key_z6mk"))]
         did: String,
     },
-    /// Fetch and verify the signed channel head for a channel
+    #[command(about = say!("cli.fetch_and_verify_the_signed_channel_head_for"))]
     Head {
-        /// Channel name
+        #[arg(help = say!("cli.channel_name"))]
         channel: String,
     },
 }
 
 #[derive(Subcommand)]
 pub(crate) enum NodeCommand {
-    /// Show local operator-node identity and connect information
+    #[command(about = say!("cli.show_local_operator_node_identity_and_connect"))]
     Info {
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Manage known operator peers and local allowlists
+    #[command(about = say!("cli.manage_known_operator_peers_and_local"))]
     #[command(subcommand)]
     Peer(NodePeerCommand),
-    /// Read or drive explicit remote Chat operations on an operator peer
+    #[command(about = say!("cli.read_or_drive_explicit_remote_chat_operations"))]
     #[command(subcommand)]
     Room(NodeRoomCommand),
-    /// Read safe remote node status from an allowed peer
+    #[command(about = say!("cli.read_safe_remote_node_status_from_an_allowed"))]
     Status {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Check or apply a trusted-source update on an allowed peer
+    #[command(about = say!("cli.check_or_apply_a_trusted_source_update_on_an"))]
     Update {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Only check for updates, never apply them
+        #[arg(help = say!("cli.only_check_for_updates_never_apply_them"))]
         #[arg(long, conflicts_with = "apply")]
         check: bool,
-        /// Apply the trusted-source update on the remote peer
+        #[arg(help = say!("cli.apply_the_trusted_source_update_on_the_remote"))]
         #[arg(long, conflicts_with = "check")]
         apply: bool,
-        /// Confirm the remote mutating action
+        #[arg(help = say!("cli.confirm_the_remote_mutating_action"))]
         #[arg(long, requires = "apply")]
         yes: bool,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
@@ -961,45 +1013,45 @@ pub(crate) enum NodeCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum NodePeerCommand {
-    /// Add or update a known operator peer
+    #[command(about = say!("cli.add_or_update_a_known_operator_peer"))]
     Add {
-        /// Peer ElastOS DID
+        #[arg(help = say!("cli.peer_elastos_did"))]
         #[arg(long)]
         did: String,
-        /// Optional human label
+        #[arg(help = say!("cli.optional_human_label"))]
         #[arg(long)]
         label: Option<String>,
-        /// Carrier connect ticket for reaching that runtime
+        #[arg(help = say!("cli.carrier_connect_ticket_for_reaching_that"))]
         #[arg(long)]
         ticket: Option<String>,
-        /// Allow this DID to request a safe operator action on this runtime
+        #[arg(help = say!("cli.allow_this_did_to_request_a_safe_operator"))]
         #[arg(long = "allow")]
         allow: Vec<String>,
-        /// Provider targets this peer hosts (comma-separated, repeatable), e.g. custody,chain
+        #[arg(help = say!("cli.provider_targets_this_peer_hosts_comma"))]
         #[arg(long = "provides", value_delimiter = ',')]
         provides: Vec<String>,
-        /// kubo libp2p PeerID of this peer's IPFS node
+        #[arg(help = say!("cli.kubo_libp2p_peerid_of_this_peers_ipfs_node"))]
         #[arg(long = "ipfs-peer-id")]
         ipfs_peer_id: Option<String>,
-        /// Dialable kubo swarm multiaddr for this peer (repeatable)
+        #[arg(help = say!("cli.dialable_kubo_swarm_multiaddr_for_this_peer"))]
         #[arg(long = "ipfs-addr")]
         ipfs_addr: Vec<String>,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// List configured operator peers
+    #[command(about = say!("cli.list_configured_operator_peers"))]
     List {
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Remove a known operator peer and revoke all operator permissions
+    #[command(about = say!("cli.remove_a_known_operator_peer_and_revoke_all"))]
     Remove {
-        /// Peer ElastOS DID
+        #[arg(help = say!("cli.peer_elastos_did"))]
         #[arg(long)]
         did: String,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
@@ -1007,436 +1059,109 @@ pub(crate) enum NodePeerCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum NodeRoomCommand {
-    /// Show Chat state from an allowed peer
+    #[command(about = say!("cli.show_chat_state_from_an_allowed_peer"))]
     Show {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// List pending Chat web guest requests from an allowed peer
+    #[command(about = say!("cli.list_pending_chat_web_guest_requests_from_an"))]
     Pending {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Approve a pending Chat web guest request on an allowed peer
+    #[command(about = say!("cli.approve_a_pending_chat_web_guest_request_on"))]
     Approve {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Pending request ID. Omit to approve the oldest pending request.
+        #[arg(help = say!("cli.pending_request_id_omit_to_approve_the_oldest"))]
         request_id: Option<String>,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Deny a pending Chat web guest request on an allowed peer
+    #[command(about = say!("cli.deny_a_pending_chat_web_guest_request_on_an"))]
     Deny {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Pending request ID. Omit to deny the oldest pending request.
+        #[arg(help = say!("cli.pending_request_id_omit_to_deny_the_oldest"))]
         request_id: Option<String>,
-        /// Optional denial reason for the web guest session
+        #[arg(help = say!("cli.optional_denial_reason_for_the_web_guest"))]
         #[arg(long)]
         reason: Option<String>,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Start or reuse the remote ElastOS gateway and print Chat URLs
+    #[command(about = say!("cli.start_or_reuse_the_remote_elastos_gateway_and"))]
     Open {
-        /// Target ElastOS DID
+        #[arg(help = say!("cli.target_elastos_did"))]
         #[arg(long)]
         peer: String,
-        /// Address to bind the Chat gateway to
+        #[arg(help = say!("cli.address_to_bind_the_chat_gateway_to"))]
         #[arg(short, long, default_value = "0.0.0.0:8090")]
         addr: String,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
 }
 
-#[derive(Subcommand)]
-pub(crate) enum SiteCommand {
-    /// Stage a local static site into localhost://MyWebSite
-    Stage {
-        /// Source directory containing the static site
-        source: PathBuf,
-    },
-    /// Show the local root and filesystem path for localhost://MyWebSite
-    Path,
-    /// Publish the current site root as an immutable CID-backed bundle
-    Publish {
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-        /// Optional friendly release name to store under Publisher state
-        #[arg(long)]
-        release: Option<String>,
-    },
-    /// List named site releases for a site root
-    Releases {
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// List named release channels for a site root
-    Channels {
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show activation history for a site root
-    History {
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Sign and activate the current site root into Edge site-head state
-    Activate {
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-        /// Activate an existing named release instead of publishing the current working root
-        #[arg(long)]
-        release: Option<String>,
-        /// Activate the named release currently promoted to this channel
-        #[arg(long)]
-        channel: Option<String>,
-    },
-    /// Roll back the active site head to a previous published bundle
-    Rollback {
-        /// Previously published site bundle CID prefix or named release. Omit to roll back to the previous activation.
-        revision: Option<String>,
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-    },
-    /// Bind a public domain to a rooted local site target through the gateway edge
-    BindDomain {
-        /// Public domain name, for example elastos.elacitylabs.com
-        domain: String,
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-    },
-    /// Promote a named release into an Edge release channel
-    Promote {
-        /// Channel name, for example live or staging
-        channel: String,
-        /// Existing named release to promote into that channel
-        release: String,
-        /// Rooted localhost target (defaults to localhost://MyWebSite)
-        target: Option<String>,
-    },
-    /// Serve localhost://MyWebSite in local or ephemeral mode
-    Serve {
-        /// Gateway mode: local (bind directly) or ephemeral (cloudflared tunnel)
-        #[arg(long, default_value = "local", value_parser = ["local", "ephemeral"])]
-        mode: String,
-        /// Address to bind to
-        #[arg(short, long, default_value = "127.0.0.1:8081")]
-        addr: String,
-        /// Optional domain hint for local/static-IP mode
-        #[arg(long)]
-        domain: Option<String>,
-        /// Open the served site in a browser
-        #[arg(long)]
-        browser: bool,
-        /// Seconds to wait for an ephemeral public URL
-        #[arg(long, default_value_t = 60)]
-        public_timeout: u64,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum WebspaceCommand {
-    /// Show the persistent WebSpace mount table and built-in mounts
-    Mounts {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show registered external WebSpace resolver adapters
-    Adapters {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Register or update an external WebSpace resolver adapter
-    RegisterAdapter(RegisterAdapterArgs),
-    /// Remove an external WebSpace resolver adapter registration
-    UnregisterAdapter {
-        /// Resolver/provider identifier to remove
-        resolver: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Record a safe external WebSpace resolver adapter health check
-    CheckAdapter(CheckAdapterArgs),
-    /// Show WebSpace resolver metadata health without exposing provider credentials
-    Health {
-        /// Optional WebSpace moniker to inspect
-        moniker: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Persistently mount an external namespace under localhost://WebSpaces/<moniker>
-    Mount(MountArgs),
-    /// Remove a persistent WebSpace mount
-    Unmount {
-        /// Local WebSpace moniker to remove
-        moniker: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Replace resolver-discovered child metadata for a mounted WebSpace
-    Index {
-        /// Local WebSpace moniker to index
-        moniker: String,
-        /// JSON file containing an array of { path, kind, target_uri?, resolver_state?, readonly?, description? }
-        entries_json: PathBuf,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Refresh resolver metadata for a WebSpace handle, optionally replacing its resolver index
-    Refresh {
-        /// Moniker or handle path to refresh, for example: Cloud
-        target: String,
-        /// Optional JSON file containing a replacement resolver index
-        #[arg(long)]
-        entries_json: Option<PathBuf>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// List the currently known WebSpace monikers or the typed children under a mounted handle
-    List {
-        /// Optional moniker or handle path (for example: Elastos or Elastos/peer)
-        path: Option<String>,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resolve a WebSpace moniker or handle path into its local typed handle
-    Resolve {
-        /// Moniker or handle path, for example: Elastos or Elastos/content/<cid>
-        target: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Persist or inspect the current provider-owned object head for a WebSpace handle
-    Head {
-        /// Moniker or handle path, for example: Elastos/content/<cid>
-        target: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show metadata-cache status for a WebSpace handle
-    CacheStatus {
-        /// Moniker or handle path, for example: Cloud/Drive/file.pdf
-        target: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Refresh provider-owned metadata cache state for a WebSpace handle
-    Cache {
-        /// Moniker or handle path, for example: Cloud/Drive/file.pdf
-        target: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show sync/dirty status for a WebSpace handle
-    SyncStatus {
-        /// Moniker or handle path, for example: Cloud/Drive/file.pdf
-        target: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Mark provider-owned WebSpace metadata/fork head as synced
-    Sync {
-        /// Moniker or handle path, for example: ProjectFork
-        target: String,
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Create a mutable metadata fork of a WebSpace handle under a new moniker
-    Fork(ForkArgs),
-}
-
-// The fields of the larger commands, each in a type of its own. As parts of one enum
-// they made the parser of a debug build larger than the stack of a test thread.
-#[derive(clap::Args)]
-pub(crate) struct RegisterAdapterArgs {
-    /// Resolver/provider identifier used by mounted WebSpaces
-    resolver: String,
-    /// Human label for operator UX
-    #[arg(long)]
-    label: Option<String>,
-    /// Endpoint URI or provider-qualified route; credentials are redacted in status output
-    #[arg(long)]
-    endpoint_uri: Option<String>,
-    /// Provider id that owns this adapter, when available
-    #[arg(long)]
-    provider: Option<String>,
-    /// Adapter state: configured, connected, unavailable, or disabled
-    #[arg(long)]
-    state: Option<String>,
-    /// Adapter capability label, repeatable; defaults to metadata_index
-    #[arg(long = "capability")]
-    capabilities: Vec<String>,
-    /// Mark new mounts through this adapter mutable by default
-    #[arg(long)]
-    mutable_default: bool,
-    /// Operator-facing description
-    #[arg(long)]
-    description: Option<String>,
-    /// Emit machine-readable JSON
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct CheckAdapterArgs {
-    /// Resolver/provider identifier to check
-    resolver: String,
-    /// Health result: ok, failed, skipped, or unknown
-    #[arg(long)]
-    result: Option<String>,
-    /// Optional adapter state override: configured, connected, unavailable, or disabled
-    #[arg(long)]
-    state: Option<String>,
-    /// Short opaque failure code; credentials/messages are rejected
-    #[arg(long)]
-    error_code: Option<String>,
-    /// Adapter capability label, repeatable; updates capabilities when supplied
-    #[arg(long = "capability")]
-    capabilities: Vec<String>,
-    /// Emit machine-readable JSON
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct MountArgs {
-    /// Local WebSpace moniker, for example Cloud
-    moniker: String,
-    /// External target URI, for example cloud://drive or https://example.com
-    target_uri: String,
-    /// Optional namespace URI override, for example cloud://
-    #[arg(long)]
-    namespace_uri: Option<String>,
-    /// Resolver/provider identifier required for live access
-    #[arg(long)]
-    resolver: Option<String>,
-    /// Operator-facing description
-    #[arg(long)]
-    description: Option<String>,
-    /// Mark the mount mutable. Content writes still require provider-to-provider support.
-    #[arg(long)]
-    mutable: bool,
-    /// Cache policy label, for example metadata-only
-    #[arg(long)]
-    cache_policy: Option<String>,
-    /// Sync policy label, for example manual
-    #[arg(long)]
-    sync_policy: Option<String>,
-    /// Emit machine-readable JSON
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ForkArgs {
-    /// Source moniker or handle path to fork
-    source: String,
-    /// New local WebSpace moniker
-    moniker: String,
-    /// Optional target URI override for the fork
-    #[arg(long)]
-    target_uri: Option<String>,
-    /// Optional resolver/provider override
-    #[arg(long)]
-    resolver: Option<String>,
-    /// Operator-facing description
-    #[arg(long)]
-    description: Option<String>,
-    /// Keep the fork readonly instead of mutable
-    #[arg(long)]
-    readonly: bool,
-    /// Cache policy label, for example metadata-only
-    #[arg(long)]
-    cache_policy: Option<String>,
-    /// Sync policy label, for example manual
-    #[arg(long)]
-    sync_policy: Option<String>,
-    /// Emit machine-readable JSON
-    #[arg(long)]
-    json: bool,
-}
+#[path = "main/web_commands.rs"]
+mod web_commands;
+pub(crate) use web_commands::*;
 
 #[derive(Subcommand)]
 pub(crate) enum RoomCommand {
-    /// Show current room state and access policy
+    #[command(about = say!("cli.show_current_room_state_and_access_policy"))]
     Show {
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// List pending Chat web guest requests
+    #[command(about = say!("cli.list_pending_chat_web_guest_requests"))]
     Pending {
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Approve a pending Chat web guest request
+    #[command(about = say!("cli.approve_a_pending_chat_web_guest_request"))]
     Approve {
-        /// Pending request ID. Omit to approve the oldest pending request.
+        #[arg(help = say!("cli.pending_request_id_omit_to_approve_the_oldest"))]
         request_id: Option<String>,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Deny a pending Chat web guest request
+    #[command(about = say!("cli.deny_a_pending_chat_web_guest_request"))]
     Deny {
-        /// Pending request ID. Omit to deny the oldest pending request.
+        #[arg(help = say!("cli.pending_request_id_omit_to_deny_the_oldest"))]
         request_id: Option<String>,
-        /// Optional denial reason for the browser session
+        #[arg(help = say!("cli.optional_denial_reason_for_the_browser"))]
         #[arg(long)]
         reason: Option<String>,
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Start the local gateway focused on browser room access
+    #[command(about = say!("cli.start_the_local_gateway_focused_on_browser"))]
     Open {
-        /// Address to bind the room gateway to
+        #[arg(help = say!("cli.address_to_bind_the_room_gateway_to"))]
         #[arg(short, long, default_value = "127.0.0.1:8090")]
         addr: String,
     },
-    /// Reset live room activity while preserving room authority and policy
+    #[command(about = say!("cli.reset_live_room_activity_while_preserving"))]
     Reset {
-        /// Emit machine-readable JSON
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
@@ -1444,22 +1169,22 @@ pub(crate) enum RoomCommand {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// Show current configuration
+    #[command(about = say!("cli.show_current_configuration"))]
     Show,
-    /// Set a configuration value
+    #[command(about = say!("cli.set_a_configuration_value"))]
     Set {
-        /// Setting to change, for example gateway_allowed_hosts. An unknown name shows all of them
+        #[arg(help = say!("cli.setting_to_change_for_example_gateway_allowed"))]
         key: String,
-        /// Value to set
+        #[arg(help = say!("cli.value_to_set"))]
         value: String,
     },
 }
 
 #[derive(Subcommand)]
 pub(crate) enum IdentityCommand {
-    /// Show the current DID-backed local profile
+    #[command(about = say!("cli.show_the_current_did_backed_local_profile"))]
     Show,
-    /// Admit one first-owner passkey at an exact public HTTPS Home origin
+    #[command(about = say!("cli.admit_one_first_owner_passkey_at_an_exact"))]
     ArmOwner {
         #[arg(long)]
         origin: String,
@@ -1468,10 +1193,9 @@ pub(crate) enum IdentityCommand {
         #[arg(long, default_value_t = 300)]
         expires_in: u64,
     },
-    /// Let the owner of this Home, who lost every passkey, recover it with
-    /// their Recovery Kit and a new passkey (shows a one-time code)
+    #[command(about = say!("cli.let_the_owner_of_this_home_who_lost_every"))]
     ArmOwnerRecovery {
-        /// Exact Home address, as shown on the sign-in screen, e.g. http://localhost:8090
+        #[arg(help = say!("cli.exact_home_address_as_shown_on_the_sign_in"))]
         #[arg(long)]
         origin: String,
         #[arg(long)]
@@ -1479,18 +1203,18 @@ pub(crate) enum IdentityCommand {
         #[arg(long, default_value_t = 600)]
         expires_in: u64,
     },
-    /// Manage the profile nickname
+    #[command(about = say!("cli.manage_the_profile_nickname"))]
     #[command(subcommand)]
     Nickname(IdentityNicknameCommand),
 }
 
 #[derive(Subcommand)]
 pub(crate) enum IdentityNicknameCommand {
-    /// Print the current nickname
+    #[command(about = say!("cli.print_the_current_nickname"))]
     Get,
-    /// Set the current nickname (prompts if omitted)
+    #[command(about = say!("cli.set_the_current_nickname_prompts_if_omitted"))]
     Set {
-        /// Nickname value
+        #[arg(help = say!("cli.nickname_value"))]
         value: Option<String>,
     },
 }
@@ -1622,6 +1346,9 @@ fn main() -> anyhow::Result<()> {
     // First of all: nothing has read a key yet.
     #[cfg(unix)]
     refuse_crash_files()?;
+    // Off unless ELASTOS_FIXED_HOST is set (docs/ONLY_ELASTOS.md). Linux binds
+    // one thread and what it starts, so this comes before the first thread.
+    elastos_fixed_host::enter_if_asked(default_data_dir)?;
     #[cfg(unix)]
     if provider::child::watch_reexec().map_err(anyhow::Error::msg)? {
         return Ok(());
@@ -1631,29 +1358,96 @@ fn main() -> anyhow::Result<()> {
     if elastos_server::api::browser_front::run_if_front()? {
         return Ok(());
     }
-    // Ubuntu's default umask 0002 made files a later update refuses as
-    // group-writable (#279). Drop group/world write before any thread starts and
-    // keep any stricter bits the caller set (for example 077).
+    // The photo reader, another one.
+    #[cfg(unix)]
+    if elastos_server::photo_reader::run_if_reader()? {
+        return Ok(());
+    }
+    elastos_server::speed::begin();
+    // Ubuntu's umask 0002 made files that a later update refuses as group-writable (#279). Drop
+    // group/world write before any thread starts, and keep stricter bits of the caller (077).
     #[cfg(unix)]
     unsafe {
-        let inherited = libc::umask(0o022);
-        libc::umask(inherited | 0o022);
+        libc::umask(libc::umask(0o022) | 0o022);
     }
     #[cfg(unix)]
     elastos_server::update_controller::take_inherited_lease();
+    #[cfg(unix)]
+    if elastos_server::first_update::run_if_asked()? {
+        return Ok(());
+    }
     // Browser helpers (VZ supervisor, local exit) inherit this; macOS starts
     // Terminal launches at 256 fds, too few for the 128-session web egress.
     #[cfg(unix)]
     let nofile = raise_nofile_soft_limit();
     #[cfg(unix)]
     NOFILE_RAISE.set(nofile).ok();
+    // The key keeper: the process that has the keys of a person's Home.
+    #[cfg(unix)]
+    if elastos_server::key_keeper::run_if_keeper(std::sync::Arc::new(server_infra::kept::Starts))? {
+        return Ok(());
+    }
     let ended = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run());
     #[cfg(target_os = "macos")]
     elastos_server::worker_load_home::end_copies();
-    ended
+    ended.inspect_err(|error| {
+        if words::language() != words::Language::English {
+            eprintln!("{}", error_in_language(error));
+            std::process::exit(1);
+        }
+    })
+}
+
+/// What Rust prints for an error that ends a program, in the person's language.
+fn error_in_language(error: &anyhow::Error) -> String {
+    let mut text = format!(
+        "{}: {}",
+        told!("cli.error"),
+        words::again(error.to_string())
+    );
+    let causes = error.chain().skip(1).collect::<Vec<_>>();
+    for (index, cause) in causes.iter().enumerate() {
+        if index == 0 {
+            text.push_str(&format!("\n\n{}:", told!("cli.caused_by")));
+        }
+        let number = if causes.len() > 1 {
+            format!("{index}: ")
+        } else {
+            String::new()
+        };
+        text.push_str(&format!(
+            "\n    {number}{}",
+            words::again(cause.to_string())
+        ));
+    }
+    text
+}
+
+/// Reads the command. A person who does not read English gets its help and its
+/// refusals in their language.
+fn command_of_the_person() -> Cli {
+    use clap::{CommandFactory, FromArgMatches};
+    if words::language() == words::Language::English {
+        return Cli::parse();
+    }
+    let read = words::command_in_language(Cli::command())
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    match read {
+        Ok(cli) => cli,
+        Err(refused) => {
+            let text = words::reader_in_language(&refused.render().to_string());
+            if refused.use_stderr() {
+                eprint!("{text}");
+            } else {
+                print!("{text}");
+            }
+            std::process::exit(refused.exit_code());
+        }
+    }
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -1685,7 +1479,7 @@ async fn run() -> anyhow::Result<()> {
                 stop.recv().await;
                 // A host that is still starting has no listener of its own yet.
                 elastos_server::stop_request::note_stop();
-                eprintln!("\nShutting down...");
+                tell_error!("cli.shutting_down");
                 // Kill entire process group (all child processes)
                 unsafe {
                     libc::kill(0, libc::SIGTERM);
@@ -1713,6 +1507,8 @@ async fn run() -> anyhow::Result<()> {
     // aws-lc-rs for this process. ELASTOS_TLS_PQ=off keeps classical groups.
     elastos_server::tls_provider::install_process_provider()?;
 
+    elastos_server::config_file::read_command_set_switch(&default_data_dir());
+
     // Logged once, by the Runtime-starting commands only, to keep CLI output clean.
     #[cfg(unix)]
     if matches!(
@@ -1728,7 +1524,7 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    run_cli(Cli::parse()).await
+    run_cli(resting(command_of_the_person())).await
 }
 
 /// What a command does on a Home with a passphrase.
@@ -1781,10 +1577,13 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
             command: Some(command),
             ..
         } => match command {
-            CapsuleSubcommand::Init { .. }
+            CapsuleSubcommand::Init(_)
             | CapsuleSubcommand::Renew { .. }
+            | CapsuleSubcommand::Pass { .. }
             | CapsuleSubcommand::Build(_)
             | CapsuleSubcommand::Sign { .. }
+            | CapsuleSubcommand::Edition { .. }
+            | CapsuleSubcommand::Editions
             | CapsuleSubcommand::Dev { .. }
             | CapsuleSubcommand::Install { .. }
             | CapsuleSubcommand::Remove { .. }
@@ -1796,12 +1595,14 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
         | Commands::Verify { .. }
         | Commands::Publish { .. }
         | Commands::Catalog(_)
+        | Commands::Service(_)
         | Commands::PublishRelease { .. }
         | Commands::Share { .. }
         | Commands::Content(_)
         | Commands::Tls(_)
         | Commands::UpdateController { .. }
         | Commands::Config(_)
+        | Commands::Lasting(_)
         | Commands::CollaborationConfig(_)
         | Commands::ProtectedContentConfig(_)
         | Commands::Custody(_)
@@ -1809,6 +1610,9 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
         | Commands::Identity(_)
         | Commands::Emergency(_)
         | Commands::Security(_)
+        | Commands::Household(_)
+        // It asks by itself before a part runs.
+        | Commands::Abilities(_)
         | Commands::Init { .. }
         | Commands::BuildCapsule { .. }
         | Commands::Attest { .. }
@@ -1828,6 +1632,7 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
         | Commands::PrincipalRootCleanup { .. }
         | Commands::InstallRelease { .. }
         | Commands::Version
+        | Commands::Speed { .. }
         | Commands::Update { .. } => AsAlways,
     }
 }
@@ -1840,6 +1645,10 @@ fn takes_a_data_dir(command: &Commands) -> bool {
         command,
         Commands::Custody(_)
             | Commands::RecoveryKit(_)
+            | Commands::Capsule {
+                command: Some(CapsuleSubcommand::Pass { .. }),
+                ..
+            }
             | Commands::Setup { .. }
             | Commands::PrincipalRootMigrate { .. }
             | Commands::PrincipalRootUpgrade { .. }
@@ -1855,8 +1664,7 @@ fn takes_a_data_dir(command: &Commands) -> bool {
     )
 }
 
-const NO_DATA_DIR_HERE: &str =
-    "This command does not take --data-dir. To use another Home, set ELASTOS_DATA_DIR for it.";
+const NO_DATA_DIR_HERE: &str = say!("cli.this_command_does_not_take_data_dir_to_use");
 
 /// `elastos catalog refresh`: by the running Home, or here when none runs.
 async fn refresh_catalog(publisher: &str) -> anyhow::Result<()> {
@@ -1866,7 +1674,10 @@ async fn refresh_catalog(publisher: &str) -> anyhow::Result<()> {
     };
     let dir = elastos_server::publisher_key::publisher_key_data_dir()?;
     let saved = saved_places(&dir, publisher, None)?;
-    anyhow::ensure!(!saved.is_empty(), "No trusted source for this publisher");
+    anyhow::ensure!(
+        !saved.is_empty(),
+        say!("cli.no_trusted_source_for_this_publisher")
+    );
     let sequence = match refresh_by_running_home(&dir, publisher).await? {
         Some(sequence) => sequence,
         None => {
@@ -1961,7 +1772,7 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
         Commands::Inbox { approve, deny } => {
             anyhow::ensure!(
                 PREVIEW_INBOX_SUPPORTED,
-                "Preview Inbox is unavailable on this platform."
+                say!("cli.preview_inbox_is_unavailable_on_this_platform")
             );
             return api::gateway::preview_inbox(&default_data_dir(), approve, deny).await;
         }
@@ -1981,6 +1792,10 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
         } => {
             return on_the_heap(move || trust_cmd::run_verify(path, public_key, cid, provenance))
                 .await;
+        }
+
+        Commands::Service(command) => {
+            return on_the_heap(move || service_cmd::run(command)).await;
         }
 
         Commands::Catalog(CatalogCommand::Publisher(cmd)) => {
@@ -2041,7 +1856,16 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
             security_cmd::run_emergency(cmd, &default_data_dir()).await?;
         }
         Commands::Security(cmd) => {
-            security_cmd::run_security(cmd).await?;
+            security_cmd::run_security(cmd, &data_dir).await?;
+        }
+
+        Commands::Lasting(command) => on_the_heap(move || lasting_cmd::run(command)).await?,
+        Commands::Household(args) => {
+            let secret = security_cmd::passphrase_from_the_terminal;
+            on_the_heap(move || elastos_server::household::run(args, secret)).await?;
+        }
+        Commands::Abilities(cmd) => {
+            on_the_heap(move || abilities_cmd::run(cmd)).await?;
         }
 
         Commands::Config(cmd) => {
@@ -2101,6 +1925,9 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
             return on_the_heap(move || site_cmd::run(cmd)).await;
         }
 
+        Commands::Webspace(WebspaceCommand::Built(cmd)) => {
+            return on_the_heap(move || webspace_built_cmd::run(cmd)).await;
+        }
         Commands::Webspace(cmd) => {
             return on_the_heap(move || webspace_cmd::run(cmd)).await;
         }
@@ -2133,10 +1960,12 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
             folder,
             signature: Some(signature),
         } => {
+            use elastos_server::outside_services as services;
             // The Runtime is made as `run` makes it, so the keys asked here
             // are the keys a start of this Home would ask.
             let data_dir = default_data_dir();
             elastos_server::app_install::check_folder(&data_dir, &folder)?;
+            services::may_come_from_terminal(&data_dir, &folder, &signature)?;
             let runtime = create_runtime(data_dir.join("storage")).await?;
             let staged = match elastos_server::stage_cmd::stage_bundle(
                 &runtime, &data_dir, &folder, &signature,
@@ -2161,10 +1990,13 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
                     "empty_folders": staged.empty_folders,
                 })
             );
+            if let Some(told) = services::stored_from_terminal(&data_dir, &staged.cid)? {
+                eprintln!("{told}");
+            }
             if !staged.empty_folders.is_empty() {
-                eprintln!(
-                    "Empty folders are not part of a bundle's name or its stored bytes: {}.",
-                    staged.empty_folders.join(", ")
+                tell_error!(
+                    "cli.empty_folders_are_not_part_of_a_bundles_name",
+                    empty_folders = staged.empty_folders.join(", ")
                 );
             }
         }
@@ -2238,19 +2070,43 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
             lifecycle,
             interactive,
         } => match command {
-            Some(CapsuleSubcommand::Init {
-                name,
-                dir,
-                with_part,
-            }) => {
-                init_cmd::run_capsule_init(name, dir, with_part)?;
-            }
+            Some(CapsuleSubcommand::Init(options)) => init_cmd::run_capsule_init(options)?,
             Some(CapsuleSubcommand::Renew { dir }) => init_cmd::run_capsule_renew(dir)?,
+            Some(CapsuleSubcommand::Pass { dir }) => init_cmd::run_capsule_pass(&data_dir, dir)?,
             Some(CapsuleSubcommand::Build(options)) => {
                 build_cmd::run_with_options(options)?;
             }
             Some(CapsuleSubcommand::Sign { folder, out, json }) => {
                 dev_cmd::run_sign(folder, out, json)?;
+            }
+            Some(CapsuleSubcommand::Edition {
+                folder,
+                copies,
+                price,
+                title,
+                give,
+                lend_days,
+                sell,
+                maker_share,
+            }) => {
+                let home = elastos_server::sources::default_data_dir();
+                let may = elastos_server::owned_copies::Allowed {
+                    give,
+                    lend_days,
+                    sell,
+                    maker_share,
+                };
+                let terms = edition_cmd::Terms {
+                    title,
+                    copies,
+                    price,
+                    may,
+                };
+                println!("{}", edition_cmd::run(&home, &folder, terms)?);
+            }
+            Some(CapsuleSubcommand::Editions) => {
+                let home = elastos_server::sources::default_data_dir();
+                println!("{}", edition_cmd::list(&home)?);
             }
             Some(CapsuleSubcommand::Dev {
                 bundle,
@@ -2349,7 +2205,7 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
                 &backup_dir,
             )?;
             for line in api::auth_gateway::principal_root_notice_lines(&receipt.notices) {
-                eprintln!("{line}");
+                eprintln!("{}", words::again(line));
             }
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
@@ -2366,8 +2222,9 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
                 plan.as_deref().zip(backup_dir.as_deref()),
             )
             .await?;
-            println!(
-                "Removed {removed} verified migration backup payload file(s). Receipts retained."
+            tell!(
+                "cli.removed_removed_verified_migration_backup",
+                removed = removed
             );
         }
 
@@ -2395,6 +2252,19 @@ async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()>
 
         Commands::Version => {
             release_cmd::run_version(ELASTOS_VERSION);
+        }
+
+        Commands::Speed { json } => {
+            let report = Box::pin(elastos_server::speed::ask(&default_data_dir())).await?;
+            let (text, code) = elastos_server::speed::told(&report);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{text}");
+            }
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
 
         Commands::Update {
@@ -2425,17 +2295,17 @@ use elastos_server::sources::default_data_dir;
 use elastos_server::shares::{verify_channel_head, ChannelStatus, ShareMeta};
 /// Print a welcome message on first run.
 fn print_first_run_welcome(data_dir: &std::path::Path) {
-    println!("Welcome to ElastOS!");
+    tell!("cli.welcome_to_elastos");
     println!();
-    println!("  Data directory:  {}", data_dir.display());
-    println!(
-        "  Config file:     {}",
-        data_dir.join("config.toml").display()
+    tell!("cli.data_directory_data_dir", data_dir = data_dir.display());
+    tell!(
+        "cli.config_file_data_dir",
+        data_dir = data_dir.join("config.toml").display()
     );
     println!();
-    println!("  Shell policy:    cli (interactive) with TTY, agent (rules) without");
-    println!("  User path:       elastos home --browser (opens Home)");
-    println!("  Operator path:   elastos serve, then elastos run / capsule");
+    tell!("cli.shell_policy_cli_interactive_with_tty_agent");
+    tell!("cli.user_path_elastos_home_browser_opens_home");
+    tell!("cli.operator_path_elastos_serve_then_elastos_run");
     println!();
 }
 
@@ -2500,7 +2370,7 @@ pub(crate) async fn get_operator_ipfs_bridge() -> anyhow::Result<IpfsBridge> {
     let home = provider::ProviderBridge::inherited_data_dir();
     let bridge = provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_spawn_ipfs_provider_value"), value = e))?;
     Ok(IpfsBridge::new(Arc::new(bridge), home))
 }
 
@@ -2516,15 +2386,19 @@ async fn get_content_registry_with_local_ipfs_backend(
     let bridge = Arc::new(
         provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?,
+            .map_err(|e| {
+                anyhow::anyhow!(say!("cli.failed_to_spawn_ipfs_provider_value"), value = e)
+            })?,
     );
     let ipfs_bridge = IpfsBridge::new(bridge.clone(), home);
     let registry = Arc::new(provider::ProviderRegistry::new());
     let ipfs = Arc::new(provider::CapsuleProvider::with_scheme(bridge, "ipfs"));
     registry.register_sub_provider("ipfs", ipfs).await?;
 
+    let data_dir = sources::default_data_dir();
+    elastos_server::content::mend_content_lists(&data_dir);
     let content = Arc::new(elastos_server::content::ContentProvider::new(
-        sources::default_data_dir(),
+        data_dir,
         Arc::downgrade(&registry),
     ));
     elastos_server::provider_claims::register_builtin(&registry, "content", content.clone())
@@ -2534,11 +2408,8 @@ async fn get_content_registry_with_local_ipfs_backend(
 }
 
 fn verified_ipfs_provider_binary() -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
-    let binary = resolve_verified_native_provider_binary("ipfs-provider")?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "ipfs-provider not found. Run: elastos setup --with kubo --with ipfs-provider"
-        )
-    })?;
+    let binary = resolve_verified_native_provider_binary("ipfs-provider")?
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.ipfs_provider_not_found_run_elastos_setup")))?;
     Ok(binary)
 }
 
@@ -2555,7 +2426,9 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     let checked = checked_native_provider(&binary);
     let bridge = provider::ProviderBridge::spawn_tunnel(&checked, Default::default())
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
+        .map_err(|e| {
+            anyhow::anyhow!(say!("cli.failed_to_spawn_tunnel_provider_value"), value = e)
+        })?;
     Ok(TunnelBridge::new(Arc::new(bridge)))
 }
 
@@ -2603,56 +2476,59 @@ async fn admitted_web_folders(
     }
 
     let mut static_documents = false;
-    let (serve_dir, data_dir, viewer_entrypoint, viewer_cid) = if let Some(viewer_path) =
-        &manifest.viewer
-    {
-        let relative_dir = capsule_dir.join(viewer_path);
-        let inline = relative_dir.exists();
-        let viewer_dir = if inline {
-            relative_dir
+    let (serve_dir, data_dir, viewer_entrypoint, viewer_cid) =
+        if let Some(viewer_path) = &manifest.viewer {
+            let relative_dir = capsule_dir.join(viewer_path);
+            let inline = relative_dir.exists();
+            let viewer_dir = if inline {
+                relative_dir
+            } else {
+                elastos_server::ipfs::find_viewer_dir(viewer_path)?
+            };
+            let pinned = elastos_common::PinnedManifest::parse(root.manifest())
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let viewer_pin = pinned
+                .pins()
+                .iter()
+                .find(|(name, _)| name == viewer_path)
+                .map(|(_, cid)| cid.parse())
+                .transpose()?;
+            let admission = runtime
+                .admit_folder_with_signer(&viewer_dir, viewer_pin.as_ref())
+                .await;
+            let viewer_admission = if inline {
+                admission?
+            } else {
+                admission.map_err(|error| {
+                    anyhow::anyhow!(
+                        say!("cli.error_install_viewer_viewer_path_with_elastos"),
+                        error = error,
+                        viewer_path = viewer_path
+                    )
+                })?
+            };
+            let viewer =
+                elastos_server::bundle_admission::ordinary_manifest(viewer_admission.manifest())?;
+            viewer.validate().map_err(anyhow::Error::msg)?;
+            // AP5 Documents is a Component. Its web preview uses the same static
+            // page as a shared document, after admission of both signed folders.
+            static_documents = viewer_path == "documents"
+                && viewer.name == "documents"
+                && viewer.is_component_capsule();
+            let entrypoint = if static_documents {
+                "index.html".to_owned()
+            } else {
+                viewer.entrypoint
+            };
+            (
+                viewer_dir,
+                Some(capsule_dir.to_path_buf()),
+                Some(entrypoint),
+                Some(viewer_admission.cid().to_owned()),
+            )
         } else {
-            elastos_server::ipfs::find_viewer_dir(viewer_path)?
+            (capsule_dir.to_path_buf(), None, None, None)
         };
-        let pinned = elastos_common::PinnedManifest::parse(root.manifest())
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let viewer_pin = pinned
-            .pins()
-            .iter()
-            .find(|(name, _)| name == viewer_path)
-            .map(|(_, cid)| cid.parse())
-            .transpose()?;
-        let admission = runtime
-            .admit_folder_with_signer(&viewer_dir, viewer_pin.as_ref())
-            .await;
-        let viewer_admission = if inline {
-            admission?
-        } else {
-            admission.map_err(|error| anyhow::anyhow!(
-                "{error}. Install viewer '{viewer_path}' with `elastos setup --with {viewer_path}` on a signed release, or sign and stage the source viewer with a trusted publisher key."
-            ))?
-        };
-        let viewer =
-            elastos_server::bundle_admission::ordinary_manifest(viewer_admission.manifest())?;
-        viewer.validate().map_err(anyhow::Error::msg)?;
-        // AP5 Documents is a Component. Its web preview uses the same static
-        // page as a shared document, after admission of both signed folders.
-        static_documents = viewer_path == "documents"
-            && viewer.name == "documents"
-            && viewer.is_component_capsule();
-        let entrypoint = if static_documents {
-            "index.html".to_owned()
-        } else {
-            viewer.entrypoint
-        };
-        (
-            viewer_dir,
-            Some(capsule_dir.to_path_buf()),
-            Some(entrypoint),
-            Some(viewer_admission.cid().to_owned()),
-        )
-    } else {
-        (capsule_dir.to_path_buf(), None, None, None)
-    };
     Ok(AdmittedWebFolders {
         manifest,
         serve_dir,
@@ -2690,7 +2566,7 @@ impl AdmittedWebFolders {
                     !entry
                         .split('/')
                         .any(|part| matches!(part, "" | "." | "..") || part.contains('\\')),
-                    "Invalid capsule document path"
+                    say!("cli.invalid_capsule_document_path")
                 );
                 let body = std::fs::read_to_string(data.join(entry))?;
                 let page = elastos_server::documents::documents_static_page(&body)?;
@@ -2712,7 +2588,7 @@ fn web_preview_url(
     };
     let mut url = url::Url::parse(origin)?;
     url.path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("Invalid preview origin"))?
+        .map_err(|()| anyhow::anyhow!(say!("cli.invalid_preview_origin")))?
         .pop_if_empty()
         .extend(viewer_entrypoint.split('/'));
     url.query_pairs_mut()
@@ -2806,11 +2682,11 @@ async fn serve_web_capsule_with(
             task.abort();
             return Err(anyhow::anyhow!("preview inbox stopped before it listened"));
         }
-        println!("Review access requests with elastos inbox.");
+        tell!("cli.review_access_requests_with_elastos_inbox");
         Some((guard, StopPreviewInbox { task }))
     } else {
         config.attach_secret = None;
-        println!("Preview Inbox is unavailable on this platform.");
+        tell!("cli.preview_inbox_is_unavailable_on_this_platform");
         None
     };
     Ok(async move {
@@ -2906,15 +2782,18 @@ async fn serve_web_capsule(
         let local_url = format!("http://{}", addr);
 
         println!();
-        println!("Serving: {}", capsule_name);
+        tell!("cli.serving_capsule_name", capsule_name = capsule_name);
         let local_preview = web_preview_url(
             &local_url,
             viewer_entrypoint.as_deref(),
             &manifest.entrypoint,
         )?;
-        println!("  Local preview: {}", local_preview);
+        tell!(
+            "cli.local_preview_local_preview",
+            local_preview = local_preview
+        );
         if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
-            println!("  (remote session — use port forwarding or open on the device itself)");
+            tell!("cli.remote_session_use_port_forwarding_or_open_on");
         }
         // Bind first; apply() prints the health or refusal line when the file check finishes.
         println!();
@@ -2974,8 +2853,13 @@ fn parse_tunnel_status_response(resp: serde_json::Value, op: &str) -> anyhow::Re
     }
 
     let data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
-    serde_json::from_value(data)
-        .map_err(|e| anyhow::anyhow!("Invalid tunnel-provider {} response: {}", op, e))
+    serde_json::from_value(data).map_err(|e| {
+        anyhow::anyhow!(
+            say!("cli.invalid_tunnel_provider_op_response_value"),
+            op = op,
+            value = e
+        )
+    })
 }
 
 fn tunnel_status_detail(status: &TunnelStatus) -> String {
@@ -3088,17 +2972,23 @@ async fn print_share_open_warnings(
                 if trusted {
                     match head.payload.status {
                         ChannelStatus::Archived => {
-                            eprintln!("Note: channel '{}' is archived.", meta.share_id);
+                            tell_error!(
+                                "cli.note_channel_share_id_is_archived",
+                                share_id = meta.share_id
+                            );
                         }
                         ChannelStatus::Revoked => {
-                            eprintln!("WARNING: channel '{}' is revoked.", meta.share_id);
+                            tell_error!(
+                                "cli.warning_channel_share_id_is_revoked",
+                                share_id = meta.share_id
+                            );
                         }
                         ChannelStatus::Active => {}
                     }
                     if head.payload.latest_cid != cid {
-                        eprintln!(
-                            "Note: newer version available: elastos://{}",
-                            head.payload.latest_cid
+                        tell_error!(
+                            "cli.note_newer_version_available_elastos_latest",
+                            latest_cid = head.payload.latest_cid
                         );
                     }
                     return;
@@ -3109,17 +2999,23 @@ async fn print_share_open_warnings(
 
     match channel.status {
         ChannelStatus::Archived => {
-            eprintln!("Note: channel '{}' is archived.", meta.share_id);
+            tell_error!(
+                "cli.note_channel_share_id_is_archived",
+                share_id = meta.share_id
+            );
         }
         ChannelStatus::Revoked => {
-            eprintln!("WARNING: channel '{}' is revoked.", meta.share_id);
+            tell_error!(
+                "cli.warning_channel_share_id_is_revoked",
+                share_id = meta.share_id
+            );
         }
         ChannelStatus::Active => {}
     }
     if channel.latest_cid != cid {
-        eprintln!(
-            "Note: newer version available: elastos://{}",
-            channel.latest_cid
+        tell_error!(
+            "cli.note_newer_version_available_elastos_latest",
+            latest_cid = channel.latest_cid
         );
     }
 }
@@ -3129,7 +3025,7 @@ async fn print_share_open_warnings(
 /// acceptable for localhost-only use.
 fn find_free_local_addr() -> anyhow::Result<String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| anyhow::anyhow!("Failed to find free port: {}", e))?;
+        .map_err(|e| anyhow::anyhow!(say!("cli.failed_to_find_free_port_value"), value = e))?;
     let addr = listener.local_addr()?;
     Ok(format!("127.0.0.1:{}", addr.port()))
 }
@@ -3145,6 +3041,11 @@ pub(crate) fn open_browser(url: &str) {
 }
 
 fn browser_openers() -> Vec<std::process::Command> {
+    // A browser could not work with Home's own list of system calls. Home
+    // has said where its page is.
+    if elastos_fixed_host::in_force() {
+        return Vec::new();
+    }
     // Try WSL browser opener first, then xdg-open, also where NixOS has it
     #[cfg(target_os = "linux")]
     let openers = vec![
@@ -3181,7 +3082,8 @@ fn open_with(
     }
     let _ = writeln!(
         notice,
-        "Home could not open a browser. Open this address yourself: {url}"
+        say!("cli.home_could_not_open_a_browser_open_this"),
+        url = url
     );
 }
 
@@ -3265,12 +3167,57 @@ async fn create_runtime_with_vm(
     Ok(runtime)
 }
 
+/// On Linux a command that runs for as long as Home does gives memory back at rest.
+fn resting(cli: Cli) -> Cli {
+    #[cfg(target_os = "linux")]
+    if stays(&cli) {
+        elastos_server::rest::watch();
+    }
+    cli
+}
+
+#[cfg(target_os = "linux")]
+fn stays(cli: &Cli) -> bool {
+    matches!(
+        cli.command,
+        Some(
+            Commands::Gateway { .. }
+                | Commands::Home { browser: true, .. }
+                | Commands::Serve { .. }
+                | Commands::UpdateController { .. }
+        )
+    )
+}
+
 // Tests for extracted modules are in their respective module files:
 // crypto.rs, sources.rs, shares.rs, update.rs
 
 #[cfg(test)]
 mod tests {
     use super::verify_component_binary_with_data_dir;
+
+    #[test]
+    fn cli_content_setup_mends_the_lists_before_it_opens_them() {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("async fn get_content_registry_with_local_ipfs_backend")
+            .expect("CLI content setup");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn verified_ipfs_provider_binary")
+            .unwrap_or(body.len());
+        let setup = &body[..end];
+        let mend = setup
+            .find("mend_content_lists(")
+            .expect("CLI content setup skips recovery");
+        let open = setup
+            .find("ContentProvider::new(")
+            .expect("CLI content provider");
+        assert!(
+            mend < open,
+            "CLI must recover the lists before opening them"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3441,6 +3388,20 @@ mod tests {
             "content status",
             "tls regen",
             "config set",
+            "lasting keep",
+            "lasting check",
+            "lasting list",
+            "abilities add",
+            "abilities here",
+            "abilities connect",
+            "abilities allow",
+            "abilities take-back",
+            // While Home is locked it refuses by itself (`abilities_cmd.rs`).
+            "abilities use",
+            "abilities remove",
+            "abilities record",
+            "abilities show",
+            "abilities helper",
             "collaboration-config generate-initial",
             "collaboration-config generate-revision",
             "collaboration-config verify",
@@ -3462,6 +3423,11 @@ mod tests {
             "security status",
             "security lock",
             "security wrap-keys",
+            "security change-passphrase",
+            "security key-store status",
+            "security key-store on",
+            "security key-store off",
+            "security forget-key-store",
             "security verify-audit",
             "security sign-review",
             "keys generate",
@@ -3483,6 +3449,16 @@ mod tests {
             "site bind-domain",
             "site promote",
             "site serve",
+            "webspace built new",
+            "webspace built seal",
+            "webspace built publish",
+            "webspace built give-key",
+            "webspace built take-back",
+            "webspace built let-in",
+            "webspace built add-key",
+            "webspace built show",
+            "webspace built end",
+            "webspace built try",
             "webspace adapters",
             "webspace register-adapter",
             "webspace unregister-adapter",
@@ -3520,6 +3496,11 @@ mod tests {
             "source show",
             "source switch-channel",
             "source verify",
+            "service init",
+            "service build",
+            "service list",
+            "service remove",
+            "speed",
         ];
 
         /// Every command of the parser that a person can run, by its full
@@ -3806,6 +3787,50 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_commands_that_stay_give_memory_back_at_rest() {
+        use clap::Parser;
+        for (args, stays) in [
+            (&["elastos", "home", "--browser"][..], true),
+            (&["elastos", "serve"], true),
+            (&["elastos", "gateway"], true),
+            (&["elastos", "__update-controller", "--receipt", "r"], true),
+            (&["elastos", "home", "--status"], false),
+            (&["elastos", "version"], false),
+            (&["elastos"], false),
+        ] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert_eq!(super::stays(&cli), stays, "{args:?}");
+        }
+        let source = include_str!("main.rs");
+        let run = source.split("\nasync fn run() ").nth(1).unwrap();
+        let run = run.split("\n}\n").next().unwrap();
+        assert!(run.contains("run_cli(resting(command_of_the_person())).await"));
+        let resting = source.split("\nfn resting(cli: Cli) ").nth(1).unwrap();
+        let resting = resting.split("\n}\n").next().unwrap();
+        assert!(resting.contains("elastos_server::rest::watch();"));
+
+        let rests = || {
+            let tasks = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+            tasks
+                .map(|task| std::fs::read_to_string(task.path().join("comm")))
+                .any(|name| name.is_ok_and(|name| name == "rest\n"))
+        };
+        super::resting(super::Cli::try_parse_from(["elastos", "version"]).unwrap());
+        assert!(!rests());
+        super::resting(super::Cli::try_parse_from(["elastos", "serve"]).unwrap());
+        // A thread takes its name once it runs.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rests() {
+            assert!(
+                std::time::Instant::now() < end,
+                "nothing watches for a rest"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// `main` sets the limit before anything else.
     #[cfg(unix)]
     #[test]
@@ -3880,6 +3905,8 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_ignores_data_dir_refuses_it() {
         use clap::Parser;
+        // It ignores ELASTOS_DATA_DIR just the same, so that is no way out.
+        assert!(!super::NO_DATA_DIR_HERE.contains("ELASTOS_DATA_DIR"));
         for args in [
             &["elastos", "--data-dir", "/tmp/other"][..],
             &["elastos", "--data-dir", "/tmp/other", "home", "--status"],
@@ -4483,6 +4510,10 @@ mod tests {
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }
         assert!(super::should_isolate_process_group(&["serve".to_string()]));
+        for word in ["start", "door", "keep"] {
+            let household = ["household".to_string(), word.to_string()];
+            assert!(!super::should_isolate_process_group(&household));
+        }
         // The preview stays in the terminal's group; the other capsule commands do not.
         let capsule = |word: &str| ["capsule", word].map(str::to_string);
         assert!(!super::should_isolate_process_group(&capsule("dev")));
@@ -5208,7 +5239,9 @@ mod tests {
             include_bytes!("../../../../capsules/documents/capsule.json"),
         )
         .unwrap();
-        fs::write(viewer.join("documents.component.wasm"), b"fixture").unwrap();
+        let program = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+        let program = wat::parse_str(program).unwrap();
+        fs::write(viewer.join("documents.component.wasm"), program).unwrap();
 
         let runtime = super::create_folder_runtime(store.join("storage"))
             .await

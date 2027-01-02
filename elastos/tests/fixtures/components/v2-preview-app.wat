@@ -2,7 +2,7 @@
 ;; toggle in turn, and goes on when each one is used. The label and the action
 ;; point to "g" at 128, the plain span lies at 160 and the block at 192.
 (component
-  (import "elastos:bus/types@2.0.0" (instance $types
+  (import "elastos:core/types@0.1.0" (instance $types
     (type $error (variant
       (case "denied" string) (case "not-found" string) (case "invalid" string)
       (case "unavailable" string) (case "timeout" string) (case "conflict" string)
@@ -19,7 +19,7 @@
     (export "event" (type (eq $event)))))
   (alias export $types "bus-error" (type $error))
   (alias export $types "event" (type $event))
-  (import "elastos:bus/ui@2.0.0" (instance $ui
+  (import "elastos:ui/ui@0.2.0" (instance $ui
     (type $span-record (variant
       (case "plain" string) (case "strong" string)
       (case "emphasis" string) (case "code" string)))
@@ -103,11 +103,11 @@
     (export "done" (func $shim-done)) (export "new" (func $shim-new))
     (export "join" (func $shim-join)))
   (core module $guest
-    (import "elastos:bus/ui@2.0.0" "present" (func $present (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/ui@2.0.0" "read" (func $read (param i32 i32 i32) (result i32)))
-    (import "elastos:bus/ui@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
-    (import "elastos:bus/ui@2.0.0" "new" (func $new (result i32)))
-    (import "elastos:bus/ui@2.0.0" "join" (func $join (param i32 i32)))
+    (import "elastos:ui/ui@0.2.0" "present" (func $present (param i32 i32 i32) (result i32)))
+    (import "elastos:ui/ui@0.2.0" "read" (func $read (param i32 i32 i32) (result i32)))
+    (import "elastos:ui/ui@0.2.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:ui/ui@0.2.0" "new" (func $new (result i32)))
+    (import "elastos:ui/ui@0.2.0" "join" (func $join (param i32 i32)))
     (memory (export "memory") 1)
     ;; One image block at 192: case 6, grant "g" at 128, no alt.
     (data (i32.const 128) "g")
@@ -148,7 +148,7 @@
       i32.const 8 i32.load8_u i32.const 7 i32.eq if i32.const 11 call $show return end
       i32.const 8 i32.load8_u i32.const 10 i32.eq if i32.const 7 call $show return end
       call $finish))
-  (core instance $guest-i (instantiate $guest (with "elastos:bus/ui@2.0.0" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:ui/ui@0.2.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $present (canon lower (func $present-f) (memory $memory) (realloc $realloc) string-encoding=utf8 async))
@@ -175,4 +175,4 @@
   (alias core export $guest-i "callback" (core func $guest-callback))
   (func $run (type $run) (canon lift (core func $guest-run) (memory $memory) async (callback $guest-callback)))
   (instance $lifecycle (export "run" (func $run)))
-  (export "elastos:bus/lifecycle@2.0.0" (instance $lifecycle)))
+  (export "elastos:core/lifecycle@0.1.0" (instance $lifecycle)))

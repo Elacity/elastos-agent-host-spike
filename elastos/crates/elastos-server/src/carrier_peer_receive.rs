@@ -7,6 +7,9 @@ use super::*;
 /// Before that it does, so all streams of a Browser grant can start together.
 pub(crate) const SENDER_MAX_REQUESTS: usize = 100;
 const _: () = assert!(SENDER_MAX_REQUESTS > EXIT_GRANT_MAX_STREAMS);
+/// When this Home works on so many requests of all senders together, each
+/// sender has one at a time. The number of senders has a limit at the door.
+pub(crate) const FULL_AT_REQUESTS: usize = 1024;
 
 /// Largest request line of a sender this Home gave no permission: 64 KiB of
 /// content as base64, with its envelope.
@@ -14,17 +17,25 @@ pub(super) const UNKNOWN_SENDER_REQUEST_MAX_BYTES: u64 = (64 * 1024_u64).div_cei
 
 /// The requests this Home works on, counted for each sender by its key.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SenderPlaces(Arc<std::sync::Mutex<BTreeMap<[u8; 32], usize>>>);
+pub(crate) struct SenderPlaces(Arc<std::sync::Mutex<Counts>>);
+
+#[derive(Debug, Default)]
+struct Counts {
+    of: BTreeMap<[u8; 32], usize>,
+    all: usize,
+}
 
 impl SenderPlaces {
     /// A place for one more request, or `None` when the sender has all `max`.
     pub(crate) fn take(&self, sender: [u8; 32], max: usize) -> Option<SenderPlace> {
         let mut counts = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let count = counts.entry(sender).or_default();
-        if *count >= max {
+        let full = counts.all >= FULL_AT_REQUESTS;
+        let count = counts.of.entry(sender).or_default();
+        if *count >= if full { 1 } else { max } {
             return None;
         }
         *count += 1;
+        counts.all += 1;
         Some(SenderPlace(self.clone(), sender))
     }
 }
@@ -36,10 +47,11 @@ pub(crate) struct SenderPlace(SenderPlaces, [u8; 32]);
 impl Drop for SenderPlace {
     fn drop(&mut self) {
         let mut counts = self.0 .0.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(count) = counts.get_mut(&self.1) {
+        counts.all -= 1;
+        if let Some(count) = counts.of.get_mut(&self.1) {
             *count -= 1;
             if *count == 0 {
-                counts.remove(&self.1);
+                counts.of.remove(&self.1);
             }
         }
     }
@@ -123,6 +135,8 @@ pub(super) struct CarrierPeerRequestContext<'a, H> {
     pub(super) data_dir: &'a std::path::Path,
     pub(super) provider_registry: Option<Weak<ProviderRegistry>>,
     pub(super) transport: &'a CarrierTransportObservation,
+    /// This Home seals what it hands over, and the request came readably.
+    pub(super) readable: bool,
     pub(super) hooks: &'a H,
 }
 
@@ -254,6 +268,7 @@ mod tests {
                 data_dir: home.path(),
                 provider_registry: None,
                 transport: &transport,
+                readable: false,
                 hooks: &hooks,
             },
         );
@@ -304,6 +319,7 @@ mod tests {
                 data_dir: dir.path(),
                 provider_registry: None,
                 transport: &transport,
+                readable: false,
                 hooks: &hooks,
             },
         )

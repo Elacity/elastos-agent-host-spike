@@ -1,17 +1,19 @@
 // Wallet asks for an address only when Home refused it. Home names the
 // addresses; this page only puts them in a sentence and carries the owner's yes.
+import "./words.js";
 export const WEB_ACCESS_REFUSED = "carrier_www_unavailable";
 const PATH = "/api/apps/wallet/web-access";
 
-const LIST_FULL = "The list of allowed addresses is full. Remove one in System > Models > Web access, then try again.";
-const NOT_A_NAME = "Home can allow names like example.com, but not an address with brackets or colons. Nothing was changed.";
-const PUBLISHERS_FULL = "Home can use 16 publisher addresses. Remove one first, in System > Models > Web access.";
+const LIST_FULL = say("wallet.the_list_of_allowed_addresses_is_full_remove");
+const NOT_A_NAME = say("wallet.home_can_allow_names_like_example_com_but_not");
+const PUBLISHERS_FULL = say("wallet.home_can_use_16_publisher_addresses_remove");
+const SAVE_FAILED = say("server.home_could_not_save_the_choice_check_home");
 
 /// What to say when an address was not added.
 export function notAllowedText(error) {
-  return [LIST_FULL, NOT_A_NAME, PUBLISHERS_FULL].includes(error?.message)
+  return [LIST_FULL, NOT_A_NAME, PUBLISHERS_FULL, SAVE_FAILED].includes(error?.message)
     ? error.message
-    : "Nothing was changed. Confirm with an owner's passkey to allow this.";
+    : say("wallet.nothing_was_changed_confirm_with_an_owners");
 }
 
 /// Throws unless Home now allows every address that was asked for.
@@ -19,14 +21,15 @@ export function requireSaved(response) {
   if (response.status === 400) throw new Error(NOT_A_NAME);
   if (response.status === 409) throw new Error(LIST_FULL);
   if (response.status === 422) throw new Error(PUBLISHERS_FULL);
-  if (!response.ok) throw new Error("not saved");
+  if (response.status === 503) throw new Error(SAVE_FAILED);
+  if (!response.ok) throw new Error(say.english("wallet.not_saved"));
 }
 
 export function joinNames(names) {
   const unique = [...new Set(names)];
   return unique.length < 2
     ? unique.join("")
-    : `${unique.slice(0, -1).join(", ")} and ${unique.at(-1)}`;
+    : say("wallet.unique_and_at", { unique: unique.slice(0, -1).join(", "), at: unique.at(-1) });
 }
 
 /// What to ask for, or null. `refusedNetworks` are the ones whose balance check
@@ -40,19 +43,19 @@ export function webAccessRequest(answer, refusedNetworks, oldPrices = false) {
   const hosts = [...new Set([...balances, ...prices].map((need) => need.host))];
   if (!hosts.length) return null;
   const canAllow = answer.can_allow === true;
-  const what = joinNames([...(balances.length ? ["your balance"] : []), ...(prices.length ? ["prices"] : [])]);
+  const what = joinNames([...(balances.length ? [say("wallet.your_balance")] : []), ...(prices.length ? [say("wallet.prices")] : [])]);
   const where = [
-    ...(balances.length ? [`Balance: ${joinNames(balances.map((need) => need.host))}`] : []),
-    ...(prices.length ? [`Prices: ${joinNames(prices.map((need) => need.host))}`] : []),
+    ...(balances.length ? [say("wallet.balance_join_names", { joinNames: joinNames(balances.map((need) => need.host)) })] : []),
+    ...(prices.length ? [say("wallet.prices_join_names", { joinNames: joinNames(prices.map((need) => need.host)) })] : []),
   ];
-  const sent = balances.length ? " Each time you open Wallet, it sends your wallet addresses there to check balances." : "";
+  const sent = balances.length ? ` ${say("wallet.each_time_you_open_wallet_it_sends_your")}` : "";
   return {
     hosts,
     canAllow,
-    title: balances.length ? "See when money arrives" : oldPrices ? "Get new prices" : "See prices",
+    title: balances.length ? say("wallet.see_when_money_arrives") : oldPrices ? say("wallet.get_new_prices") : say("wallet.see_prices"),
     text: canAllow
-      ? `Wallet looks up ${what} on the web.${sent}`
-      : "An owner of this Home can allow it in Wallet.",
+      ? say("wallet.wallet_looks_up_what_on_the_web_sent", { what, sent })
+      : say("wallet.an_owner_of_this_home_can_allow_it_in_wallet"),
     where: canAllow ? `${where.join(". ")}.` : "",
   };
 }
@@ -95,6 +98,7 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
     const hosts = request?.hosts;
     if (!hosts || button.disabled) return;
     button.disabled = true;
+    let saved = false;
     try {
       const stepUpToken = await requestPasskeyStepUp("web-access.allow", { hosts });
       const response = await fetch(PATH, {
@@ -103,13 +107,14 @@ export function bindWebAccess({ section, fetchJson, shellHeaders, requestPasskey
         body: JSON.stringify({ hosts, step_up_token: stepUpToken }),
       });
       requireSaved(response);
+      saved = true;
       // Home saved it: the old refusal is over, even if the next reads fail.
       request = null;
       saves += 1;
       render();
       await refresh();
     } catch (error) {
-      showStatus(notAllowedText(error), "error");
+      showStatus(saved ? say("wallet.web_access_saved_refresh_failed") : notAllowedText(error), "error");
     } finally {
       button.disabled = false;
     }

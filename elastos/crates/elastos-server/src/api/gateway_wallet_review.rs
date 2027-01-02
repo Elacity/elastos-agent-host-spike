@@ -66,6 +66,9 @@ pub(in crate::api::gateway) fn managed_signing_review(record: &Value) -> Option<
 const BUY_WITH_COIN: &str = "0xf7580ad9";
 const BUY_WITH_TOKEN: &str = "0x0ede2294";
 const ALLOW_TOKEN: &str = "0x095ea7b3";
+/// `mint(string,uint16,bytes,bytes)`, which makes the passes of an app and puts
+/// them up for sale in one step.
+const SELL_PASSES: &str = "0x47cbeeb4";
 
 /// What a purchase of Marketplace pays, and to whom. The instruction that is
 /// signed must say the same as what Runtime wrote beside it, or there is
@@ -83,6 +86,39 @@ pub(in crate::api::gateway) fn purchase_review(payload: &Value) -> Option<Value>
         let digits = word(at).map(|word| word.trim_start_matches('0'));
         value.strip_prefix("0x").map(|v| v.trim_start_matches('0')) == digits
     };
+    if text("product_operation")? == "protected_content_creator_mint" {
+        // Only an app's pass has the terms beside it. A file that Creator puts up
+        // for sale keeps the plain view.
+        let (app, price, copies) = (text("app_name")?, text("price")?, text("copies")?);
+        let (channel, currency) = (text("ledger")?, text("pay_token")?);
+        let place = |at: usize| usize::from_str_radix(word(at)?, 16).ok();
+        // The words that a dynamic argument holds, after its length in bytes.
+        let part = |at: usize| {
+            let start = place(at)?;
+            let first = (start % 32 == 0).then_some(start / 32)?;
+            Some((first + 1, place(first)?))
+        };
+        let (uri, uri_bytes) = part(0)?;
+        let uri_words = words
+            .get(uri..uri.checked_add(uri_bytes.div_ceil(32))?)?
+            .concat();
+        let named = hex::decode(uri_words.get(..uri_bytes.checked_mul(2)?)?).ok()?;
+        let (sale, sale_bytes) = part(3)?;
+        let agrees = selector == SELL_PASSES
+            && is_number(1, "0x1")
+            && String::from_utf8(named).ok()? == format!("{}/metadata.json", text("token_uri")?)
+            && text("token_uri")?.ends_with(&format!("/{app}"))
+            && sale_bytes == 96
+            && is_number(sale, copies)
+            && is_number(sale.checked_add(1)?, price)
+            && is_number(sale.checked_add(2)?, currency)
+            && text("to")?.eq_ignore_ascii_case(channel)
+            && text("value")? == "0x0";
+        return agrees.then(|| {
+            json!({"step": "sell", "price": price, "copies": copies, "pay_token": currency,
+                "channel": channel, "app": app})
+        });
+    }
     let (seller, price, currency) = (text("seller")?, text("price")?, text("pay_token")?);
     let coin = currency == RUNTIME_CUSTODY_NATIVE_PAY_TOKEN;
     let value = text("value")?;
@@ -342,6 +378,80 @@ mod tests {
             assert_eq!(purchase_review(&changed), None, "{field}");
         }
         assert_eq!(purchase_review(&payment()), None);
+    }
+
+    /// The sale of a pass is shown only when the instruction says the same: the
+    /// app, the price, the number, the currency and the channel.
+    #[test]
+    fn the_sale_of_a_pass_is_shown_only_as_it_is_signed() {
+        let word = |hex: &str| format!("{:0>64}", hex.trim_start_matches("0x"));
+        let number = |number: usize| format!("{number:064x}");
+        let bytes = |hex: String| {
+            let padding = "0".repeat((64 - hex.len() % 64) % 64);
+            format!("{}{hex}{padding}", number(hex.len() / 2))
+        };
+        let uri = "elastos-app:did:key:maker/pro-notes";
+        let (channel, coin) = (ADDRESS, RUNTIME_CUSTODY_NATIVE_PAY_TOKEN);
+        let instruction = |name: &str, kind: usize, sale: [&str; 3]| {
+            let name = bytes(hex::encode(format!("{name}/metadata.json")));
+            let how = bytes(word("0x9"));
+            let sale = bytes(sale.map(word).concat());
+            let second = 128 + name.len() / 2;
+            let third = second + how.len() / 2;
+            let head = [128, kind, second, third].map(number).concat();
+            format!("{SELL_PASSES}{head}{name}{how}{sale}")
+        };
+        let mut sell = payment();
+        for (field, text) in [
+            ("product_operation", "protected_content_creator_mint"),
+            ("app_name", "pro-notes"),
+            ("token_uri", uri),
+            ("price", "0x5"),
+            ("copies", "0x64"),
+            ("pay_token", coin),
+            ("ledger", channel),
+            ("to", channel),
+            ("value", "0x0"),
+            ("data", &instruction(uri, 1, ["0x64", "0x5", coin])),
+        ] {
+            sell[field] = json!(text);
+        }
+        let shown = json!({"step": "sell", "price": "0x5", "copies": "0x64", "pay_token": coin,
+            "channel": channel, "app": "pro-notes"});
+        assert_eq!(purchase_review(&sell), Some(shown));
+        let other = "0x2222222222222222222222222222222222222222";
+        let longest = format!("{SELL_PASSES}{}", "f".repeat(64 * 12));
+        for (field, text) in [
+            ("app_name", "other"),
+            ("app_name", "notes"),
+            ("token_uri", "elastos-app:did:key:maker/other"),
+            ("price", "0x6"),
+            ("copies", "0x65"),
+            ("pay_token", other),
+            ("ledger", other),
+            ("to", other),
+            ("value", "0x1"),
+            ("data", &instruction(uri, 2, ["0x64", "0x5", coin])),
+            ("data", &instruction(uri, 1, ["0x5", "0x64", coin])),
+            (
+                "data",
+                &instruction("elastos-app:x/pro-notes", 1, ["0x64", "0x5", coin]),
+            ),
+            (
+                "data",
+                &instruction(uri, 1, ["0x64", "0x5", coin]).replacen(SELL_PASSES, "0x47cbeeb5", 1),
+            ),
+            ("data", SELL_PASSES),
+            ("data", &longest),
+            ("data", "0x"),
+        ] {
+            let mut changed = sell.clone();
+            changed[field] = json!(text);
+            assert_eq!(purchase_review(&changed), None, "{field}: {text}");
+        }
+        // What Creator puts up for sale is no app, and keeps the plain view.
+        sell.as_object_mut().unwrap().remove("app_name");
+        assert_eq!(purchase_review(&sell), None);
     }
 
     #[test]

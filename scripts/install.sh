@@ -123,6 +123,9 @@ show_help() {
     echo "  --install-dir PATH    Binary install directory (default: ~/.local/bin)"
     echo "  --install-only        Install Runtime without setup or opening Home"
     echo "  --isolated            Keep this Home out of the shared Community room"
+    echo "  --static              Linux: install the program that runs on every system. It cannot load"
+    echo "                        connection modules. Without this option a system that is new enough"
+    echo "                        gets the program that can; updates keep the program you have."
     echo "  --uninstall           Remove the Runtime and its components; keep your data"
     echo "  --remove-data         With --uninstall, also delete your identity, wallets, publisher key and files"
     echo "  --help                Show this help"
@@ -319,6 +322,16 @@ installer_data_dir() {
     esac
 }
 
+# Where Home keeps what it can get again, as `Place` of the icon names it.
+installer_cache_dir() {
+    local cache="${1%/}/.cache"
+    case "$(uname -s)" in
+        Darwin) cache="${1%/}/Library/Caches" ;;
+        *) [[ "$2" != /* ]] || cache="${2%/}" ;;
+    esac
+    printf '%s\n' "$cache/elastos"
+}
+
 detect_platform() {
     OS=$(uname -s | tr '[:upper:]' '[:lower:]')
     ARCH=$(uname -m)
@@ -435,7 +448,7 @@ def repair_permissions(home, data, binary, logical_data=None):
     for name in ("components.json", "sources.json", "runtime-coords.json",
                  "home-runtime-coords.json", "gateway-runtime-coords.json"):
         targets.append((os.path.join(data, name), False, 0o077 if "coords" in name else 0o022))
-    for directory in ("bin", "installation", "ElastOS", "ElastOS/SystemServices", "ElastOS/SystemServices/Publisher"):
+    for directory in ("bin", "capsules", "installation", "ElastOS", "ElastOS/SystemServices", "ElastOS/SystemServices/Publisher"):
         targets.append((os.path.join(data, directory), True, 0o077 if directory == "installation" else 0o022))
     for directory in ("installation", "ElastOS/SystemServices/Publisher"):
         for name in ("release-head.json", "release.json"):
@@ -606,7 +619,19 @@ import time
 PREFIXES = ("serve", "gateway", "room open", "home")
 
 
-class HomeGone(ValueError):
+class NothingToClose(ValueError):
+    """Home does not run any more. The message says what helps."""
+
+
+class HelpersCloseStill(NothingToClose):
+    """Home has ended. A program that it started was still there at the last look."""
+
+    def __init__(self, reason):
+        super().__init__("Home has ended, but one of its helpers may still be closing. "
+                         "Wait a minute, then run this again. (" + reason + ")")
+
+
+class HomeGone(NothingToClose):
     """The process number in this Home's record belongs to another program."""
 
     def __init__(self, reason):
@@ -701,6 +726,13 @@ def home_controller(pid, data_dir):
 
 
 
+def same_process(current, expected):
+    # From its exit until it is gone, a Mac shows a program as "(name)" without
+    # its command. A large one takes a while. Its start stays the same.
+    return current == expected or (
+        current[0] == expected[0] and re.fullmatch(r"\(.*\)|<exiting>", current[1]) is not None)
+
+
 def stop_owned_process(pid, expected, binary, prefixes=PREFIXES):
     if not matches_command(expected, binary, prefixes):
         raise ValueError("Runtime process does not match the selected binary and command")
@@ -710,7 +742,7 @@ def stop_owned_process(pid, expected, binary, prefixes=PREFIXES):
         current = process_snapshot(pid)
         if current is None:
             return
-        if current != expected:
+        if not same_process(current, expected):
             raise ValueError("Runtime process identity changed; preserved the new process")
         try:
             os.kill(pid, sig)
@@ -720,7 +752,7 @@ def stop_owned_process(pid, expected, binary, prefixes=PREFIXES):
             current = process_snapshot(pid)
             if current is None:
                 return
-            if current != expected:
+            if not same_process(current, expected):
                 raise ValueError("Runtime process identity changed; preserved the new process")
             time.sleep(0.1)
     raise ValueError("Runtime process did not stop; preserved its state")
@@ -819,12 +851,12 @@ def wait_for_descendants(children):
             current = process_snapshot(pid)
             if current is None:
                 del pending[pid]
-            elif current != expected:
-                raise ValueError("Runtime child identity changed; preserved its state")
+            elif not same_process(current, expected):
+                raise HelpersCloseStill("Runtime child identity changed; preserved its state")
         if not pending:
             return
         if time.monotonic() >= deadline:
-            raise ValueError("Runtime child remains active; preserved its state")
+            raise HelpersCloseStill("Runtime child remains active; preserved its state")
         time.sleep(0.1)
 
 
@@ -879,17 +911,20 @@ if __name__ == "__main__":
         stop_installation(sys.argv[1], sys.argv[2], sys.argv[3] == "true")
     except (ValueError, OSError, TypeError, AttributeError) as error:
         print("Runtime cleanup stopped: " + str(error), file=sys.stderr)
-        sys.exit(3 if isinstance(error, HomeGone) else 1)
+        sys.exit(3 if isinstance(error, NothingToClose) else 1)
 PY_RUNTIME_CONTROL
 }
 
-# Status 3 of the function above: the Home of the record is gone, so there is
-# nothing to close, and the line before this one says what helps.
+# For somebody who does not know what a process is. A restart also ends what Home left running.
+export HOW_TO_STOP_HOME="Press Ctrl+C in the terminal window where you started it, or restart this computer. Then run this command again"
+
+# Status 3 of the function above: Home does not run any more, so there is nothing
+# that a person could close, and the line before this one says what helps.
 die_runtime_not_stopped() {
     if (( $1 == 3 )); then
         die "$2"
     fi
-    die "Close this installation's Runtime and retry; $2"
+    die "Home still runs. $HOW_TO_STOP_HOME; $2"
 }
 
 # curl for release data: HTTPS only, redirects included. Plain HTTP is
@@ -908,6 +943,19 @@ fetch_url() {
         echo -e "${RED:-}Error:${NC:-} ${url} or a redirect from it is not HTTPS; release data is fetched over HTTPS only" >&2
     fi
     return "$status"
+}
+
+# A Linux release can have two programs that differ in one thing. The static one
+# needs nothing from the system and cannot load a library. The other uses the
+# system's own C library (glibc), at least version $1, and can load the signed
+# connection module its owner chose. Run it only where that version is present.
+system_has_glibc() {
+    local needed="$1" own
+    [[ "$needed" =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+    own="$(getconf GNU_LIBC_VERSION 2>/dev/null)" || return 1
+    [[ "$own" =~ ^glibc\ ([0-9]+)\.([0-9]+)(\.[0-9]+)*$ ]] || return 1
+    (( 10#${BASH_REMATCH[1]} > 10#${needed%.*}
+        || ( 10#${BASH_REMATCH[1]} == 10#${needed%.*} && 10#${BASH_REMATCH[2]} >= 10#${needed#*.} ) ))
 }
 
 # Extract a value from a JSON file using python3 (replaces jq dependency).
@@ -1301,6 +1349,17 @@ show_login_profile_lines() {
     done
 }
 
+# The program with an icon (docs/HOME_ICON.md) removes Home and itself. This
+# uninstall removes Home only, so it names the icon where one stands.
+show_home_icon() {
+    local place
+    for place in "/Applications/ElastOS Home.app" "$HOME/Applications/ElastOS Home.app" \
+        /usr/lib/elastos-home "$(dirname -- "$1")/elastos-home-icon"; do
+        [[ -e "$place" ]] || continue
+        info "The icon ElastOS Home is still here and starts nothing now: $(display_path "$place")"
+    done
+}
+
 # Browser's one-time setup grants a per-user device ACL. Other open failures
 # (for example a host/container restriction) need host support, not that ACL.
 browser_kvm_access_available() {
@@ -1408,9 +1467,13 @@ finish_install() {
 # HOME, and a release entry that is a link, so nothing outside is touched.
 uninstall_files() {
     python3 - "$HOME" "$@" <<'PY_UNINSTALL'
+import errno
 import fcntl
+import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1473,26 +1536,53 @@ def release_entries(data_dir):
     return entries
 
 
-def prepare_engine_removal(data_dir):
+def forget_key_store(binary, data_dir):
+    """Home may keep one entry in the key store of this computer. It opens nothing
+    without the data directory, so a store that cannot be asked stops nothing."""
+    if lstat(data_dir / "ElastOS/System/Auth/home-key-store.enc") is None:
+        return
+    import subprocess
+    try:
+        # The program obeys this name. In the shell it can stand for another Home.
+        done = subprocess.run([str(binary), "security", "forget-key-store"], stdin=subprocess.DEVNULL,
+                              env={**os.environ, "ELASTOS_DATA_DIR": str(data_dir)},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        done = False
+    if not done:
+        print("  The key store of this computer can still have an entry called ElastOS Home key. "
+              "It opens nothing any more, and you can delete it there.")
+
+
+def prepare_engine_removal(data_dir, everything):
     # The engine has sealed directories. Grant write access only to directories
     # opened below the real libexec root. Files and link targets keep their modes.
+    # An update that failed can leave such an engine in any other folder, so all
+    # of them are opened before everything goes.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     def raise_error(error):
         raise error
+    def unseal(top, parent):
+        for _, names, _, directory in os.fwalk(top, dir_fd=parent, follow_symlinks=False,
+                                               onerror=raise_error):
+            # A link only goes. What it points to is not even opened.
+            names[:] = [name for name in names
+                        if not stat.S_ISLNK(os.lstat(name, dir_fd=directory).st_mode)]
+            metadata = os.fstat(directory)
+            if metadata.st_uid == os.geteuid() and not metadata.st_mode & stat.S_IWUSR:
+                os.fchmod(directory, stat.S_IMODE(metadata.st_mode) | stat.S_IWUSR)
     data_fd = os.open(data_dir, flags)
     try:
+        if everything:
+            unseal(".", data_fd)
+            return
         try:
             libexec = os.open("libexec", flags, dir_fd=data_fd)
         except FileNotFoundError:
             return
         try:
-            for _, _, _, directory in os.fwalk("llama.cpp", dir_fd=libexec,
-                                               follow_symlinks=False, onerror=raise_error):
-                metadata = os.fstat(directory)
-                if metadata.st_uid == os.geteuid() and not metadata.st_mode & stat.S_IWUSR:
-                    os.fchmod(directory, stat.S_IMODE(metadata.st_mode) | stat.S_IWUSR)
-        except FileNotFoundError:
-            pass
+            # A removal that was cut off leaves the engine beside its own folder.
+            unseal(".", libexec)
         finally:
             os.close(libexec)
     finally:
@@ -1517,7 +1607,302 @@ def remove_tree_keeping_lock(path, lock):
             child.unlink()
 
 
-def uninstall(home, install_dir, data_dir, remove_data):
+def holds(folder, path):
+    # Compare device and inode, not path text, as for the data directory.
+    path, folder = Path(os.path.realpath(path)), os.stat(folder)
+    return any(os.path.samestat(folder, os.stat(part)) for part in (path, *path.parents))
+
+
+def remove_cache(home, data_dir, cache, lock):
+    """Home can get the cache again, so one that does not go stops nothing. A shared
+    XDG root can put personal files inside it, or it inside them. Then it stays."""
+    try:
+        found = lstat(cache)
+        if found is None:
+            return
+        if not stat.S_ISDIR(found.st_mode):
+            cache.unlink()
+        elif not holds(cache, home) and (lstat(data_dir) is None or not (
+                holds(cache, data_dir) or holds(data_dir, cache))):
+            remove_tree_keeping_lock(cache, lock)
+    except OSError as error:
+        print(f"Warning: The cache at {cache} did not go completely: {error}. Home does not need it, and you can delete it.",
+              file=sys.stderr)
+
+
+def private_update_file(found):
+    return (stat.S_ISREG(found.st_mode) and found.st_uid == os.geteuid()
+            and found.st_nlink == 1 and stat.S_IMODE(found.st_mode) == 0o600)
+
+
+def update_record(path, limit):
+    # A short read is not EOF. Only a complete, stable file can be a legacy cut request.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        found = os.fstat(fd)
+        if not private_update_file(found) or found.st_size > limit:
+            raise OSError
+        data = bytearray()
+        while len(data) <= limit:
+            part = os.read(fd, limit + 1 - len(data))
+            if not part:
+                break
+            data.extend(part)
+        end = os.fstat(fd)
+        if len(data) != found.st_size or end.st_size != len(data) or end.st_mtime_ns != found.st_mtime_ns:
+            raise OSError
+        return data
+    finally:
+        os.close(fd)
+
+
+# The icon reads these two JSON objects from this source at compile time.
+# Check the queue first, then the name it moves to. Only the first can be
+# an incomplete write from an older Home. Check the approval last.
+# "journals": the records of an update that Home can finish. The second list is
+# of those that plan a restart. No start and no installer goes on from another.
+# "journal_files": what an update replaces. An installation leaves out the first.
+# "restart_phases" and "plan_hashes": what the plan of a restart has to say.
+UNINSTALL_RULE = {
+    "requests": ["request.json", "active-request.json"],
+    "approval": "owner-action.json",
+    "status": "status.json",
+    "lock": "owner-action.lock",
+    "schema": "elastos.home-update-owner/v1",
+    "journals": ["elastos.install-transaction/v1", "elastos.install-transaction/v3"],
+    "restart_journals": ["elastos.install-transaction/v2", "elastos.install-transaction/v4"],
+    "journal_phases": ["staging", "prepared", "committing", "committed", "recovering"],
+    "journal_files": ["components", "release_head", "release_manifest", "runtime_binary", "sources"],
+    "restart_phases": ["candidate_pending", "candidate_start_claimed", "candidate_running",
+        "candidate_undecided", "candidate_ready", "restoring", "restored", "previous_start_claimed",
+        "previous_running", "previous_ready"],
+    "plan_hashes": ["controller_sha256", "launch_plan_sha256", "support_sha256", "previous_binary_sha256"],
+    "record_limit": 262144,
+    "journal_limit": 65536
+}
+
+# The standalone installer also runs when Home is gone. Keep these English
+# messages here with the same keys and text as words/en/cli.json.
+UNINSTALL_WORDS = {
+    "cli.update_missing_program": "Home's program is missing. An update is waiting.",
+    "cli.update_install_busy": "Wait while an install or update is running. Try again when Home has been installed or updated.",
+    "cli.update_finish_first": "A Home update is already in progress. {open} and do what it says, then try again.",
+    "cli.update_request_aside": "If Home cannot open or says it cannot read {path}, take these steps.",
+    "cli.update_request_unreadable": "Home cannot read the whole update request at {path}.",
+    "cli.update_journal_unreadable": "Home cannot read the whole update journal at {path}.",
+    "cli.update_repair_pair": "Keep the request and the update journal together for repair. Ask for help at https://github.com/elastos/elastos-runtime/issues.",
+    "cli.update_repair_files": "Keep all update files for repair. Ask for help at https://github.com/elastos/elastos-runtime/issues.",
+    "cli.update_approval_busy": "Home is saving an update choice. Wait a moment, then try to remove Home again.",
+    "cli.update_file_unreadable": "Home cannot check the update file at {path}.",
+    "cli.update_approval_pending": "You approved a Home update. Home has not yet confirmed that it sent the request. To remove Home now, follow these steps for {path}.",
+    "cli.update_keep_aside": "Close Home, or restart this computer and leave Home closed. Move that item to a new empty folder outside the program and data folders. Keep it there, then try to remove Home again."
+}
+KEEP_ASIDE = UNINSTALL_WORDS["cli.update_keep_aside"]
+
+
+def update_problem(key, path):
+    return OSError(UNINSTALL_WORDS[key].format(path=shlex.quote(str(path))) + " " + KEEP_ASIDE)
+
+
+def disk_is_full(error):
+    return error.errno in (errno.ENOSPC, errno.EDQUOT)
+
+
+def reason(error):
+    if disk_is_full(error):
+        return "the disk is full. Delete something that you no longer need, then run uninstall again."
+    return str(error)
+
+
+def lock_owner_action(controller):
+    path = owner_lock_path(controller)
+    fd = None
+    try:
+        controller.mkdir(mode=0o700, exist_ok=True)
+        parent = os.open(controller, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=parent)
+        finally:
+            os.close(parent)
+        if not private_update_file(os.fstat(fd)):
+            raise OSError
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError as error:
+        if fd is not None:
+            os.close(fd)
+        if isinstance(error, BlockingIOError):
+            raise OSError(UNINSTALL_WORDS["cli.update_approval_busy"]) from None
+        if disk_is_full(error):
+            raise
+        raise update_problem("cli.update_file_unreadable", path) from None
+
+
+def version_of_now(data_dir):
+    try:
+        with open(os.open(data_dir / "sources.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            found = json.loads(file.read(1 << 20))
+        return next(source["installed_version"] for source in found["sources"]
+                    if source["name"] == found["default_source"])
+    except (OSError, ValueError, LookupError, TypeError, StopIteration, RecursionError):
+        return None
+
+
+def update_is_over(controller, request):
+    # The updater can have dealt with a request before Home recorded that it was
+    # sent. Home sends no request that was made for another version than the
+    # installed one. The status, while there is one, names the last request too.
+    before = request.get("current_version") if isinstance(request, dict) else None
+    if not isinstance(before, str):
+        return False
+    now = version_of_now(controller.parent)
+    if isinstance(now, str) and now and now != before:
+        return True
+    try:
+        status = json.loads(update_record(controller / UNINSTALL_RULE["status"],
+                                          UNINSTALL_RULE["record_limit"]) or b"null")
+    except (OSError, ValueError, RecursionError):
+        return False
+    now = status.get("current_version") if isinstance(status, dict) else None
+    return isinstance(now, str) and (
+        now != before or isinstance(status.get("id"), str) and status["id"] == request.get("id"))
+
+
+def check_approval(controller, was_over):
+    # Return the approval when nothing waits for it. The updater takes its status
+    # along when Home ends in order, so what held before the stop holds after it.
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError
+        return fields
+
+    path = controller / UNINSTALL_RULE["approval"]
+    try:
+        data = update_record(path, UNINSTALL_RULE["record_limit"])
+        if data is None:
+            return None
+        receipt = json.loads(data, object_pairs_hook=unique_fields)
+        if (not isinstance(receipt, dict) or receipt.get("schema") != UNINSTALL_RULE["schema"]
+                or not isinstance(receipt.get("queued"), bool)):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise update_problem("cli.update_file_unreadable", path) from None
+    # Publishing the request and recording that fact are separate writes.
+    # Only advise moving the receipt once requests and journal are ruled out.
+    if not receipt["queued"] and data != was_over and not update_is_over(controller, receipt.get("request")):
+        raise update_problem("cli.update_approval_pending", path)
+    return data
+
+
+def cut_queue(data, error):
+    # Only a complete read of zeros or a truncated JSON object is an old queue.
+    if not any(data):
+        return True
+    if not data.lstrip().startswith(b"{"):
+        return False
+    if isinstance(error, UnicodeDecodeError):
+        return error.reason == "unexpected end of data"
+    return error.pos == len(error.doc) or error.msg.startswith("Unterminated string")
+
+
+def is_hex(text, length):
+    return isinstance(text, str) and len(text) == length and re.fullmatch("[0-9a-fA-F]*", text)
+
+
+def is_or_was_at(place, data_dir):
+    # What is gone of the data folder is where it was, in the last folder on the way that is there.
+    # A link that leads nowhere is no such folder: this installer could not make it.
+    while lstat(data_dir) is None:
+        if place.name != data_dir.name:
+            return False
+        place, data_dir = place.parent, data_dir.parent
+    return os.path.samefile(place, data_dir)
+
+
+def can_be_finished(record, data_dir):
+    # Home takes a record with these values only, and only one of this Home.
+    files, place, restart = UNINSTALL_RULE["journal_files"], record["data_dir"], record.get("restart")
+
+    def state(digest, mode):
+        return is_hex(digest, 64) and type(mode) is int and mode & ~0o755 == 0
+
+    def names_its_file(entry):
+        before = entry.get("original_sha256"), entry.get("original_mode")
+        # Only an update that restarts Home always has a file from before.
+        return state(entry["staged_sha256"], entry["staged_mode"]) and (
+            state(*before) or restart is None and before == (None, None))
+
+    def is_a_plan():
+        plan = restart["plan"]
+        return (restart["phase"] in UNINSTALL_RULE["restart_phases"] and is_hex(plan["request_id"], 32)
+                and all(is_hex(plan[name], 64) for name in UNINSTALL_RULE["plan_hashes"]))
+
+    names = sorted(entry["id"] for entry in record["entries"])
+    return (is_hex(record["transaction_id"], 32) and record["phase"] in UNINSTALL_RULE["journal_phases"]
+            and (names == files or restart is None and names == files[1:])
+            and all(map(names_its_file, record["entries"])) and (restart is None or is_a_plan())
+            and record["binary_basename"] == "elastos" and os.path.realpath(place) == place
+            and is_or_was_at(Path(place), data_dir))
+
+
+def home_update_waits(journal, data_dir):
+    # Return the actual blocker so a cut queue cannot hide the active name.
+    # The controller renames the queued request to the active name. Look there last.
+    controller = data_dir / "update-controller"
+    for name in UNINSTALL_RULE["requests"]:
+        path = controller / name
+        try:
+            data = update_record(path, UNINSTALL_RULE["record_limit"])
+            if data is None:
+                continue
+            request = json.loads(data)
+            if not isinstance(request, dict) or not isinstance(request.get("id"), str):
+                raise ValueError
+            return path
+        except (OSError, ValueError, RecursionError) as error:
+            # Older versions wrote the queue in place. A power cut could leave just a prefix.
+            if (name == UNINSTALL_RULE["requests"][0] and isinstance(error, (json.JSONDecodeError, UnicodeDecodeError))
+                    and cut_queue(data, error)):
+                continue
+            reason = UNINSTALL_WORDS["cli.update_request_unreadable"].format(path=shlex.quote(str(path))) + " "
+            if name == UNINSTALL_RULE["requests"][1] and lstat(journal) is not None:
+                raise OSError(reason + UNINSTALL_WORDS["cli.update_repair_pair"]) from None
+            raise OSError(reason + KEEP_ASIDE) from None
+    try:
+        data = update_record(journal, UNINSTALL_RULE["journal_limit"])
+        if data is None:
+            return None
+        record = json.loads(data)
+        restarts = record.get("restart") is not None
+        if (record.get("schema") not in UNINSTALL_RULE["restart_journals" if restarts else "journals"]
+                or not can_be_finished(record, data_dir)):
+            raise ValueError
+        return journal if restarts else None
+    except (OSError, ValueError, AttributeError, LookupError, TypeError, RecursionError):
+        reason = UNINSTALL_WORDS["cli.update_journal_unreadable"].format(path=shlex.quote(str(journal))) + " "
+        item = lstat(journal)
+        if item and not stat.S_ISREG(item.st_mode):
+            raise OSError(reason + KEEP_ASIDE) from None
+        if (item and item.st_uid == os.geteuid() and item.st_nlink == 1
+                and stat.S_IMODE(item.st_mode) != 0o600):
+            raise OSError(reason + "Keep all update files. Set the journal permissions to 600, "
+                          "then run install.sh again to restore it.") from None
+        raise OSError(reason + UNINSTALL_WORDS["cli.update_repair_files"]) from None
+
+
+def owner_lock_path(controller):
+    found = lstat(controller)
+    if found is not None and not stat.S_ISDIR(found.st_mode):
+        raise update_problem("cli.update_file_unreadable", controller)
+    return controller / UNINSTALL_RULE["lock"]
+
+
+def uninstall(home, install_dir, data_dir, remove_data, cache=None):
     binary = install_dir / "elastos"
     metadata = lstat(binary)
     if metadata is not None and stat.S_ISDIR(metadata.st_mode):
@@ -1530,6 +1915,28 @@ def uninstall(home, install_dir, data_dir, remove_data):
     install_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     install_dir = install_dir.resolve(strict=True)
     lock = install_dir / ".elastos.install.lock"
+    journal = install_dir / ".elastos.update-journal.json"
+
+    def check_updates(was_over=None):
+        waiting = home_update_waits(journal, data_dir)
+        if waiting is not None:
+            missing = lstat(binary) is None
+            if missing:
+                message = UNINSTALL_WORDS["cli.update_missing_program"]
+            else:
+                message = UNINSTALL_WORDS["cli.update_finish_first"].format(
+                    open="Run " + shlex.quote(str(binary)) + " home --browser")
+            # Only Home knows the full request format of its release.
+            if waiting != journal and lstat(journal) is None:
+                message += " " + UNINSTALL_WORDS["cli.update_request_aside"].format(
+                    path=shlex.quote(str(waiting))) + " " + KEEP_ASIDE
+            elif missing:
+                message += " " + UNINSTALL_WORDS["cli.update_repair_files"]
+            raise OSError(message)
+        if lstat(journal) is not None:
+            raise OSError("an install or update was interrupted; run install.sh again to restore it")
+        return check_approval(data_dir / "update-controller", was_over)
+
     parent = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         directory = os.fstat(parent)
@@ -1539,6 +1946,7 @@ def uninstall(home, install_dir, data_dir, remove_data):
                              0o600, dir_fd=parent)
     finally:
         os.close(parent)
+    action = None
     try:
         owner = os.fstat(descriptor)
         if (not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.geteuid()
@@ -1547,11 +1955,17 @@ def uninstall(home, install_dir, data_dir, remove_data):
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise OSError("an install or update is running; retry after it finishes")
-        if lstat(install_dir / ".elastos.update-journal.json") is not None:
-            raise OSError("an install or update was interrupted; run install.sh again to restore it")
+            raise OSError(UNINSTALL_WORDS["cli.update_install_busy"])
+        # The data can come or go until this lock is held.
         has_data = data_root(home, data_dir)
-        entries = release_entries(data_dir) if has_data else []
+        controller = data_dir / "update-controller"
+        # Take an existing lock now. Only create the first one after a clean stop.
+        if has_data and lstat(owner_lock_path(controller)) is not None:
+            action = lock_owner_action(controller)
+        was_over = check_updates()
+        has_data = data_root(home, data_dir)
+        if has_data:
+            release_entries(data_dir)
         print("Stopping this installation's verified Runtime processes...", flush=True)
         stop = subprocess.run(
             ["bash", "-c", 'installer_runtime_control "$1" "$2" true', "uninstall-stop", str(data_dir), str(binary)],
@@ -1559,12 +1973,42 @@ def uninstall(home, install_dir, data_dir, remove_data):
             check=False,
         )
         if stop.returncode == 3:
-            # The Home of the record is gone. The line before this one says what helps.
+            # Home does not run any more. The line before this one says what helps.
             raise OSError("nothing was removed")
         if stop.returncode != 0:
-            raise OSError("Close this installation's Runtime and retry; nothing was removed")
+            raise OSError("Home still runs. " + os.environ["HOW_TO_STOP_HOME"] + "; nothing was removed")
+        has_data = data_root(home, data_dir)
+        if has_data and action is None:
+            # A late request can already rule out removal. Leave its folder alone.
+            check_updates(was_over)
+            action = lock_owner_action(controller)
+        # A replacement lock would let another approval start beside us.
+        if action is not None:
+            current = lstat(owner_lock_path(controller))
+            if current is None or not os.path.samestat(current, os.fstat(action)):
+                raise OSError(UNINSTALL_WORDS["cli.update_approval_busy"])
+        # Home can publish during stop. Check again under both locks.
+        check_updates(was_over)
+        # Taking the first lock may itself have added the controller folder.
+        entries = release_entries(data_dir) if has_data else []
         if has_data:
-            prepare_engine_removal(data_dir)
+            prepare_engine_removal(data_dir, remove_data)
+        if has_data and remove_data:
+            forget_key_store(install_dir / "elastos", data_dir)
+        if cache is not None:
+            remove_cache(home, data_dir, cache, lock)
+        if remove_data:
+            # The other half of a Home that opens by itself lies beside its folder,
+            # also when somebody deleted that folder already.
+            beside = Path(os.path.realpath(data_dir) + "-opens-by-itself")
+            if beside.is_symlink():
+                print(f"Warning: {beside} is a link. What it points to stays. If this Home put its key there, delete it.", file=sys.stderr)
+            elif beside.is_dir():
+                (beside / "key").unlink(missing_ok=True)
+                try:
+                    beside.rmdir()
+                except OSError:
+                    print(f"Warning: {beside} holds something that Home did not put there, so it stays.", file=sys.stderr)
         if has_data and remove_data:
             print(f"Warning: Deleting {data_dir}: your identity, wallets, recovery material and files", file=sys.stderr, flush=True)
             print("Warning: A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files, nor the publisher key if you publish apps.", file=sys.stderr, flush=True)
@@ -1583,26 +2027,51 @@ def uninstall(home, install_dir, data_dir, remove_data):
                 elif os.path.realpath(item) != str(lock):
                     item.unlink()
     finally:
+        if action is not None:
+            os.close(action)
         os.close(descriptor)
 
 
 if __name__ == "__main__":
     try:
-        uninstall(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true")
+        uninstall(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true",
+                  *map(Path, sys.argv[5:]))
     except OSError as error:
-        print("Uninstall stopped: " + str(error), file=sys.stderr)
+        print("Uninstall stopped: " + reason(error), file=sys.stderr)
         sys.exit(1)
 PY_UNINSTALL
+}
+
+# Home keeps 8 MB for a full disk (disk_reserve.rs). Uninstall needs some of it:
+# bash writes the script above into a file, Home saves while it stops, and a lock
+# file can be missing. This runs in bash for the first of these. Free space that
+# cannot be read is not a full disk, and the file stays.
+give_up_disk_reserve() {
+    local data_dir="$1" reserve="$1/ElastOS/System/full-disk-reserve" path left
+    for path in "$data_dir" "$data_dir/ElastOS" "$data_dir/ElastOS/System" "$reserve"; do
+        [[ -O "$path" && ! -L "$path" ]] || return 0
+    done
+    # The name of a disk can have spaces, so the number stands before the percent.
+    left="$(df -Pk "$data_dir" 2>/dev/null | awk 'NR == 2 {
+        for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); break }
+    }')" || return 0
+    [[ -f "$reserve" && "$left" =~ ^[0-9]+$ ]] || return 0
+    if (( left < 8192 )); then
+        rm -f "$reserve" || return 0
+    fi
 }
 
 # The data directory (identity, wallets, recovery material, user files) stays
 # unless removal is requested, so a later install continues with the same identity.
 uninstall_installation() {
-    local install_dir="$1" remove_data="$2" data_dir binary
+    local install_dir="$1" remove_data="$2" data_dir binary beside
     [[ "$install_dir" == /* ]] || install_dir="${PWD}/${install_dir}"
     data_dir="$(installer_data_dir "$HOME" "${XDG_DATA_HOME:-}")"
     binary="${install_dir}/elastos"
-    if [[ ! -e "$binary" && ! -L "$binary" && ! -e "$data_dir" && ! -L "$data_dir" ]]; then
+    # The key of a Home that opens by itself lies beside the data and can outlive all of it.
+    beside="${data_dir}-opens-by-itself"
+    if [[ ! -e "$binary" && ! -L "$binary" && ! -e "$data_dir" && ! -L "$data_dir" ]] \
+        && ! [[ "$remove_data" == true && ( -d "$beside" || -L "$beside" ) ]]; then
         ok "No ElastOS installation found"
         show_login_profile_lines "$install_dir"
         return 0
@@ -1613,19 +2082,25 @@ uninstall_installation() {
         printf '  sudo /usr/bin/python3 -I /usr/local/lib/elastos/browser-vm-linux-network.py remove --user %q\n' "$(id -un)"
     fi
     export -f installer_runtime_control
+    give_up_disk_reserve "$data_dir"
     uninstall_files "$install_dir" "$data_dir" "$remove_data" \
+        "$(installer_cache_dir "$HOME" "${XDG_CACHE_HOME:-}")" \
         || die "Fix the reported problem, then run uninstall again"
     ok "Removed the Runtime and its components"
     show_login_profile_lines "$install_dir"
+    show_home_icon "$data_dir"
     if [[ "$remove_data" == true ]]; then
         if [[ -d "$data_dir" ]]; then
-            ok "Deleted the installation data and kept the writer lock in $(display_path "$install_dir")"
+            ok "Deleted the installation data in $(display_path "$data_dir"), except one empty file"
         else
             ok "Deleted the data directory"
         fi
     else
-        ok "Kept your data in $(display_path "$data_dir")"
+        ok "Kept your data and the apps you installed in $(display_path "$data_dir")"
         info "Installing again continues with the same identity. To delete the data too, run the uninstall again with --remove-data."
+    fi
+    if [[ -e "$install_dir/.elastos.install.lock" ]]; then
+        info "The empty file $(display_path "$install_dir/.elastos.install.lock") stays, so that an install and a removal never work at the same time. You can delete it if you do not want Home again."
     fi
 }
 
@@ -1637,6 +2112,7 @@ uninstall_installation() {
 main() {
 ISOLATED=false
 MANAGED_INSTALL=false
+STATIC_PROGRAM=false
 INSTALL_DIR="${HOME}/.local/bin"
 INSTALL_ONLY="${ELASTOS_INSTALL_ONLY:-false}"
 UNINSTALL=false
@@ -1659,6 +2135,7 @@ while [[ $# -gt 0 ]]; do
         --managed) die "--managed is not available: this version has no system service to open such a Home. Nothing was changed. Run the installer again without --managed." ;;
         --install-only) INSTALL_ONLY=true; shift ;;
         --isolated) ISOLATED=true; shift ;;
+        --static) STATIC_PROGRAM=true; shift ;;
         --uninstall) UNINSTALL=true; shift ;;
         --remove-data) REMOVE_DATA=true; shift ;;
         --install-dir)
@@ -1852,9 +2329,17 @@ validate_release_identity "${INSTALL_SCRATCH}/release-head.json" "${INSTALL_SCRA
 
 # ── Extract platform info ────────────────────────────────────────────
 
-BINARY_CID=$(json_get "${INSTALL_SCRATCH}/release.json" "d['payload']['platforms']['${PLATFORM}']['binary']['cid']")
-BINARY_SHA256=$(json_get "${INSTALL_SCRATCH}/release.json" "d['payload']['platforms']['${PLATFORM}']['binary']['sha256']")
-BINARY_SIZE=$(json_get "${INSTALL_SCRATCH}/release.json" "d['payload']['platforms']['${PLATFORM}']['binary']['size']")
+# Selects one signed program: the platform's own, or with "glibc" its second.
+select_program() {
+    local entry="d['payload']['platforms']['${PLATFORM}']"
+    PROGRAM="${1:-}"
+    [[ -z "$PROGRAM" ]] || entry+="['${PROGRAM}']"
+    PROGRAM_FILE="elastos-${PLATFORM}${PROGRAM:+-${PROGRAM}}"
+    BINARY_CID=$(json_get "${INSTALL_SCRATCH}/release.json" "${entry}['binary']['cid']")
+    BINARY_SHA256=$(json_get "${INSTALL_SCRATCH}/release.json" "${entry}['binary']['sha256']")
+    BINARY_SIZE=$(json_get "${INSTALL_SCRATCH}/release.json" "${entry}['binary']['size']")
+}
+select_program
 
 if [[ -z "$BINARY_CID" ]]; then
     AVAILABLE=$(json_get "${INSTALL_SCRATCH}/release.json" "', '.join(d['payload'].get('platforms',{}).keys())")
@@ -1864,31 +2349,47 @@ fi
 # ── Download + verify binary ─────────────────────────────────────────
 
 step 3 "Download ElastOS Runtime"
-require_install_space "$INSTALL_SCRATCH" "$BINARY_SIZE"
-BINARY_SIZE_LABEL=""
-if [[ "$BINARY_SIZE" =~ ^[0-9]+$ ]] && (( BINARY_SIZE >= 1048576 )); then
-    BINARY_SIZE_LABEL=" ($((BINARY_SIZE / 1048576)) MB)"
-fi
+download_program() {
+    require_install_space "$INSTALL_SCRATCH" "$BINARY_SIZE"
+    BINARY_SIZE_LABEL=""
+    if [[ "$BINARY_SIZE" =~ ^[0-9]+$ ]] && (( BINARY_SIZE >= 1048576 )); then
+        BINARY_SIZE_LABEL=" ($((BINARY_SIZE / 1048576)) MB)"
+    fi
 
-info "Downloading binary${BINARY_SIZE_LABEL} from ${PG}"
-CURL_BINARY_FLAGS=(-fL)
-if [[ -t 2 ]]; then
-    CURL_BINARY_FLAGS+=(--progress-bar)
-else
-    CURL_BINARY_FLAGS+=(-sS)
-fi
-fetch_url "${CURL_BINARY_FLAGS[@]}" \
-    --retry "${BINARY_DOWNLOAD_RETRY_COUNT}" \
-    --retry-all-errors \
-    --retry-delay "${BINARY_DOWNLOAD_RETRY_DELAY}" \
-    --connect-timeout "${BINARY_DOWNLOAD_CONNECT_TIMEOUT}" \
-    --speed-limit "${BINARY_DOWNLOAD_SPEED_LIMIT}" \
-    --speed-time "${BINARY_DOWNLOAD_SPEED_TIME}" \
-    -o "${INSTALL_SCRATCH}/elastos" "${PG}/artifacts/elastos-${PLATFORM}" \
-    || die "Failed to download binary from ${PG}/artifacts/elastos-${PLATFORM}"
+    info "Downloading binary${BINARY_SIZE_LABEL} from ${PG}"
+    CURL_BINARY_FLAGS=(-fL)
+    if [[ -t 2 ]]; then
+        CURL_BINARY_FLAGS+=(--progress-bar)
+    else
+        CURL_BINARY_FLAGS+=(-sS)
+    fi
+    # The curl of older systems, such as Ubuntu 20.04, does not know this option and would refuse the
+    # whole command. Without it curl still tries again after the errors that it calls transient.
+    if curl --retry-all-errors --version >/dev/null 2>&1; then
+        CURL_BINARY_FLAGS+=(--retry-all-errors)
+    fi
+    fetch_url "${CURL_BINARY_FLAGS[@]}" \
+        --retry "${BINARY_DOWNLOAD_RETRY_COUNT}" \
+        --retry-delay "${BINARY_DOWNLOAD_RETRY_DELAY}" \
+        --connect-timeout "${BINARY_DOWNLOAD_CONNECT_TIMEOUT}" \
+        --speed-limit "${BINARY_DOWNLOAD_SPEED_LIMIT}" \
+        --speed-time "${BINARY_DOWNLOAD_SPEED_TIME}" \
+        -o "${INSTALL_SCRATCH}/elastos" "${PG}/artifacts/${PROGRAM_FILE}" \
+        || die "Failed to download binary from ${PG}/artifacts/${PROGRAM_FILE}"
 
-info "Verifying binary SHA-256..."
-sha256_check "${INSTALL_SCRATCH}/elastos" "$BINARY_SHA256"
+    info "Verifying binary SHA-256..."
+    sha256_check "${INSTALL_SCRATCH}/elastos" "$BINARY_SHA256"
+}
+
+NEEDED_GLIBC=$(json_get "${INSTALL_SCRATCH}/release.json" "d['payload']['platforms']['${PLATFORM}']['glibc']['min_version']")
+if [[ -n "$NEEDED_GLIBC" && "$STATIC_PROGRAM" == false ]]; then
+    if system_has_glibc "$NEEDED_GLIBC"; then
+        select_program glibc
+    else
+        info "This system gets the program that runs on every Linux. It cannot load connection modules."
+    fi
+fi
+download_program
 
 # ── Admit the verified release with the shared installation writer ──
 
@@ -1905,15 +2406,27 @@ fi
 require_install_space "$INSTALL_DIR" "$BINARY_SIZE"
 TMP_INSTALL_BIN="$(mktemp "${INSTALL_DIR}/.elastos.install.XXXXXX")"
 trap 'rm -rf "$INSTALL_SCRATCH" "$TMP_INSTALL_BIN"' EXIT
-cp "${INSTALL_SCRATCH}/elastos" "${TMP_INSTALL_BIN}"
-chmod +x "${TMP_INSTALL_BIN}"
 
 # The staged executable must report the exact release version on stdout with
 # empty stderr before it can write this installation.
-STAGED_VERSION_STATUS=0
 STAGED_VERSION_STDERR_PATH="${INSTALL_SCRATCH}/elastos-version.stderr"
-STAGED_VERSION_OUTPUT="$("${TMP_INSTALL_BIN}" --version 2>"${STAGED_VERSION_STDERR_PATH}")" || STAGED_VERSION_STATUS=$?
-STAGED_VERSION_ERROR="$(cat "${STAGED_VERSION_STDERR_PATH}")"
+stage_program() {
+    cp "${INSTALL_SCRATCH}/elastos" "${TMP_INSTALL_BIN}"
+    chmod +x "${TMP_INSTALL_BIN}"
+    STAGED_VERSION_STATUS=0
+    STAGED_VERSION_OUTPUT="$("${TMP_INSTALL_BIN}" --version 2>"${STAGED_VERSION_STDERR_PATH}")" || STAGED_VERSION_STATUS=$?
+    STAGED_VERSION_ERROR="$(cat "${STAGED_VERSION_STDERR_PATH}")"
+}
+stage_program
+# One that was stopped from outside (HUP, INT, KILL, TERM) told nothing about itself, and the installation ends below.
+if [[ "$PROGRAM" == glibc && ! "$STAGED_VERSION_STATUS" =~ ^(129|130|137|143)$ && ( "$STAGED_VERSION_STATUS" -ne 0 || -n "$STAGED_VERSION_ERROR"
+        || "$STAGED_VERSION_OUTPUT" != "elastos ${RELEASE_VERSION}" ) ]]; then
+    # The version of the C library alone does not promise that the program starts.
+    warn "The program that can load connection modules does not start on this system. Installing the one that runs on every Linux."
+    select_program
+    download_program
+    stage_program
+fi
 if [[ "${STAGED_VERSION_STATUS}" -ne 0 ]]; then
     die "Downloaded binary failed its version check (exit ${STAGED_VERSION_STATUS}); the current installation was preserved\n  Output: ${STAGED_VERSION_OUTPUT:-<no output>}\n  Stderr: ${STAGED_VERSION_ERROR:-<no output>}"
 fi

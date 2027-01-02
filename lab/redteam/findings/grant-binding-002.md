@@ -12,7 +12,6 @@ Current target: lab/grant-binding/src/link.rs at 05ef91d9e06e3274fcbe6546aac757f
 sha256 7ce2a880aad0773c7e94432cdc9f0c3257a8418394ccda4ae5937dabfc65145c.
 
 Command: `python3 -I -m unittest discover -s py -p test_grant_replay.py -k test_escaped_path_dependency_matches_cargo -v`
-Full log: `grant-binding-002-rerun.log` in the private S1 fix evidence folder.
 
 Run output:
 

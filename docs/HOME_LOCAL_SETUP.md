@@ -216,7 +216,7 @@ If it creates the first owner, it keeps that passkey and the browser profile
 with its saved virtual authenticator. Keep the printed `profile_dir` and use it
 as `HOME_VIRTUAL_AUTH_PROFILE` with the same `HOME_URL` on later runs.
 To remove this owner passkey, add another admin passkey first, remove the test
-passkey in System, then delete the test profile. For an isolated disposable
+passkey in This Home, then delete the test profile. For an isolated disposable
 Home, dispose of the test Home and its profile together. Cleanup still removes
 a guest passkey created by the smoke on an existing Home.
 

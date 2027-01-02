@@ -223,3 +223,24 @@ export function armSmokeDeadline(deadlineMs, { killBrowser, closeServer, removeP
   timer.unref?.();
   return timer;
 }
+
+/** Asks `look` until it says yes, and gives back what it said. For a question that the page answers with a promise, such
+as what the clipboard holds: page.waitForFunction asks that once and takes a "no" for the end. */
+export async function untilPageSays(what, look, ms = 10_000) {
+  const end = Date.now() + ms;
+  const failure = new SmokeAssertionError(`the page never said yes: ${what}`);
+  let timer, pause;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(failure), ms); });
+  try {
+    while (Date.now() < end) {
+      const said = await Promise.race([look(), deadline]);
+      if (Date.now() >= end) break;
+      if (said) return said;
+      await Promise.race([new Promise(done => { pause = setTimeout(done, 50); }), deadline]);
+    }
+    throw failure;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(pause);
+  }
+}

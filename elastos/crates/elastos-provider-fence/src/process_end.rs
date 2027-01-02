@@ -1,5 +1,7 @@
 //! Waits for the end of a process without looking again and again.
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(target_os = "macos")]
 use std::ptr::{null, null_mut};
 use std::time::Duration;
@@ -22,11 +24,16 @@ impl ProcessEnd {
             )?;
             Ok(handle)
         });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let opened = match unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } {
             fd if fd >= 0 => Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) }),
             _ => Err(std::io::Error::last_os_error()),
         };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let opened: std::io::Result<OwnedFd> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("Home can watch process {pid} on macOS and Linux only"),
+        ));
         match opened {
             Ok(handle) => Ok(Some(Self { handle })),
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
@@ -36,22 +43,32 @@ impl ProcessEnd {
 
     /// Sleeps until the process ended, which is `true`, or `limit` passed.
     pub fn wait(&self, limit: Duration) -> std::io::Result<bool> {
-        let mut ready = libc::pollfd {
-            fd: self.handle.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: one initialised entry. A kqueue with an event can be read.
-        match unsafe { libc::poll(&mut ready, 1, limit) } {
-            0 => Ok(false),
-            found if found > 0 => Ok(true),
-            _ => match std::io::Error::last_os_error() {
-                error if error.kind() == std::io::ErrorKind::Interrupted => Ok(false),
-                error => Err(error),
-            },
+        // A kqueue with an event can be read.
+        ready(&self.handle, limit).map(|news| news != 0)
+    }
+}
+
+/// Sleeps until this can be read or has nobody at its other end, which are flags of
+/// `poll`, or until `limit` milliseconds passed or a signal came, which is 0.
+/// Below zero there is no limit, and a signal ends nothing.
+pub(crate) fn ready(handle: &OwnedFd, limit: i32) -> std::io::Result<libc::c_short> {
+    let mut ready = libc::pollfd {
+        fd: handle.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialised entry.
+    while unsafe { libc::poll(&mut ready, 1, limit) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        if limit >= 0 {
+            return Ok(0);
         }
     }
+    Ok(ready.revents)
 }
 
 #[cfg(target_os = "macos")]

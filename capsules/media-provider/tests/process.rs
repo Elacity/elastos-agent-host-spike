@@ -585,7 +585,7 @@ fn assert_real_rendition_validates_v2(
             .timeline()
             .unwrap_or_else(|| panic!("{rendition}/{name} has no timeline"));
         if index == 0 {
-            // Recorded for the MPD ruling (E3): the package timeline starts here.
+            // Recorded for the MPD (E3): the package timeline starts here.
             println!("first tfdt {rendition}: {}", timeline.decode_time);
         }
         if let Some(expected) = expected_next {
@@ -1213,6 +1213,25 @@ fn process_tool_check_uses_the_configured_bound() {
     }));
     assert_eq!(init["data"]["configured"], true, "{init}");
     assert_eq!(init["data"]["tools_available"], false, "{init}");
+    provider.shutdown_and_assert_clean();
+}
+
+/// Tools that only answer late are not called broken: the person can try again.
+#[test]
+fn process_prepare_tells_a_slow_tool_from_a_broken_one() {
+    let fixture = ToolFixture::new();
+    fixture.prepare_operation();
+    let mut provider = ProviderProcess::start();
+    let init = provider.request_json(fixture.init_request(InitRequestConfig {
+        tool_check_timeout_ms: 300,
+        ..InitRequestConfig::default()
+    }));
+    assert_eq!(init["data"]["configured"], true, "{init}");
+    fixture.set_ffmpeg_mode("slow_version");
+    let prepare = provider.request_json(runtime_prepare_request());
+    assert_eq!(prepare["data"]["reason"], "stalled", "{prepare}");
+    assert_eq!(prepare["data"]["operation_settled"], true);
+    assert!(!fixture.ffprobe_args_log.exists(), "the source was probed");
     provider.shutdown_and_assert_clean();
 }
 

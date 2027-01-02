@@ -55,7 +55,7 @@ impl FileHead {
     pub(super) fn of(bytes: &[u8]) -> Self {
         Self {
             size: bytes.len() as u64,
-            sha256: hex::encode(Sha256::digest(bytes)),
+            sha256: hex::encode(crate::crypto::sha256_of_file_bytes(bytes)),
         }
     }
 
@@ -229,6 +229,16 @@ impl ListedFiles {
             head,
         };
         self.seen.insert(name.to_owned(), kept);
+    }
+
+    /// Only a part of the folder was asked for. What is known of its other files
+    /// stays, so the next part does not read them again.
+    pub(super) fn keep_the_rest(&mut self, entries: &[(String, HeldEntry)]) {
+        for (name, _) in entries {
+            if let Some(kept) = self.before.files.remove(name) {
+                self.seen.entry(name.clone()).or_insert(kept);
+            }
+        }
     }
 
     /// The listing is done. A record that cannot be written is only missed

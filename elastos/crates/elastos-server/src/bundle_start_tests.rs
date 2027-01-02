@@ -49,7 +49,7 @@ type Call = (String, Option<String>, Option<Vec<String>>);
 
 /// The person the bus fixture component goes on for; for anyone else it ends
 /// before it calls the bridge.
-const PERSON: &str = "person:local:bus-conformance";
+pub(crate) const PERSON: &str = "person:local:bus-conformance";
 
 const ENTRYPOINT: &str = "app.component.wasm";
 
@@ -76,6 +76,10 @@ fn empty_installed_inventory(data_dir: &Path) {
 
 impl Home {
     async fn trusting(keys: &[&SigningKey]) -> Home {
+        Self::with_provider(keys, Arc::new(ComponentProvider::new())).await
+    }
+
+    async fn with_provider(keys: &[&SigningKey], provider: Arc<ComponentProvider>) -> Home {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let storage = Arc::new(
             LocalFSProvider::new(dir.path().join("storage"))
@@ -85,7 +89,7 @@ impl Home {
         let runtime = Arc::new(Runtime::with_providers_and_component(
             storage,
             Vec::new(),
-            Some(Arc::new(ComponentProvider::new())),
+            Some(provider),
         ));
         let home = Home {
             runtime,
@@ -1041,8 +1045,7 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     let home = Home::trusting(&[&publisher]).await;
     home.admit(&[&publisher], true).await;
     let mut json: serde_json::Value = serde_json::from_str(&manifest("v2-by-both-paths")).unwrap();
-    json["bus_contract"] = serde_json::json!("elastos:bus@2.0.0");
-    json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces_in(&mut json);
     let v2_component = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
     ))
@@ -1227,25 +1230,27 @@ fn a_v2_component_without_its_pinned_wit_hash_is_refused_by_the_walk() {
     use crate::bundle_admission::walk_refusal;
     use elastos_bundle_identity::checked_bundle_within as walk;
     let dir = tempfile::tempdir().unwrap();
-    let pinned = elastos_common::elastos_bus_v2_wit_sha256();
+    let core = "elastos:core@0.1";
+    let pinned = elastos_common::wit_interface_sha256(core).unwrap();
     let wrong = elastos_common::elastos_bus_v1_wit_sha256();
     let must = format!(
-        "component capsules must declare wit_world_sha256=\"{pinned}\" for {}",
-        elastos_common::ELASTOS_BUS_V2_WORLD
+        "wit_interfaces digest for \"{core}\" does not match the pinned package. \
+         In the app's project, run `elastos capsule renew`, then build it again"
     );
-    let upper = "wit_world_sha256 must use lowercase SHA-256 hex".to_string();
+    let missing = format!("modular component capsules must pin \"{core}\"");
+    let upper = format!("wit_interfaces digest for \"{core}\" must use lowercase SHA-256 hex");
     let rows = [
-        ("wrong", serde_json::json!(wrong), must.clone()),
-        ("missing", serde_json::Value::Null, must),
-        ("upper", serde_json::json!(pinned.to_uppercase()), upper),
+        ("wrong", Some(wrong), must),
+        ("missing", None, missing),
+        ("upper", Some(pinned.to_uppercase()), upper),
     ];
-    for (name, hash, why) in rows {
+    for (name, digest, why) in rows {
         let mut json: serde_json::Value = serde_json::from_str(&manifest(name)).unwrap();
-        json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-        let keys = json.as_object_mut().unwrap();
-        match hash {
-            serde_json::Value::Null => keys.remove("wit_world_sha256"),
-            hash => keys.insert("wit_world_sha256".into(), hash),
+        elastos_common::name_app_interfaces_in(&mut json);
+        let named = json["wit_interfaces"].as_object_mut().unwrap();
+        match digest {
+            None => named.remove(core),
+            Some(digest) => named.insert(core.into(), digest.into()),
         };
         let folder = dir.path().join(name);
         fs::create_dir_all(&folder).unwrap();
@@ -1272,8 +1277,7 @@ async fn a_page_whose_core_is_a_v2_component_is_refused_by_name() {
     let publisher = key(44);
     let bridge = RealBridge::trusting(&[&publisher]).await;
     let mut json: serde_json::Value = serde_json::from_str(&manifest("core")).unwrap();
-    json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-    json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces_in(&mut json);
     let v2_component = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
     ))
@@ -1679,6 +1683,10 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
     );
     bus_v2(keys);
     keys.insert("access".into(), paid_access());
+    keys.insert(
+        "part_makers".into(),
+        serde_json::json!({"greeting": did(&key(1).verifying_key())}),
+    );
     // A pinned requirement is no authority: it adds nothing to the ceiling.
     keys.insert(
         "requires".into(),
@@ -1777,15 +1785,18 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
 /// type allows `access` on, so the row that sets every key on the list
 /// runs on that kind.
 fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
-    let v2 = elastos_common::ELASTOS_BUS_V2_CONTRACT;
-    keys.insert("bus_contract".into(), serde_json::json!(v2));
-    let wit = elastos_common::elastos_bus_v2_wit_sha256();
-    keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
-    keys.insert("wit_interfaces".into(), serde_json::json!({}));
+    keys.insert("bus_contract".into(), serde_json::Value::Null);
+    keys.insert("wit_world_sha256".into(), serde_json::Value::Null);
+    let named = elastos_common::app_interfaces();
+    keys.insert("wit_interfaces".into(), serde_json::json!(named));
 }
 
 #[cfg(unix)]
+mod owned_copy;
+#[cfg(unix)]
 mod paid_app;
+#[cfg(unix)]
+mod witnessed_app;
 
 /// A valid `access` policy.
 fn paid_access() -> serde_json::Value {
@@ -1810,6 +1821,7 @@ impl crate::access_gate::AccessGate for PaidGate {
             holder_did: "did:example:holder".into(),
             block: 91,
             checked_at: std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+            copy: None,
         })
     }
 }
@@ -1827,7 +1839,7 @@ async fn paid_launch_checks_the_holder_before_compilation() {
         .staged("paid", &app, &v2_present_text_component(), &publisher)
         .await;
     // The import parser accepts this module, but Wasmtime cannot compile it.
-    let invalid = wat::parse_str("(component (core module (func (result i32))))").unwrap();
+    let invalid = wat::parse_str(BROKEN_PROGRAM).unwrap();
     let broken = home.staged("broken", &app, &invalid, &publisher).await;
     let start = |cid| rt.start_resident_by_bundle(&data, cid, person());
     assert_eq!(
@@ -1889,7 +1901,6 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "capabilities",
         "permissions",
         "providers",
-        "interfaces",
         "microvm",
         "viewer",
         "model_content",
@@ -2432,7 +2443,12 @@ async fn a_runtime_without_a_component_provider_cannot_start_a_bundle() {
 /// (`a_manifest_with_asks_is_held_to_their_resources_and_their_actions`).
 #[test]
 fn a_capsule_the_bridge_holds_no_ceiling_for_gets_the_empty_one() {
-    let source = include_str!("runtime.rs").replace("\r\n", "\n");
+    let source = concat!(
+        include_str!("runtime.rs"),
+        include_str!("runtime_retention.rs"),
+        include_str!("runtime_activation_end.rs"),
+    )
+    .replace("\r\n", "\n");
     // The lookup lives in the one function both hostcalls use. The v1
     // wrapper only runs that function's future on the caller thread.
     let start = source
@@ -2623,7 +2639,12 @@ fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
 /// in `stage_cmd`, does not count this file.)
 #[test]
 fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
-    let source = include_str!("runtime.rs").replace("\r\n", "\n");
+    let source = concat!(
+        include_str!("runtime.rs"),
+        include_str!("runtime_retention.rs"),
+        include_str!("runtime_activation_end.rs"),
+    )
+    .replace("\r\n", "\n");
     let body_of = |signature: &str| {
         let body = &source[source.find(signature).unwrap()..];
         &body[..body.find("\n    }\n").unwrap()]
@@ -2941,7 +2962,12 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
 /// that `into_component` binds.
 #[test]
 fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
-    let source = include_str!("runtime.rs").replace("\r\n", "\n");
+    let source = concat!(
+        include_str!("runtime.rs"),
+        include_str!("runtime_retention.rs"),
+        include_str!("runtime_activation_end.rs"),
+    )
+    .replace("\r\n", "\n");
     let header = "\nmod verified_bundle {\n";
     assert_eq!(source.matches(header).count(), 1, "one private module");
     assert!(!source.contains("pub mod verified_bundle"));
@@ -3114,6 +3140,10 @@ fn the_pins_are_taken_off_a_manifest_at_one_place_and_kept_beside_it() {
     keys.insert("resources".into(), serde_json::json!({"memory_mb": 64}));
     bus_v2(keys);
     keys.insert("access".into(), paid_access());
+    keys.insert(
+        "part_makers".into(),
+        serde_json::json!({"greeting": did(&key(1).verifying_key())}),
+    );
     keys.insert(
         "requires".into(),
         serde_json::json!([
@@ -6224,7 +6254,17 @@ async fn stage_content(
     let core = bridge
         .staged_bytes(&format!("{label}-core"), manifest, component, key)
         .await;
-    let page = page_manifest("page", &[("core", &core)]).to_string();
+    stage_content_over(bridge, key, label, &core).await
+}
+
+/// Content and its page over a program that is stored already.
+async fn stage_content_over(
+    bridge: &RealBridge,
+    key: &SigningKey,
+    label: &str,
+    core: &str,
+) -> String {
+    let page = page_manifest("page", &[("core", core)]).to_string();
     let page = bridge
         .staged_bytes(&format!("{label}-page"), &page, b"a page", key)
         .await;
@@ -6836,19 +6876,25 @@ async fn stage_signed_library(
     label: &str,
     bytes: &[u8],
 ) -> String {
+    stage_library_of(home, publisher, label, bytes, &carrier_library_manifest()).await
+}
+
+/// The same with a manifest of the test's own, such as one that names a pass.
+#[cfg(unix)]
+async fn stage_library_of(
+    home: &Home,
+    publisher: &SigningKey,
+    label: &str,
+    bytes: &[u8],
+    manifest: &serde_json::Value,
+) -> String {
     let record = module_record(
         "carrier",
         &did(&publisher.verifying_key()),
         &sha256_hex(bytes),
         publisher,
     );
-    let folder = write_bundle(
-        home,
-        label,
-        &carrier_library_manifest(),
-        bytes,
-        Some(&record),
-    );
+    let folder = write_bundle(home, label, manifest, bytes, Some(&record));
     let cid = bundle_cid(&folder).unwrap_or_else(|error| panic!("{label}: {error}"));
     let signature = home.dir.path().join(format!("{label}.sig.json"));
     fs::write(&signature, signed(&cid, publisher)).unwrap();
@@ -7388,6 +7434,22 @@ async fn provider_admission_refuses_unsafe_surfaces() {
             key.to_string(),
         ));
     }
+    // Nobody holds a provider of this kind to what it says of itself.
+    let mut says = provider_manifest();
+    says["interfaces"] = serde_json::json!([{
+        "id": "elastos.example", "version": "0.1.0",
+        "methods": [{
+            "id": "example.show", "description": "show", "risk": "read",
+            "approval": "runtime_policy", "audit": "event", "operation": "show",
+            "resource": "localhost://example/show"
+        }]
+    }]);
+    rows.push((
+        "says".into(),
+        says,
+        "bundle_manifest_field_refused",
+        "interfaces".into(),
+    ));
     for provides in [
         "elastos://*",
         "elastos://",
@@ -7930,6 +7992,12 @@ async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before
 
 #[cfg(unix)]
 pub(crate) mod app_parts;
+#[cfg(unix)]
+pub(crate) mod browser_app;
+#[cfg(unix)]
+pub(crate) mod screen_kit;
+#[cfg(unix)]
+mod system_app;
 
 #[cfg(unix)]
 mod approved_provider_start {
@@ -12631,8 +12699,7 @@ async fn provider_install_stage_names_operation_count_limit() {
 
 pub(crate) fn v2_manifest(name: &str, asks: serde_json::Value) -> String {
     let mut json: serde_json::Value = serde_json::from_str(&manifest(name)).unwrap();
-    json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-    json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
+    elastos_common::name_app_interfaces_in(&mut json);
     if !asks.is_null() {
         json["asks"] = asks;
     }
@@ -12652,24 +12719,29 @@ pub(crate) fn write_approved_publishers_config(dir: &Path, keys: &[&SigningKey])
 }
 
 pub(crate) async fn wait_capsule_running(runtime: &Runtime, id: &str) {
+    let entry = wait_capsule_started(runtime, id).await;
+    if entry.ended_at.is_some() {
+        panic!(
+            "resident {id} ended before reaching running: {} ({:?})",
+            entry.status, entry.cause
+        );
+    }
+}
+
+/// What became of a start: the app runs, or it ended.
+async fn wait_capsule_started(runtime: &Runtime, id: &str) -> crate::runtime::RunningCapsuleInfo {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(entry) = runtime.get_capsule(id).await {
-                if entry.status == crate::runtime::CAPSULE_RUNNING {
-                    return;
-                }
-                if entry.ended_at.is_some() {
-                    panic!(
-                        "resident {id} ended before reaching running: {} ({:?})",
-                        entry.status, entry.cause
-                    );
+                if entry.status == crate::runtime::CAPSULE_RUNNING || entry.ended_at.is_some() {
+                    return entry;
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("resident {id} did not reach running"));
+    .unwrap_or_else(|_| panic!("resident {id} did not reach running"))
 }
 
 /// A small Bus v2 resident derived from `v2-present-loop.wat` that presents one
@@ -12678,10 +12750,10 @@ pub(crate) async fn wait_capsule_running(runtime: &Runtime, id: &str) {
 pub(crate) fn v2_present_text_component() -> Vec<u8> {
     let source = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
         .replace("\r\n", "\n");
-    let source = source.replace("(import \"host\" ", "(import \"elastos:bus/ui@2.0.0\" ");
+    let source = source.replace("(import \"host\" ", "(import \"elastos:ui/ui@0.2.0\" ");
     let source = source.replace(
         "(with \"host\" (instance $host))",
-        "(with \"elastos:bus/ui@2.0.0\" (instance $host))",
+        "(with \"elastos:ui/ui@0.2.0\" (instance $host))",
     );
     // `present` reads one block at 192. A paragraph (case 1) points at one
     // plain span (case 0) at 160, and that span's text is "v2-resident!" at
@@ -12756,7 +12828,7 @@ pub(crate) fn v2_present_text_component() -> Vec<u8> {
         "text frame was not patched"
     );
     assert!(
-        source.contains("(import \"elastos:bus/ui@2.0.0\" \"present\""),
+        source.contains("(import \"elastos:ui/ui@0.2.0\" \"present\""),
         "core import module was not patched"
     );
     assert!(
@@ -13398,7 +13470,7 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
     assert!(
         v1_err
             .to_string()
-            .contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+            .contains("needs the interfaces of the app in wit_interfaces"),
         "{v1_err}"
     );
 
@@ -13460,8 +13532,11 @@ pub(crate) fn modular_manifest() -> serde_json::Value {
     let mut m: serde_json::Value = serde_json::from_str(&manifest("modular-context")).unwrap();
     m.as_object_mut().unwrap().remove("bus_contract");
     m.as_object_mut().unwrap().remove("wit_world_sha256");
+    // These programs are written in the earlier form, see `elastos_common::Form`.
     let id = "elastos:core@0.1";
-    m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
+    m["wit_interfaces"][id] = elastos_common::earlier_wit_interface_sha256(id)
+        .unwrap()
+        .into();
     m
 }
 
@@ -15145,6 +15220,15 @@ async fn stage_notes(
         .await
 }
 
+/// Another app than Notes, which nobody installed.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+async fn stage_other_app(home: &Home, publisher: &SigningKey) -> String {
+    let manifest = v2_manifest("other-app", serde_json::json!([]));
+    let bytes = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    let bytes = wat::parse_str(bytes).unwrap();
+    home.staged("other", &manifest, &bytes, publisher).await
+}
+
 #[cfg(unix)]
 fn notes_summary(data: &Path) -> serde_json::Value {
     crate::api::gateway::capsule_catalog_snapshot(data)["capsules"]
@@ -15580,7 +15664,7 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
     let resident =
         include_str!("../../../tests/fixtures/components/v2-resident.wat").replace("\r\n", "\n");
     let no_call = resident.replace(
-        "\n  (export \"elastos:bus/lifecycle@2.0.0\" (instance $lifecycle)))",
+        "\n  (export \"elastos:core/lifecycle@0.1.0\" (instance $lifecycle)))",
         ")",
     );
     let too_big = resident.replace(
@@ -15605,19 +15689,19 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
         let asks = serde_json::json!([{"resource":"localhost://Users/self/Documents/*", "actions":["read"]}]);
         let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", asks))?;
         app["version"] = version.into();
-        let next = home
-            .staged(
-                version,
-                &app.to_string(),
-                &wat::parse_str(&source)?,
-                &publisher,
-            )
-            .await;
+        // Home stores no app without its lifecycle call any more. One that it
+        // stored before is still held to the start.
+        let (app, program) = (app.to_string(), wat::parse_str(&source)?);
+        let next = match version {
+            "0.2.0" => home.plant_slot(version, &app, &program, &publisher),
+            _ => home.staged(version, &app, &program, &publisher).await,
+        };
         // It is not the active version, so nothing opens it before the install.
-        assert_eq!(
-            start(next.clone()).await.unwrap_err().code(),
-            "bundle_not_active_version"
-        );
+        let (closed, refusal) = match version {
+            "0.2.0" => ("bundle_not_a_component", "bundle_not_a_component"),
+            _ => ("bundle_not_active_version", "bundle_start_failed"),
+        };
+        assert_eq!(start(next.clone()).await.unwrap_err().code(), closed);
         let installed = install_or_update_staged_app(&home.runtime, &data, &next).await;
         if opens {
             assert_eq!(installed?.active_cid, next);
@@ -15629,7 +15713,7 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
         let refused = installed.unwrap_err();
         assert_eq!(
             refused.downcast_ref::<BundleRefusal>().map(|e| e.code()),
-            Some("bundle_start_failed"),
+            Some(refusal),
             "{version}: {refused:#}"
         );
         assert_eq!(list_installed_apps(&data)?[0].active_cid, old);
@@ -16076,6 +16160,8 @@ fn app_catalog_checks_signer_and_each_revocation() -> anyhow::Result<()> {
 #[cfg(unix)]
 tokio::task_local! {
     pub(crate) static CATALOG_LOOPBACK: PathBuf;
+    /// How long a press on Update in Inbox waits for the end of its load.
+    pub(crate) static UPDATE_ANSWER_WAIT: Duration;
 }
 
 #[cfg(unix)]
@@ -16481,16 +16567,20 @@ async fn notes_gateway(data: &Path, cid: &str) -> anyhow::Result<axum::Router> {
     provider_lifecycle_for_start_test(data, "apps/install", serde_json::json!({"cid":cid})).await;
     let mut state = crate::auth::load_auth_state(data)?;
     let mut grant = state.sessions.pop().unwrap().grant;
-    grant.apps.extend(["home-gui".into(), "inbox".into()]);
+    grant.apps.extend(["home-desk".into(), "inbox".into()]);
     crate::auth::store_session_grant(data, grant)?;
-    fs::create_dir_all(data.join("capsules/home-gui"))?;
+    fs::create_dir_all(data.join("capsules/home-desk"))?;
     fs::write(
-        data.join("capsules/home-gui/capsule.json"),
-        include_bytes!("../../../../capsules/home-gui/capsule.json"),
+        data.join("capsules/home-desk/capsule.json"),
+        include_bytes!("../../../../capsules/home-desk/capsule.json"),
+    )?;
+    fs::write(
+        data.join("capsules/home-desk/home-desk.component.wasm"),
+        b"\0asm",
     )?;
     fs::write(
         data.join("components.json"),
-        r#"{"external":{"home-gui":{"install_path":"capsules/home-gui","platforms":{}}},"capsules":{},"profiles":{}}"#,
+        r#"{"external":{"home-desk":{"install_path":"capsules/home-desk","platforms":{}}},"capsules":{},"profiles":{}}"#,
     )?;
     Ok(gateway_router(GatewayState {
         provider_registry: None,
@@ -16548,10 +16638,69 @@ async fn open_notes(
 ) -> anyhow::Result<(StatusCode, serde_json::Value)> {
     let uri = "/api/capsules/interfaces/invoke";
     let body = serde_json::json!({
-        "request_id":"notes-open","capsule":"home-gui","interface":"elastos.shell.gui",
+        "request_id":"notes-open","capsule":"home-desk","interface":"elastos.shell.gui",
         "method":"capsule.open","input":{"target":"notes-app"}
     });
-    notes_request(router, data, "home-gui", uri, body).await
+    notes_request(router, data, "home-desk", uri, body).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_http_names_the_missing_pinned_dependency() -> anyhow::Result<()> {
+    let publisher = key(151);
+    let server = ServerHome::trusting(&publisher).await;
+    let data = server.bridge.data();
+    let _sign_ins = sign_ins_of(&data);
+    empty_installed_inventory(&data);
+    let charts = server
+        .bridge
+        .staged_bytes(
+            "charts",
+            &manifest("charts"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let mut app: serde_json::Value =
+        serde_json::from_str(&v2_manifest("notes-app", serde_json::json!([])))?;
+    app["requires"] = serde_json::json!([{"name":"charts","kind":"capsule","cid":charts}]);
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let cid = server
+        .bridge
+        .staged_bytes("notes", &app.to_string(), &bytes, &publisher)
+        .await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    crate::api::gateway::provider_lifecycle_for_start_test(
+        &data,
+        "apps/install",
+        serde_json::json!({"cid":cid}),
+    )
+    .await;
+    let actor = format!("bundle:{cid}");
+    let mut grant = crate::auth::load_auth_state(&data)?
+        .sessions
+        .pop()
+        .unwrap()
+        .grant;
+    grant.apps.push(actor.clone());
+    crate::auth::store_session_grant(&data, grant.clone())?;
+    let token = crate::api::gateway::test_app_token(&data, &actor, &grant)?;
+    fs::rename(
+        bundle_slot(&data, &charts.parse().unwrap()),
+        data.join("held-charts"),
+    )?;
+    let request = serde_json::json!({"bundle_cid": cid, "launch_grant": token}).to_string();
+    let (status, body) = server.call("POST", "/api/capsules", Some(&request)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body)?,
+        serde_json::json!({
+            "code":"bundle_missing", "error":"This app needs charts. Get charts again from the publisher, then try again."
+        })
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -16647,7 +16796,7 @@ async fn home_launches_only_the_active_installed_app() -> anyhow::Result<()> {
     let approve = format!("app-update-approve:{wide}");
     assert!(
         cards.iter().any(|c| c["action_ref"]["action_id"] == approve
-            && c["body"].as_str().unwrap().contains("write")),
+            && c["body"].as_str().unwrap().contains("Write personal files")),
         "{body}"
     );
     assert_eq!(notes_summary(&data)["active_cid"], next);
@@ -16903,6 +17052,7 @@ async fn home_answers_for_an_installed_app_when_it_runs_or_failed() -> anyhow::R
         assert_eq!(notes.recorded().await, 1, "one start, opened twice");
 
         // Other people's apps fill the Home, and this person's own one ended.
+        // The processes of this test never let their apps rest, so no place comes free.
         runtime.stop_capsule_by_id(id).await?;
         told.add_permits(16);
         for number in 0..16 {
@@ -16911,12 +17061,93 @@ async fn home_answers_for_an_installed_app_when_it_runs_or_failed() -> anyhow::R
         }
         let body = notes.press().await;
         assert_eq!(body["launch_status"], "failed", "{body}");
-        assert_eq!(body["launch_detail"], "v2 resident cap");
+        assert_eq!(body["launch_detail"], "v2 places are busy");
         let live = runtime.list_capsules().await;
         let live = live.iter().filter(|app| app.ended_at.is_none());
         assert_eq!(live.count(), 16);
         assert_eq!(notes.recorded().await, 1);
     }
+    Ok(())
+}
+
+/// Somebody who closes the browser closes no app, and an app at rest loses
+/// nothing. Only when a person has as many open as this Home keeps for one, an
+/// app that nobody looks at any more makes room: soon for the person whose app
+/// it is, and after an hour for others. One that is looked at never does.
+#[cfg(all(
+    unix,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn an_app_that_nobody_looks_at_makes_room_in_a_full_home() -> anyhow::Result<()> {
+    use crate::worker_load_installed_tests::workers_that_wait;
+    let minutes = |count: u64| Duration::from_secs(count * 60);
+    let publisher = key(164);
+    let told = Arc::new(tokio::sync::Semaphore::new(64));
+    let notes = NotesHome::running(&publisher, workers_that_wait(told, true)).await?;
+    let runtime = &notes.home.runtime;
+    let ended = |id: String| async move { runtime.get_capsule(&id).await.unwrap().ended_at };
+    let live = || async {
+        let all = runtime.list_capsules().await;
+        all.iter().filter(|app| app.ended_at.is_none()).count()
+    };
+    let body = notes.press().await;
+    let own = body["capsule_id"].as_str().unwrap().to_string();
+    let theirs = notes.opened_by("person:local:other").await;
+    wait_capsule_running(runtime, &theirs).await;
+    let left = |ago| runtime.left_alone_for_test(&theirs, "person:local:other", ago);
+    let data = notes.home.data();
+    let grant = (crate::auth::load_auth_state(&data)?.sessions)
+        .pop()
+        .unwrap()
+        .grant;
+    let who = grant.principal_id.clone();
+    let another = stage_other_app(&notes.home, &publisher).await;
+    let open = || async {
+        let who = crate::resource_bridge::BridgePrincipal::for_test_signed_in(
+            &who,
+            &grant.session_id,
+            &grant.grant_id,
+        );
+        let start = runtime.start_resident_by_bundle(&data, &another, Some(who));
+        let id = Box::pin(start).await.unwrap().0.id.0;
+        wait_capsule_started(runtime, &id).await
+    };
+    let rests = |count| runtime.rest_for_test(&who, count);
+    let refused =
+        |app: crate::runtime::RunningCapsuleInfo| app.cause.unwrap().contains("v2 person share");
+
+    // With 58 at rest this person has as many as Home keeps beside the app of
+    // somebody else.
+    runtime.left_alone_for_test(&own, &who, minutes(1));
+    rests(58);
+    left(minutes(59));
+    assert!(refused(open().await));
+    left(minutes(61));
+    let opened = open().await;
+    assert_eq!(opened.status, "running");
+    assert!(ended(theirs.clone()).await.is_some());
+    assert!(
+        ended(own.clone()).await.is_none(),
+        "one that was seen a minute ago stays"
+    );
+    assert_eq!(live().await, 2, "one place is enough");
+
+    // The same person has as many of their own.
+    runtime.stop_capsule_by_id(&opened.id).await?;
+    rests(1);
+    assert!(refused(open().await));
+    runtime.left_alone_for_test(&own, &who, minutes(3));
+    crate::api::routes::resident_frame_body(runtime, Some(&own), &who).await;
+    assert!(refused(open().await), "its page asked just now");
+    runtime.left_alone_for_test(&own, &who, minutes(3));
+    assert_eq!(open().await.status, "running");
+    let gone = runtime.get_capsule(&own).await.unwrap();
+    assert!(gone.ended_at.is_some());
+    assert!(gone.cause.unwrap().contains("another app needed its place"));
+    assert_eq!(live().await, 1);
     Ok(())
 }
 
@@ -16981,7 +17212,9 @@ async fn a_message_that_came_while_an_app_was_closed_is_in_the_app_that_opens() 
         {"resource": "elastos://messaging/inbox/next_event", "actions": ["message"]}
     ]);
     for pin in ["elastos:ui@0.2", "elastos:messaging@0.1"] {
-        app["wit_interfaces"][pin] = elastos_common::wit_interface_sha256(pin).unwrap().into();
+        app["wit_interfaces"][pin] = elastos_common::earlier_wit_interface_sha256(pin)
+            .unwrap()
+            .into();
     }
     let bytes = crate::wire_u15_messaging_tests::live_two_homes::receiver_component_bytes();
     let cid = home
@@ -16993,6 +17226,8 @@ async fn a_message_that_came_while_an_app_was_closed_is_in_the_app_that_opens() 
         app_name: "mail".into(),
         active_cid: cid.clone(),
         active_version: "0.1.0".into(),
+        wit_interfaces: None,
+        access: None,
         approved_asks: Vec::new(),
         previous_cid: None,
         pending_update: None,
@@ -17471,8 +17706,8 @@ async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyh
     ))?;
     let shadow = home
         .staged(
-            "shadow-home-gui",
-            &v2_manifest("home-gui", serde_json::json!([])),
+            "shadow-home-desk",
+            &v2_manifest("home-desk", serde_json::json!([])),
             &bytes,
             &publisher,
         )
@@ -17487,7 +17722,7 @@ async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyh
         "{told}"
     );
     let mut earlier = crate::app_install::list_installed_apps(&data)?.remove(0);
-    earlier.app_name = "home-gui".into();
+    earlier.app_name = "home-desk".into();
     earlier.active_cid = shadow.clone();
     crate::app_install::list_app_for_test(&data, earlier)?;
     let catalog = crate::api::gateway::capsule_catalog_snapshot(&data);
@@ -17495,7 +17730,7 @@ async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyh
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| row["name"] == "home-gui")
+        .filter(|row| row["name"] == "home-desk")
         .collect();
     assert_eq!(rows.len(), 2, "{catalog}");
     assert_eq!(rows[0]["active_cid"], shadow);
@@ -17995,8 +18230,7 @@ mod release_by_cid {
         .unwrap();
         let v2 = |name: &str| {
             let mut manifest = program(name);
-            manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
-            manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+            elastos_common::name_app_interfaces_in(&mut manifest);
             manifest
         };
         let fixture = release(&[(needs(v2("root"), "dep"), &wasm), (v2("dep"), &wasm)]);
@@ -18412,6 +18646,11 @@ fn paid_v2_json(name: &str) -> String {
     json.to_string()
 }
 
+/// It has all that Home looks at before it compiles an app, and no compiler
+/// takes it.
+const BROKEN_PROGRAM: &str = r#"(component (core module (func (result i32))) (instance $life)
+    (export "elastos:core/lifecycle@0.1.0" (instance $life)))"#;
+
 fn v2_resident_bytes() -> Vec<u8> {
     wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
@@ -18476,14 +18715,12 @@ async fn a_denied_paid_v2_resident_is_refused_before_compile() {
     home.runtime
         .set_access_gate(Arc::new(PaidGate(false)))
         .await;
-    let cid = home
-        .staged(
-            "paid-v2-denied",
-            &paid_v2_json("paid-v2-denied"),
-            b"not-valid-wasm",
-            &publisher,
-        )
-        .await;
+    let cid = home.plant_slot(
+        "paid-v2-denied",
+        &paid_v2_json("paid-v2-denied"),
+        b"not-valid-wasm",
+        &publisher,
+    );
     let refusal = start_paid_resident(&home, &cid).await.unwrap_err();
     assert_eq!(
         refusal,
@@ -18544,19 +18781,25 @@ async fn allowed_paid_resident_still_checks_imports() {
     let home = Home::trusting(&[&publisher]).await;
     empty_installed_inventory(&home.data());
     home.runtime.set_access_gate(Arc::new(PaidGate(true))).await;
-    let cid = home
-        .staged(
-            "paid-import",
-            &paid_v2_json("paid-import"),
-            &component_with_extra_import(),
-            &publisher,
-        )
-        .await;
+    let cid = home.plant_slot(
+        "paid-import",
+        &paid_v2_json("paid-import"),
+        &component_with_extra_import(),
+        &publisher,
+    );
     assert_eq!(
         start_paid_resident(&home, &cid).await.unwrap_err(),
-        BundleRefusal::NotAComponent(crate::runtime::tests::paid_import_error())
+        BundleRefusal::NotAComponent(stored_import_error())
     );
     assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+/// How Home refuses that program for an app that names these packages.
+fn stored_import_error() -> String {
+    let named = elastos_common::app_interfaces();
+    let program = component_with_extra_import();
+    let checked = crate::component::validate_component_imports_for_packages(&program, &named);
+    checked.unwrap_err()
 }
 
 #[tokio::test]
@@ -18565,12 +18808,12 @@ async fn paid_program_pin_checks_imports_without_starting_the_dependency() {
     let home = Home::trusting(&[&publisher]).await;
     let needed = paid_v2_json("needed");
     let bad = component_with_extra_import();
-    let pin = home.staged("bad-pin", &needed, &bad, &publisher).await;
+    let pin = home.plant_slot("bad-pin", &needed, &bad, &publisher);
     let root = manifest_pinning("root", &[("needed", &pin)]);
     let root = home
         .staged("root", &root, &quiet_component(), &publisher)
         .await;
-    let reason = crate::runtime::tests::paid_import_error();
+    let reason = stored_import_error();
     assert_eq!(
         home.run(&root, None).await.unwrap_err(),
         under("needed", BundleRefusal::NotAComponent(reason))
@@ -18593,7 +18836,13 @@ async fn paid_viewer_core_keeps_the_bounded_refusal_before_imports() {
     let publisher = key(207);
     let bridge = RealBridge::trusting(&[&publisher]).await;
     let json = paid_v2_json("core");
-    let content = stage_content(&bridge, &publisher, "paid", &json, b"not-valid-wasm").await;
+    // Home stores no such program any more. One that it stored before is refused
+    // before anybody looks into it.
+    let core = bridge.bundle("core", &json);
+    fs::write(core.join(ENTRYPOINT), b"not-valid-wasm").unwrap();
+    let cid = bundle_cid(&core).unwrap();
+    plant_slot(&bridge.data(), &core, &cid, &publisher);
+    let content = stage_content_over(&bridge, &publisher, "paid", &cid).await;
     assert_eq!(
         bridge.run(&content).await.unwrap_err(),
         BundleRefusal::StartFailed(crate::runtime::BOUNDED_V2_REFUSAL.into())
@@ -18604,3 +18853,7 @@ async fn paid_viewer_core_keeps_the_bounded_refusal_before_imports() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "connection_module_tests.rs"]
 mod connection_module_tests;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "connection_lines_tests.rs"]
+mod connection_lines_tests;

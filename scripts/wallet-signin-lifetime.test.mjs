@@ -27,37 +27,6 @@ test('Add wallet releases Home and System after list failure, close, or the mana
   }finally{await context.close();await browser.close();await fixture.close();}
 });
 
-test('Desktop focuses the exact admitted connector window without opening another target',async()=>{
-  const fixture=await signinFixture(),{chromium}=requireProductSmokePlaywright(),browser=await chromium.launch({headless:true});
-  const page=await browser.newPage();
-  try {
-    await page.goto(fixture.origin+'/apps/home-gui/');
-    const result=await page.evaluate(async()=>{
-      const {shellState}=await import('/apps/home-gui/shell-core.js?v=home-20261101d');
-      const {focusHomeGuiWindowForToken}=await import('/apps/home-gui/home-gui.js?v=home-20261110a');
-      for(const [id,token] of [['other','other-token'],['connector','connector-token']]){
-        const node=document.createElement('section');node.className='window';node.innerHTML='<button data-action="close">Close</button><iframe class="window-frame"></iframe>';
-        node.querySelector('iframe').dataset.route='/apps/wallet-metamask/#home_token='+token;document.body.append(node);
-        shellState.windows.set(id,{id,node,targetId:'wallet-metamask',kind:'browser'});
-      }
-      const missing=focusHomeGuiWindowForToken('wrong-token'),matched=focusHomeGuiWindowForToken('connector-token');
-      const first={missing,matched,active:shellState.activeWindowId,count:shellState.windows.size};
-      // The window may stand on another Desktop. The person is taken there, also
-      // when another app hands it something.
-      const stages=await import('/apps/home-gui/shell-stages.js?v=home-20261101d');
-      const {deliverMessageToHomeGuiTargetFrame}=await import('/apps/home-gui/home-gui.js?v=home-20261110a');
-      stages.restoreExtraDesktops(['desk-two']);
-      const from=()=>stages.setActiveStage('desk-two',{animate:false});
-      from();focusHomeGuiWindowForToken('connector-token');const focused=stages.getActiveStageId();
-      from();deliverMessageToHomeGuiTargetFrame('wallet-metamask',{type:'fixture'},{focus:true});const handed=stages.getActiveStageId();
-      return {...first,focused,handed,home:stages.desktopStageId()};
-    });
-    const {focused,handed,home,...first}=result;
-    assert.deepEqual(first,{missing:false,matched:true,active:'connector',count:2});
-    assert.deepEqual([focused,handed],[home,home]);
-  }finally{await browser.close();await fixture.close();}
-});
-
 test('a declined extension signature keeps the wallet refusal instead of a disconnect error',async()=>{
   const fixture=await signinFixture(),{chromium}=requireProductSmokePlaywright(),browser=await chromium.launch({headless:true});
   const context=await browser.newContext();await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});
@@ -82,7 +51,7 @@ test('phone sign-in returns from QR to its waiting row in the same sheet',async(
     await page.goto(fixture.origin+'/home/?desktop-app');await page.waitForFunction(()=>window.fixtureReady);
     await page.getByRole('button',{name:'Sign in',exact:true}).click();await page.locator('.signin-dialog[data-state=options] .connection-option').filter({hasText:'WalletConnect'}).click();
     await page.locator('.signin-dialog[data-state=pairing]').waitFor();
-    await page.locator('iframe[title="WalletConnect"]').evaluate(f=>{f.contentWindow.postMessage('fixture-sign-pending','*');f.contentWindow.postMessage('fixture-pair','*');});
+    fixture.phone('fixture-sign-pending');fixture.phone('fixture-pair');
     const sheet=page.locator('.signin-dialog[data-state=signing]');await sheet.waitFor();
     assert.equal(await sheet.locator('.connection-option').filter({hasText:'Waiting for WalletConnect…'}).count(),1);
     assert.equal(await sheet.locator('details,summary,pre').count(),0);assert.equal(await page.locator('#fixture-desktop iframe').count(),0);

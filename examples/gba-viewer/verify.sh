@@ -13,7 +13,7 @@ python3 -I "${VIEWER_DIR}/rows_test.py"
 # admits, and its rows drive the real entry against the fake Runtime.
 python3 -I "${REPO_ROOT}/examples/capsule-kit/scripts/check-manifest.py" \
     "${VIEWER_DIR}/core/capsule.json" \
-    "${REPO_ROOT}/elastos/wit/elastos-bus-v1.wit" \
+    "${REPO_ROOT}/elastos/wit/packages-earlier" \
     gba-viewer-core
 cargo test --locked --manifest-path "${VIEWER_DIR}/core/Cargo.toml"
 

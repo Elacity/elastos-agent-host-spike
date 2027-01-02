@@ -26,6 +26,26 @@ pub fn browser_disks(home: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// The folder beside a Home's own that holds one half of the key with which this
+/// Home opens by itself: `<data folder>-opens-by-itself`.
+pub fn key_beside(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut name = home.file_name()?.to_owned();
+    name.push("-opens-by-itself");
+    Some(home.with_file_name(name))
+}
+
+/// The folder in which an earlier Home keeps its signed release, and the two files.
+/// Everybody may read them, and Browser's machine checks its programs against them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const SIGNED_RELEASE: (&str, [&str; 2]) = (
+    "ElastOS/SystemServices/Publisher",
+    ["release-head.json", "release.json"],
+);
+
+/// The folder in which a Home of today keeps them. Browser's machine changes neither place.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const INSTALLED_RELEASE: &str = "installation";
+
 /// Apply the test override before the launcher checks real host capability.
 pub fn check_test_confinement_available() -> Result<(), &'static str> {
     #[cfg(any(test, feature = "test-hooks"))]

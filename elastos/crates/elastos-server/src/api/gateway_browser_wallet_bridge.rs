@@ -4,6 +4,27 @@ use super::*;
 use std::collections::HashSet;
 
 pub(super) const BROWSER_SUPPORTED_EVM_CHAIN_NAMESPACES: &[&str] = &["eip155:20", "eip155:8453"];
+pub(super) const BROWSER_ACCOUNT_ACCESS_TTL_SECS: u64 = 12 * 60 * 60;
+/// How far a clock may have been set back since the site asked. The Engine of
+/// Browser has the same number.
+const BROWSER_ACCOUNT_ACCESS_SET_BACK_SECS: u64 = 60 * 60;
+
+/// Whether the grant that a site asked for has not ended, and is no longer than
+/// one may be. The length counts from the moment of asking in the wallet's own
+/// record, so a request stays readable when the clock is set back a little. A
+/// clock that was days ahead and is right again ends the grant: it would last
+/// for those days too.
+pub(in crate::api::gateway) fn account_access_grant_holds(
+    request: &serde_json::Value,
+    grant_expires_at: u64,
+    now: u64,
+) -> bool {
+    grant_expires_at > now
+        && request["created_at"].as_u64().is_some_and(|asked| {
+            asked <= now.saturating_add(BROWSER_ACCOUNT_ACCESS_SET_BACK_SECS)
+                && grant_expires_at <= asked.saturating_add(BROWSER_ACCOUNT_ACCESS_TTL_SECS)
+        })
+}
 
 pub(in crate::api::gateway) fn is_browser_wallet_intent(intent: Option<&str>) -> bool {
     matches!(
@@ -39,7 +60,11 @@ pub(super) fn browser_transaction_reason(value: &str, data: &str, network: &str)
         "base-mainnet" => "Base",
         _ => "the selected network",
     };
-    format!("Browser asks you to send {what} on {chain}.")
+    format!(
+        say!("server.browser_asks_you_to_send_what_on_chain"),
+        what = what,
+        chain = chain
+    )
 }
 
 /// What a site wants, in one sentence for the list of requests. Inbox shows the
@@ -75,6 +100,7 @@ pub(in crate::api::gateway) fn wallet_request_asks(request: &SystemWalletApprova
         // Home wrote a purchase itself. Else only an amount without an instruction is a payment.
         "transaction_intent" => match (field("data"), field("value")) {
             _ if step == Some("buy") => "payment",
+            _ if step == Some("sell") => "sale",
             _ if step.is_some() => "allowance",
             (Some("0x"), Some(value)) if !value.trim_matches(['0', 'x']).is_empty() => "payment",
             (Some(data), _) if data != "0x" => "instruction",
@@ -447,6 +473,7 @@ mod browser_wallet_bridge_tests {
             created_at: 1,
             expires_at: 2,
             completed_at: None,
+            rejected_at: None,
             approved_at: None,
             transaction_hash: None,
             signed_transaction_hash: None,
@@ -511,6 +538,7 @@ mod browser_wallet_bridge_tests {
             ),
             ("transaction_intent", Some(bought("buy")), "payment"),
             ("transaction_intent", Some(bought("allow")), "allowance"),
+            ("transaction_intent", Some(bought("sell")), "sale"),
             // Another wallet shows it, and Home does not read it here.
             ("transaction_intent", None, "transaction"),
             ("credential", None, "other"),

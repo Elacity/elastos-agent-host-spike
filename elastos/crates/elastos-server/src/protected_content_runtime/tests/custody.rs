@@ -3752,7 +3752,7 @@ async fn public_status_never_lists_roots() {
 #[tokio::test]
 async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    // User decision 2026-11-12 10:26: an unsafe root follows the per-root rule.
+    // An unsafe root follows the per-root rule.
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
@@ -3798,7 +3798,7 @@ async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
 #[tokio::test]
 async fn new_root_reaches_the_running_provider_without_restart() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    // Plan B T2.2 (S2-Q1, user decision 2026-11-12 10:35): the server keeps
+    // Plan B T2.2 (S2-Q1): the server keeps
     // the custody bridge and sends a fresh init; no registry change.
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
@@ -4089,7 +4089,7 @@ async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
     assert!(super::super::custody_root_loaded(&data_dir, &served).await);
 }
 
-/// dkms-reviewer S2-F1: while the provider is Settling (its shutdown did not
+/// S2-F1: while the provider is Settling (its shutdown did not
 /// finish), an interrupted removal with no root left is not reported
 /// complete; the tombstone and node file stay, and a retry once the provider
 /// is out finishes it.
@@ -4155,7 +4155,7 @@ async fn interrupted_removal_is_not_complete_while_the_provider_is_settling() {
     assert!(!tombstone.exists());
 }
 
-/// dkms-reviewer S2-F1: with a custody target this server cannot refresh (no
+/// S2-F1: with a custody target this server cannot refresh (no
 /// remembered bridge) still registered, Settling, an interrupted removal is
 /// not reported complete; once the target is gone a retry finishes it.
 #[cfg(unix)]

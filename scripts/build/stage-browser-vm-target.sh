@@ -285,7 +285,8 @@ cat > "$staging_dir/etc/elastos/browser-vm-target.json" <<JSON
   "display_backend": "${display_backend}",
   "runtime_exit_transport": "${runtime_exit_transport}",
   "control_transport": "vsock_relay",
-  "control_port": 19092
+  "control_port": 19092,
+  "sealed_profile_disk": "dm-crypt/v1"
 }
 JSON
 
@@ -360,16 +361,7 @@ wait_for_runtime_relay_ready() {
   listener_value="$6"
   listener_port="${7:-}"
 
-  for _ in $(seq 1 100); do
-    [ -s "$ready_file" ] && break
-    if ! kill -0 "$relay_pid" 2>/dev/null; then
-      wait "$relay_pid" 2>/dev/null || true
-      relay_start_failure "$label" "$log_file"
-      return 1
-    fi
-    sleep 0.1
-  done
-  if [ ! -s "$ready_file" ]; then
+  if ! start_wait link "$relay_pid" test -s "$ready_file"; then
     kill "$relay_pid" 2>/dev/null || true
     wait "$relay_pid" 2>/dev/null || true
     relay_start_failure "$label" "$log_file"
@@ -427,6 +419,69 @@ dump_browser_logs() {
   done
 }
 
+# A start that failed ends its helpers, keeps the person's disk whole and tells
+# Home which step failed, before the machine goes off.
+end_failed_start() {
+  failed="$(cat /run/elastos/browser-start-failed 2>/dev/null || cat /run/elastos/browser-start-step 2>/dev/null || echo start)"
+  rootfs_mark "start step $failed failed"
+  printf '<2>browser-vm-init: start step %s failed\n' "$failed" >/dev/kmsg 2>/dev/null
+  kill -TERM -1 2>/dev/null
+  sleep 2
+  kill -KILL -1 2>/dev/null
+  sync
+  umount /var/lib/elastos/browser-profile-disk 2>/dev/null
+  [ -n "${ELASTOS_BROWSER_VM_START_TELLS:-}" ] || return 0
+  python3 -S - /run/elastos/browser-start-failed.sock "$failed" <<'PY' &
+import json, socket, sys
+body = json.dumps({"schema": "elastos.browser.selkies-control.error/v1", "error": "Browser start step failed: " + sys.argv[2]}).encode()
+reply = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+server = socket.socket(socket.AF_UNIX)
+server.bind(sys.argv[1])
+server.listen(1)
+while True:
+    client, _ = server.accept()
+    asked = b""
+    while b"\r\n\r\n" not in asked:
+        part = client.recv(65536)
+        if not part:
+            break
+        asked += part
+    head, _, rest = asked.partition(b"\r\n\r\n")
+    size = 0
+    for line in head.split(b"\r\n"):
+        name, _, value = line.partition(b":")
+        if name.lower() == b"content-length":
+            size = int(value)
+    while len(rest) < size:
+        part = client.recv(65536)
+        if not part:
+            break
+        rest += part
+    client.sendall(reply)
+    client.close()
+PY
+  teller=$!
+  start_now
+  tell_until=$((start_up + 10))
+  until [ -S /run/elastos/browser-start-failed.sock ] || ! kill -0 "$teller" 2>/dev/null || [ "$start_up" -ge "$tell_until" ]; do
+    sleep 0.1
+    start_now
+  done
+  ELASTOS_BROWSER_VM_CONTROL_BRIDGE_CONFIG="$(cat <<JSON
+{
+  "schema": "elastos.browser.vm-guest-control-bridge.config/v1",
+  "guest_control_socket_path": "/run/elastos/browser-start-failed.sock",
+  "network_mode": "runtime_net_only",
+  "direct_network": false,
+  "max_sessions": 1,
+  "control_socket_ready_timeout_ms": 10000,
+  "control_request_timeout_ms": 10000,
+  "transport": { "kind": "vsock_listen", "port": ${ELASTOS_BROWSER_VM_CONTROL_BRIDGE_PORT} }
+}
+JSON
+)" busybox timeout 15 /opt/elastos/bin/browser-vm-guest-control-bridge
+}
+
 on_exit() {
   status=$?
   set +e
@@ -435,6 +490,11 @@ on_exit() {
   sync 2>/dev/null || true
   if [ "$status" -ne 0 ]; then
     dump_browser_logs
+  fi
+  if [ "$status" -ne 0 ] && [ "$$" = 1 ] && [ -z "${ELASTOS_BROWSER_VM_CONTROL_BRIDGE_PID:-}" ]; then
+    end_failed_start
+    sync
+    busybox poweroff -f
   fi
   if [ "$status" -ne 0 ] && [ -n "${ELASTOS_BROWSER_VM_CONTROL_BRIDGE_PID:-}" ]; then
     kill "$ELASTOS_BROWSER_VM_CONTROL_BRIDGE_PID" 2>/dev/null || true
@@ -497,6 +557,58 @@ done
 
 mkdir -p /run/elastos /tmp
 chmod 1777 /tmp
+# Each step of the start waits until what it needs answers. One bound holds for
+# the whole start, within the time Home gives the machine.
+cat >/run/elastos/browser-start.sh <<'START'
+start_now() {
+  read -r start_up _ </proc/uptime
+  start_up="${start_up%%.*}"
+}
+start_bound() {
+  start_now
+  echo "$((start_up + 100))" >/run/elastos/browser-start-until
+}
+start_left() {
+  start_now
+  read -r start_until </run/elastos/browser-start-until
+  start_seconds=$((start_until - start_up))
+}
+start_step() {
+  echo "$1" >/run/elastos/browser-start-step
+}
+start_failed() {
+  [ -s /run/elastos/browser-start-failed ] || echo "$1" >/run/elastos/browser-start-failed
+  return 1
+}
+# start_wait STEP PID COMMAND...: until COMMAND succeeds, while PID lives.
+start_wait() {
+  start_name="$1"
+  start_pid="$2"
+  shift 2
+  start_step "$start_name"
+  until "$@"; do
+    start_left
+    if [ "$start_seconds" -le 0 ] || [ -s /run/elastos/browser-start-failed ] || { [ -n "$start_pid" ] && ! kill -0 "$start_pid" 2>/dev/null; }; then
+      "$@" && return 0
+      start_failed "$start_name"
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+# start_ask COMMAND...: one question to a helper, which may take what is left of the start.
+start_ask() {
+  start_left
+  [ "$start_seconds" -gt 0 ] || start_seconds=1
+  busybox timeout -k 1 "$start_seconds" "$@"
+}
+start_probe() {
+  start_ask "$@" 2>/dev/null
+}
+START
+. /run/elastos/browser-start.sh
+start_bound
+start_step link
 rootfs_checkpoint "boot modules loaded"
 
 set_guest_clock_from_cmdline() {
@@ -562,17 +674,16 @@ if [ "$ELASTOS_BROWSER_VM_TRANSPORT" = "private_tcp" ]; then
     exit 127
   fi
   ELASTOS_BROWSER_VM_NET_IFACE=""
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  find_net_iface() {
     for candidate in /sys/class/net/*; do
       candidate="$(basename "$candidate")"
       [ "$candidate" = "lo" ] && continue
       ELASTOS_BROWSER_VM_NET_IFACE="$candidate"
-      break
+      return 0
     done
-    [ -n "$ELASTOS_BROWSER_VM_NET_IFACE" ] && break
-    sleep 0.1
-  done
-  [ -n "$ELASTOS_BROWSER_VM_NET_IFACE" ] || {
+    return 1
+  }
+  start_wait link "" find_net_iface || {
     echo "browser-vm-init: private_tcp requires a guest network interface" >&2
     exit 1
   }
@@ -622,21 +733,23 @@ JSON
     /opt/elastos/bin/browser-vm-runtime-relay \
     >/run/elastos/browser-vm-bootstrap-relay.ready 2>/var/log/elastos/browser-vm-bootstrap-relay.log &
   ELASTOS_BROWSER_VM_BOOTSTRAP_RELAY_PID="$!"
-  for _ in $(seq 1 100); do
-    [ -S "$ELASTOS_BROWSER_VM_BOOTSTRAP_SOCKET" ] && break
-    sleep 0.1
-  done
-  [ -S "$ELASTOS_BROWSER_VM_BOOTSTRAP_SOCKET" ] || {
+  bootstrap_relay_ready() {
+    [ -S "$ELASTOS_BROWSER_VM_BOOTSTRAP_SOCKET" ] && [ -s /run/elastos/browser-vm-bootstrap-relay.ready ]
+  }
+  start_wait link "$ELASTOS_BROWSER_VM_BOOTSTRAP_RELAY_PID" bootstrap_relay_ready || {
     echo "browser-vm-init: VZ transport bootstrap relay did not start" >&2
     exit 1
   }
   rootfs_mark "VZ bootstrap helper starting at $(date -u +%FT%TZ)"
   rootfs_mark "VZ bootstrap entropy_bits=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || true) rng=$(cat /sys/class/misc/hw_random/rng_current 2>/dev/null || true)"
-  ELASTOS_BROWSER_VM_VZ_TRANSPORT_BOOTSTRAP_CONFIG='{"schema":"elastos.browser.vz-transport-bootstrap.config/v1","relay_socket_path":"/run/elastos/browser-vz-transport-bootstrap.sock","authority_path":"/run/elastos/browser-vz-transport-authority.json","ice_servers_path":"/run/elastos/browser-ice-servers.json"}' \
+  ELASTOS_BROWSER_VM_VZ_TRANSPORT_BOOTSTRAP_CONFIG='{"schema":"elastos.browser.vz-transport-bootstrap.config/v1","relay_socket_path":"/run/elastos/browser-vz-transport-bootstrap.sock","authority_path":"/run/elastos/browser-vz-transport-authority.json","ice_servers_path":"/run/elastos/browser-ice-servers.json","profile_key_path":"/run/elastos/browser-profile-disk.key"}' \
     /opt/elastos/bin/node /opt/elastos/bin/browser-vm-vz-transport-bootstrap.mjs
   rootfs_mark "VZ bootstrap helper exited at $(date -u +%FT%TZ)"
   rootfs_mark "VZ bootstrap entropy_bits=$(cat /proc/sys/kernel/random/entropy_avail 2>/dev/null || true) rng=$(cat /sys/class/misc/hw_random/rng_current 2>/dev/null || true)"
   wait "$ELASTOS_BROWSER_VM_BOOTSTRAP_RELAY_PID"
+  # Home waits for the page from here on.
+  start_bound
+  ELASTOS_BROWSER_VM_START_TELLS=1
   read_vz_authority_field() {
     /opt/elastos/bin/node -e '
       const fs = require("fs");
@@ -781,15 +894,38 @@ rootfs_checkpoint "browser stack started"
 ) >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-selkies-control.log" 2>&1 &
 echo "$!" >/run/elastos/browser-selkies-control.pid
 
-for _ in $(seq 1 100); do
-  [ -S "$ELASTOS_BROWSER_VM_CONTROL_SOCKET" ] && break
-  sleep 0.1
-done
-[ -S "$ELASTOS_BROWSER_VM_CONTROL_SOCKET" ] || {
+# The pages, the picture and their control each answer before Home may ask.
+# http_answers PORT PATH [ALSO]: a 2xx answer, or ALSO.
+http_answers() {
+  seen="$(start_ask busybox wget -S -Y off -O /dev/null "http://127.0.0.1:$1$2" 2>&1 || true)"
+  case "$seen" in
+    *"HTTP/1."[01]" 2"[0-9][0-9]*) return 0 ;;
+    *"HTTP/1."[01]" ${3:-none} "*) return 0 ;;
+  esac
+  return 1
+}
+control_answers() {
+  [ -S "$ELASTOS_BROWSER_VM_CONTROL_SOCKET" ] &&
+    grep -q 'elastos.browser.selkies-control.ready/v1' "$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-selkies-control.log" &&
+    start_probe python3 -S -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall(b"GET /status HTTP/1.0\r\n\r\n")
+sys.exit(0 if s.recv(64)[9:11] == b"20" else 1)
+' "$ELASTOS_BROWSER_VM_CONTROL_SOCKET"
+}
+read -r pages_pid pages_port </run/elastos/browser-pages.pid
+read -r picture_pid picture_port </run/elastos/browser-picture.pid
+if ! {
+  start_wait pages "$pages_pid" http_answers "$pages_port" /json/version &&
+    start_wait picture "$picture_pid" http_answers "$picture_port" /health 401 &&
+    start_wait control "$(cat /run/elastos/browser-selkies-control.pid)" control_answers
+}; then
   echo "browser-vm-init: Browser control socket did not start" >&2
   dump_browser_logs
   exit 1
-}
+fi
 rootfs_checkpoint "browser control socket present"
 
 if [ "$ELASTOS_BROWSER_VM_TRANSPORT" = "private_tcp" ]; then
@@ -874,6 +1010,8 @@ trap on_selkies_exit EXIT
 selkies_checkpoint "startup entered"
 
 mkdir -p /run/elastos /var/lib/elastos/browser-profiles /tmp
+. /run/elastos/browser-start.sh
+start_step profile
 
 : "${DISPLAY:=:40}"
 : "${ELASTOS_BROWSER_VM_WIDTH:=1280}"
@@ -918,26 +1056,57 @@ cmdline_value() {
 profile_key="$(cmdline_value elastos.browser_profile || true)"
 profile_disk_policy="$(cmdline_value elastos.browser_profile_disk || true)"
 profile_disk_initialize="$(cmdline_value elastos.browser_profile_initialize || true)"
+# A Home with a passphrase gives this machine the key of the person's disk, on
+# the private line that also brings its one-time password. The disk says itself
+# that it is sealed: its first MiB holds no key, only a mark at byte 4096. The
+# key is on no command line, and this copy goes as soon as the kernel has it.
+open_sealed_profile_disk() {
+  raw="$1"
+  key_file="/run/elastos/browser-profile-disk.key"
+  name="elastos-browser-profile"
+  mark="$(dd if="$raw" bs=1 skip=4096 count=33 2>/dev/null | tr -d '\000')"
+  if [ "$mark" != "ELASTOS_BROWSER_PROFILE_SEALED_V1" ]; then
+    if [ -e "$key_file" ]; then
+      rm -f "$key_file"
+      echo "browser-vm-selkies-start: Home sent a key for a Browser profile disk that is not sealed; disk preserved" >&2
+      exit 1
+    fi
+    disk="$raw"
+    return 0
+  fi
+  if [ ! -s "$key_file" ]; then
+    echo "browser-vm-selkies-start: the Browser profile disk is under the lock of Home and no key came; disk preserved" >&2
+    exit 1
+  fi
+  modprobe dm-crypt 2>/dev/null || true
+  sectors="$(blockdev --getsz "$raw")"
+  if ! printf '0 %s crypt aes-xts-plain64 %s 0 %s 2048\n' "$((sectors - 2048))" "$(cat "$key_file")" "$raw" |
+    dmsetup create --noudevsync "$name"; then
+    rm -f "$key_file"
+    echo "browser-vm-selkies-start: the sealed Browser profile disk did not open; disk preserved" >&2
+    exit 1
+  fi
+  rm -f "$key_file"
+  dmsetup mknodes "$name" 2>/dev/null || true
+  disk="/dev/mapper/$name"
+}
 mount_browser_profile_disk() {
   key="$1"
-  disk="/dev/vdb"
+  raw_disk="/dev/vdb"
   mount_dir="/var/lib/elastos/browser-profile-disk"
-  for _ in $(seq 1 100); do
-    [ -b "$disk" ] && break
-    sleep 0.1
-  done
-  if [ ! -b "$disk" ]; then
-    echo "browser-vm-selkies-start: principal-owned Browser profile disk is required but $disk is missing" >&2
+  if ! start_wait profile "" [ -b "$raw_disk" ]; then
+    echo "browser-vm-selkies-start: principal-owned Browser profile disk is required but $raw_disk is missing" >&2
     exit 1
   fi
   mkdir -p "$mount_dir"
   if ! grep -qs " $mount_dir " /proc/mounts 2>/dev/null; then
+    open_sealed_profile_disk "$raw_disk"
     if ! mount -t ext4 -o rw,noatime "$disk" "$mount_dir" 2>/dev/null; then
       # Only the host's exclusively created disk has this one-use marker.
       # A mount failure or absent filesystem signature cannot authorize format.
       marker="ELASTOS_BROWSER_PROFILE_NEW_V1:$key"
       if [ "$profile_disk_initialize" != "new" ] ||
-         [ "$(dd if="$disk" bs=1 count="${#marker}" 2>/dev/null)" != "$marker" ]; then
+         [ "$(dd if="$raw_disk" bs=1 count="${#marker}" 2>/dev/null)" != "$marker" ]; then
         echo "browser-vm-selkies-start: Browser profile mount failed; existing disk preserved; profile recovery is required" >&2
         exit 1
       fi
@@ -947,7 +1116,7 @@ mount_browser_profile_disk() {
       }
       # Consume and flush the intent before format, including failed format.
       # Reusing these boot arguments must never reformat an initialized disk.
-      dd if=/dev/zero of="$disk" bs=1 count="${#marker}" conv=notrunc 2>/dev/null || exit 1
+      dd if=/dev/zero of="$raw_disk" bs=1 count="${#marker}" conv=notrunc 2>/dev/null || exit 1
       sync || exit 1
       mke2fs -q -t ext4 -F "$disk"
       mount -t ext4 -o rw,noatime "$disk" "$mount_dir"
@@ -973,6 +1142,7 @@ case "$profile_key" in
     ;;
 esac
 selkies_checkpoint "profile initialized"
+start_step display
 
 display_width="$(cmdline_value elastos.browser_width || true)"
 display_height="$(cmdline_value elastos.browser_height || true)"
@@ -1094,50 +1264,36 @@ start_browser_audio_stack() {
   export ELASTOS_BROWSER_VM_PIPEWIRE_PULSE_LOG="$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-pulse.log"
   export ELASTOS_BROWSER_VM_PIPEWIRE_DUMP_LOG="$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-dump.log"
   export ELASTOS_BROWSER_VM_PIPEWIRE_SUMMARY_LOG="$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-summary.log"
+  start_step sound
   dbus-run-session -- sh -c '
     set -u
+    . /run/elastos/browser-start.sh
+    pipewire_answers() { start_probe pw-cli info 0 >/dev/null; }
+    wireplumber_answers() { start_probe pw-cli ls Client | grep "WirePlumber" >/dev/null; }
     pipewire >"$ELASTOS_BROWSER_VM_PIPEWIRE_LOG" 2>&1 &
-    pipewire_pid=$!
-    for _ in $(seq 1 120); do
-      pw-cli info 0 >/dev/null 2>&1 && break
-      kill -0 "$pipewire_pid" 2>/dev/null || exit 1
-      sleep 0.1
-    done
-    pw-cli info 0 >/dev/null 2>&1 || exit 1
+    start_wait sound "$!" pipewire_answers || exit 1
 
     wireplumber >"$ELASTOS_BROWSER_VM_WIREPLUMBER_LOG" 2>&1 &
-    wireplumber_pid=$!
-    for _ in $(seq 1 120); do
-      pw-cli ls Client 2>/dev/null | grep "WirePlumber" >/dev/null && break
-      kill -0 "$wireplumber_pid" 2>/dev/null || exit 1
-      sleep 0.1
-    done
-    pw-cli ls Client 2>/dev/null | grep "WirePlumber" >/dev/null || exit 1
+    start_wait sound "$!" wireplumber_answers || exit 1
 
     pipewire-pulse >"$ELASTOS_BROWSER_VM_PIPEWIRE_PULSE_LOG" 2>&1 &
     wait
   ' >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-audio-session.log" 2>&1 &
+  audio_pid=$!
 
-  for _ in $(seq 1 120); do
-    [ -S "$PULSE_RUNTIME_PATH/native" ] && break
-    sleep 0.1
-  done
-  if [ ! -S "$PULSE_RUNTIME_PATH/native" ]; then
+  if ! start_wait sound "$audio_pid" [ -S "$PULSE_RUNTIME_PATH/native" ]; then
     echo "browser-vm-selkies-start: Pulse-compatible Browser audio socket did not start" >&2
     exit 1
   fi
 
   : >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-null-sink.log"
-  for _ in $(seq 1 80); do
-    if pw-cli ls Node 2>/dev/null | grep 'auto_null' >/dev/null; then
-      return 0
-    fi
-    {
-      echo "waiting for pipewire-pulse module-always-sink auto_null"
-      pw-cli ls Node 2>&1 || true
-    } >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-null-sink.log"
-    sleep 0.25
-  done
+  sound_sink_answers() {
+    start_probe pw-cli ls Node >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-null-sink.log" || true
+    grep 'auto_null' "$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-pipewire-null-sink.log" >/dev/null
+  }
+  if start_wait sound "$audio_pid" sound_sink_answers; then
+    return 0
+  fi
   echo "browser-vm-selkies-start: Browser Pulse monitor source did not become available" >&2
   exit 1
 }
@@ -1218,17 +1374,24 @@ Xvfb "$DISPLAY" -screen 0 "3840x2160x24" \
   +extension RENDER +extension MIT-SHM +extension XFIXES +extension XTEST \
   -nolisten tcp -ac -noreset >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-xvfb.log" 2>&1 &
 
-for _ in $(seq 1 100); do
-  [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] && break
-  sleep 0.1
-done
-[ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] || {
+display_answers() {
+  [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] && start_probe xrandr --current >/dev/null
+}
+start_wait display "$!" display_answers || {
   echo "browser-vm-selkies-start: Xvfb did not create display socket" >&2
   exit 1
 }
 /opt/elastos/bin/node --input-type=module - "$ELASTOS_BROWSER_VM_WIDTH" "$ELASTOS_BROWSER_VM_HEIGHT" <<'BROWSER_INITIAL_GEOMETRY'
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { applyBrowserDisplayMode } from "/opt/elastos/bin/browser-selkies-control-service.mjs";
-await applyBrowserDisplayMode(Number(process.argv[2]), Number(process.argv[3]));
+const until = Number(readFileSync("/run/elastos/browser-start-until", "utf8"));
+const left = () => Math.max(1, Math.round((until - parseFloat(readFileSync("/proc/uptime", "utf8"))) * 1000));
+const run = (program, args) => new Promise((resolve, reject) => {
+  execFile(program, args, { encoding: "utf8", timeout: left(), maxBuffer: 32768, killSignal: "SIGKILL" },
+    (error, stdout) => (error ? reject(error) : resolve(stdout)));
+});
+await applyBrowserDisplayMode(Number(process.argv[2]), Number(process.argv[3]), run);
 BROWSER_INITIAL_GEOMETRY
 selkies_checkpoint "xvfb ready"
 selkies_checkpoint "starting audio"
@@ -1237,6 +1400,7 @@ dump_browser_audio_graph
 selkies_checkpoint "audio ready"
 
 selkies_checkpoint "starting native proxy"
+start_step pages
 ELASTOS_BROWSER_NATIVE_PROXY_ENGINE_CONFIG="$(cat <<JSON
 {
   "schema": "elastos.browser.native-proxy-engine.config/v1",
@@ -1278,11 +1442,18 @@ ELASTOS_BROWSER_ENGINE_URL="about:blank" \
 ELASTOS_BROWSER_ENGINE_STREAM_ID="stream:browser-vm-init" \
   /opt/elastos/bin/browser-native-proxy-engine >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-native-proxy.log" 2>"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-chromium.log" &
 
+pages_pid=$!
+echo "$pages_pid $ELASTOS_BROWSER_VM_CDP_PORT" >/run/elastos/browser-pages.pid
 ELASTOS_BROWSER_NATIVE_PROXY_URL="$(
-  /opt/elastos/bin/node - "$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-native-proxy.log" <<'NODE'
+  /opt/elastos/bin/node - "$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-native-proxy.log" "$pages_pid" <<'NODE'
 const fs = require("node:fs");
 const logPath = process.argv[2];
-const deadline = Date.now() + 30000;
+const proxyPid = Number(process.argv[3]);
+const until = Number(fs.readFileSync("/run/elastos/browser-start-until", "utf8"));
+const going = () => {
+  try { process.kill(proxyPid, 0); } catch { return false; }
+  return parseFloat(fs.readFileSync("/proc/uptime", "utf8")) < until;
+};
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function readyProxyUrl() {
   let text = "";
@@ -1307,12 +1478,14 @@ function readyProxyUrl() {
   return "";
 }
 (async () => {
-  while (Date.now() < deadline) {
+  for (;;) {
+    const waiting = going();
     const proxyUrl = readyProxyUrl();
     if (proxyUrl) {
       process.stdout.write(proxyUrl);
       return;
     }
+    if (!waiting) break;
     await sleep(100);
   }
   throw new Error(`timed out waiting for native proxy ready event in ${logPath}`);
@@ -1321,7 +1494,7 @@ function readyProxyUrl() {
   process.exit(1);
 });
 NODE
-)"
+)" || start_failed pages
 export ELASTOS_BROWSER_NATIVE_PROXY_URL
 selkies_checkpoint "native proxy ready"
 
@@ -2084,6 +2257,7 @@ fi
 selkies_checkpoint "media relay network initialized"
 
 selkies_checkpoint "starting selkies service"
+start_step picture
 "$@" \
   --addr=127.0.0.1 \
   --port="$ELASTOS_BROWSER_VM_SELKIES_PORT" \
@@ -2106,36 +2280,12 @@ selkies_checkpoint "starting selkies service"
   --audio_channels="$ELASTOS_BROWSER_VM_SELKIES_AUDIO_CHANNELS" >"$ELASTOS_BROWSER_VM_LOG_DIR/browser-vm-selkies.log" 2>&1 &
 selkies_checkpoint "selkies service started"
 
-/opt/elastos/bin/node - "$ELASTOS_BROWSER_VM_CDP_PORT" "$ELASTOS_BROWSER_VM_SELKIES_PORT" <<'NODE' &
-const http = require("node:http");
-const [cdpPort, selkiesPort] = process.argv.slice(2);
-function waitHttp(port, path, accepted) {
-  const deadline = Date.now() + 60000;
-  return new Promise((resolve, reject) => {
-    const tick = () => {
-      if (Date.now() > deadline) {
-        reject(new Error(`timed out waiting for 127.0.0.1:${port}${path}`));
-        return;
-      }
-      const req = http.request({ host: "127.0.0.1", port, path, method: "GET", timeout: 1000 }, (res) => {
-        res.resume();
-        res.on("end", () => accepted(res.statusCode || 0) ? resolve() : setTimeout(tick, 250));
-      });
-      req.on("timeout", () => req.destroy());
-      req.on("error", () => setTimeout(tick, 250));
-      req.end();
-    };
-    tick();
-  });
-}
-(async () => {
-  await waitHttp(cdpPort, "/json/version", (status) => status >= 200 && status < 300);
-  await waitHttp(selkiesPort, "/health", (status) => status === 200 || status === 401);
-})().catch((error) => {
-  console.error(error && error.message ? error.message : String(error));
-  process.exit(1);
-});
-NODE
+echo "$! $ELASTOS_BROWSER_VM_SELKIES_PORT" >/run/elastos/browser-picture.pid
+
+# The picture's offer may take what is left of the start.
+start_left
+picture_wait_ms=$((start_seconds * 1000))
+[ "$picture_wait_ms" -ge 20000 ] || picture_wait_ms=20000
 
 cat > /run/elastos/browser-selkies-control.json <<JSON
 {
@@ -2143,8 +2293,8 @@ cat > /run/elastos/browser-selkies-control.json <<JSON
   "control_socket_path": "${ELASTOS_BROWSER_VM_CONTROL_SOCKET}",
   "replace_existing_socket": true,
   "stack_ready_timeout_ms": 60000,
-  "connect_timeout_ms": 20000,
-  "signal_timeout_ms": 20000,
+  "connect_timeout_ms": ${picture_wait_ms},
+  "signal_timeout_ms": ${picture_wait_ms},
   "selkies_ws_url": "ws://127.0.0.1:${ELASTOS_BROWSER_VM_SELKIES_PORT}/ws",
   "runtime_fetch_proxy_url": "${ELASTOS_BROWSER_NATIVE_PROXY_URL}",
   "browser_control": {

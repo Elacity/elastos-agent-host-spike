@@ -1,4 +1,5 @@
 // Runtime owns connector IDs. Short names are local view keys only.
+import "./words-client.js";
 const choiceKey='elastos.signin.choice.v1';
 const choices=['passkey','metamask','unisat','walletconnect'];
 export const walletConnectorId=kind=>['metamask','unisat','walletconnect'].includes(kind)?`wallet-${kind}`:kind;
@@ -29,5 +30,5 @@ export function availableSigninOptions(connectors,{providers=[],unisatAvailable=
   const enabled=['metamask','unisat','walletconnect'].filter(connector=>connectors.includes(connector)&&(
     connector==='walletconnect'?walletconnectAvailable:connector==='unisat'?unisatAvailable:providers.length>0
   ));
-  return enabled.flatMap(connector=>connector==='metamask'?providers.filter(p=>typeof p.rdns==='string'&&validChoice(`metamask:${p.rdns}`)).map(p=>({connector,chooseConnector:true,providerId:p.rdns,displayName:typeof p.name==='string'?p.name.slice(0,80):'Browser wallet'})):[{connector,chooseConnector:true}]);
+  return enabled.flatMap(connector=>connector==='metamask'?providers.filter(p=>typeof p.rdns==='string'&&validChoice(`metamask:${p.rdns}`)).map(p=>({connector,chooseConnector:true,providerId:p.rdns,displayName:typeof p.name==='string'?p.name.slice(0,80):say("home.browser_wallet")})):[{connector,chooseConnector:true}]);
 }

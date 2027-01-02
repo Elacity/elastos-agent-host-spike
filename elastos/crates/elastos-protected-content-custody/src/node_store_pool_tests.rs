@@ -56,7 +56,6 @@ fn record(envelope: &CustodyEnvelopeV1) -> CustodyNodeProvisioningRecordV1 {
 fn item_kid(test: &PoolReleaseTestV1) -> ContentAccessIdV1 {
     test.fixture
         .authenticated()
-        .statement()
         .policy_body()
         .content_access_id()
 }
@@ -1003,4 +1002,137 @@ fn handoff_wrong_recipient_expiry_and_slot_conflict_preserve_store() {
         )
         .unwrap();
     assert_eq!(loaded.receipt(), first.provisioned().receipt());
+}
+
+#[test]
+fn direct_release_matches_rc5_bytes_and_binds_its_recipient() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use elastos_protected_content_contracts::test_fixtures::{rc5, recipient_identity};
+    use elastos_protected_content_contracts::{
+        LocalPlaybackRecipientV1, ProtectionExecutionPolicyV1, RuntimeIssuerPolicyV1,
+        RuntimeReleaseOperationAnyV1, RuntimeReleaseOperationStatementV2Direct,
+        RuntimeReleaseOperationV2DirectFields, SignedRuntimeReleaseOperationV2Direct,
+        TerminalReceiptIssuerKey,
+    };
+
+    let now = rc5::NOW + 6;
+    let issuer = runtime_issuer(rc5::RUNTIME_SEED);
+    let share = rc5::share();
+    assert_eq!(share.canonical_bytes().unwrap(), rc5::SHARE);
+    share.verify_signature().unwrap();
+    assert_eq!(
+        share.execution_policy(),
+        ProtectionExecutionPolicyV1::LocalProviderV1
+    );
+
+    let signed = rc5::operation();
+    let any = RuntimeReleaseOperationAnyV1::from_canonical_bytes(rc5::OPERATION).unwrap();
+    assert_eq!(any, RuntimeReleaseOperationAnyV1::V2Direct(signed.clone()));
+    assert_eq!(any.canonical_bytes().unwrap(), rc5::OPERATION);
+    let operation = signed
+        .verify(RuntimeIssuerPolicyV1::Expected(issuer), now)
+        .unwrap();
+    assert_eq!(operation.delivery_key(), None);
+    assert!(signed
+        .verify(RuntimeIssuerPolicyV1::Expected(runtime_issuer(0x45)), now)
+        .is_err());
+    assert!(signed
+        .verify(
+            RuntimeIssuerPolicyV1::Expected(issuer),
+            operation.expires_at()
+        )
+        .is_err());
+
+    let statement = signed.statement();
+    let recipient = statement.recipient();
+    let fields = |recipient: LocalPlaybackRecipientV1| RuntimeReleaseOperationV2DirectFields {
+        runtime_operation_issuer: statement.runtime_operation_issuer(),
+        rights_request: statement.rights_request().clone(),
+        recipient,
+        policy_body: statement.policy_body().clone(),
+        evidence_request: statement.evidence_request().clone(),
+        pool_descriptor: statement.pool_descriptor().clone(),
+        audit_request_id: statement.audit_request_id(),
+        issued_at: statement.issued_at(),
+        expires_at: statement.expires_at(),
+    };
+    // This code writes the same bytes.
+    let rebuilt = RuntimeReleaseOperationStatementV2Direct::new(fields(recipient.clone())).unwrap();
+    let signature = signing_key(rc5::RUNTIME_SEED)
+        .sign(&rebuilt.canonical_bytes().unwrap())
+        .to_bytes()
+        .to_vec();
+    let rebuilt = SignedRuntimeReleaseOperationV2Direct::new(rebuilt, signature).unwrap();
+    assert_eq!(rebuilt.canonical_bytes().unwrap(), rc5::OPERATION);
+    // The wallet signed for this one recipient.
+    let other = recipient_identity(crate::test_support::xwing_public_key_from_seed, 0x72);
+    let other_key = elastos_protected_content_contracts::test_fixtures::recipient_public_key(
+        crate::test_support::xwing_public_key_from_seed,
+        0x72,
+    );
+    let other = LocalPlaybackRecipientV1::new(other_key, other, recipient.isolation_tier(), vec![])
+        .unwrap();
+    assert!(RuntimeReleaseOperationStatementV2Direct::new(fields(other)).is_err());
+
+    // The share store of the candidate releases for this operation.
+    let temp = temp_root();
+    let root = temp.path().join("shares");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let entry = root.join(rc5::NODE_1_SLOT);
+    std::fs::write(&entry, rc5::NODE_1_ENTRY).unwrap();
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let secret = pool_node_custody_secret(1);
+    let kept = store(temp.path())
+        .load_node_share(share.key_envelope(), issuer, &secret)
+        .unwrap();
+    let decision = signed_node_rights_decision(&operation, 1, RightsDecisionV1::Allowed, rc5::NOW);
+    let key = signing_key(1);
+    let release = |node_share, name: &str| {
+        DurableReplayClaimStoreV1::new(node_public_key(1), temp.path().join(name))
+            .claim_or_replay_pool_contributions_at(
+                operation.clone(),
+                &decision,
+                crate::PoolContributionKeysV1 {
+                    node_share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                },
+                now,
+            )
+    };
+    let released = release(kept.node_share(), "replay").unwrap();
+    let [released] = released.as_slice() else {
+        panic!("one recipient");
+    };
+    let sealed = released.statement().recipient_sealed_contribution();
+    assert_eq!(sealed.recipient(), recipient.identity());
+    let served = kept
+        .node_share()
+        .clone()
+        .with_execution_policy(ProtectionExecutionPolicyV1::PoolServedV2);
+    assert!(matches!(
+        release(&served, "served"),
+        Err(CustodyError::BindingMismatch("execution_policy"))
+    ));
+
+    let node_set = kept.node_share().node_set().unwrap();
+    let contributions = rc5::contributions();
+    let verified: Vec<_> = contributions
+        .iter()
+        .map(|contribution| {
+            operation
+                .verify_node_contribution(contribution, &node_set, recipient.identity(), now)
+                .unwrap()
+        })
+        .collect();
+    operation
+        .verify_terminal_receipt(
+            &rc5::receipt(),
+            &verified,
+            TerminalReceiptIssuerKey::new(*issuer.as_bytes()).unwrap(),
+            now,
+        )
+        .unwrap();
 }

@@ -9,7 +9,7 @@ test("n5_permission_entry_all_states: Inbox existing routes", async t => {
   for (const status of ["requested", "granted", "refused", "revoked", "expired", "cleanup"]) await t.test(status, async t => {
     const r = await runtimeView(t, "inbox", { entries: [permissionEntry(status)], permission: status });
     const labels = await r.frame.locator("#entry-detail button").allTextContents();
-    assert.deepEqual(labels, status === "requested" ? ["Don't allow", "Allow"] : status === "granted" ? ["Turn off internet access"] : status === "cleanup" ? ["Finish disconnecting"] : ["Allow"]);
+    assert.deepEqual(labels, status === "requested" ? ["Don't allow", "Allow"] : status === "granted" ? ["Turn off web access"] : status === "cleanup" ? ["Finish disconnecting"] : ["Allow"]);
     await r.capture(`inbox-internet-${({requested:"asked",granted:"allowed",revoked:"off",cleanup:"clearing"})[status] || status}-light-window.png`);
     assert.deepEqual(r.errors, []);
   });
@@ -19,7 +19,7 @@ test("n5_allow_after_refusal_off_expiry: current question and proof", async t =>
   for (const permission of ["refused", "revoked", "expired"]) await t.test(permission, async t => {
     const r = await runtimeView(t, "inbox", { permission, entries: [permissionEntry(permission)] });
     await r.frame.getByRole("button", { name: "Allow", exact: true }).click();
-    await r.frame.getByRole("button", { name: "Turn off internet access", exact: true }).waitFor();
+    await r.frame.getByRole("button", { name: "Turn off web access", exact: true }).waitFor();
     assert.deepEqual(r.calls.filter(c => c.path.endsWith("/internet") && c.method === "POST").map(c => c.input), [{ action: "request" }]);
     assert.deepEqual(r.calls.find(c => c.path.endsWith("/actions")).input, { action_id: "walletconnect-internet-allow:consent:new", step_up_token: "fixture-proof" });
     assert.equal(r.state.permission, "granted");
@@ -90,26 +90,6 @@ test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
     if (failedRefresh) await r.capture(`wallet-activity-${outcome}-${failedRefresh}-light-window.png`);
     assert.deepEqual(r.errors, []);
   });
-});
-
-test("n3_wallet_badge_counts_review_requests: real GUI module", async t => {
-  const r = await runtimeView(t, "wallet");
-  const count = await r.page.evaluate(async () => {
-    document.body.innerHTML = '<button id="toolbar-wallet"></button><aside id="wallet-rail" hidden><iframe id="wallet-rail-frame"></iframe></aside>';
-    const rail = await import("/apps/home-gui/shell-wallet-rail.js");
-    rail.bindWalletRail();
-    const entry = (action, kind = "wallet_approval_request") => ({ kind, action_ref: { action_id: action } });
-    rail.syncWalletRailAvailability({ targets: [{ target: "wallet", title: "Wallet" }], notifications: { entries: [
-      entry("wallet-approve-request:a"), entry("wallet-approve-request:a"), entry("wallet-review-request:a"),
-      entry("wallet-review-request:b"), entry("wallet-review-request:account-access"),
-      entry("wallet-review-request:"), entry("wallet-review-request:other", "contact_request"), entry("unrelated:c"),
-    ] } });
-    const value = document.querySelector(".toolbar-wallet-count")?.textContent;
-    rail.retireWalletRail();
-    return value;
-  });
-  assert.equal(count, "3");
-  assert.deepEqual(r.errors, []);
 });
 
 test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", async t => {
@@ -223,7 +203,7 @@ test("n5_cleanup_blocks_allow_until_complete: Inbox cases", async t => {
   for (const initial of ["cleanup", "granted"]) await t.test(initial === "cleanup" ? "already pending cleanup" : "failure after granted Turn Off", async t => {
     const r = await runtimeView(t, "inbox", { permission:initial, cleanupFailure:true, entries:[permissionEntry(initial)],
       accounts:[{ account_id:"account:kept" }] });
-    await r.frame.getByRole("button", { name:initial === "cleanup" ? "Finish disconnecting" : "Turn off internet access", exact:true }).click();
+    await r.frame.getByRole("button", { name:initial === "cleanup" ? "Finish disconnecting" : "Turn off web access", exact:true }).click();
     await r.frame.locator('dialog[open] button[value="off"]').click();
     await r.frame.locator("#status-text").filter({ hasText:"cleanup could not finish" }).waitFor();
     assert.equal(await r.frame.locator("#status-text").textContent(), "cleanup could not finish", "Runtime failures are plain text");

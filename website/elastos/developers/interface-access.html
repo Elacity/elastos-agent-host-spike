@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>The proof of a paid item | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html" aria-current="page">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>The proof of a paid item</h1>
+
+<p><code>elastos:access@0.1.0</code>. A paid app can ask Home, while it runs, whether its person still holds the item. Home opens such an app only for somebody who holds it, so most apps never need this. <a href="paid.html">Sell an app</a> shows the whole way.</p>
+<p>Every new project has the file in <code>wit/access-0.1</code>. Only an app that names a paid item in <code>access</code> may name the package in <code>wit_interfaces</code>. Home refuses any other.</p>
+<figure class="from"><pre tabindex="0"><code>wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2", "wit/access-0.1"],
+    inline: "package my:members; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; import elastos:access/proof@0.1.0; }",
+    world: "my:members/app",
+    generate_all,
+});</code></pre></figure>
+<h2 id="proofholder"><a href="#proofholder">proof.holder</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>holder: func() -&gt; string;</code></pre></figure>
+<p>A name for the person of this start, good only for this app and this start. It does not say who the person is. Every proof has to carry the same one.</p>
+<h2 id="proofcheck"><a href="#proofcheck">proof.check</a></h2>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>check: async func(nonce: list&lt;u8&gt;) -&gt; result&lt;access-proof, access-error&gt;;</code></pre></figure>
+<p>Home looks at the chain again and signs what it found, together with the bytes of your question.</p>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>record access-proof {
+  item-id: string,
+  holder: string,
+  block: u64,
+  session: string,
+  nonce: list&lt;u8&gt;,
+  expires-at: u64,
+  checked-at: u64,
+  signer-did: string,
+  signature: list&lt;u8&gt;,
+}</code></pre></figure>
+<figure class="from"><pre tabindex="0"><code>/// Home looks at the chain again and signs what it found, over bytes that only this question has.
+async fn ask_again() -&gt; String {
+    let question = elastos::core::random::fill(32);
+    match check(question.clone()).await {
+        // A value good only for this app and this start. It does not say who the person is.
+        Ok(proof) if proof.nonce == question &amp;&amp; proof.holder == holder() =&gt; {
+            format!("Still yours, as of block {}.", proof.block)
+        }
+        Ok(_) =&gt; "This answer belongs to another question.".into(),
+        Err(AccessError::Denied(why)) =&gt; format!("No longer yours: {why}"),
+        Err(AccessError::Invalid(why)) =&gt; format!("The question was wrong: {why}"),
+        Err(AccessError::Unavailable(why)) =&gt; format!("Nobody can tell now: {why}"),
+    }
+}</code></pre></figure>
+<ul><li><code>nonce</code> in the question has 16 to 64 bytes. Take new random ones each time, and compare them with the answer.</li><li><code>expires-at</code> is one minute after <code>checked-at</code>. Both are seconds since 1970, so this is also where an app learns the time.</li><li><code>signer-did</code> is this Home, <code>block</code> the state of the chain that Home looked at, and <code>item-id</code> the item as chain, contract and number.</li><li>The example believes its Home and does not look at <code>signature</code>. The app library checks it for you: <code>export_paid_app!</code> asks at each start and shows nothing before the yes. <a href="paid.html">Sell an app</a> says how.</li><li>The example believes its Home. An app that hands the proof to somebody else has to check <code>signature</code> there.</li><li>An app that does not want to believe its Home names three to seven other nodes in <code>access.witnesses</code> of its manifest. Then every <code>check</code> with the same <code>nonce</code> brings the answer of another node, signed by it, and the app counts them: more than half have to say yes. Home asks the person's wallet for its agreement once.</li></ul>
+<figure class="from"><figcaption>The interface</figcaption><pre tabindex="0"><code>variant access-error {
+  denied(string),
+  invalid(string),
+  unavailable(string),
+}</code></pre></figure>
+<div class="table" tabindex="0"><table><thead><tr><th scope="col">Case</th><th scope="col">What it means</th></tr></thead><tbody>
+<tr><td><code>denied</code></td><td>The person no longer holds the item.</td></tr>
+<tr><td><code>invalid</code></td><td>The question has a wrong length, or the app is not a paid one.</td></tr>
+<tr><td><code>unavailable</code></td><td>The chain did not answer. This is neither a yes nor a no.</td></tr>
+</tbody></table></div>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="interface-messaging.html">Messages to people</a><a class="next" href="permissions.html">Asking for permissions</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

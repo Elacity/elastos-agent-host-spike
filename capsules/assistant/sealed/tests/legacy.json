@@ -1,0 +1,910 @@
+[
+ {
+  "legacy": {
+   "assistant": null,
+   "homeAgent": null,
+   "homeSessionAgent": null
+  },
+  "document": {
+   "v": 1,
+   "sessions": [],
+   "projects": [],
+   "legacyImports": {}
+  }
+ },
+ {
+  "legacy": {
+   "assistant": {
+    "schema": "elastos.assistant.workspace/v1",
+    "revision": 7,
+    "sessions": [
+     {
+      "id": "session-1",
+      "title": "Reise nach Grönland",
+      "mode": "chat",
+      "pinned": true,
+      "messages": [
+       {
+        "role": "user",
+        "content": "Was packe ich ein?"
+       },
+       {
+        "role": "assistant",
+        "content": "Warme **Kleidung**.",
+        "run_id": "run-1"
+       },
+       {
+        "role": "system",
+        "content": "note"
+       }
+      ]
+     },
+     {
+      "id": "session-2",
+      "title": "Build a boat",
+      "mode": "build",
+      "pinned": false,
+      "messages": []
+     }
+    ],
+    "draft": "noch nicht gesendet",
+    "selected_offer_id": "qwen-local",
+    "selected_model_cid": null
+   },
+   "homeAgent": null,
+   "homeSessionAgent": null
+  },
+  "document": {
+   "v": 1,
+   "sessions": [
+    {
+     "id": "assistant:%5B%22session%22%2C%22session-1%22%2C0%5D",
+     "title": "Reise nach Grönland",
+     "mode": "chat",
+     "pinned": true,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Was packe ich ein?",
+       "id": "assistant/session/0:%5B%22message%22%2C0%2C0%5D",
+       "text": "Was packe ich ein?",
+       "legacyOrigin": {
+        "source": "assistant",
+        "role": "user"
+       }
+      },
+      {
+       "role": "agent",
+       "content": "Warme **Kleidung**.",
+       "run_id": "run-1",
+       "id": "assistant/session/0:%5B%22message%22%2C1%2C0%5D",
+       "text": "Warme **Kleidung**.",
+       "legacyOrigin": {
+        "source": "assistant",
+        "role": "assistant"
+       }
+      },
+      {
+       "role": "system",
+       "content": "note",
+       "id": "assistant/session/0:%5B%22message%22%2C2%2C0%5D",
+       "text": "note",
+       "legacyOrigin": {
+        "source": "assistant",
+        "role": "system"
+       }
+      }
+     ],
+     "group": "Earlier",
+     "legacyOrigin": {
+      "source": "assistant",
+      "id": "session-1"
+     }
+    },
+    {
+     "id": "assistant:%5B%22session%22%2C%22session-2%22%2C0%5D",
+     "title": "Build a boat",
+     "mode": "build",
+     "pinned": false,
+     "messages": [],
+     "group": "Earlier",
+     "legacyOrigin": {
+      "source": "assistant",
+      "id": "session-2"
+     }
+    },
+    {
+     "id": "assistant:%5B%22draft%22%2C%22draft%22%2C0%5D",
+     "title": "Assistant saved draft",
+     "group": "Earlier",
+     "mode": "chat",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "noch nicht gesendet",
+      "parts": []
+     },
+     "legacyOrigin": {
+      "source": "assistant",
+      "field": "draft"
+     },
+     "messages": []
+    }
+   ],
+   "projects": [],
+   "legacyImports": {
+    "assistant": {
+     "snapshot": {
+      "schema": "elastos.assistant.workspace/v1",
+      "revision": 7,
+      "sessions": [
+       {
+        "id": "session-1",
+        "title": "Reise nach Grönland",
+        "mode": "chat",
+        "pinned": true,
+        "messages": [
+         {
+          "role": "user",
+          "content": "Was packe ich ein?"
+         },
+         {
+          "role": "assistant",
+          "content": "Warme **Kleidung**.",
+          "run_id": "run-1"
+         },
+         {
+          "role": "system",
+          "content": "note"
+         }
+        ]
+       },
+       {
+        "id": "session-2",
+        "title": "Build a boat",
+        "mode": "build",
+        "pinned": false,
+        "messages": []
+       }
+      ],
+      "draft": "noch nicht gesendet",
+      "selected_offer_id": "qwen-local",
+      "selected_model_cid": null
+     },
+     "selection": {
+      "liveOfferId": "qwen-local",
+      "selectedModelCid": null
+     }
+    }
+   },
+   "schema": "elastos.assistant.workspace/v1",
+   "revision": 7,
+   "draft": "noch nicht gesendet",
+   "selected_offer_id": "qwen-local",
+   "selected_model_cid": null,
+   "activeSessionId": "assistant:%5B%22session%22%2C%22session-1%22%2C0%5D",
+   "liveOfferId": "qwen-local",
+   "selectedModelCid": null
+  }
+ },
+ {
+  "legacy": {
+   "assistant": {
+    "schema": "elastos.assistant.workspace/v1",
+    "revision": 7,
+    "sessions": [
+     {
+      "id": "session-1",
+      "title": "Reise nach Grönland",
+      "mode": "chat",
+      "pinned": true,
+      "messages": [
+       {
+        "role": "user",
+        "content": "Was packe ich ein?"
+       },
+       {
+        "role": "assistant",
+        "content": "Warme **Kleidung**.",
+        "run_id": "run-1"
+       },
+       {
+        "role": "system",
+        "content": "note"
+       }
+      ]
+     },
+     {
+      "id": "session-2",
+      "title": "Build a boat",
+      "mode": "build",
+      "pinned": false,
+      "messages": []
+     }
+    ],
+    "draft": "noch nicht gesendet",
+    "selected_offer_id": "qwen-local",
+    "selected_model_cid": null
+   },
+   "homeAgent": {
+    "schema": "elastos.home-agent.workspace/v1",
+    "revision": 3,
+    "document": {
+     "v": 1,
+     "activeSessionId": "s-2",
+     "liveOfferId": "model:abc",
+     "systemPrompt": "Be short.",
+     "agentNotes": "My cat is Mia.",
+     "maxTokens": 4096,
+     "reasoningVisible": false,
+     "somethingNew": {
+      "kept": [
+       1,
+       2
+      ]
+     },
+     "projects": [
+      {
+       "id": "proj-1",
+       "title": "House",
+       "rootRef": null,
+       "createdAt": 1
+      }
+     ],
+     "usageTurns": [
+      {
+       "at": 1,
+       "tokens": 12
+      }
+     ],
+     "sessions": [
+      {
+       "id": "s-1",
+       "title": "Paint",
+       "group": "Today",
+       "projectId": "proj-1",
+       "updatedAt": 1760000000000,
+       "tags": [
+        "home"
+       ],
+       "messages": [
+        {
+         "id": "m-1",
+         "role": "user",
+         "text": "Which white?",
+         "modelText": "Which white?"
+        },
+        {
+         "id": "m-2",
+         "role": "agent",
+         "text": "RAL 9010",
+         "parentId": "m-1",
+         "branchId": "main",
+         "thinking": "warm",
+         "turn": {
+          "turnId": "t",
+          "state": "streaming",
+          "completedAt": null
+         }
+        }
+       ],
+       "lastTurn": {
+        "turnId": "t",
+        "state": "completed",
+        "completedAt": 5
+       }
+      },
+      {
+       "id": "s-2",
+       "title": "Copy",
+       "forkedFrom": "s-1",
+       "branchId": "s-1",
+       "messages": [
+        {
+         "id": "m-1",
+         "role": "user",
+         "text": "A"
+        },
+        {
+         "id": "m-1",
+         "role": "agent",
+         "summary": "B",
+         "parentId": "gone"
+        }
+       ],
+       "lastTurn": {
+        "turnId": "u",
+        "state": "streaming",
+        "providerRunId": "run-9"
+       },
+       "composerDraft": {
+        "text": "half",
+        "parts": []
+       }
+      },
+      {
+       "id": "s-2",
+       "messages": []
+      },
+      {
+       "title": "without a name"
+      }
+     ],
+     "composerDraft": {
+      "text": "",
+      "parts": [
+       {
+        "id": "att-1",
+        "kind": "file",
+        "name": "a.txt",
+        "text": "x"
+       }
+      ]
+     }
+    }
+   },
+   "homeSessionAgent": {
+    "draft": "in the window",
+    "studioDraft": "a red fox",
+    "sessions": [],
+    "activeMode": "chat"
+   }
+  },
+  "document": {
+   "v": 1,
+   "sessions": [
+    {
+     "id": "homeAgent:%5B%22session%22%2C%22s-1%22%2C0%5D",
+     "title": "Paint",
+     "group": "Today",
+     "projectId": "homeAgent:%5B%22project%22%2C%22proj-1%22%2C0%5D",
+     "updatedAt": 1760000000000,
+     "tags": [
+      "home"
+     ],
+     "messages": [
+      {
+       "id": "homeAgent/session/0:%5B%22message%22%2C%22m-1%22%2C0%5D",
+       "role": "user",
+       "text": "Which white?",
+       "modelText": "Which white?",
+       "legacyOrigin": {
+        "source": "homeAgent",
+        "id": "m-1",
+        "role": "user"
+       }
+      },
+      {
+       "id": "homeAgent/session/0:%5B%22message%22%2C%22m-2%22%2C0%5D",
+       "role": "agent",
+       "text": "RAL 9010",
+       "parentId": "homeAgent/session/0:%5B%22message%22%2C%22m-1%22%2C0%5D",
+       "branchId": "homeAgent:%5B%22branch%22%2C%22main%22%2C0%5D",
+       "thinking": "warm",
+       "turn": {
+        "turnId": "t",
+        "state": "settlement_unknown",
+        "completedAt": null,
+        "actorCapsule": "home-agent"
+       },
+       "legacyOrigin": {
+        "source": "homeAgent",
+        "id": "m-2",
+        "role": "agent"
+       }
+      }
+     ],
+     "lastTurn": {
+      "turnId": "t",
+      "state": "completed",
+      "completedAt": 5,
+      "actorCapsule": "home-agent"
+     },
+     "mode": "chat",
+     "legacyOrigin": {
+      "source": "homeAgent",
+      "id": "s-1"
+     }
+    },
+    {
+     "id": "homeAgent:%5B%22session%22%2C%22s-2%22%2C0%5D",
+     "title": "Copy",
+     "forkedFrom": "homeAgent:%5B%22session%22%2C%22s-1%22%2C0%5D",
+     "branchId": "homeAgent:%5B%22branch%22%2C%22s-1%22%2C0%5D",
+     "messages": [
+      {
+       "id": "homeAgent/session/1:%5B%22message%22%2C%22m-1%22%2C0%5D",
+       "role": "user",
+       "text": "A",
+       "legacyOrigin": {
+        "source": "homeAgent",
+        "id": "m-1",
+        "role": "user"
+       }
+      },
+      {
+       "id": "homeAgent/session/1:%5B%22message%22%2C%22m-1%22%2C1%5D",
+       "role": "agent",
+       "summary": "B",
+       "parentId": "homeAgent/session/1:%5B%22message%22%2C%22gone%22%2C0%5D",
+       "text": "B",
+       "legacyOrigin": {
+        "source": "homeAgent",
+        "id": "m-1",
+        "role": "agent"
+       }
+      }
+     ],
+     "lastTurn": {
+      "turnId": "u",
+      "state": "settlement_unknown",
+      "providerRunId": "run-9",
+      "actorCapsule": "home-agent"
+     },
+     "composerDraft": {
+      "text": "half",
+      "parts": []
+     },
+     "group": "Earlier",
+     "mode": "chat",
+     "legacyOrigin": {
+      "source": "homeAgent",
+      "id": "s-2"
+     }
+    },
+    {
+     "id": "homeAgent:%5B%22session%22%2C%22s-2%22%2C1%5D",
+     "messages": [],
+     "title": "Imported conversation",
+     "group": "Earlier",
+     "mode": "chat",
+     "legacyOrigin": {
+      "source": "homeAgent",
+      "id": "s-2"
+     }
+    },
+    {
+     "title": "without a name",
+     "id": "homeAgent:%5B%22session%22%2C3%2C0%5D",
+     "group": "Earlier",
+     "mode": "chat",
+     "legacyOrigin": {
+      "source": "homeAgent"
+     },
+     "messages": []
+    },
+    {
+     "id": "homeAgent:%5B%22draft%22%2C%22composerDraft%22%2C0%5D",
+     "title": "Home Agent saved draft",
+     "group": "Earlier",
+     "mode": "chat",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "",
+      "parts": [
+       {
+        "id": "att-1",
+        "kind": "file",
+        "name": "a.txt",
+        "text": "x"
+       }
+      ]
+     },
+     "legacyOrigin": {
+      "source": "homeAgent",
+      "field": "composerDraft"
+     },
+     "messages": []
+    },
+    {
+     "id": "assistant:%5B%22session%22%2C%22session-1%22%2C0%5D",
+     "title": "Reise nach Grönland",
+     "mode": "chat",
+     "pinned": true,
+     "messages": [
+      {
+       "role": "user",
+       "content": "Was packe ich ein?",
+       "id": "assistant/session/0:%5B%22message%22%2C0%2C0%5D",
+       "text": "Was packe ich ein?",
+       "legacyOrigin": {
+        "source": "assistant",
+        "role": "user"
+       }
+      },
+      {
+       "role": "agent",
+       "content": "Warme **Kleidung**.",
+       "run_id": "run-1",
+       "id": "assistant/session/0:%5B%22message%22%2C1%2C0%5D",
+       "text": "Warme **Kleidung**.",
+       "legacyOrigin": {
+        "source": "assistant",
+        "role": "assistant"
+       }
+      },
+      {
+       "role": "system",
+       "content": "note",
+       "id": "assistant/session/0:%5B%22message%22%2C2%2C0%5D",
+       "text": "note",
+       "legacyOrigin": {
+        "source": "assistant",
+        "role": "system"
+       }
+      }
+     ],
+     "group": "Earlier",
+     "legacyOrigin": {
+      "source": "assistant",
+      "id": "session-1"
+     }
+    },
+    {
+     "id": "assistant:%5B%22session%22%2C%22session-2%22%2C0%5D",
+     "title": "Build a boat",
+     "mode": "build",
+     "pinned": false,
+     "messages": [],
+     "group": "Earlier",
+     "legacyOrigin": {
+      "source": "assistant",
+      "id": "session-2"
+     }
+    },
+    {
+     "id": "assistant:%5B%22draft%22%2C%22draft%22%2C0%5D",
+     "title": "Assistant saved draft",
+     "group": "Earlier",
+     "mode": "chat",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "noch nicht gesendet",
+      "parts": []
+     },
+     "legacyOrigin": {
+      "source": "assistant",
+      "field": "draft"
+     },
+     "messages": []
+    },
+    {
+     "id": "homeSessionAgent:%5B%22draft%22%2C%22draft%22%2C0%5D",
+     "title": "Home saved draft",
+     "group": "Earlier",
+     "mode": "chat",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "in the window",
+      "parts": []
+     },
+     "legacyOrigin": {
+      "source": "homeSessionAgent",
+      "field": "draft"
+     },
+     "messages": []
+    },
+    {
+     "id": "homeSessionAgent:%5B%22draft%22%2C%22studioDraft%22%2C0%5D",
+     "title": "Home saved Studio draft",
+     "group": "Earlier",
+     "mode": "studio",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "a red fox",
+      "parts": []
+     },
+     "studio": {
+      "studioDraft": "a red fox"
+     },
+     "legacyOrigin": {
+      "source": "homeSessionAgent",
+      "field": "studioDraft"
+     },
+     "messages": []
+    }
+   ],
+   "projects": [
+    {
+     "id": "homeAgent:%5B%22project%22%2C%22proj-1%22%2C0%5D",
+     "title": "House",
+     "rootRef": null,
+     "createdAt": 1,
+     "legacyOrigin": {
+      "source": "homeAgent",
+      "id": "proj-1"
+     }
+    }
+   ],
+   "legacyImports": {
+    "homeAgent": {
+     "snapshot": {
+      "schema": "elastos.home-agent.workspace/v1",
+      "revision": 3,
+      "document": {
+       "v": 1,
+       "activeSessionId": "s-2",
+       "liveOfferId": "model:abc",
+       "systemPrompt": "Be short.",
+       "agentNotes": "My cat is Mia.",
+       "maxTokens": 4096,
+       "reasoningVisible": false,
+       "somethingNew": {
+        "kept": [
+         1,
+         2
+        ]
+       },
+       "projects": [
+        {
+         "id": "proj-1",
+         "title": "House",
+         "rootRef": null,
+         "createdAt": 1
+        }
+       ],
+       "usageTurns": [
+        {
+         "at": 1,
+         "tokens": 12
+        }
+       ],
+       "sessions": [
+        {
+         "id": "s-1",
+         "title": "Paint",
+         "group": "Today",
+         "projectId": "proj-1",
+         "updatedAt": 1760000000000,
+         "tags": [
+          "home"
+         ],
+         "messages": [
+          {
+           "id": "m-1",
+           "role": "user",
+           "text": "Which white?",
+           "modelText": "Which white?"
+          },
+          {
+           "id": "m-2",
+           "role": "agent",
+           "text": "RAL 9010",
+           "parentId": "m-1",
+           "branchId": "main",
+           "thinking": "warm",
+           "turn": {
+            "turnId": "t",
+            "state": "streaming",
+            "completedAt": null
+           }
+          }
+         ],
+         "lastTurn": {
+          "turnId": "t",
+          "state": "completed",
+          "completedAt": 5
+         }
+        },
+        {
+         "id": "s-2",
+         "title": "Copy",
+         "forkedFrom": "s-1",
+         "branchId": "s-1",
+         "messages": [
+          {
+           "id": "m-1",
+           "role": "user",
+           "text": "A"
+          },
+          {
+           "id": "m-1",
+           "role": "agent",
+           "summary": "B",
+           "parentId": "gone"
+          }
+         ],
+         "lastTurn": {
+          "turnId": "u",
+          "state": "streaming",
+          "providerRunId": "run-9"
+         },
+         "composerDraft": {
+          "text": "half",
+          "parts": []
+         }
+        },
+        {
+         "id": "s-2",
+         "messages": []
+        },
+        {
+         "title": "without a name"
+        }
+       ],
+       "composerDraft": {
+        "text": "",
+        "parts": [
+         {
+          "id": "att-1",
+          "kind": "file",
+          "name": "a.txt",
+          "text": "x"
+         }
+        ]
+       }
+      }
+     },
+     "selection": {
+      "liveOfferId": "model:abc",
+      "selectedModelCid": null
+     }
+    },
+    "assistant": {
+     "snapshot": {
+      "schema": "elastos.assistant.workspace/v1",
+      "revision": 7,
+      "sessions": [
+       {
+        "id": "session-1",
+        "title": "Reise nach Grönland",
+        "mode": "chat",
+        "pinned": true,
+        "messages": [
+         {
+          "role": "user",
+          "content": "Was packe ich ein?"
+         },
+         {
+          "role": "assistant",
+          "content": "Warme **Kleidung**.",
+          "run_id": "run-1"
+         },
+         {
+          "role": "system",
+          "content": "note"
+         }
+        ]
+       },
+       {
+        "id": "session-2",
+        "title": "Build a boat",
+        "mode": "build",
+        "pinned": false,
+        "messages": []
+       }
+      ],
+      "draft": "noch nicht gesendet",
+      "selected_offer_id": "qwen-local",
+      "selected_model_cid": null
+     },
+     "selection": {
+      "liveOfferId": "qwen-local",
+      "selectedModelCid": null
+     }
+    },
+    "homeSessionAgent": {
+     "snapshot": {
+      "draft": "in the window",
+      "studioDraft": "a red fox",
+      "sessions": [],
+      "activeMode": "chat"
+     },
+     "selection": {
+      "liveOfferId": "",
+      "selectedModelCid": null
+     }
+    }
+   },
+   "liveOfferId": "model:abc",
+   "systemPrompt": "Be short.",
+   "agentNotes": "My cat is Mia.",
+   "maxTokens": 4096,
+   "reasoningVisible": false,
+   "somethingNew": {
+    "kept": [
+     1,
+     2
+    ]
+   },
+   "usageTurns": [
+    {
+     "at": 1,
+     "tokens": 12
+    }
+   ],
+   "composerDraft": {
+    "text": "",
+    "parts": [
+     {
+      "id": "att-1",
+      "kind": "file",
+      "name": "a.txt",
+      "text": "x"
+     }
+    ]
+   },
+   "activeSessionId": "homeAgent:%5B%22session%22%2C%22s-2%22%2C0%5D",
+   "selectedModelCid": null
+  }
+ },
+ {
+  "legacy": {
+   "assistant": null,
+   "homeAgent": null,
+   "homeSessionAgent": {
+    "draft": "in the window",
+    "studioDraft": "a red fox",
+    "sessions": [],
+    "activeMode": "chat"
+   }
+  },
+  "document": {
+   "v": 1,
+   "sessions": [
+    {
+     "id": "homeSessionAgent:%5B%22draft%22%2C%22draft%22%2C0%5D",
+     "title": "Home saved draft",
+     "group": "Earlier",
+     "mode": "chat",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "in the window",
+      "parts": []
+     },
+     "legacyOrigin": {
+      "source": "homeSessionAgent",
+      "field": "draft"
+     },
+     "messages": []
+    },
+    {
+     "id": "homeSessionAgent:%5B%22draft%22%2C%22studioDraft%22%2C0%5D",
+     "title": "Home saved Studio draft",
+     "group": "Earlier",
+     "mode": "studio",
+     "pinned": true,
+     "archived": false,
+     "composerDraft": {
+      "text": "a red fox",
+      "parts": []
+     },
+     "studio": {
+      "studioDraft": "a red fox"
+     },
+     "legacyOrigin": {
+      "source": "homeSessionAgent",
+      "field": "studioDraft"
+     },
+     "messages": []
+    }
+   ],
+   "projects": [],
+   "legacyImports": {
+    "homeSessionAgent": {
+     "snapshot": {
+      "draft": "in the window",
+      "studioDraft": "a red fox",
+      "sessions": [],
+      "activeMode": "chat"
+     },
+     "selection": {
+      "liveOfferId": "",
+      "selectedModelCid": null
+     }
+    }
+   },
+   "draft": "in the window",
+   "studioDraft": "a red fox",
+   "activeMode": "chat",
+   "activeSessionId": "homeSessionAgent:%5B%22draft%22%2C%22draft%22%2C0%5D",
+   "liveOfferId": "",
+   "selectedModelCid": null
+  }
+ }
+]

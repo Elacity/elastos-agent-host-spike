@@ -1,10 +1,11 @@
+import "./words.js";
 const HEADINGS = {
-  alert: (site) => `${site} says:`,
-  confirm: (site) => `${site} asks:`,
-  prompt: (site) => `${site} asks:`,
-  beforeunload: () => "Leave this page?",
+  alert: (site) => say("browser.site_says", { site }),
+  confirm: (site) => say("browser.site_asks", { site }),
+  prompt: (site) => say("browser.site_asks", { site }),
+  beforeunload: () => say("browser.leave_this_page"),
 };
-const LEAVE_TEXT = "What you typed there may be lost.";
+const LEAVE_TEXT = say("browser.what_you_typed_there_may_be_lost");
 
 /** Shows what a website asks (alert, confirm, prompt, leaving a page) and sends
  * the person's answer. Until then the page itself stands still. */
@@ -28,13 +29,13 @@ export function createPageQuestion({ panel, sendAnswer, onError, isPersonHere = 
     panel.hidden = !next;
     if (!next) return;
     const leaving = next.kind === "beforeunload";
-    heading.textContent = (HEADINGS[next.kind] || HEADINGS.alert)(next.site || "This page");
+    heading.textContent = (HEADINGS[next.kind] || HEADINGS.alert)(next.site || say("browser.this_page"));
     message.textContent = leaving ? LEAVE_TEXT : next.message;
     field.hidden = next.kind !== "prompt";
     field.value = next.kind === "prompt" ? next.default_text || "" : "";
     no.hidden = next.kind === "alert";
-    no.textContent = leaving ? "Stay" : "Cancel";
-    yes.textContent = leaving ? "Leave" : "OK";
+    no.textContent = leaving ? say("browser.stay") : say("browser.cancel");
+    yes.textContent = leaving ? say("browser.leave") : "OK";
     if (isPersonHere()) (field.hidden ? yes : field).focus({ preventScroll: true });
   }
 

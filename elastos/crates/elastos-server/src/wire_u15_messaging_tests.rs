@@ -10,14 +10,11 @@ fn u15_wit_pin_exposes_messaging_v0_1() {
         .expect("elastos:messaging@0.1 must be pinned in PINNED_WIT_PACKAGES");
     assert_eq!(pin.pin_id, "elastos:messaging@0.1");
     assert_eq!(pin.package_name, "elastos:messaging@0.1.0");
-    assert_eq!(pin.imports, &["types", "inbox"]);
+    assert_eq!(pin.imports, &["types", "inbox", "people"]);
     assert!(pin.exports.is_empty());
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let pinned_bytes = std::fs::read(repo.join("wit/packages/messaging-0.1/package.wit"))
         .expect("wit/packages/messaging-0.1/package.wit must exist");
-    let dep_bytes = std::fs::read(repo.join("wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit"))
-        .expect("wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit must exist");
-    assert_eq!(pinned_bytes, dep_bytes);
     assert_eq!(pin.wit_bytes, pinned_bytes.as_slice());
 }
 
@@ -167,7 +164,7 @@ pub(crate) mod live_two_homes {
             }
         }
         panic!(
-            "binary `{name}` not found in CARGO_TARGET_DIR or {}; build it with `cargo build --locked -p elastos-server -p localhost-provider`",
+            "binary `{name}` not found in CARGO_TARGET_DIR or {}; build it with `cargo build --locked -p elastos-server -p localhost-provider -p elastos-component-worker`",
             candidate.display()
         );
     }
@@ -1113,9 +1110,10 @@ pub(crate) mod live_two_homes {
         ]
         .into_iter()
         .map(|pin| {
+            // The apps of this test are written down in the earlier form.
             (
                 pin.to_string(),
-                json!(elastos_common::wit_interface_sha256(pin)),
+                json!(elastos_common::earlier_wit_interface_sha256(pin)),
             )
         })
         .collect();
@@ -1155,7 +1153,6 @@ pub(crate) mod live_two_homes {
 
     /// A Home that has started again is locked until its owner types the phrase.
     fn unlock_as_its_owner(elastos: &Path, home: &Path, xdg_dir: &Path) {
-        use std::io::Write;
         let mut child = Command::new(elastos)
             .args(["security", "unlock"])
             .env("HOME", home)
@@ -1165,8 +1162,8 @@ pub(crate) mod live_two_homes {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "test Home passphrase").unwrap();
-        let output = child.wait_with_output().unwrap();
+        let input = b"test Home passphrase\n".to_vec();
+        let output = elastos_common::test_process::finish(&mut child, Some(input)).unwrap();
         assert!(output.status.success(), "{output:?}");
     }
 
@@ -1180,8 +1177,7 @@ pub(crate) mod live_two_homes {
         } = home;
         // Cargo links a finished program twice, and an installed one has one link.
         let elastos = root.path().join("elastos");
-        let program = std::fs::read(&programs.elastos).unwrap();
-        crate::test_support::write_from_child(&elastos, &program, 0o755);
+        crate::test_support::copy_program(&programs.elastos, &elastos, 0o755);
         install_localhost_provider_release(&data_dir, &elastos, &programs.localhost_provider, apps);
         std::fs::write(
             data_dir.join("config.toml"),

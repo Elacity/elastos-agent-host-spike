@@ -94,6 +94,23 @@ mod emergency {
             panic!("emergency rotate: {failure}");
         };
 
+        // What the owner answered an app, on a Home where answers last.
+        let answers = data.join("ElastOS/System/Auth/app-answers.json");
+        fs::create_dir_all(answers.parent().unwrap()).unwrap();
+        let kept = serde_json::json!({
+            "schema": "elastos.apps.answers/v1", "lasts": "until_taken_back",
+            "answers": [{
+                "id": "a1", "principal_id": "person:local:owner", "publisher_did": "did:key:maker",
+                "app_name": "recipes", "install_number": 1, "asks": [], "action": "read",
+                "resource": "localhost://Users/0123456789abcdef/Cooking/*", "allowed": true,
+                "answered_at": 1, "used_at": 1,
+            }],
+        });
+        fs::write(&answers, kept.to_string()).unwrap();
+        let saved_answers = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&answers).unwrap()).unwrap()
+        };
+
         fs::write(&epoch, b"damaged").unwrap();
         let (status, out, err, saved_key, saved_epoch) = rotate().await;
         assert_eq!(status.code(), Some(1));
@@ -104,6 +121,7 @@ mod emergency {
         assert!(err.contains("Invalid capability epoch"));
         assert!(saved_key == original);
         assert_eq!(saved_epoch, b"damaged");
+        assert_eq!(saved_answers(), kept, "no key changed, so nothing ends");
 
         fs::write(&epoch, b"7").unwrap();
         let (status, out, err, saved_key, saved_epoch) = rotate().await;
@@ -116,18 +134,22 @@ mod emergency {
             out.lines().nth(1).unwrap(),
             format!("  New public key: {public}")
         );
+        let mut ended = kept;
+        ended["answers"] = serde_json::json!([]);
+        assert_eq!(saved_answers(), ended, "no app gets a right back");
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn security_status_requires_the_running_gateway() {
+    use elastos_common::test_process::TestCommand as _;
     let home = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_elastos"))
         .env("HOME", home.path())
         .env("XDG_DATA_HOME", home.path())
         .args(["security", "status"])
-        .output()
+        .test_output()
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -239,6 +261,8 @@ mod loopback {
     struct Gateway {
         home: tempfile::TempDir,
         task: tokio::task::JoinHandle<()>,
+        /// What came to the doors of the key store and of a new passphrase.
+        asked: Arc<Mutex<Vec<(String, Value)>>>,
     }
 
     impl Drop for Gateway {
@@ -284,7 +308,11 @@ mod loopback {
             let read = state.clone();
             let approval = Arc::new(Mutex::new(None));
             let pending = approval.clone();
+            // The one change that the owner read about and approved.
+            let approved = Arc::new(Mutex::new(Value::Null));
+            let read_by_owner = approved.clone();
             let register = move |Json(body): Json<Value>| async move {
+                *read_by_owner.lock().unwrap() = body["change"].clone();
                 *pending.lock().unwrap() = Some(body["requester_secret"].clone());
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -304,8 +332,14 @@ mod loopback {
                     "status": "delivered", "request_id": ID, "grant": GRANT
                 }))
             };
+            let covered = approved.clone();
             let change = move |Path(action): Path<String>, headers: HeaderMap, body: Bytes| async move {
                 assert!(headers["x-elastos-home-token"] == GRANT);
+                let sent = serde_json::from_slice(&body).unwrap_or_default();
+                assert_eq!(
+                    covered.lock().unwrap().take(),
+                    what_it_takes(&action, &sent)
+                );
                 if action == "lock" {
                     assert!(body.is_empty());
                 } else {
@@ -328,7 +362,42 @@ mod loopback {
                 }
                 status(*keys).into_response()
             };
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let door = |keys: Option<(bool, bool)>| {
+                let (asked, covered) = (asked.clone(), approved.clone());
+                post(
+                    move |uri: axum::http::Uri, headers: HeaderMap, body: Bytes| async move {
+                        assert!(headers["x-elastos-home-token"] == GRANT);
+                        let body = match body.is_empty() {
+                            true => Value::Null,
+                            false => serde_json::from_slice(&body).unwrap(),
+                        };
+                        let action = uri.path().strip_prefix("/api/auth/home/").unwrap();
+                        assert_eq!(covered.lock().unwrap().take(), what_it_takes(action, &body));
+                        let refused = body["passphrase"] == "a wrong passphrase";
+                        asked.lock().unwrap().push((uri.path().to_owned(), body));
+                        if refused {
+                            let text =
+                                "That is not the passphrase of this Home. Nothing was changed.";
+                            return (StatusCode::UNAUTHORIZED, text).into_response();
+                        }
+                        match keys {
+                            Some(keys) => status(keys).into_response(),
+                            None => Json(store()).into_response(),
+                        }
+                    },
+                )
+            };
+            let store = "/api/auth/home/key-store";
             let app = Router::new()
+                .route(store, door(None))
+                .route(&format!("{store}/turn-on"), door(None))
+                .route(&format!("{store}/turn-off"), door(None))
+                .route(&format!("{store}/unlock"), door(Some((true, false))))
+                .route(
+                    "/api/auth/home/change-passphrase",
+                    door(Some((true, false))),
+                )
                 .route("/api/health", get(|| async { StatusCode::OK }))
                 .route(
                     "/api/auth/attach",
@@ -348,8 +417,28 @@ mod loopback {
                 )
                 .route("/api/auth/home/:action", post(change));
             let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            Self { home, task }
+            Self { home, task, asked }
         }
+    }
+
+    /// The change that Home's owner has to approve before this door opens.
+    fn what_it_takes(action: &str, body: &Value) -> Value {
+        let command = match action {
+            "lock" => json!("lock"),
+            "unlock" => json!("unlock"),
+            "wrap-keys" => json!({ "wrap_keys": {
+                "without_recovery_kit": body["without_recovery_kit"],
+                "recovery_kit_saved": body["recovery_kit_saved"],
+            } }),
+            "change-passphrase" if body["forgotten"] == true => json!("replace_passphrase"),
+            "change-passphrase" => json!("change_passphrase"),
+            "key-store" => json!("key_store_status"),
+            "key-store/turn-on" => json!("key_store_on"),
+            "key-store/turn-off" => json!("key_store_off"),
+            "key-store/unlock" => json!("unlock_by_key_store"),
+            _ => panic!("no owner approves {action}"),
+        };
+        json!({ "keys": command })
     }
 
     fn status((wrapped, locked): (bool, bool)) -> Json<Value> {
@@ -372,17 +461,21 @@ mod loopback {
             ("lock", Some((true, true))),
             ("status", Some((true, true))),
         ] {
-            let mut child = gateway.command(action).spawn().unwrap();
-            if matches!(action, "unlock" | "wrap-keys") {
-                child
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(format!("{PHRASE}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            let output = child.wait_with_output().await.unwrap();
+            let output = tokio::time::timeout(elastos_common::test_process::LIMIT, async {
+                let mut child = gateway.command(action).spawn().unwrap();
+                if matches!(action, "unlock" | "wrap-keys") {
+                    child
+                        .stdin
+                        .take()
+                        .unwrap()
+                        .write_all(format!("{PHRASE}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                child.wait_with_output().await.unwrap()
+            })
+            .await
+            .unwrap_or_else(|_| panic!("security {action} timed out"));
             let stderr = String::from_utf8(output.stderr).unwrap();
             let stdout = String::from_utf8(output.stdout).unwrap();
             for secret in [PHRASE, GRANT, "fixture-control"] {
@@ -402,6 +495,104 @@ mod loopback {
                 );
             }
         }
+    }
+
+    fn store() -> Value {
+        json!({
+            "on": true, "offered": true, "name": "key store", "signed_in": true,
+            "place": "the key store of the computer that runs this Home"
+        })
+    }
+
+    /// Each command asks its own door with exactly what its person typed.
+    #[tokio::test]
+    async fn the_key_store_and_a_new_passphrase_from_the_terminal() {
+        let gateway = Gateway::start().await;
+        let next = "another passphrase";
+        let old = PHRASE;
+        let open = status((true, false)).0;
+        let typed = json!({ "passphrase": old });
+        for (words, input, door, body, answer) in [
+            (
+                &["key-store", "on"][..],
+                format!("{old}\n"),
+                "home/key-store/turn-on",
+                typed.clone(),
+                store(),
+            ),
+            (
+                &["key-store", "status"],
+                String::new(),
+                "home/key-store",
+                Value::Null,
+                store(),
+            ),
+            (
+                &["unlock", "--key-store"],
+                String::new(),
+                "home/key-store/unlock",
+                Value::Null,
+                open.clone(),
+            ),
+            (
+                &["change-passphrase"],
+                format!("{old}\n{next}\n"),
+                "home/change-passphrase",
+                json!({ "passphrase": old, "forgotten": false, "new_passphrase": next }),
+                open.clone(),
+            ),
+            (
+                &["change-passphrase", "--forgotten"],
+                format!("{next}\n"),
+                "home/change-passphrase",
+                json!({ "forgotten": true, "new_passphrase": next }),
+                open,
+            ),
+            (
+                &["key-store", "off"],
+                format!("{old}\n"),
+                "home/key-store/turn-off",
+                typed,
+                store(),
+            ),
+        ] {
+            let output = tokio::time::timeout(elastos_common::test_process::LIMIT, async {
+                let mut child = gateway.command(words[0]).args(&words[1..]).spawn().unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                // A command that asks nothing can end before it is written to.
+                let _ = stdin.write_all(input.as_bytes()).await;
+                drop(stdin);
+                child.wait_with_output().await.unwrap()
+            })
+            .await
+            .unwrap_or_else(|_| panic!("security {words:?} timed out"));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{words:?}: {stderr}");
+            for secret in [old, next, GRANT] {
+                assert!(!stderr.contains(secret) && !stdout.contains(secret));
+            }
+            let printed: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(printed, answer, "{words:?}");
+            let asked = gateway.asked.lock().unwrap().pop().unwrap();
+            assert_eq!(asked, (format!("/api/auth/{door}"), body), "{words:?}");
+        }
+        let output = tokio::time::timeout(elastos_common::test_process::LIMIT, async {
+            let mut child = gateway.command("key-store").arg("on").spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"a wrong passphrase\n").await.unwrap();
+            drop(stdin);
+            child.wait_with_output().await.unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("security key-store on timed out"));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("That is not the passphrase of this Home. Nothing was changed."),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("a wrong passphrase"));
     }
 
     /// A new passphrase is typed twice in a terminal. Two that differ send
@@ -448,7 +639,10 @@ mod loopback {
             assert!(shown.contains("Type it again: "), "{shown}");
             assert!(said.is_none_or(|said| shown.contains(said)), "{shown}");
             assert!(!shown.contains(PHRASE), "{shown}");
-            let state = gateway.command("status").output().await.unwrap();
+            let state = timeout(Duration::from_secs(10), gateway.command("status").output())
+                .await
+                .unwrap_or_else(|_| panic!("security status timed out"))
+                .unwrap();
             let state = serde_json::from_slice::<Value>(&state.stdout).unwrap();
             assert_eq!(state, status((wrapped, true)).0);
         }

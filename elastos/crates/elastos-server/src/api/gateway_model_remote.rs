@@ -128,14 +128,30 @@ fn index_lock() -> &'static std::sync::Mutex<()> {
     &LOCK
 }
 
+/// The saved list, or `None` where none was saved. A Home from before did not bring
+/// it to the disk, so a power cut could leave its name with nothing in it. Home
+/// never writes that, and refusing it would refuse every question for good.
+pub(super) fn read_saved_index(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.iter().all(|byte| *byte == 0) => {
+            tracing::warn!("{} is empty after a power cut", path.display());
+            Ok(None)
+        }
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn read_index(data_dir: &Path) -> anyhow::Result<RemoteRunIndex> {
     #[cfg(windows)]
     Err::<(), _>(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "remote run index custody is unsupported on Windows",
     ))?;
-    match std::fs::read(index_path(data_dir)) {
-        Ok(bytes) => {
+    let saved = read_saved_index(&index_path(data_dir));
+    match saved.context("remote run index read")? {
+        Some(bytes) => {
             let index: RemoteRunIndex =
                 serde_json::from_slice(&bytes).context("remote run index parse")?;
             anyhow::ensure!(
@@ -144,12 +160,11 @@ fn read_index(data_dir: &Path) -> anyhow::Result<RemoteRunIndex> {
             );
             Ok(index)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RemoteRunIndex {
+        None => Ok(RemoteRunIndex {
             schema: REMOTE_RUN_INDEX_SCHEMA.to_string(),
             runs: BTreeMap::new(),
             pending: BTreeMap::new(),
         }),
-        Err(err) => Err(err).context("remote run index read"),
     }
 }
 
@@ -181,15 +196,9 @@ fn update_index<T>(
         index.runs.len() + index.pending.len() <= REMOTE_RUN_INDEX_MAX,
         "remote run index is full"
     );
-    let path = index_path(data_dir);
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec_pretty(&index)?).context("remote run index write")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&temp, &path).context("remote run index commit")?;
+    let bytes = serde_json::to_vec_pretty(&index)?;
+    elastos_common::durable_file::replace(&index_path(data_dir), &bytes, Some(0o600))
+        .context("remote run index write")?;
     Ok(result)
 }
 
@@ -864,6 +873,37 @@ pub(crate) async fn route_run_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same for the Home that asks, as in `gateway_model_service`.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_asked_runs_outlasts_a_power_cut() {
+        use elastos_common::durable_file::stop_after;
+        let home = tempfile::tempdir().unwrap();
+        let noted = |id: &str| {
+            update_index(home.path(), 1, |index| {
+                index.pending.insert(id.to_string(), 1);
+                Ok(())
+            })
+        };
+        noted("first").unwrap();
+        for steps in 0.. {
+            let done = stop_after(steps, || noted("second"));
+            let there = read_index(home.path()).unwrap().pending;
+            assert!(there.contains_key("first"), "step {steps}");
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 0, "the list was not brought to the disk");
+                assert!(there.contains_key("second"));
+                break;
+            }
+        }
+        std::fs::write(index_path(home.path()), b"").unwrap();
+        noted("third").unwrap();
+        assert_eq!(read_index(home.path()).unwrap().pending.len(), 1);
+        std::fs::write(index_path(home.path()), b"{").unwrap();
+        assert!(noted("fourth").is_err());
+    }
 
     // The Carrier route filters ticket endpoints by `did:key`; a raw peer id
     // there matched nothing and every call reported `transport_interrupted`.

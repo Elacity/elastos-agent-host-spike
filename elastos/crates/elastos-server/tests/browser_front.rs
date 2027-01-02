@@ -2,10 +2,12 @@
 //! Home answers, and how both end.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use elastos_common::test_process::TestCommand as _;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -15,6 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
+use elastos_server::api::browser_door::SignedIn;
 use elastos_server::api::browser_front::{FrontOffice, FRONT};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -88,7 +91,7 @@ fn open_in(pid: u32) -> String {
     } else {
         vec!["-l".to_owned(), format!("/proc/{pid}/fd")]
     })
-    .output()
+    .test_output()
     .unwrap();
     String::from_utf8(listed.stdout).unwrap()
 }
@@ -97,7 +100,16 @@ async fn start() -> Home {
     let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = door.local_addr().unwrap();
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let office = FrontOffice::open(env!("CARGO_BIN_EXE_elastos").into(), vec![door], stopping)
+    // Home's look at a sign-in: the cookie says who it is.
+    let look = |headers: &HeaderMap| {
+        let who = headers.get("cookie").and_then(|who| who.to_str().ok());
+        Ok(who.map(|who| SignedIn {
+            owner: who == "who=owner",
+            name: who.to_owned(),
+        }))
+    };
+    let program = env!("CARGO_BIN_EXE_elastos").into();
+    let office = FrontOffice::open(program, vec![door], stopping, Arc::new(look))
         .await
         .unwrap();
     let app = Router::new()
@@ -137,11 +149,25 @@ impl Home {
     }
 }
 
+/// One page on a connection that stays open.
+async fn page(browser: &mut TcpStream, more: &str) -> std::io::Result<()> {
+    let request = format!("GET /page HTTP/1.1\r\nHost: home\r\n{more}\r\n");
+    browser.write_all(request.as_bytes()).await?;
+    let mut answer = Vec::new();
+    // The page ends with the last header that Home saw and an empty line.
+    while !(answer.windows(8).any(|part| part == b"\nbody 0\n") && answer.ends_with(b"\n")) {
+        if browser.read_buf(&mut answer).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
 /// The fronts this test started: (process, private socket).
 fn fronts() -> Vec<(u32, String)> {
     let listed = std::process::Command::new("ps")
         .args(["-axwwo", "pid=,ppid=,command="])
-        .output()
+        .test_output()
         .unwrap();
     String::from_utf8_lossy(&listed.stdout)
         .lines()
@@ -294,6 +320,51 @@ async fn the_front_passes_on_what_a_browser_asks_and_nothing_else() {
     };
     assert_ne!((front, private), (second, newer));
     assert!(!Path::new(private).exists(), "the old socket is left");
+
+    // -- a browser cannot ask the front's own question
+    let answer = home
+        .raw(&format!(
+            "GET /who HTTP/1.1\r\nHost: {host}\r\nX-Elastos-Browser-Who: ?\r\n\
+             Connection: close\r\n\r\n"
+        ))
+        .await;
+    assert!(answer.contains("\nGET /who\n"), "{answer}");
+
+    // -- strangers without end do not shut out somebody who is signed in
+    let mut files = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes the struct we own.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) },
+        0
+    );
+    let most = (files.rlim_cur / 4).min(2048) as usize;
+    let mut signed_in = TcpStream::connect(host).await.unwrap();
+    page(&mut signed_in, "Cookie: who=owner\r\n").await.unwrap();
+    let mut strangers = vec![];
+    for turn in 0..most {
+        let mut stranger = TcpStream::connect(host).await.unwrap();
+        if turn % 2 == 0 {
+            page(&mut stranger, "").await.unwrap();
+        }
+        strangers.push(stranger);
+    }
+    let gone = |stranger: &TcpStream| stranger.try_read(&mut [0; 16]).is_ok_and(|read| read == 0);
+    let left = || strangers.iter().filter(|stranger| !gone(stranger)).count();
+    let soon = tokio::time::Instant::now() + Duration::from_secs(20);
+    while left() > most / 2 {
+        assert!(
+            tokio::time::Instant::now() < soon,
+            "strangers have no limit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    page(&mut signed_in, "").await.unwrap();
+    let mut late = TcpStream::connect(host).await.unwrap();
+    page(&mut late, "Cookie: who=owner\r\n").await.unwrap();
+    drop(strangers);
 
     // -- the end, while a stream still runs
     let mut endless = client

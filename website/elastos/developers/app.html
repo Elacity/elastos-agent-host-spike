@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>How an app works | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html" aria-current="page">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>How an app works</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#the-state">The state</a></li><li><a href="#the-screen">The screen</a></li><li><a href="#the-events">The events</a></li><li><a href="#errors">Errors</a></li><li><a href="#try-it">Try it</a></li><li><a href="#what-an-app-cannot-do">What an app cannot do</a></li></ul></nav>
+<p>An app has a state, a screen and an answer to each event. <code>screen</code> draws the state. <code>on_event</code> changes it. Home calls the two in turn for as long as the app is open.</p>
+<p>This page builds a shopping list. The whole program is under <a href="examples.html#shopping">examples</a>.</p>
+<h2 id="the-state"><a href="#the-state">The state</a></h2>
+<figure class="from"><pre tabindex="0"><code>#[derive(Default)]
+struct Shopping {
+    things: Vec&lt;Thing&gt;,
+    hide: bool,
+    said: String,
+}
+
+struct Thing {
+    name: String,
+    bought: bool,
+}</code></pre></figure>
+<p>An app begins with the <code>Default</code> of its state each time it opens. What it should remember for the next time goes into <a href="files.html">a file</a>.</p>
+<h2 id="the-screen"><a href="#the-screen">The screen</a></h2>
+<figure class="from"><pre tabindex="0"><code>fn screen(&amp;self) -&gt; Result&lt;Document, String&gt; {
+    let mut page = Document::new();
+    page.heading(1, "Shopping")?;
+    if !self.said.is_empty() {
+        page.paragraph(&amp;self.said)?;
+    }
+    let mut items = Vec::new();
+    for (at, thing) in self.things.iter().enumerate() {
+        if thing.bought &amp;&amp; self.hide {
+            continue;
+        }
+        let mut row = vec![Block::Paragraph {
+            spans: vec![Span::Plain(thing.name.clone())],
+        }];
+        if !thing.bought {
+            row.push(Block::Button(Control::new(&amp;format!("got-{at}"), "Got it")));
+        }
+        items.push(Item::Blocks(row));
+    }
+    if !items.is_empty() {
+        page.push(Block::List {
+            ordered: false,
+            items,
+        })?;
+    }
+    page.push(Block::Choice {
+        control: Control::new("hide", "Hide what I have"),
+        state: Choice::Toggle(self.hide),
+    })?;
+    page.text_field("add", "Add something")?;
+    Ok(page)
+}</code></pre></figure>
+<p><code>screen</code> returns the whole screen, every time. Home compares nothing and keeps nothing, so you never change a part of it. The <a href="interface-ui.html">interface for the screen</a> shows each kind of block.</p>
+<p>A <code>Document</code> refuses a block that Home would refuse: too many controls, a text that is too long, two controls with one name. The <code>?</code> passes that on, and the app ends with the reason. So keep to the <a href="limits.html">limits</a> in <code>on_event</code>, as this app does with its six things.</p>
+<h2 id="the-events"><a href="#the-events">The events</a></h2>
+<figure class="from"><pre tabindex="0"><code>async fn on_event&lt;B: Bus&gt;(&amp;mut self, event: Event, _home: &amp;mut B) -&gt; Result&lt;(), HostError&gt; {
+    self.said.clear();
+    match event {
+        Event::TextSubmitted { action, text } if action == "add" =&gt; self.add(text.trim()),
+        Event::ToggleChanged { on, .. } =&gt; self.hide = on,
+        Event::Pressed(action) =&gt; {
+            let at = action.strip_prefix("got-").and_then(|at| at.parse().ok());
+            if let Some(thing) = at.and_then(|at: usize| self.things.get_mut(at)) {
+                thing.bought = true;
+            }
+        }
+        _ =&gt; {}
+    }
+    Ok(())
+}</code></pre></figure>
+<p>Each control has an action, a name that you choose. The event brings it back: <code>Pressed("got-2")</code>. Home shows a new screen after everything that a person does, also when nothing changed.</p>
+<p>An event can come that you do not know yet, so end the <code>match</code> with <code>_ =&gt; {}</code>.</p>
+<h2 id="errors"><a href="#errors">Errors</a></h2>
+<p><code>on_event</code> returns <code>Result&lt;(), HostError&gt;</code>. An error ends the app, and the person sees its text. That is right for a mistake in the app. For everything that can happen in life, such as a refused permission or a missing file, put a sentence into the state and return <code>Ok(())</code>.</p>
+<h2 id="try-it"><a href="#try-it">Try it</a></h2>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule init shopping
+cd shopping</code></pre></figure>
+<p>Copy <a href="examples.html#shopping">the example</a> into <code>src/lib.rs</code>.</p>
+<figure class="run"><figcaption>Terminal</figcaption><pre tabindex="0"><code>cargo test
+elastos capsule build
+elastos capsule sign</code></pre></figure>
+<figure class="preview"><figcaption>Terminal</figcaption><pre tabindex="0"><code>elastos capsule dev</code></pre></figure>
+<h2 id="what-an-app-cannot-do"><a href="#what-an-app-cannot-do">What an app cannot do</a></h2>
+<ul><li><strong>Reach anything by itself.</strong> There is no socket, no file and no program to start. Each of these is a call to Home, and most need <a href="permissions.html">a permission</a>.</li><li><strong>Run in the background.</strong> An app runs while it is open, for the person who opened it. It ends when they close it or sign out.</li><li><strong>Compute without a pause.</strong> An app gets computing time in portions, and it fills up while the app waits for an event. Divide long work.</li><li><strong>Know the time of day.</strong> <code>now_ms</code> counts only the time that the app slept. See <a href="interface-core.html#clocknow-ms">the core interface</a>.</li></ul>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="start.html">Build and preview your first app</a><a class="next" href="files.html">Files and saved data</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

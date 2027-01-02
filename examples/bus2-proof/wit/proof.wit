@@ -1,0 +1,14 @@
+// What the proof host has beside the interfaces of Home, elastos/wit/packages:
+// the test credentials that a test gives its guest. Home has no such interface.
+package elastos:bus2-proof@0.1.0;
+
+interface credentials {
+  record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }
+  presented: func() -> list<credential>;
+}
+world proof {
+  include elastos:core/core@0.1.0;
+  import elastos:ui/ui@0.2.0;
+  import elastos:modules/modules@0.1.0;
+  import credentials;
+}

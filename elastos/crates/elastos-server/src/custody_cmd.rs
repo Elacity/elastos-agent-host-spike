@@ -20,34 +20,34 @@ const HOST_COMPONENTS: [&str; 6] = [
 
 #[derive(Debug, Subcommand)]
 pub enum CustodyCommand {
-    /// Show this Home's custody readiness and pool summary.
+    #[command(about = say!("cli.show_this_homes_custody_readiness_and_pool"))]
     Status {
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Configure this host for WCI-operated custody.
+    #[command(about = say!("cli.configure_this_host_for_wci_operated_custody"))]
     #[command(subcommand)]
     Host(CustodyHostCommand),
-    /// Inspect known custody nodes.
+    #[command(about = say!("cli.inspect_known_custody_nodes"))]
     #[command(subcommand)]
     Nodes(CustodyNodesCommand),
-    /// Check and inspect the local custody pool.
+    #[command(about = say!("cli.check_and_inspect_the_local_custody_pool"))]
     #[command(subcommand)]
     Pool(CustodyPoolCommand),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum CustodyHostCommand {
-    /// Install custody support and configure WCI trust and storage.
+    #[command(about = say!("cli.install_custody_support_and_configure_wci"))]
     Init {
-        /// Confirm that this host is operated for WCI custody duties.
+        #[arg(help = say!("cli.confirm_that_this_host_is_operated_for_wci"))]
         #[arg(long, required = true)]
         wci_operated: bool,
-        /// Maximum bytes of other parties' custody data kept by this host.
+        #[arg(help = say!("cli.maximum_bytes_of_other_parties_custody_data"))]
         #[arg(long, value_name = "BYTES")]
         max_storage_bytes: u64,
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
@@ -55,15 +55,15 @@ pub enum CustodyHostCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum CustodyNodesCommand {
-    /// List custody-capable operator peers known to this Home.
+    #[command(about = say!("cli.list_custody_capable_operator_peers_known_to"))]
     List {
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Check each known node's declared custody readiness.
+    #[command(about = say!("cli.check_each_known_nodes_declared_custody"))]
     Check {
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
@@ -71,39 +71,39 @@ pub enum CustodyNodesCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum CustodyPoolCommand {
-    /// Run the unified local WCI preflight.
+    #[command(about = say!("cli.run_the_unified_local_wci_preflight"))]
     Check {
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Probe the installed pool's member health.
+    #[command(about = say!("cli.probe_the_installed_pools_member_health"))]
     Health {
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Verify the installed signed pool again.
+    #[command(about = say!("cli.verify_the_installed_signed_pool_again"))]
     Verify {
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
-    /// Stage or activate an epoch rollover with exactly three successor nodes.
+    #[command(about = say!("cli.stage_or_activate_an_epoch_rollover_with"))]
     Rollover {
-        /// Stable 16-byte operation identifier as 32 hex digits.
+        #[arg(help = say!("cli.stable_16_byte_operation_identifier_as_32_hex"))]
         #[arg(long, value_name = "HEX")]
         operation_id: String,
-        /// A successor node card; use `this-home` for the local custody node.
+        #[arg(help = say!("cli.a_successor_node_card_use_this_home_for_the"))]
         #[arg(long = "node-card", value_name = "CARD", num_args = 3)]
         node_cards: Vec<String>,
-        /// Pool term in days. WCI default pools use the evergreen default.
+        #[arg(help = say!("cli.pool_term_in_days_wci_default_pools_use_the"))]
         #[arg(long, default_value_t = custody_pool_setup::EVERGREEN_POOL_TERM_DAYS)]
         term_days: u16,
-        /// JSON array with fresh coordinator facts, signed consents and readiness.
+        #[arg(help = say!("cli.json_array_with_fresh_coordinator_facts"))]
         #[arg(long, value_name = "FILE")]
         evidence: Option<PathBuf>,
-        /// Emit machine-readable JSON.
+        #[arg(help = say!("cli.emit_machine_readable_json"))]
         #[arg(long)]
         json: bool,
     },
@@ -285,51 +285,51 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
     let mut lines = Vec::new();
     if value["schema"] == "elastos.custody.pool-rollover-staged/v1" {
         lines.push(format!(
-            "Rollover staged for operation {}.",
-            value["operation_id_hex"].as_str().unwrap_or("unknown")
+            say!("cli.rollover_staged_for_operation_operation_id"),
+            operation_id_hex = value["operation_id_hex"].as_str().unwrap_or("unknown")
         ));
-        lines.push("Collect approval and fresh readiness from all three successor nodes, then run the command again with --evidence.".to_string());
+        lines.push(say!("cli.collect_approval_and_fresh_readiness_from_all").to_string());
         return Ok(lines);
     }
     if value["schema"] == "elastos.custody.pool-rollover-activated/v1" {
         lines.push(format!(
-            "Rollover activated at descriptor sequence {}.",
-            value["descriptor_sequence"].as_u64().unwrap_or(0)
+            say!("cli.rollover_activated_at_descriptor_sequence"),
+            descriptor_sequence = value["descriptor_sequence"].as_u64().unwrap_or(0)
         ));
         return Ok(lines);
     }
     if value["schema"] == "elastos.custody.status/v1" {
         lines.push(format!(
-            "Data directory: {}",
-            value["data_dir"].as_str().unwrap_or("unknown")
+            say!("cli.data_directory_data_dir_2"),
+            data_dir = value["data_dir"].as_str().unwrap_or("unknown")
         ));
         lines.push(format!(
-            "Host trust: {}",
-            value["host_trust"].as_str().unwrap_or("refused")
+            say!("cli.host_trust_host_trust"),
+            host_trust = value["host_trust"].as_str().unwrap_or("refused")
         ));
         lines.push(format!(
-            "Storage cap: {}",
-            value["max_storage_bytes"]
+            say!("cli.storage_cap_max_storage_bytes"),
+            max_storage_bytes = value["max_storage_bytes"]
                 .as_u64()
                 .map(|bytes| format!("{bytes} bytes"))
                 .unwrap_or_else(|| "unset".to_string())
         ));
         lines.push(format!(
-            "Owned pool: {}",
-            if value["owned_pool"].is_object() {
+            say!("cli.owned_pool_is_object"),
+            is_object = if value["owned_pool"].is_object() {
                 "configured"
             } else {
                 "none"
             }
         ));
         lines.push(format!(
-            "Served pools: {}",
-            value["served_pools"].as_u64().unwrap_or(0)
+            say!("cli.served_pools_served_pools"),
+            served_pools = value["served_pools"].as_u64().unwrap_or(0)
         ));
     }
     if let Some(nodes) = value.get("nodes").and_then(serde_json::Value::as_array) {
         if nodes.is_empty() {
-            lines.push("No custody nodes are known.".to_string());
+            lines.push(say!("cli.no_custody_nodes_are_known").to_string());
             return Ok(lines);
         }
         for node in nodes {
@@ -363,8 +363,8 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
     }
     if let Some(preflight) = value.get("preflight") {
         lines.push(format!(
-            "Custody readiness: {}",
-            if preflight["ready"].as_bool().unwrap_or(false) {
+            say!("cli.custody_readiness_the_false"),
+            the_false = if preflight["ready"].as_bool().unwrap_or(false) {
                 "ready"
             } else {
                 "needs attention"
@@ -385,26 +385,24 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
             }
         }
         if value["restart_required"].as_bool() == Some(true) {
-            lines.push(
-                "Restart required: restart this Home so the running process loads the updated host trust and storage cap.".to_string(),
-            );
+            lines.push(say!("cli.restart_required_restart_this_home_so_the").to_string());
         }
         return Ok(lines);
     }
     if value["schema"] == "elastos.custody.pool-health/v1" {
         let health = &value["health"];
         if health.is_null() {
-            return Ok(vec!["This Home has no installed pool.".into()]);
+            return Ok(vec![say!("cli.this_home_has_no_installed_pool").into()]);
         }
         lines.push(format!(
-            "Pool health: {}. {} of {} shares online ({} required).",
-            health["status"]
+            say!("cli.pool_health_replace_online_of_total_shares"),
+            replace = health["status"]
                 .as_str()
                 .unwrap_or("unknown")
                 .replace('_', " "),
-            health["online"],
-            health["total"],
-            health["required"]
+            online = health["online"],
+            total = health["total"],
+            required = health["required"]
         ));
         for member in health["members"].as_array().into_iter().flatten() {
             let state = member["state"]
@@ -419,15 +417,21 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
                 .as_str()
                 .map(|r| format!(" [{r}]"))
                 .unwrap_or_default();
-            lines.push(format!("Share {}: {state}{detail}{route}", member["share"]));
+            lines.push(format!(
+                say!("cli.share_share_state_detail_route"),
+                share = member["share"],
+                state = state,
+                detail = detail,
+                route = route
+            ));
         }
         return Ok(lines);
     }
     if value["schema"] == "elastos.custody.pool-verify/v1" {
         let verification = &value["verification"];
         return Ok(vec![format!(
-            "Pool signature verified. Fingerprint: {}",
-            verification["fingerprint_full"]
+            say!("cli.pool_signature_verified_fingerprint_context"),
+            context = verification["fingerprint_full"]
                 .as_str()
                 .context("missing verified pool fingerprint")?
         )]);
@@ -508,10 +512,10 @@ async fn host_init(
     json: bool,
 ) -> anyhow::Result<serde_json::Value> {
     if !wci_operated {
-        anyhow::bail!("custody host init requires --wci-operated");
+        anyhow::bail!(say!("cli.custody_host_init_requires_wci_operated"));
     }
     if max_storage_bytes == 0 {
-        anyhow::bail!("a WCI-operated host needs a storage maximum above zero: pass --max-storage-bytes <bytes>");
+        anyhow::bail!(say!("cli.a_wci_operated_host_needs_a_storage_maximum_2"));
     }
     install_host_components(data_dir, json).await?;
     crate::setup::choose_host_trust_mode(

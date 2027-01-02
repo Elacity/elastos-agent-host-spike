@@ -9,6 +9,7 @@ source "$SOURCE_ROOT/scripts/publish-release.sh"
 usage() {
     cat <<'EOF'
 Usage: scripts/prepare-release-platform.sh --version X.Y.Z --output DIR [--reuse-support M1_DIR]
+       [--glibc-runtime DIR]
        [--components DIR]
        [--browser-vm-image PATH --browser-vm-image-sha256 HEX]
        [--browser-vm-image-set DIR]
@@ -38,12 +39,16 @@ Use --reuse-support to build a new Runtime while keeping the exact support,
 capsules, catalogue and component template from a qualified native input.
 The input must use this platform and a different version. Its bytes and template
 are verified before Cargo runs; the output records their original receipt.
+--glibc-runtime adds the Linux Runtime that can load connection modules, built
+from the same commit and version by scripts/build-glibc-runtime.sh. Without it
+every Linux computer gets the static Runtime, which cannot.
 EOF
 }
 
 VERSION=""
 OUTPUT=""
 REUSE_SUPPORT=""
+GLIBC_RUNTIME=""
 BROWSER_VM_IMAGE=""
 BROWSER_VM_IMAGE_SHA256=""
 BROWSER_VM_IMAGE_SET=""
@@ -52,12 +57,13 @@ BROWSER_VM_IMAGE_SIZE=""
 COMPONENTS=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version|--output|--reuse-support|--components|--browser-vm-image|--browser-vm-image-sha256|--browser-vm-image-set|--browser-vm-image-cid|--browser-vm-image-size)
+        --version|--output|--reuse-support|--glibc-runtime|--components|--browser-vm-image|--browser-vm-image-sha256|--browser-vm-image-set|--browser-vm-image-cid|--browser-vm-image-size)
             [[ $# -ge 2 && -n "$2" ]] || die "Missing value for $1"
             case "$1" in
                 --version) VERSION="$2" ;;
                 --output) OUTPUT="$2" ;;
                 --reuse-support) REUSE_SUPPORT="$2" ;;
+                --glibc-runtime) GLIBC_RUNTIME="$2" ;;
                 --components) COMPONENTS="$2" ;;
                 --browser-vm-image) BROWSER_VM_IMAGE="$2" ;;
                 --browser-vm-image-sha256) BROWSER_VM_IMAGE_SHA256="$2" ;;
@@ -106,6 +112,7 @@ print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
 PY
 )
 fi
+[[ -z "$GLIBC_RUNTIME" || "$GLIBC_RUNTIME" == /* ]] || GLIBC_RUNTIME="$CALLER_DIR/$GLIBC_RUNTIME"
 [[ -z "$COMPONENTS" || "$COMPONENTS" == /* ]] || COMPONENTS="$CALLER_DIR/$COMPONENTS"
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || die "Output already exists: $OUTPUT"
 SOURCE_COMMIT=$(git rev-parse HEAD)
@@ -131,6 +138,7 @@ case "$(uname -s):$(uname -m)" in
 esac
 release_build_settings "$SETUP_PLATFORM" || die "No release build settings for $SETUP_PLATFORM"
 TARGET=$RELEASE_TARGET
+[[ -z "$GLIBC_RUNTIME" || "$SETUP_PLATFORM" == linux-* ]] || die "Only Linux has a second Runtime; omit --glibc-runtime"
 if [[ -n "$BROWSER_VM_IMAGE_SET" && "$SETUP_PLATFORM" == linux-amd64 ]]; then
     die "This host uses a remote Browser Engine; ARM64 guest inputs belong to Mac/Jetson"
 fi
@@ -277,16 +285,18 @@ else
 fi
 [[ "$CARGO_TARGET_DIR" == /* ]] || die "Cargo target directory must resolve to an absolute path"
 export CARGO_TARGET_DIR ELASTOS_RELEASE_VERSION="$VERSION"
-unset ELASTOS_RELEASE_RELAY_URL ELASTOS_RELEASE_RELAY_CERT_SHA256 ELASTOS_RELEASE_RELAY_SPKI_SHA256
-if [[ -n "${RELEASE_CARRIER_RELAY_URL:-}" ]]; then
-  export ELASTOS_RELEASE_RELAY_URL="$RELEASE_CARRIER_RELAY_URL"
-  # The same repository pin file supplies the build and the artifact receipt.
-  python3 - <<'PINS'
-import os, runpy
-runpy.run_path("scripts/release-platform-input.py")["relay_build_identity"](os.environ)
-PINS
-else
-  warn "This release has no meeting point (RELEASE_CARRIER_RELAY_URL is empty): Homes that cannot reach each other directly stay apart" >&2
+export_release_relay
+[[ -n "${RELEASE_CARRIER_RELAY_URL:-}" ]] \
+    || warn "This release has no meeting point (RELEASE_CARRIER_RELAY_URL is empty): Homes that cannot reach each other directly stay apart" >&2
+# The second Runtime must come from this source, version, meeting point and compiler. That is known before a build.
+if [[ -n "$GLIBC_RUNTIME" ]]; then
+    python3 scripts/release-platform-input.py stage-glibc-runtime --input "$GLIBC_RUNTIME" \
+        --root "$STAGING" --platform "$PLATFORM" --version "$VERSION" \
+        --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE"
+    assert_updaters_can_fetch_runtime "$STAGING/artifacts/elastos-$PLATFORM-glibc" "$PLATFORM second"
+    assert_runtime_binary_embeds_release_version "$STAGING/artifacts/elastos-$PLATFORM-glibc" "$PLATFORM second" "$VERSION"
+elif [[ "$SETUP_PLATFORM" == linux-* ]]; then
+    warn "No --glibc-runtime: this release has no ${PLATFORM} program that can load connection modules"
 fi
 # Read the whole list first: with pipefail, `grep -q` can exit on the first
 # match and rustup then fails writing to the closed pipe, which reads as a
@@ -307,6 +317,10 @@ RELEASE_PREPARE_SOURCE_COMMIT="$SOURCE_COMMIT"
 SKIP_BUILD=false
 ARTIFACTS_DIR="$COMPONENTS"
 info "Preparing ${PLATFORM} from ${SOURCE_COMMIT} (native cache: ${CARGO_TARGET_DIR})"
+# The static Linux Runtime cannot load a module, so it brings none.
+unset ELASTOS_DIRECT_LINE_LIBRARY
+[[ "$PLATFORM" != *-darwin ]] || build_direct_line || die "The Direct line module was not built"
+build_preview_worker ${BUILD_TARGET_ARGS[@]+"${BUILD_TARGET_ARGS[@]}"} || die "The preview worker was not built"
 (cd elastos && cargo build --locked --release ${BUILD_TARGET_ARGS[@]+"${BUILD_TARGET_ARGS[@]}"} -p elastos-server --bin elastos)
 RUNTIME="$CARGO_TARGET_DIR/${BUILD_TARGET:+$BUILD_TARGET/}release/elastos"
 [[ -x "$RUNTIME" ]] || die "Built Runtime is missing: $RUNTIME"
@@ -331,7 +345,10 @@ fi
 if [[ "$PLATFORM" == *-linux ]]; then
     scripts/audit-linux-runtime-portability.sh --platform "$PLATFORM" --binary "$RUNTIME" --label "prepared native Runtime"
 fi
+assert_updaters_can_fetch_runtime "$RUNTIME" "$PLATFORM"
 assert_runtime_binary_embeds_release_version "$RUNTIME" "$PLATFORM" "$VERSION"
+assert_runtime_brings_preview_worker "$RUNTIME" "$PLATFORM"
+[[ "$PLATFORM" != *-darwin ]] || assert_runtime_brings_direct_line "$RUNTIME" "$PLATFORM"
 cp "$RUNTIME" "$STAGING/artifacts/elastos-$PLATFORM"
 if [[ -z "$REUSE_SUPPORT" ]]; then
 NATIVE_ASSETS=$(build_supported_direct_assets "$PLATFORM" "$SETUP_PLATFORM" "$BUILD_TARGET")
@@ -412,13 +429,26 @@ fi
 if [[ "$SETUP_PLATFORM" == linux-* ]]; then
     [[ -f "$STAGING/artifacts/llama-server-$SETUP_PLATFORM.tar.gz" ]] \
         || die "Prepared Linux engine archive is missing: llama-server-$SETUP_PLATFORM.tar.gz"
-    python3 scripts/verify-linux-engine.py --platform "$SETUP_PLATFORM" \
+    python3 scripts/verify-linux-engine.py --platform "$SETUP_PLATFORM" --processors \
         --archive "$STAGING/artifacts/llama-server-$SETUP_PLATFORM.tar.gz"
 fi
 python3 scripts/release-platform-input.py record \
     --root "$STAGING" --version "$VERSION" --platform "$PLATFORM" --target "$TARGET" \
     --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE" \
     --omissions-json "$WORK_DIR/omissions.json" ${REUSE_SUPPORT_ARGS[@]+"${REUSE_SUPPORT_ARGS[@]}"}
+# Both fresh and reused inputs must supply the same three universal archives.
+media_bytes=$(jq -er '
+    .profiles.home.components as $home |
+    ["media-viewer", "gba-emulator", "gba-nonogram"] as $apps |
+    if ($home | index("gba-ucity")) then error("uCity is outside the Home profile") else
+        [$apps[] as $name |
+            .external[$name].platforms["*"] as $row |
+            if ([$home[] | select(. == $name)] | length) == 1 and $row.extract_path == $name
+                and ($row.size | type) == "number" and $row.size > 0
+            then $row.size else error("Missing or invalid Home archive for " + $name) end
+        ] | add
+    end' "$STAGING/components.json")
+info "Home downloads $media_bytes bytes for Media Viewer, GBA Emulator and Nonogram Advance"
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || die "Output appeared during preparation: $OUTPUT"
 mv "$STAGING" "$OUTPUT"
 info "Prepared local native release inputs: $OUTPUT"

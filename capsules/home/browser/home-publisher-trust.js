@@ -1,3 +1,4 @@
+import "./words.js";
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { isTopQuestion, keepTab } from "./home-top-question.js";
 
@@ -49,7 +50,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     const controls = [...panel.querySelectorAll("button")].filter((node) => node !== dismiss);
     controls.forEach((node) => { node.disabled = true; });
     saved = "";
-    message("Waiting for your answer…");
+    message(say("home.waiting_for_your_answer"));
     try {
       const result = await action(current);
       if (current.live()) {
@@ -58,10 +59,10 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       }
     } catch (error) {
       if (current.live()) {
-        const detail = error.message || "Home could not save your answer.";
+        const detail = error.message || say("home.home_could_not_save_your_answer");
         message(/publisher request (is not waiting|unavailable)/.test(detail)
-          ? "This request ended. Start the installation again."
-          : `${detail} Try again or cancel.`);
+          ? say("home.this_request_ended_start_the_installation")
+          : say("home.detail_try_again_or_cancel", { detail }));
       }
     } finally {
       controls.forEach((node) => { node.disabled = false; });
@@ -76,12 +77,12 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     if (row.app_name) {
       name.appendChild(elastosSheet.nameNode(row.app_name, document));
     } else {
-      name.textContent = "Approved publisher";
+      name.textContent = say("home.approved_publisher");
     }
     parent.appendChild(name);
     const fingerprint = document.createElement("p");
     fingerprint.className = "home-publisher-fingerprint";
-    fingerprint.textContent = `Publisher key: ${row.fingerprint}`;
+    fingerprint.textContent = say("home.publisher_key_fingerprint", { fingerprint: row.fingerprint });
     parent.appendChild(fingerprint);
     const did = document.createElement("p");
     did.className = "home-publisher-did";
@@ -89,13 +90,15 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     parent.appendChild(did);
     if (row.app_name) {
       const label = document.createElement("p");
-      label.textContent = "App name supplied by the requester (unverified).";
+      label.textContent = say("home.app_name_supplied_by_the_requester_unverified");
       parent.appendChild(label);
     }
   }
-  function appNames(parent, before, apps, after) {
+  // `sentence` puts the names into its own place.
+  function appNames(parent, sentence, names) {
     const line = document.createElement("p");
-    elastosSheet.fill(line, [before, ...apps.flatMap((name, at) => [at ? ", " : "", { name }]), after], document);
+    const apps = names.flatMap((name, at) => [at ? ", " : "", { name }]);
+    elastosSheet.fill(line, sentence(apps).flat(), document);
     parent.appendChild(line);
   }
   async function refresh(open = false) {
@@ -118,24 +121,24 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       dismissed = "";
       if (instructions) instructions.hidden = !requests.length;
       const restoreRowFocus = rows.contains(document.activeElement);
-      if (title) title.textContent = requests.length || signIn ? "Approve a publisher" : "Publisher approvals";
-      if (copy) copy.textContent = signIn ? `A publisher is waiting for your answer. ${signIn}`
+      if (title) title.textContent = requests.length || signIn ? say("home.approve_a_publisher") : say("home.publisher_approvals");
+      if (copy) copy.textContent = signIn ? say("home.a_publisher_is_waiting_for_your_answer_sign", { signIn })
         : requests.length
-        ? "A publisher requests your approval. Check its key before you approve."
-        : trusted.length ? "Home trusts the publishers shown below. Undo removes the saved approval."
-        : "Home has no saved publisher approvals.";
+        ? say("home.a_publisher_requests_your_approval_check_its")
+        : trusted.length ? say("home.home_trusts_the_publishers_shown_below_undo")
+        : say("home.home_has_no_saved_publisher_approvals");
       rows.replaceChildren();
       for (const row of requests) {
         const item = document.createElement("section");
         identity(item, row);
-        button(item, "Trust publisher", async (current) => {
+        button(item, say("home.trust_publisher"), async (current) => {
           const intent = { request_id: row.request_id, did: row.did, fingerprint: row.fingerprint };
           const began = stops;
           const token = await stepUp(OPERATION, intent, { signal: current.signal });
           if (!current.live()) return "";
           await post("approve", { request_id: row.request_id, step_up_token: token });
           pendingIds = pendingIds.filter((id) => id !== row.request_id);
-          const done = "Publisher approved. Use Undo approval to remove this trust.";
+          const done = say("home.publisher_approved_use_undo_approval_to");
           // Closed too late: Home did save it, so the same person is told so.
           // Nothing is written after the refresh, when the person may be another.
           if (!current.live() && began === stops && !work.busy) {
@@ -144,9 +147,9 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
           }
           return done;
         });
-        button(item, "Cancel", async () => {
+        button(item, say("home.cancel"), async () => {
           await post("cancel", { request_id: row.request_id });
-          return "Publisher request cancelled.";
+          return say("home.publisher_request_cancelled");
         });
         rows.appendChild(item);
       }
@@ -155,21 +158,21 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         const apps = row.apps || [];
         const undo = async () => {
           await post("revoke", { did: row.did });
-          return "Publisher approval removed.";
+          return say("home.publisher_approval_removed");
         };
         // Installed apps stop, so the first press only says which ones.
         const ask = () => {
           if (work.busy) return;
           item.replaceChildren();
           identity(item, row);
-          appNames(item, "These apps stop and do not open until you approve this publisher again: ", apps, ". Their saved data stays.");
-          button(item, "Keep approval", null, () => { shown = ""; refresh(true); });
-          button(item, "Undo and stop the apps", undo);
+          appNames(item, (names) => say.parts("home.these_apps_stop_and_do_not_open_until_you_2", { names }), apps);
+          button(item, say("home.keep_approval"), null, () => { shown = ""; refresh(true); });
+          button(item, say("home.undo_and_stop_the_apps"), undo);
           item.querySelector("button").focus();
         };
         identity(item, row);
-        if (apps.length) appNames(item, "Installed: ", apps, "");
-        button(item, "Undo approval", undo, apps.length ? ask : undefined);
+        if (apps.length) appNames(item, (names) => say.parts("home.installed_names", { names }), apps);
+        button(item, say("home.undo_approval"), undo, apps.length ? ask : undefined);
         rows.appendChild(item);
       }
       // Keep the result and Close control visible after cancel or undo.
@@ -178,17 +181,17 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
           previousFocus = document.activeElement;
           panel.hidden = false;
           panel.setAttribute("aria-hidden", "false");
-          const cancel = [...rows.querySelectorAll("button")].find((node) => node.textContent === "Cancel");
+          const cancel = [...rows.querySelectorAll("button")].find((node) => node.textContent === say("home.cancel"));
           (cancel || dismiss).focus();
         } else if (restoreRowFocus) {
-          const cancel = [...rows.querySelectorAll("button")].find((node) => node.textContent === "Cancel");
+          const cancel = [...rows.querySelectorAll("button")].find((node) => node.textContent === say("home.cancel"));
           (cancel || dismiss).focus();
         }
       } else hide();
     } catch (error) {
       if (current === generation && (error.status === 401 || error.status === 403)) { stop(); return; }
       if (current === generation && !work.busy) {
-        const detail = `${error.message || "Home is unavailable."} Home will try again.`;
+        const detail = say("home.message_home_will_try_again", { message: error.message || say("home.home_is_unavailable") });
         const key = `error:${detail}`;
         if (manage) manage.hidden = false;
         if (!open && panel.hidden) return;

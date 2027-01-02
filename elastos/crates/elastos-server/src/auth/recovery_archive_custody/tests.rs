@@ -467,6 +467,7 @@ fn an_older_home_starts_until_its_keys_are_wrapped() -> Result<()> {
 #[cfg(feature = "passphrase-unlock")]
 #[test]
 fn a_copy_from_before_the_passphrase_opens_without_it() -> Result<()> {
+    use elastos_common::test_process::TestCommand as _;
     let place = tempfile::tempdir()?;
     let [home, copy] = ["elastos", "elastos-2.0.2"].map(|name| place.path().join(name));
     fs::create_dir(&home)?;
@@ -487,7 +488,7 @@ fn a_copy_from_before_the_passphrase_opens_without_it() -> Result<()> {
     let copied = std::process::Command::new("cp")
         .arg("-Rp")
         .args([&home, &copy])
-        .status()?;
+        .test_status()?;
     assert!(copied.success());
     unlock_home(&home)?;
     HomeKeyVault::lock(&home);
@@ -676,6 +677,7 @@ fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
 #[cfg(feature = "passphrase-unlock")]
 #[test]
 fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
+    use elastos_common::test_process::TestCommand as _;
     use std::os::unix::process::CommandExt;
     const FIXTURE: &str = "TEST_ARCHIVE_HELPER_REFUSAL_HOME";
     if let Some(path) = std::env::var_os(FIXTURE) {
@@ -708,7 +710,7 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
         .env("ELASTOS_OBJECT_HELPER", "1")
         .env(FIXTURE, dir)
         .arg("object_helper_refuses_vault_unlock_and_public_raw_key")
-        .status()?;
+        .test_status()?;
     assert!(status.success());
     Ok(())
 }

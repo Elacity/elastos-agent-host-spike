@@ -365,6 +365,17 @@ impl ChainHelper {
     }
 }
 
+impl ProviderBridge {
+    /// Ends the request that `helper` noted, with its connection and any other
+    /// request of that helper. The next request starts a clean one. Other
+    /// providers' helpers are left alone.
+    pub async fn end_chain_requests(&self, helper: &ChainHelper) {
+        if let (Some(resolver), Some(seen)) = (self.chain_resolver(), helper.generation()) {
+            resolver.stop(self, seen).await;
+        }
+    }
+}
+
 /// Why the helper does not start again.
 #[derive(Debug)]
 pub enum RestartFailure {

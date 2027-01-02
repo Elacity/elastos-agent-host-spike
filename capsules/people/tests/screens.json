@@ -15,7 +15,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Let them scan this, or send it to them. Then you can write to each other."
+     "text": "Let them scan this, or send it. Accept their request in Inbox, then you can write."
     }
    ]
   },
@@ -31,6 +31,15 @@
     {
      "style": "plain",
      "text": "Did you get an invite? Paste it here"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "1 contact request waiting in Inbox."
     }
    ]
   },
@@ -113,6 +122,15 @@
    ]
   },
   {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "1 contact request waiting in Inbox."
+    }
+   ]
+  },
+  {
    "action": "open.inbox",
    "disabled": false,
    "kind": "button",
@@ -135,6 +153,106 @@
    ]
   }
  ],
+ "blocked": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Blocked (2)"
+    }
+   ]
+  },
+  {
+   "action": "person.aaaaaaaaaaaaaaaaaaaaaaaa",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "⁨Bartholomew-Maximilian Featherst⁩ · Blocked"
+    }
+   ]
+  },
+  {
+   "action": "person.bbbbbbbbbbbbbbbbbbbbbbbb",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "⁨ID ending in Gta2do⁩ · Blocked"
+    }
+   ]
+  },
+  {
+   "kind": "rule"
+  },
+  {
+   "action": "view.contacts",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to your contacts"
+    }
+   ]
+  }
+ ],
+ "blocked-person": [
+  {
+   "kind": "heading",
+   "level": 1,
+   "spans": [
+    {
+     "style": "plain",
+     "text": "⁨Bartholomew-Maximilian Featherst⁩"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Blocked"
+    }
+   ]
+  },
+  {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "They cannot write to you or ask to be your contact. Nobody told them."
+    }
+   ]
+  },
+  {
+   "action": "unblock.aaaaaaaaaaaaaaaaaaaaaaaa",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Unblock"
+    }
+   ]
+  },
+  {
+   "action": "view.blocked",
+   "disabled": false,
+   "kind": "button",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "Back to blocked people"
+    }
+   ]
+  }
+ ],
  "contact": [
   {
    "kind": "heading",
@@ -142,7 +260,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Anna"
+     "text": "⁨Anna⁩"
     }
    ]
   },
@@ -167,6 +285,19 @@
    ]
   },
   {
+   "kind": "paragraph",
+   "spans": [
+    {
+     "style": "plain",
+     "text": "⁨z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH⁩"
+    }
+   ]
+  },
+  {
+   "kind": "code",
+   "text": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+  },
+  {
    "action": "remove.aaaaaaaaaaaaaaaaaaaaaaaa",
    "disabled": false,
    "kind": "modal-confirm",
@@ -177,7 +308,7 @@
     },
     {
      "style": "plain",
-     "text": "Anna"
+     "text": "⁨Anna⁩"
     },
     {
      "style": "plain",
@@ -250,7 +381,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Anna · Online now"
+     "text": "⁨Anna⁩ · Online now"
     }
    ]
   },
@@ -261,7 +392,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Bartholomew-Maximilian Featherst · Request sent"
+     "text": "⁨Bartholomew-Maximilian Featherst⁩ · Request sent"
     }
    ]
   },
@@ -283,7 +414,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "李小龙 · No longer connected"
+     "text": "⁨李小龙⁩ · No longer connected"
     }
    ]
   },
@@ -351,7 +482,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Use “Bartholomew-Maximilian Featherst”"
+     "text": "Use “⁨Bartholomew-Maximilian Featherst⁩”"
     }
    ]
   },
@@ -394,7 +525,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Let them scan this, or send it to them. Then you can write to each other."
+     "text": "Let them scan this, or send it. Accept their request in Inbox, then you can write."
     }
    ]
   },
@@ -453,99 +584,99 @@
    "kind": "table",
    "rows": [
     [
-     "Person 0",
+     "⁨Person 0⁩",
      "Online now"
     ],
     [
-     "Person 1",
+     "⁨Person 1⁩",
      "Online now"
     ],
     [
-     "Person 2",
+     "⁨Person 2⁩",
      "Online now"
     ],
     [
-     "Person 3",
+     "⁨Person 3⁩",
      "Online now"
     ],
     [
-     "Person 4",
+     "⁨Person 4⁩",
      "Online now"
     ],
     [
-     "Person 5",
+     "⁨Person 5⁩",
      "Online now"
     ],
     [
-     "Person 6",
+     "⁨Person 6⁩",
      "Online now"
     ],
     [
-     "Person 7",
+     "⁨Person 7⁩",
      "Online now"
     ],
     [
-     "Person 8",
+     "⁨Person 8⁩",
      "Online now"
     ],
     [
-     "Person 9",
+     "⁨Person 9⁩",
      "Online now"
     ],
     [
-     "Person 10",
+     "⁨Person 10⁩",
      "Online now"
     ],
     [
-     "Person 11",
+     "⁨Person 11⁩",
      "Online now"
     ],
     [
-     "Person 12",
+     "⁨Person 12⁩",
      "Online now"
     ],
     [
-     "Person 13",
+     "⁨Person 13⁩",
      "Online now"
     ],
     [
-     "Person 14",
+     "⁨Person 14⁩",
      "Online now"
     ],
     [
-     "Person 15",
+     "⁨Person 15⁩",
      "Online now"
     ],
     [
-     "Person 16",
+     "⁨Person 16⁩",
      "Online now"
     ],
     [
-     "Person 17",
+     "⁨Person 17⁩",
      "Online now"
     ],
     [
-     "Person 18",
+     "⁨Person 18⁩",
      "Online now"
     ],
     [
-     "Person 19",
+     "⁨Person 19⁩",
      "Online now"
     ],
     [
-     "Person 20",
+     "⁨Person 20⁩",
      "Online now"
     ],
     [
-     "Person 21",
+     "⁨Person 21⁩",
      "Online now"
     ],
     [
-     "Person 22",
+     "⁨Person 22⁩",
      "Online now"
     ],
     [
-     "Person 23",
+     "⁨Person 23⁩",
      "Online now"
     ]
    ]
@@ -629,7 +760,7 @@
     },
     {
      "style": "strong",
-     "text": "Owner"
+     "text": "⁨Owner⁩"
     }
    ]
   },
@@ -738,7 +869,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add Bartholomew-Maximilian Featherst 0"
+     "text": "Add ⁨Bartholomew-Maximilian Featherst 0⁩"
     }
    ]
   },
@@ -749,7 +880,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add Bartholomew-Maximilian Featherst 1"
+     "text": "Add ⁨Bartholomew-Maximilian Featherst 1⁩"
     }
    ]
   },
@@ -760,7 +891,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add Bartholomew-Maximilian Featherst 2"
+     "text": "Add ⁨Bartholomew-Maximilian Featherst 2⁩"
     }
    ]
   },
@@ -771,7 +902,7 @@
    "spans": [
     {
      "style": "plain",
-     "text": "Add Bartholomew-Maximilian Featherst 3"
+     "text": "Add ⁨Bartholomew-Maximilian Featherst 3⁩"
     }
    ]
   },
@@ -792,7 +923,7 @@
      "spans": [
       {
        "style": "strong",
-       "text": "Bartholomew-Maximilian Featherst 6"
+       "text": "⁨Bartholomew-Maximilian Featherst 6⁩"
       },
       {
        "style": "plain",
@@ -804,7 +935,7 @@
      "spans": [
       {
        "style": "strong",
-       "text": "Bartholomew-Maximilian Featherst 7"
+       "text": "⁨Bartholomew-Maximilian Featherst 7⁩"
       },
       {
        "style": "plain",
@@ -816,7 +947,7 @@
      "spans": [
       {
        "style": "strong",
-       "text": "Bartholomew-Maximilian Featherst 8"
+       "text": "⁨Bartholomew-Maximilian Featherst 8⁩"
       },
       {
        "style": "plain",

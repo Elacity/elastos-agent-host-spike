@@ -33,7 +33,7 @@ async fn runtime_custody_listings_project_public_summary_and_access_state() {
     let creator_listing = creator_view["listings"][0].as_object().unwrap();
     assert_eq!(
         creator_listing.keys().cloned().collect::<Vec<_>>(),
-        // The same list lives in `capsules/marketplace/browser/src/listing.js`
+        // The same list lives in `scripts/fixtures/former-pages/marketplace/browser/src/listing.js`
         // as LISTING_KEYS. The shelf parses these exactly, so a field added
         // here and forgotten there is refused in front of a person.
         vec![
@@ -560,7 +560,9 @@ async fn runtime_custody_viewer_open_rejects_missing_or_tampered_listing_before_
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("Runtime custody"));
+        assert!(super::super::RuntimeCustodyPoolContentUnavailable::is(
+            &error
+        ));
         assert!(harness.content_provider.requests().await.is_empty());
         assert!(effects.requests().await.is_empty());
     }
@@ -771,7 +773,7 @@ fn object_listing_package_decodes_as_an_object_and_omits_the_media_identity_fiel
 ///
 /// `runtime_custody_listings_project_public_summary_and_access_state` carries
 /// the canonical key list for a media row; the same list lives in
-/// `capsules/marketplace/browser/src/listing.js` as LISTING_KEYS, and the
+/// `scripts/fixtures/former-pages/marketplace/browser/src/listing.js` as LISTING_KEYS, and the
 /// Marketplace parser refuses any row that does not match it exactly. That is
 /// the pair that had drifted: the producer gained an availability
 /// `receipt_digest` and the consumer did not, so every protected row was
@@ -1353,7 +1355,7 @@ async fn dash_availability_rebuilds_the_head_draft_from_the_manifest_alone() {
             &harness.components.head
         )
     );
-    // Ruling D1: the manifest is enough; no segment is fetched.
+    // The manifest is enough; no segment is fetched.
     let paths = harness.base.content_provider.fetched_paths().await;
     assert!(!paths.is_empty());
     assert!(

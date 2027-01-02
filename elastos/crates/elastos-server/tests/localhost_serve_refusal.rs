@@ -57,19 +57,24 @@ mod web1 {
         let data = home.join("Library/Application Support/elastos");
         #[cfg(target_os = "linux")]
         let data = home.join(".local/share/elastos");
-        let system = data.join("capsules/system");
-        fs::create_dir_all(system.join("browser"))?;
+        let homes = data.join("capsules/home");
+        fs::create_dir_all(homes.join("browser/settings"))?;
         fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/system");
-        for name in ["capsule.json", "browser/index.html"] {
-            fs::copy(source.join(name), system.join(name))?;
+        // Home's own page for System reads and saves the policy.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home");
+        for name in [
+            "capsule.json",
+            "browser/index.html",
+            "browser/settings/page.js",
+        ] {
+            fs::copy(source.join(name), homes.join(name))?;
         }
         fs::create_dir_all(data.join("bin"))?;
         fs::write(data.join("bin/localhost-provider"), STUB)?;
         write_manifest(&data);
         let manifest = data.join("components.json");
         let mut components: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-        components["external"]["system"] = json!({"install_path":"capsules/system","platforms":{}});
+        components["external"]["home"] = json!({"install_path":"capsules/home","platforms":{}});
         fs::write(manifest, serde_json::to_vec(&components)?)?;
         // An explicit bind makes gateway startup propagate a rejected policy.
         fs::write(
@@ -304,16 +309,15 @@ mod web1 {
             .send()?
             .error_for_status()?
             .json()?;
-        let route = url::Url::parse(&origin)?.join(launch["route"].as_str().unwrap())?;
-        let system = url::form_urlencoded::parse(route.fragment().unwrap().as_bytes())
-            .find(|(k, _)| k == "home_token")
-            .unwrap()
-            .1;
+        // Home draws this page itself: it has a right and no address.
+        assert_eq!(launch["attach_kind"], "settings");
+        assert_eq!(launch["route"], "");
+        let system = launch["app_token"].as_str().unwrap();
         let read = || {
             client
                 .get(format!("{origin}/api/apps/system/www-policy"))
                 .header("origin", "null")
-                .header("x-elastos-home-token", system.as_ref())
+                .header("x-elastos-home-token", system)
                 .send()?
                 .error_for_status()?
                 .json::<Value>()
@@ -323,7 +327,7 @@ mod web1 {
             client
                 .post(format!("{origin}{SAVE}"))
                 .header("origin", "null")
-                .header("x-elastos-home-token", system.as_ref())
+                .header("x-elastos-home-token", system)
                 .json(body)
                 .send()
         };

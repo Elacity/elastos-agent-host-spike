@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { spoken } from "./words.mjs";
 
 function assert(condition, message, details = undefined) {
   if (condition) {
@@ -14,15 +15,15 @@ function assert(condition, message, details = undefined) {
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const walletRoot = resolve(repoRoot, "capsules/wallet/browser");
-const indexHtml = readFileSync(resolve(walletRoot, "index.html"), "utf8");
+const indexHtml = spoken(readFileSync(resolve(walletRoot, "index.html"), "utf8"));
 const styleCss = readFileSync(resolve(walletRoot, "style.css"), "utf8");
-const walletJs = readFileSync(resolve(walletRoot, "wallet.js"), "utf8");
-const walletPreferencesJs = readFileSync(resolve(walletRoot, "wallet-preferences.js"), "utf8");
-const walletSendFlowJs = readFileSync(resolve(walletRoot, "wallet-send-flow.js"), "utf8");
-const walletReceiveFlowJs = readFileSync(resolve(walletRoot, "wallet-receive-flow.js"), "utf8");
-const walletAccountActionsJs = readFileSync(resolve(walletRoot, "wallet-account-actions.js"), "utf8");
-const walletRequestsJs = readFileSync(resolve(walletRoot, "wallet-requests.js"), "utf8");
-const walletFormatJs = readFileSync(resolve(walletRoot, "wallet-format.js"), "utf8");
+const walletJs = spoken(readFileSync(resolve(walletRoot, "wallet.js"), "utf8"));
+const walletPreferencesJs = spoken(readFileSync(resolve(walletRoot, "wallet-preferences.js"), "utf8"));
+const walletSendFlowJs = spoken(readFileSync(resolve(walletRoot, "wallet-send-flow.js"), "utf8"));
+const walletReceiveFlowJs = spoken(readFileSync(resolve(walletRoot, "wallet-receive-flow.js"), "utf8"));
+const walletAccountActionsJs = spoken(readFileSync(resolve(walletRoot, "wallet-account-actions.js"), "utf8"));
+const walletRequestsJs = spoken(readFileSync(resolve(walletRoot, "wallet-requests.js"), "utf8"));
+const walletFormatJs = spoken(readFileSync(resolve(walletRoot, "wallet-format.js"), "utf8"));
 const vendorScript = readFileSync(resolve(repoRoot, "scripts/vendor-ui-tokens.sh"), "utf8");
 
 // One click on an approval's open button must launch one connector window.
@@ -65,14 +66,12 @@ assert(
 );
 assert(
   walletJs.includes('balanceStateNode.textContent = "This Home account has no wallet yet.";')
-    && readFileSync(resolve(walletRoot, "wallet-render.js"), "utf8").includes("This Home account has no wallet yet.")
+    && spoken(readFileSync(resolve(walletRoot, "wallet-render.js"), "utf8")).includes("This Home account has no wallet yet.")
     && indexHtml.includes('<button id="wallet-create-cta" class="wallet-button" type="button">Create address</button>'),
   "Wallet with no account must say the account has no wallet yet and offer Create address (#393).",
 );
 assert(
   vendorScript.includes("wallet/browser")
-    && vendorScript.includes("wallet-metamask/browser")
-    && vendorScript.includes("wallet-unisat/browser")
     && vendorScript.includes("wallet-walletconnect/browser"),
   "Wallet family must participate in the canonical shared token vendoring list.",
 );

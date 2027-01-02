@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;self&#x27;; font-src &#x27;self&#x27;; img-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;">
+  <meta name="referrer" content="no-referrer">
+  <title>Every refusal and what to do | ElastOS for developers</title>
+  <link rel="icon" href="../assets/elastos-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="developers.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header><a href="index.html"><img src="../assets/elastos-mark.svg" width="28" height="28" alt="">ElastOS for developers</a></header>
+  <div class="sides">
+    <nav class="menu" aria-label="Pages">
+<h2>Begin</h2><ul><li><a href="index.html">Make an app for ElastOS</a></li><li><a href="start.html">Your first app</a></li><li><a href="app.html">How an app works</a></li><li><a href="files.html">Files and saved data</a></li><li><a href="test.html">Test an app</a></li></ul>
+<h2>The interface</h2><ul><li><a href="interfaces.html">Overview</a></li><li><a href="interface-core.html">Core</a></li><li><a href="interface-ui.html">Screen</a></li><li><a href="interface-modules.html">Parts</a></li><li><a href="interface-messaging.html">Messages</a></li><li><a href="interface-access.html">Proof of a paid item</a></li></ul>
+<h2>Rules</h2><ul><li><a href="permissions.html">Asking for permissions</a></li><li><a href="manifest.html">capsule.json</a></li><li><a href="limits.html">Limits</a></li></ul>
+<h2>Give it to people</h2><ul><li><a href="publish.html">Publish an app</a></li><li><a href="updates.html">Bring out an update</a></li><li><a href="withdraw.html">Withdraw an app</a></li><li><a href="paid.html">Sell an app</a></li></ul>
+<h2>Look up</h2><ul><li><a href="commands.html">The commands</a></li><li><a href="bus-v1.html">From Bus v1</a></li><li><a href="refusals.html" aria-current="page">Every refusal</a></li><li><a href="examples.html">Examples</a></li></ul>
+    </nav>
+    <main id="main">
+      <h1>Every refusal and what to do</h1>
+<nav class="here" aria-label="On this page"><ul><li><a href="#making-a-project">Making a project</a></li><li><a href="#what-capsulejson-may-say">What capsule.json may say</a></li><li><a href="#the-build">The build</a></li><li><a href="#the-sealed-build">The sealed build</a></li><li><a href="#signing">Signing</a></li><li><a href="#the-preview">The preview</a></li><li><a href="#what-a-screen-may-hold">What a screen may hold</a></li><li><a href="#asking-for-permissions-and-calls-to-home">Asking for permissions, and calls to Home</a></li><li><a href="#files-and-saved-data">Files and saved data</a></li><li><a href="#parts-of-an-app">Parts of an app</a></li><li><a href="#messages-to-people">Messages to people</a></li><li><a href="#the-checks-at-install-and-at-every-start">The checks at install and at every start</a></li><li><a href="#the-approval-of-a-publisher">The approval of a publisher</a></li><li><a href="#installing-updating-and-removing">Installing, updating and removing</a></li><li><a href="#publishing-and-withdrawing">Publishing and withdrawing</a></li><li><a href="#paid-apps">Paid apps</a></li><li><a href="#when-a-running-app-ends">When a running app ends</a></li><li><a href="#models-and-agents">Models and agents</a></li><li><a href="#faults-of-home-itself">Faults of Home itself</a></li></ul></nav>
+<p>When a command, Home or a call of your app says no, it says why in one sentence. Search this page for a few words of it: every such sentence is here. <code>…</code> stands for the piece that changes, such as a name or a number.</p>
+<ul><li>A command writes its reason to the error output and ends with a code other than 0.</li><li>In an app, the reason is the text of a <code>HostError</code>. An app that returns it ends, and the person reads it.</li><li>Home puts a code in front of a refusal at the install or the start of an app, such as <code>bundle_unsigned</code>. The code stays the same when the sentence gets better words.</li></ul>
+<p>A test compares this page with the source code of the app library, the build, the preview, the checks at install and at every start, the calls of a running app, publishing and Marketplace. A sentence that is new there, or no longer there, fails the test. What Home says about other things, such as its settings or its wallet, is not here.</p>
+<h2 id="making-a-project"><a href="#making-a-project">Making a project</a></h2>
+<p>These come from <code>elastos capsule init</code>, <code>elastos init</code> and <code>elastos capsule renew</code>.</p>
+<h3 id="the-name-of-the-app-is-not-possible"><a href="#the-name-of-the-app-is-not-possible">The name of the app is not possible</a></h3>
+<ul class="said"><li><code>Capsule name must be 1-64 lowercase letters, numbers, or hyphens, without a leading or trailing hyphen</code></li></ul>
+<p>The name becomes a folder, a file name and the name of the app's own folder in Home.</p>
+<p><strong>What to do.</strong> For a Rust app, start with a lowercase letter. Use 1 to 64 lowercase letters, digits and hyphens. End with a letter or a digit, as in <code>my-notes</code>.</p>
+<h3 id="the-name-belongs-to-a-package-that-every-app-brings"><a href="#the-name-belongs-to-a-package-that-every-app-brings">The name belongs to a package that every app brings</a></h3>
+<ul class="said"><li><code>Capsule name '…' conflicts with a reserved Bus v2 Cargo.lock entry</code></li></ul>
+<p>The locked list of packages already has a package of this name, and two would be mixed up.</p>
+<p><strong>What to do.</strong> Choose another name, for example with a word in front of it.</p>
+<h3 id="the-folder-is-already-there"><a href="#the-folder-is-already-there">The folder is already there</a></h3>
+<ul class="said"><li><code>Directory '…' already exists</code></li></ul>
+<p><code>init</code> never writes into a folder that exists.</p>
+<p><strong>What to do.</strong> Choose another name, or go into the folder and go on working there.</p>
+<h3 id="the-kind-of-project-is-unknown"><a href="#the-kind-of-project-is-unknown">The kind of project is unknown</a></h3>
+<ul class="said"><li><code>Unknown capsule type '…'. Supported: wasm, bus2, content</code></li></ul>
+<p><code>elastos init --type</code> knows three kinds.</p>
+<p><strong>What to do.</strong> For an app use <code>elastos capsule init &lt;name&gt;</code>. For documents use <code>elastos init &lt;name&gt; --type content</code>.</p>
+<h3 id="this-computer-lacks-something-that-a-build-needs"><a href="#this-computer-lacks-something-that-a-build-needs">This computer lacks something that a build needs</a></h3>
+<ul class="said"><li><code>Rust needs a C compiler. On Ubuntu or Debian, run:</code></li><li><code>sudo apt install build-essential</code></li><li><code>Install Rust: open https://rustup.rs and follow the step it shows.</code></li><li><code>Then open a new terminal and run:</code></li><li><code>rustup target add wasm32-unknown-unknown</code></li><li><code>Rust needs one more part to build apps. Run:</code></li></ul>
+<p>Your project is made. The build needs Rust with its part for apps, and on Linux a C compiler.</p>
+<p><strong>What to do.</strong> Run the commands that <code>init</code> prints, open a new terminal, and go on with <code>elastos capsule build</code>.</p>
+<h3 id="the-programs-own-template-is-damaged"><a href="#the-programs-own-template-is-damaged">The program's own template is damaged</a></h3>
+<ul class="said"><li><code>Bus v2 Cargo.lock template must contain the conformance package once</code></li><li><code>Missing Bus v2 Cargo.lock version</code></li></ul>
+<p>The installed program does not hold the list of packages that it should.</p>
+<p><strong>What to do.</strong> Install ElastOS again. If it stays, report it with the output of <code>elastos --version</code>.</p>
+<h3 id="the-old-interface-has-ended"><a href="#the-old-interface-has-ended">The old interface has ended</a></h3>
+<ul class="said"><li><code>… is deprecated and will be removed on …. Name each interface that the app uses in wit_interfaces, as `elastos capsule init` does.</code></li><li><code>… was removed on …. Name each interface that the app uses in wit_interfaces, as `elastos capsule init` does.</code></li><li><code>Bus v1 sunset check needs a UTC YYYY-MM-DD date, got …</code></li><li><code>host clock is before 1970-01-01 UTC; Bus v1 admission is refused</code></li><li><code>host clock did not yield a UTC YYYY-MM-DD date; Bus v1 admission is refused</code></li></ul>
+<p>Apps on <code>elastos:bus@v1</code> work until the end of 30 March 2027 (UTC). Home needs the date of the day to decide that, so a computer whose clock stands far in the past refuses too.</p>
+<p><strong>What to do.</strong> Move the app: <a href="bus-v1.html">Moving from Bus v1</a>. If the date on this computer is wrong, set it.</p>
+<h3 id="there-is-no-app-library-to-renew"><a href="#there-is-no-app-library-to-renew">There is no app library to renew</a></h3>
+<ul class="said"><li><code>this folder has no app library to renew; `elastos capsule init` writes one</code></li></ul>
+<p><code>renew</code> replaces the copy in <code>lib/</code>, and this folder has none.</p>
+<p><strong>What to do.</strong> Go into the folder of a project that <code>elastos capsule init</code> made.</p>
+<h3 id="somebody-changed-the-app-library-or-an-interface-by-hand"><a href="#somebody-changed-the-app-library-or-an-interface-by-hand">Somebody changed the app library or an interface by hand</a></h3>
+<ul class="said"><li><code>lib/ or wit/ was changed by hand, and renewing would lose that.… Move your change to src/, or keep this copy</code></li><li><code>… Nothing was changed.</code></li><li><code>The first changed file is ….</code></li><li><code>… is damaged</code></li></ul>
+<p>Renewing would lose that change. Nothing was changed.</p>
+<p><strong>What to do.</strong> Move your change into <code>src/</code>, put the files back as they were, and run <code>elastos capsule renew</code> again. You can also keep this copy: it goes on working.</p>
+<h3 id="a-source-file-uses-the-whole-interface-file-itself"><a href="#a-source-file-uses-the-whole-interface-file-itself">A source file uses the whole interface file itself</a></h3>
+<ul class="said"><li><code>… uses … itself, and renewing would take that file away. Nothing was changed. First write that source with the app library</code></li></ul>
+<p>Renewing would take the file away that your source reads. Nothing was changed. No release had that file, and Home refuses an app that names it.</p>
+<p><strong>What to do.</strong> Write that source with the app library, or with the packages in <code>wit/</code>, then renew.</p>
+<h3 id="the-manifest-does-not-name-an-interface-that-the-project-has"><a href="#the-manifest-does-not-name-an-interface-that-the-project-has">The manifest does not name an interface that the project has</a></h3>
+<ul class="said"><li><code>… does not name the interface in …</code></li><li><code>… names no interface</code></li></ul>
+<p><code>renew</code> keeps the names in <code>capsule.json</code> and gives them their new digests. It cannot do that for a name that is missing.</p>
+<p><strong>What to do.</strong> Add the interface to <code>wit_interfaces</code> as the page about <a href="manifest.html">capsule.json</a> shows, then renew.</p>
+<h3 id="a-folder-of-the-project-is-a-link-or-holds-files-that-elastos-did-not-write"><a href="#a-folder-of-the-project-is-a-link-or-holds-files-that-elastos-did-not-write">A folder of the project is a link, or holds files that ElastOS did not write</a></h3>
+<ul class="said"><li><code>cannot write …</code></li><li><code>… is a link to a folder</code></li><li><code>… is not a folder of its own</code></li><li><code>… is where the renewed library goes; move yours away first</code></li><li><code>… is too deep</code></li><li><code>… holds a file that elastos did not write</code></li><li><code>… holds files that elastos did not write</code></li><li><code>… is empty; elastos did not make it</code></li><li><code>… is not a regular file</code></li><li><code>… is larger than any file that elastos writes</code></li></ul>
+<p><code>renew</code> replaces only files that it knows, in folders of the project itself. So it never deletes something of yours. A build of an app in C reads <code>src/</code> and says the same of a link or a folder that is too deep there.</p>
+<p><strong>What to do.</strong> Move the file or the link that the message names out of <code>lib/</code>, <code>wit/</code> or <code>src/</code>, then run the command again.</p>
+<h3 id="renewing-stopped-in-the-middle"><a href="#renewing-stopped-in-the-middle">Renewing stopped in the middle</a></h3>
+<ul class="said"><li><code>could not finish: …. The old and the new library are both in …</code></li><li><code>the app library is renewed, but a file changed while this ran. Nothing is lost: the files from before are in …</code></li></ul>
+<p>Something else changed the folder, or the disk refused a write. Both copies are still there.</p>
+<p><strong>What to do.</strong> Look into the folder that the message names, move back what you need, and run <code>elastos capsule renew</code> again.</p>
+<h3 id="the-name-does-not-begin-with-a-letter"><a href="#the-name-does-not-begin-with-a-letter">The name does not begin with a letter</a></h3>
+<ul class="said"><li><code>The name of an app starts with a letter: Cargo builds no other</code></li></ul>
+<p>The name becomes the name of a Rust package.</p>
+<p><strong>What to do.</strong> Put a letter first: <code>game-2048</code>, not <code>2048-game</code>.</p>
+<h3 id="the-app-is-made-with-a-newer-elastos"><a href="#the-app-is-made-with-a-newer-elastos">The app is made with a newer ElastOS</a></h3>
+<ul class="said"><li><code>This app uses the app library of …, which is newer than your elastos …. Update elastos first.</code></li></ul>
+<p>The older program does not know everything in that library, and renewing would take it away.</p>
+<p><strong>What to do.</strong> Update ElastOS, then run the command again.</p>
+<h3 id="an-app-in-javascript"><a href="#an-app-in-javascript">An app in JavaScript</a></h3>
+<ul class="said"><li><code>An app in JavaScript brings its own engine for it, and this ElastOS has none to give. Apps can be written in Rust, and in C as a first version</code></li></ul>
+<p>An app is one file with everything it needs, and Home gives no engine for a language.</p>
+<p><strong>What to do.</strong> Write the app in Rust, or in C.</p>
+<h2 id="what-capsulejson-may-say"><a href="#what-capsulejson-may-say">What capsule.json may say</a></h2>
+<p>The build, the install and every start read the file by the same rules, so you meet these early. Home puts a code in front: <code>bundle_manifest_invalid</code> for a wrong value and <code>bundle_manifest_field_refused</code> for a field that an app may not have. The page about <a href="manifest.html">capsule.json</a> shows a whole file.</p>
+<h3 id="the-file-cannot-be-read"><a href="#the-file-cannot-be-read">The file cannot be read</a></h3>
+<ul class="said"><li><code>Open the project folder that contains capsule.json and run the build there.</code></li><li><code>capsule.json is not a regular file</code></li><li><code>capsule.json exceeds … bytes</code></li></ul>
+<p>The manifest is an ordinary file of a limited size, not a link or a folder.</p>
+<p><strong>What to do.</strong> Put a plain <code>capsule.json</code> into the folder and keep long texts out of it.</p>
+<h3 id="the-manifest-cannot-be-read-as-an-app"><a href="#the-manifest-cannot-be-read-as-an-app">The manifest cannot be read as an app</a></h3>
+<ul class="said"><li><code>Fix capsule.json and build again. …</code></li></ul>
+<p>The file contains a typing mistake or a field has the wrong form.</p>
+<p><strong>What to do.</strong> Check the named field or the line and column in the message. Keep the commas between fields.</p>
+<h3 id="the-program-has-the-wrong-file-name"><a href="#the-program-has-the-wrong-file-name">The program has the wrong file name</a></h3>
+<ul class="said"><li><code>In capsule.json, change entrypoint from … to a file name ending in .component.wasm.</code></li></ul>
+<p>The build writes a component.</p>
+<p><strong>What to do.</strong> Use the name from the new project, for example <code>notes.component.wasm</code>.</p>
+<h3 id="a-basic-field-is-wrong-or-empty"><a href="#a-basic-field-is-wrong-or-empty">A basic field is wrong or empty</a></h3>
+<ul class="said"><li><code>unsupported schema "…", expected "…"</code></li><li><code>manifest version must not be empty</code></li><li><code>manifest name must not be empty</code></li><li><code>… must not be empty</code></li><li><code>… must not contain surrounding whitespace</code></li><li><code>… must be 128 bytes or shorter</code></li><li><code>… must not contain whitespace or control characters</code></li></ul>
+<p>Each manifest needs its schema, a name and a version, without spaces at the ends.</p>
+<p><strong>What to do.</strong> Write <code>"schema": "elastos.capsule/v1"</code>, a name and a version such as <code>0.1.0</code>.</p>
+<h3 id="a-path-leads-out-of-the-app"><a href="#a-path-leads-out-of-the-app">A path leads out of the app</a></h3>
+<ul class="said"><li><code>entrypoint "…" contains path traversal (".." is not allowed)</code></li><li><code>entrypoint "…" must be a relative path</code></li><li><code>icon must not be empty when declared</code></li><li><code>icon "…" contains path traversal (".." is not allowed)</code></li><li><code>icon "…" must be a relative path</code></li><li><code>microvm.kernel "…" must be a file inside the capsule</code></li><li><code>viewer "…" contains path traversal (".." is not allowed)</code></li><li><code>viewer "…" must be a relative path or capsule name</code></li></ul>
+<p>Every file that a manifest names is inside the app.</p>
+<p><strong>What to do.</strong> Write the path from the app's folder, without <code>..</code> and without a <code>/</code> in front.</p>
+<h3 id="a-window-rule-without-a-window"><a href="#a-window-rule-without-a-window">A window rule without a window</a></h3>
+<ul class="said"><li><code>window_policy requires an app or viewer with component execution or a web projection</code></li></ul>
+<p><code>window_policy</code> is about an app that shows something.</p>
+<p><strong>What to do.</strong> Remove the field, or make the project an app.</p>
+<h3 id="two-screens-or-the-screen-of-home-itself"><a href="#two-screens-or-the-screen-of-home-itself">Two screens, or the screen of Home itself</a></h3>
+<ul class="said"><li><code>wit_interfaces names two screens; an app has one</code></li><li><code>only a view of Home may name "…"</code></li></ul>
+<p>An app has the small screen <code>elastos:ui@0.2</code> or the larger one <code>elastos:ui@0.3</code>. The desktop is Home's own.</p>
+<p><strong>What to do.</strong> Pin one of the two screens in <code>wit_interfaces</code>, and nothing that begins with <code>elastos:home-view</code>.</p>
+<h3 id="the-fields-of-the-apps-kind-do-not-fit-together"><a href="#the-fields-of-the-apps-kind-do-not-fit-together">The fields of the app's kind do not fit together</a></h3>
+<ul class="said"><li><code>this app names elastos:bus@2.0.0, the one interface file that only test versions of ElastOS 3.0 had. In its project, run `elastos capsule renew`, then build the app and install it again</code></li><li><code>WASI Preview 1 is not a supported product capsule ABI; use elastos.component/v1 or elastos.runtime-projection/v1</code></li><li><code>WASI Preview 1 execution metadata is not supported for product capsules</code></li><li><code>content capsules may only declare content projection metadata</code></li><li><code>wit_interfaces is only allowed on component capsules</code></li><li><code>component capsules must use type=wasm</code></li><li><code>component capsules must declare runtime_abi="elastos.component/v1"</code></li><li><code>component capsules must declare execution="component"</code></li><li><code>component capsules must name their interfaces in wit_interfaces</code></li><li><code>component capsules must declare wit_world_sha256="…" for …</code></li><li><code>manifest declares duplicate projection …</code></li><li><code>content capsules must use type=data</code></li><li><code>data execution metadata requires type=data</code></li></ul>
+<p>An app is <code>"type": "wasm"</code>, <code>"runtime_abi": "elastos.component/v1"</code> and <code>"execution": "component"</code>. Programs for the system interface WASI are not apps.</p>
+<p><strong>What to do.</strong> Take these fields as <code>elastos capsule init</code> writes them. Only documents use <code>"type": "data"</code>.</p>
+<h3 id="the-interfaces-are-named-wrongly"><a href="#the-interfaces-are-named-wrongly">The interfaces are named wrongly</a></h3>
+<ul class="said"><li><code>modular component capsules cannot declare wit_world_sha256</code></li><li><code>modular component capsules cannot declare bus_contract="…"</code></li><li><code>modular component capsules must pin "elastos:core@0.1"</code></li><li><code>wit_interfaces names unknown interface "…"</code></li><li><code>wit_interfaces names invalid interface "…"</code></li><li><code>wit_interfaces digest for "…"</code></li><li><code>wit_interfaces digest for "…" does not match the pinned package. In the app's project, run `elastos capsule renew`, then build it again</code></li><li><code>… must be a 64-character SHA-256 hex digest</code></li><li><code>… must use lowercase SHA-256 hex</code></li></ul>
+<p>An app names each interface package that it uses, by its version and the SHA-256 of its file. Another version or another digest is another interface.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule renew</code>. It writes the names and digests that your <code>elastos</code> knows. An app names packages or the whole file, never both.</p>
+<h3 id="the-app-was-made-with-the-interfaces-of-a-test-version"><a href="#the-app-was-made-with-the-interfaces-of-a-test-version">The app was made with the interfaces of a test version</a></h3>
+<ul class="said"><li><code>this app was made for a test version of ElastOS 3.0, and its interfaces have changed since. In its project run `elastos capsule renew`, then build it again. What a person keeps in it stays</code></li><li><code>"…" does not fit "…": …</code></li></ul>
+<p>A right and a person became handles before 3.0 was released, under the same names. An app speaks one of the two forms, never both.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule renew</code> and build again. Home's library hides most of the change; an app without it asks with <code>handles.request</code> and lends the grant to each call.</p>
+<h3 id="a-permission-is-written-wrongly"><a href="#a-permission-is-written-wrongly">A permission is written wrongly</a></h3>
+<ul class="said"><li><code>ask_invalid: the ask for "…" lists no action</code></li><li><code>ask_invalid: the ask for "…" repeats the action "…"</code></li><li><code>ask_invalid: "…" is asked for twice</code></li><li><code>ask_invalid: "…" is not a Runtime action</code></li><li><code>Invalid action: …. Expected: read, write, execute, delete, message, admin, buy</code></li></ul>
+<p>Each entry of <code>asks</code> names one place and what the app wants to do there, once.</p>
+<p><strong>What to do.</strong> Join the actions of one place in one entry. The actions are <code>read</code>, <code>write</code>, <code>delete</code>, <code>message</code>, <code>execute</code>, <code>buy</code> and <code>admin</code>. See <a href="permissions.html">Asking for permissions</a>.</p>
+<h3 id="permissions-in-two-places"><a href="#permissions-in-two-places">Permissions in two places</a></h3>
+<ul class="said"><li><code>asks_conflict: a manifest with asks may not also declare capabilities or storage permissions</code></li></ul>
+<p><code>asks</code> is the whole of what an app may ask for. The older fields <code>capabilities</code> and <code>permissions.storage</code> would be a second list.</p>
+<p><strong>What to do.</strong> Move everything into <code>asks</code> and remove the other two.</p>
+<h3 id="the-name-of-a-place-is-not-the-one-spelling"><a href="#the-name-of-a-place-is-not-the-one-spelling">The name of a place is not the one spelling</a></h3>
+<ul class="said"><li><code>ask … requires elastos://</code></li><li><code>ask … names a resource reserved for Runtime</code></li><li><code>ask … must use a canonical resource name</code></li><li><code>Invalid rooted localhost path: …</code></li><li><code>localhost provider request missing path</code></li><li><code>Invalid rooted localhost URI: …</code></li><li><code>elastos URI missing provider</code></li><li><code>resource URI must use elastos:// or localhost://</code></li><li><code>localhost paths cannot contain ..</code></li><li><code>a resource uri names one root</code></li><li><code>a resource uri stays under its root</code></li><li><code>a resource name must be spelled exactly, like localhost://did/get_did</code></li><li><code>a name for a blockchain, published content or other people uses elastos://, not localhost://</code></li><li><code>Unsupported resource scheme. Allowed: elastos://, localhost://</code></li><li><code>a right that is only about the person is asked by its exact name and action</code></li><li><code>an app can ask for the folder of one person only, not for several at once</code></li></ul>
+<p>Every place has one name, so nobody can ask for the same place in two ways. Places that belong to Home itself cannot be asked for.</p>
+<p><strong>What to do.</strong> Write <code>localhost://Users/self/Documents/*</code> or a service such as <code>elastos://messaging/inbox/send</code>, in the spelling of the page about <a href="permissions.html">permissions</a>.</p>
+<h3 id="something-that-only-a-service-may-do"><a href="#something-that-only-a-service-may-do">Something that only a service may do</a></h3>
+<ul class="said"><li><code>… capsules cannot request guest_network; use a provider capsule for raw network backends</code></li><li><code>… capsules cannot request host-process execution; use a provider capsule for host services</code></li><li><code>… capsules cannot provide protocol namespaces</code></li><li><code>… capsules cannot require external host dependencies; put protocol/tool adapters behind provider capsules</code></li><li><code>… capsules cannot choose provider implementations; the runtime/provider layer owns local vs network routing</code></li><li><code>… capsules cannot expose microVM HTTP ports; use a host adapter or a provider capsule</code></li><li><code>host-process execution requires a provider capsule with an explicit provides namespace</code></li><li><code>guest_network requires a provider capsule with an explicit provides namespace</code></li><li><code>only provider capsules can provide protocol namespaces</code></li><li><code>authority metadata is only valid on provider capsules</code></li><li><code>unsupported URI scheme in capability "…"; allowed: elastos://, localhost://</code></li><li><code>… capsules cannot request system-only backend capability "…"; use the product/provider contract instead</code></li><li><code>… capsules cannot request runtime system-service storage "…"</code></li><li><code>unsupported URI scheme in storage permission "…"; allowed: elastos://, localhost://</code></li><li><code>… capsules cannot request system-only backend storage "…"; use the product/provider contract instead</code></li></ul>
+<p>An app has no connections, no programs of the computer and no files of its own. It asks Home, and a service does the work.</p>
+<p><strong>What to do.</strong> Remove the field. Name what the app needs in <code>asks</code>.</p>
+<h3 id="a-viewer-without-documents"><a href="#a-viewer-without-documents">A viewer without documents</a></h3>
+<ul class="said"><li><code>viewer is only valid on content capsules</code></li><li><code>requirement name must not be empty</code></li></ul>
+<p>Only documents name the app that shows them, and each thing that is needed has a name.</p>
+<p><strong>What to do.</strong> Remove <code>viewer</code> from an app, and give each entry of <code>requires</code> its name.</p>
+<h3 id="capsulejson-says-one-thing-twice"><a href="#capsulejson-says-one-thing-twice"><code>capsule.json</code> says one thing twice</a></h3>
+<ul class="said"><li><code>duplicate key `…`</code></li><li><code>requirement_duplicate</code></li></ul>
+<p>Two entries with the same name can say different things, and every program that reads the file has to read the same.</p>
+<p><strong>What to do.</strong> Keep one of the two: each name stands once in an object, and each needed app and each ID once in <code>requires</code>.</p>
+<h3 id="the-id-of-a-needed-app-has-the-wrong-form"><a href="#the-id-of-a-needed-app-has-the-wrong-form">The ID of a needed app has the wrong form</a></h3>
+<ul class="said"><li><code>pin_form_invalid</code></li></ul>
+<p>Only a needed app has a <code>cid</code>, and that is the whole ID of the signed app.</p>
+<p><strong>What to do.</strong> Copy the whole ID into the <code>cid</code> of that entry, or take the field away when the entry names no app.</p>
+<h3 id="the-declared-methods-are-incomplete"><a href="#the-declared-methods-are-incomplete">The declared methods are incomplete</a></h3>
+<ul class="said"><li><code>interface … version must not be empty</code></li><li><code>interface … must declare at least one method</code></li><li><code>interface … declares duplicate method id …</code></li><li><code>interface … method … resource … uses an unsupported URI scheme; allowed: elastos://, localhost://</code></li><li><code>manifest declares duplicate interface id …</code></li><li><code>… schema must be a JSON object or boolean</code></li></ul>
+<p><code>interfaces</code> describes methods for other apps. A half description would mislead them.</p>
+<p><strong>What to do.</strong> Give each interface a version and at least one method with its own id, or leave <code>interfaces</code> out. An app does not need it.</p>
+<h3 id="the-apps-paid-item-is-written-wrongly"><a href="#the-apps-paid-item-is-written-wrongly">The app's paid item is written wrongly</a></h3>
+<ul class="said"><li><code>access_policy_not_allowed_for_role: only a bounded Bus component may declare access, not a … … capsule</code></li><li><code>access_policy_invalid_chain: … is not 1 to 64 of a-z, 0-9 and -</code></li><li><code>access_policy_invalid_contract: … is not 0x and 40 lowercase hex digits</code></li><li><code>access_policy_invalid_item_id: … is not a uint256 in decimal without leading zeros</code></li></ul>
+<p>Home asks the chain about exactly one item, so each of the three fields has one spelling.</p>
+<p><strong>What to do.</strong> Write <code>access</code> as the page about <a href="paid.html">paid apps</a> shows it.</p>
+<h3 id="the-maker-of-a-part-is-named-wrongly"><a href="#the-maker-of-a-part-is-named-wrongly">The maker of a part is named wrongly</a></h3>
+<ul class="said"><li><code>part_makers_not_allowed: only an app that brings parts names their makers</code></li><li><code>part_makers_too_many: an app has at most 32 parts</code></li><li><code>part_makers_invalid_part: … is not the name of a part</code></li><li><code>part_makers_invalid_maker: … is not a maker's did:key</code></li></ul>
+<p><code>part_makers</code> says for each part that somebody else made whose it is, so that Home can check that person's signature.</p>
+<p><strong>What to do.</strong> Write the part's name and its maker's ID, for example <code>"part_makers": {"reader": "did:key:z6Mk…"}</code>. Leave it out when all parts are yours.</p>
+<h3 id="the-declaration-of-an-agent"><a href="#the-declaration-of-an-agent">The declaration of an agent</a></h3>
+<ul class="said"><li><code>an agent declaration requires role "app"</code></li></ul>
+<p>Only an app can declare an agent.</p>
+<p><strong>What to do.</strong> Use <code>"role": "app"</code>, or remove <code>agent</code>.</p>
+<h3 id="the-description-of-a-model"><a href="#the-description-of-a-model">The description of a model</a></h3>
+<ul class="said"><li><code>model_content requires passive content/data without execution authority</code></li><li><code>unsupported model_content format, engine, interface or resource requirement</code></li><li><code>model_content display facts exceed their bounds</code></li><li><code>model_content entrypoint must name its GGUF file</code></li><li><code>model_content first profile requires Apache-2.0 license facts</code></li><li><code>model_content provenance requires an owner/repository identifier</code></li><li><code>model_content provenance requires an exact lowercase Git revision</code></li><li><code>model_content path must be a bounded canonical relative path</code></li></ul>
+<p>A model for Home's own AI is data with a fixed set of facts: format, license, source and size.</p>
+<p><strong>What to do.</strong> Take the manifest of a model that Home ships as your pattern.</p>
+<h3 id="the-manifest-of-a-service"><a href="#the-manifest-of-a-service">The manifest of a service</a></h3>
+<ul class="said"><li><code>confinement requires provider authority</code></li><li><code>provider rights declared in two places</code></li><li><code>confinement requires explicit provider rights</code></li><li><code>provider capsules must declare a provides namespace</code></li><li><code>provider capsules must declare authority metadata</code></li><li><code>unsupported URI scheme in provides "…"; allowed: elastos://, localhost://</code></li><li><code>provider authority reason must not be empty</code></li><li><code>provider authority must declare at least one capability schema</code></li><li><code>provider authority must declare expected audit events</code></li><li><code>provider authority audit event must not be empty</code></li><li><code>provider authority right "…" is not an approved right id</code></li><li><code>provider authority right "…" is declared more than once</code></li><li><code>provider authority right "…" must declare its rules</code></li><li><code>provider authority right "…" must not declare an empty rule</code></li><li><code>provider authority right "…" declares the same rule more than once</code></li><li><code>unsupported URI scheme in provider authority resource "…"; allowed: elastos://, localhost://</code></li><li><code>provider authority capability must declare actions</code></li><li><code>provider authority capability must declare operations</code></li><li><code>unsupported provider authority action "…"</code></li><li><code>provider authority operation must not be empty</code></li><li><code>native providers require role=provider, type=native-provider, execution=native-provider and runtime_abi=elastos.provider-stdio/v1 or elastos.carrier-library/v1</code></li><li><code>Carrier libraries require provides=elastos://carrier or elastos://carrier/*</code></li><li><code>native providers cannot declare microVM, component or projection execution metadata</code></li><li><code>native-host metadata describes only the existing trusted shell helper: role=shell, name=shell, entrypoint=shell, type/execution/runtime_abi=native-host</code></li><li><code>microVM execution metadata requires type=microvm</code></li><li><code>elastos://carrier requires runtime_abi elastos.carrier-library/v1, not elastos.provider-stdio/v1</code></li><li><code>provider shape is not native-provider</code></li><li><code>provider scheme missing</code></li><li><code>provides … must name one service, with an optional /*</code></li><li><code>provides … names a Home folder</code></li><li><code>provides … requires elastos://</code></li><li><code>provides … names a system-only service</code></li><li><code>Invalid …: …</code></li></ul>
+<p>A service works for other apps with rights that an app never has, so it names all of them, each with its reason.</p>
+<p><strong>What to do.</strong> If you write an app, use <code>"role": "app"</code> and remove <code>authority</code> and <code>provides</code>. If you write a service, fill in what the message names.</p>
+<h3 id="the-manifest-of-a-web-page"><a href="#the-manifest-of-a-web-page">The manifest of a web page</a></h3>
+<ul class="said"><li><code>web projection capsules must use type=wasm (legacy) or web-projection</code></li><li><code>web projection capsules require an app, viewer or shell role</code></li><li><code>web projection capsules must declare execution=web-projection</code></li><li><code>web projection capsules cannot declare microVM or component metadata</code></li><li><code>web projection capsules must declare runtime_abi="elastos.runtime-projection/v1"</code></li><li><code>web projection capsules must declare bus_contract="…"</code></li><li><code>web projection capsules must declare a web projection</code></li></ul>
+<p>Home's older pages use this form. New apps draw their screen with the interface instead.</p>
+<p><strong>What to do.</strong> Start with <code>elastos capsule init</code>.</p>
+<h2 id="the-build"><a href="#the-build">The build</a></h2>
+<p>These come from <code>elastos capsule build</code>. Nothing of an earlier build is lost when one of them appears.</p>
+<h3 id="the-app-is-already-built"><a href="#the-app-is-already-built">The app is already built</a></h3>
+<ul class="said"><li><code>bundle directory … already exists; add --replace to build this app again</code></li><li><code>… is not what a build of this app made there, so --replace leaves it as it is</code></li></ul>
+<p>A build never writes over an earlier one by itself, and <code>--replace</code> replaces only what a build made there.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule build --replace</code>. If the message says that the folder is not what a build made, move that folder away first.</p>
+<h3 id="the-list-of-files-beside-the-build-is-not-one"><a href="#the-list-of-files-beside-the-build-is-not-one">The list of files beside the build is not one</a></h3>
+<ul class="said"><li><code>… is not a list that a build wrote; the build needs that name</code></li><li><code>too many kept folders beside …</code></li><li><code>cannot put the new build at …: ….</code></li><li><code>The … one is at ….</code></li></ul>
+<p>The build keeps <code>dist/bundle.built.json</code> to know its own files, and keeps folders that somebody changed.</p>
+<p><strong>What to do.</strong> Move the file or the <code>dist/bundle.kept-…</code> folders that the message names to another place, then build again.</p>
+<h3 id="the-app-uses-an-interface-that-its-manifest-does-not-name"><a href="#the-app-uses-an-interface-that-its-manifest-does-not-name">The app uses an interface that its manifest does not name</a></h3>
+<ul class="said"><li><code>is not pinned</code></li><li><code>…. If the app needs it, add this line to wit_interfaces in capsule.json: "…": "…"</code></li><li><code>component import … is not pinned</code></li><li><code>unsupported component bus contract …</code></li><li><code>the manifest must name each interface in wit_interfaces, as `elastos capsule init` does</code></li></ul>
+<p>Home gives an app exactly the interfaces that its signed manifest names.</p>
+<p><strong>What to do.</strong> Add the line that the message prints to <code>wit_interfaces</code> in <code>capsule.json</code>, then build again.</p>
+<h3 id="an-interface-file-in-the-project-was-changed"><a href="#an-interface-file-in-the-project-was-changed">An interface file in the project was changed</a></h3>
+<ul class="said"><li><code>Cannot read … for … (…)</code></li><li><code>… does not match …. If you did not edit it, run elastos capsule renew</code></li></ul>
+<p>The app is compiled against the files in <code>wit/</code>. If one differs from the interface that the manifest names, Home would refuse the app.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule renew</code>. If you changed the file yourself, put it back first.</p>
+<h3 id="the-program-does-not-compile"><a href="#the-program-does-not-compile">The program does not compile</a></h3>
+<ul class="said"><li><code>cargo … failed: …</code></li><li><code>the part …</code></li></ul>
+<p>The Rust compiler found a mistake. Its own words stand above this line.</p>
+<p><strong>What to do.</strong> Fix the first mistake that the compiler names. <code>cargo test</code> in the project shows the same mistakes faster.</p>
+<h3 id="rust-is-missing-or-cannot-be-asked"><a href="#rust-is-missing-or-cannot-be-asked">Rust is missing or cannot be asked</a></h3>
+<ul class="said"><li><code>rustc --print sysroot failed to start: …</code></li><li><code>rustc --print sysroot failed: …</code></li><li><code>rustc sysroot is not utf-8</code></li><li><code>rustc sysroot cannot be remapped</code></li><li><code>runtime source root cannot be remapped</code></li></ul>
+<p>The build uses the Rust of this computer.</p>
+<p><strong>What to do.</strong> Install Rust from <a href="https://rustup.rs">rustup.rs</a> and run <code>rustup target add wasm32-unknown-unknown</code>. <code>elastos capsule init</code> names what is missing.</p>
+<h3 id="the-crate-is-not-one-app"><a href="#the-crate-is-not-one-app">The crate is not one app</a></h3>
+<ul class="said"><li><code>component Cargo package not found in metadata</code></li><li><code>component crate must expose exactly one cdylib target</code></li><li><code>missing built core module …</code></li><li><code>manifest runtime_abi must be elastos.component/v1</code></li><li><code>manifest execution must be component</code></li><li><code>missing cdylib target</code></li><li><code>component crate must expose a cdylib target</code></li><li><code>missing cdylib name</code></li><li><code>invalid cdylib name</code></li></ul>
+<p>The build makes one program from one crate of the kind <code>cdylib</code>.</p>
+<p><strong>What to do.</strong> Keep <code>[lib]</code> with <code>crate-type = ["cdylib"]</code> in <code>Cargo.toml</code> and the fields of <code>capsule.json</code> as <code>elastos capsule init</code> wrote them.</p>
+<h3 id="the-program-does-not-have-the-shape-of-an-app"><a href="#the-program-does-not-have-the-shape-of-an-app">The program does not have the shape of an app</a></h3>
+<ul class="said"><li><code>expected a component</code></li><li><code>component must export …</code></li><li><code>the built component does not decode: …</code></li></ul>
+<p>Home starts an app through its function <code>lifecycle.run</code> and gives it the interfaces of Home, and no others.</p>
+<p><strong>What to do.</strong> Use <code>export_app!(MyApp);</code> from the app library. If you write the bindings yourself, export <code>lifecycle</code> as the page about <a href="interface-core.html">the core interface</a> shows.</p>
+<h3 id="a-file-in-the-project-is-a-link-or-lies-outside"><a href="#a-file-in-the-project-is-a-link-or-lies-outside">A file in the project is a link, or lies outside</a></h3>
+<ul class="said"><li><code>capsule directory is a symlink</code></li><li><code>this platform cannot open bundle files without following links</code></li><li><code>bundle path … contains a symlink</code></li><li><code>invalid bundle path …</code></li><li><code>entrypoint … must stay within the capsule directory</code></li><li><code>entrypoint … is a symlink; refusing to write outside the capsule directory</code></li><li><code>… … has a symlink or non-directory parent …</code></li><li><code>cannot create parent … for … …</code></li><li><code>cannot open icon …</code></li><li><code>icon size changed during build</code></li></ul>
+<p>The build reads and writes ordinary files inside the project. A link could lead to another place.</p>
+<p><strong>What to do.</strong> Put the file itself into the project.</p>
+<h3 id="the-folder-for-the-result-is-not-possible"><a href="#the-folder-for-the-result-is-not-possible">The folder for the result is not possible</a></h3>
+<ul class="said"><li><code>expected a bundle directory name</code></li><li><code>invalid bundle directory …</code></li><li><code>missing bundle parent</code></li><li><code>choose a bundle directory outside the capsule or use dist/bundle</code></li><li><code>the build directory must stay outside the capsule</code></li><li><code>JSON output requires a UTF-8 bundle path</code></li><li><code>the bundle has no name</code></li></ul>
+<p>The result is a new folder of its own, outside the source or at <code>dist/bundle</code>.</p>
+<p><strong>What to do.</strong> Leave <code>--out</code> away, or name a new folder outside the project.</p>
+<h3 id="the-app-is-too-large"><a href="#the-app-is-too-large">The app is too large</a></h3>
+<ul class="said"><li><code>This app is too large. Its files have … together, … more than the byte budget of an app, … MiB (…). The largest: …. Make them smaller and build again. Nothing was written.</code></li></ul>
+<p>The finished app exceeds the <a href="limits.html#the-app-as-a-file">build limit</a> of 2 MiB. The builder counts the program, <code>capsule.json</code>, all parts and all icons together.</p>
+<p><strong>What to do.</strong> Start with the largest files in the message. Reduce the total by at least the number of extra bytes shown, then build again.</p>
+<h3 id="the-builder-cannot-read-the-size-limit"><a href="#the-builder-cannot-read-the-size-limit">The builder cannot read the size limit</a></h3>
+<ul class="said"><li><code>elastos/perf-budgets.json does not say how large an app may be</code></li></ul>
+<p>The builder needs a whole number for <code>standard_app_package_mib</code> in its copy of <code>elastos/perf-budgets.json</code>.</p>
+<p><strong>What to do.</strong> Use a builder from a complete release. If you build ElastOS from source, restore the budget file and rebuild ElastOS.</p>
+<h3 id="the-files-in-modules-are-too-large-to-read"><a href="#the-files-in-modules-are-too-large-to-read">The files in <code>modules/</code> are too large to read</a></h3>
+<ul class="said"><li><code>bundle exceeds byte budget</code></li></ul>
+<p>The files in <code>modules/</code> exceed the 64 MiB limit for reading them. The finished app has a separate <a href="limits.html#the-app-as-a-file">build limit</a>.</p>
+<p><strong>What to do.</strong> Remove unused parts and reduce the size of the remaining parts. Then build again.</p>
+<h3 id="a-file-changed-while-the-build-ran"><a href="#a-file-changed-while-the-build-ran">A file changed while the build ran</a></h3>
+<ul class="said"><li><code>capsule.json changed during staging</code></li><li><code>parts/ changed during staging</code></li><li><code>modules/….wasm changed during build</code></li></ul>
+<p>The result would be a mixture of two versions.</p>
+<p><strong>What to do.</strong> Save your files, then build again.</p>
+<h3 id="the-build-could-put-your-home-folder-into-the-app"><a href="#the-build-could-put-your-home-folder-into-the-app">The build could put your home folder into the app</a></h3>
+<ul class="said"><li><code>HOME is not UTF-8; refusing to build a capsule that could embed a home path</code></li><li><code>HOME is unset; refusing to build a capsule that could embed a home path</code></li><li><code>module … contains an unremapped host path</code></li><li><code>emitted component contains an unremapped host path</code></li><li><code>cannot remap a non-UTF-8 build path</code></li><li><code>remap path for … cannot be encoded</code></li></ul>
+<p>The path of your home folder says who you are, so the build takes such paths out of the program. Here it could not.</p>
+<p><strong>What to do.</strong> Run the build in an ordinary terminal, from a folder whose name has only plain letters. If one of your parts holds such a path, build it in the project's <code>parts/</code> folder.</p>
+<h3 id="the-signature-inside-a-part-is-not-the-right-one"><a href="#the-signature-inside-a-part-is-not-the-right-one">The signature inside a part is not the right one</a></h3>
+<ul class="said"><li><code>the part … has a signature already, and it is not yours for this name; take the part without it</code></li><li><code>the part … does not carry the signature of the maker that part_makers in capsule.json names</code></li><li><code>The app's part "…" is missing.</code></li><li><code>the part …: …</code></li></ul>
+<p>A part carries the signature of whoever made it, over its name and its content. Home refuses another one at the install. The build also stops when <code>part_makers</code> names a part that is not there.</p>
+<p><strong>What to do.</strong> For your own part, keep its source in <code>parts/</code> and let the build sign it. For the part of somebody else, take the file that they signed, under the name that they signed, and name them in <code>part_makers</code>.</p>
+<h3 id="the-key-was-given-on-the-command-line"><a href="#the-key-was-given-on-the-command-line">The key was given on the command line</a></h3>
+<ul class="said"><li><code>pass the signing key in a file with --sign-key-file</code></li></ul>
+<p>Whatever stands on a command line can be read by other programs of this computer.</p>
+<p><strong>What to do.</strong> Leave it away: the build finds your publisher key itself. For another key use <code>--sign-key-file &lt;path&gt;</code>.</p>
+<h3 id="a-part-of-the-app-cannot-be-used"><a href="#a-part-of-the-app-cannot-be-used">A part of the app cannot be used</a></h3>
+<ul class="said"><li><code>the part … is in parts/ and in modules/; keep one of them</code></li><li><code>module file name must be UTF-8</code></li><li><code>invalid module file name: …</code></li><li><code>modules must be a directory without links</code></li><li><code>too many module dependencies</code></li><li><code>modules/….wasm must be a regular file</code></li><li><code>duplicate module: …</code></li><li><code>modules/….wasm must have 1 to … bytes</code></li><li><code>the files in modules pass … bytes together</code></li><li><code>parts must be a directory without links</code></li><li><code>parts/… must be a folder with a crate</code></li><li><code>parts/… needs its own …</code></li></ul>
+<p>A part is one crate in <code>parts/&lt;name&gt;/</code>, or one ready file <code>modules/&lt;name&gt;.wasm</code>. One part has at most 2 MiB, all parts together 8 MiB, and there are at most 32.</p>
+<p><strong>What to do.</strong> Give the part one place, a plain name and its own <code>Cargo.toml</code> and <code>Cargo.lock</code>. See <a href="interface-modules.html">Parts of an app</a>.</p>
+<h3 id="an-app-with-parts-needs-your-key-at-the-build"><a href="#an-app-with-parts-needs-your-key-at-the-build">An app with parts needs your key at the build</a></h3>
+<ul class="said"><li><code>this app has parts, so its build needs your key; or pass --sign-key-file</code></li></ul>
+<p>The signature inside the app names each part and its digest, so the build has to make it.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule build</code> in an account where you may keep your publisher key, or pass <code>--sign-key-file &lt;path&gt;</code>.</p>
+<h2 id="the-sealed-build"><a href="#the-sealed-build">The sealed build</a></h2>
+<p>These come from <code>elastos capsule build --hermetic</code>, which builds in a container so that two computers give the same app.</p>
+<h3 id="no-container-program-is-here-or-it-does-not-run"><a href="#no-container-program-is-here-or-it-does-not-run">No container program is here, or it does not run</a></h3>
+<ul class="said"><li><code>hermetic builds require docker or podman on Linux or macOS</code></li><li><code>building with …… requires docker or podman on Linux or macOS</code></li><li><code>hermetic builds require docker or podman on PATH</code></li><li><code>. The builder is an amd64 image, so this computer must be able to run amd64 programs: Rosetta in a virtual machine on a Mac, or QEMU</code></li></ul>
+<p>The build runs in Docker or Podman, in an image for Intel and AMD processors.</p>
+<p><strong>What to do.</strong> Install and start one of the two. On a Mac with an Apple chip switch on Rosetta in its virtual machine; on another ARM computer a handler for such programs is needed.</p>
+<h3 id="the-image-is-missing-or-is-another-one"><a href="#the-image-is-missing-or-is-another-one">The image is missing or is another one</a></h3>
+<ul class="said"><li><code>cannot inspect the local builder image digest for …. Start … if it is not running. If the image is missing, fetch it: … pull --platform=linux/amd64 …</code></li><li><code>cannot verify builder image digest</code></li><li><code>local builder image digest does not match …</code></li><li><code>expected a builder image REF@sha256:&lt;64 hex digits&gt;</code></li><li><code>builder-pin.json has no builder image digest. Supply --builder-image REF@sha256:&lt;64 hex digits&gt;</code></li></ul>
+<p>The image is named by its digest, so everybody builds with the same one.</p>
+<p><strong>What to do.</strong> Run the fetch command that the message prints, then build again. An image of your own is written as <code>NAME@sha256:&lt;64 digits&gt;</code>.</p>
+<h3 id="the-rust-library-for-apps-is-missing-or-changed"><a href="#the-rust-library-for-apps-is-missing-or-changed">The Rust library for apps is missing or changed</a></h3>
+<ul class="said"><li><code>Run rustup toolchain install … --target …</code></li><li><code>no Rust … install found. …</code></li><li><code>Rust … has no … library. …</code></li><li><code>cannot copy the … library</code></li><li><code>the … library of Rust … does not match builder-pin.json. Reinstall that toolchain</code></li><li><code>and the Rust … library …</code></li></ul>
+<p>The image has no library for the apps' processor, so it takes yours, and only if each file is the known one.</p>
+<p><strong>What to do.</strong> Run the <code>rustup toolchain install</code> command that the message prints.</p>
+<h3 id="a-package-is-not-here"><a href="#a-package-is-not-here">A package is not here</a></h3>
+<ul class="said"><li><code>missing ….crate in the Cargo cache</code></li><li><code>….crate checksum does not match Cargo.lock</code></li><li><code>. Run cargo fetch --locked or pass --vendor &lt;dir&gt;</code></li><li><code>git dependency … requires --vendor &lt;dir&gt;</code></li><li><code>dependency … is outside /workspace. Pass --vendor &lt;dir&gt;</code></li><li><code>cannot read Cargo.lock for offline vendor</code></li><li><code>missing source for … in Cargo.lock</code></li><li><code>unsupported source for …. Pass --vendor &lt;dir&gt;</code></li><li><code>invalid Cargo.lock package …</code></li><li><code>missing or invalid Cargo.lock checksum for …</code></li><li><code>hermetic builds require a regular Cargo.lock file</code></li><li><code>hermetic builds require --vendor &lt;DIR&gt; or a vendor directory in the capsule</code></li><li><code>cannot find --vendor directory</code></li><li><code>vendor directory contains the build directory</code></li><li><code>cannot stage --vendor directory</code></li></ul>
+<p>The container cannot fetch anything, so every package has to be here before, with the digest in <code>Cargo.lock</code>.</p>
+<p><strong>What to do.</strong> Run <code>cargo fetch --locked</code> in the project, or put the packages into <code>vendor/</code> and pass <code>--vendor &lt;folder&gt;</code>.</p>
+<h3 id="a-package-or-the-source-is-not-as-it-should-be"><a href="#a-package-or-the-source-is-not-as-it-should-be">A package or the source is not as it should be</a></h3>
+<ul class="said"><li><code>cannot open …</code></li><li><code>expected regular … within byte limit</code></li><li><code>… exceeds byte limit</code></li><li><code>too many vendor entries</code></li><li><code>unsupported tar entry</code></li><li><code>vendor byte limit exceeded</code></li><li><code>invalid crate path</code></li><li><code>invalid file path</code></li><li><code>truncated tar entry</code></li><li><code>trailing bytes after gzip stream</code></li><li><code>cannot extract ….crate</code></li><li><code>cannot list capsule directory</code></li><li><code>non-UTF-8 source name</code></li><li><code>source symlink at …</code></li><li><code>expected regular file or directory at …</code></li><li><code>too many source entries</code></li><li><code>source tree too deep</code></li><li><code>expected a regular entrypoint file</code></li><li><code>expected regular source file</code></li><li><code>source exceeds byte limit</code></li><li><code>source changed during staging</code></li><li><code>cannot open built core module</code></li><li><code>expected regular core module within size limit</code></li><li><code>core module changed during read</code></li><li><code>cannot resolve relative host path …</code></li><li><code>container mount path contains a colon</code></li></ul>
+<p>The build copies ordinary files of a limited size and number, without links, and compares them while it does.</p>
+<p><strong>What to do.</strong> Take links, very large files and build results out of the project. For a damaged package remove it from Cargo's cache and fetch it again. A project folder with a <code>:</code> in its name cannot be shown to a container.</p>
+<h3 id="the-build-in-the-container-failed"><a href="#the-build-in-the-container-failed">The build in the container failed</a></h3>
+<ul class="said"><li><code>hermetic cargo build failed (…)…</code></li><li><code>missing image digest</code></li><li><code>missing scratch directory name</code></li></ul>
+<p>The compiler's own words stand above this line.</p>
+<p><strong>What to do.</strong> Try <code>elastos capsule build</code> without <code>--hermetic</code> first. If that works, compare the Rust version in the message with yours.</p>
+<h3 id="an-app-in-c-has-no-sealed-build"><a href="#an-app-in-c-has-no-sealed-build">An app in C has no sealed build</a></h3>
+<ul class="said"><li><code>… is written in C, and the builder of --hermetic has no compiler for it. Build without --hermetic: c.lock keeps the app the same on every computer</code></li></ul>
+<p>The image for the sealed build holds the tools for Rust only.</p>
+<p><strong>What to do.</strong> Build without <code>--hermetic</code>. <code>c.lock</code> names the compiler, so another computer gets the same app.</p>
+<h3 id="another-build-of-this-app-is-running"><a href="#another-build-of-this-app-is-running">Another build of this app is running</a></h3>
+<ul class="said"><li><code>Could not lock this project. Check for another build and try again.</code></li><li><code>This file changed. Reload and try again.</code></li></ul>
+<p>Two builds of one app in C would write the same <code>c.lock</code>, so only one at a time puts its result in place.</p>
+<p><strong>What to do.</strong> Wait until the other <code>elastos capsule build</code> has ended, then run yours again.</p>
+<h3 id="this-computer-is-not-set-up-for-apps-in-c"><a href="#this-computer-is-not-set-up-for-apps-in-c">This computer is not set up for apps in C</a></h3>
+<ul class="said"><li><code>Apps in C are a first version and switched off. To switch them on: elastos config set … true</code></li><li><code>A program in C needs the compiler clang with its WebAssembly part, and this computer has none. On Ubuntu or Debian: sudo apt install clang. On a Mac: update Apple's command line tools, or run: brew install llvm</code></li><li><code>A program in C needs the linker of Rust …. To install it: rustup toolchain install …</code></li></ul>
+<p>A build in C uses clang and the linker that comes with Rust. Apps in Rust need neither the switch nor clang.</p>
+<p><strong>What to do.</strong> Run the command that the message names, then build again.</p>
+<h3 id="the-program-in-c-does-not-compile"><a href="#the-program-in-c-does-not-compile">The program in C does not compile</a></h3>
+<ul class="said"><li><code>the C compiler stopped: …</code></li><li><code>the C compiler could not write … for the linker: …</code></li><li><code>the linker stopped. The compiler may be too new for it (…): …</code></li></ul>
+<p>The build passes on what the C tools of this computer said.</p>
+<p><strong>What to do.</strong> Repair the line that the message names. When the linker stopped, build with an older clang.</p>
+<h3 id="the-program-in-c-calls-something-that-is-not-there"><a href="#the-program-in-c-calls-something-that-is-not-there">The program in C calls something that is not there</a></h3>
+<ul class="said"><li><code>the program has no main. Write int main(void) in a file that includes &lt;elastos.h&gt;, or &lt;elastos_part.h&gt; for a part</code></li><li><code>the program calls …, which is neither in src/ nor in its C library (…)</code></li><li><code>… includes …, which is not in the project</code></li></ul>
+<p>A program in C is made of its own <code>src/</code> and the library in <code>lib/elastos-c</code>, and of nothing else on your computer. So another computer makes the same one.</p>
+<p><strong>What to do.</strong> Copy the missing source into <code>src/</code>, or write the function yourself.</p>
+<h3 id="the-c-library-is-missing"><a href="#the-c-library-is-missing">The C library is missing</a></h3>
+<ul class="said"><li><code>the project has no C library. Copy lib/elastos-c from a project that `elastos capsule init --language c` made</code></li><li><code>… is missing</code></li></ul>
+<p>Each app in C carries its library, so that a newer <code>elastos</code> changes nothing in it.</p>
+<p><strong>What to do.</strong> Copy the whole folder <code>lib/elastos-c</code> from a new project.</p>
+<h3 id="the-source-in-c-cannot-be-read-as-it-is"><a href="#the-source-in-c-cannot-be-read-as-it-is">The source in C cannot be read as it is</a></h3>
+<ul class="said"><li><code>… has a file whose name a build cannot use</code></li><li><code>… holds more than a build reads</code></li></ul>
+<p>The build reads every file in <code>src/</code> and <code>lib/elastos-c</code>, and their names stand in a list of the compiler.</p>
+<p><strong>What to do.</strong> Take a backslash, a quotation mark or a line break out of the name. Move files that are no source out of these folders.</p>
+<h3 id="this-computer-makes-another-program-of-the-same-c-source"><a href="#this-computer-makes-another-program-of-the-same-c-source">This computer makes another program of the same C source</a></h3>
+<ul class="said"><li><code>… did not change, but this computer's compiler makes another program of it, so the app would get another content ID. before: … here: … Build it where it was built before. To take the program of this computer instead, delete … and build again</code></li><li><code>… is not a file that a build wrote</code></li></ul>
+<p><code>c.lock</code> keeps which compiler made which program. Another program under the same source would be another app for everybody who has it.</p>
+<p><strong>What to do.</strong> Build where it was built before. If the program of this computer shall count from now on, delete <code>c.lock</code> and build again.</p>
+<h2 id="signing"><a href="#signing">Signing</a></h2>
+<p>These come from <code>elastos capsule sign</code>, <code>elastos sign-bundle</code> and <code>elastos keys publisher</code>.</p>
+<h3 id="there-is-nothing-to-sign-yet"><a href="#there-is-nothing-to-sign-yet">There is nothing to sign yet</a></h3>
+<ul class="said"><li><code>There is no built app at '…'. Go to your app's folder and run `elastos capsule build` first.</code></li><li><code>the app's program … is missing; build the app again</code></li></ul>
+<p>Signing and the preview need the folder that a build made.</p>
+<p><strong>What to do.</strong> Go into your project and run <code>elastos capsule build</code> first.</p>
+<h3 id="the-program-changed-after-it-was-signed"><a href="#the-program-changed-after-it-was-signed">The program changed after it was signed</a></h3>
+<ul class="said"><li><code>… in the bundle does not verify for this publisher key: …</code></li><li><code>the module record cannot be made: …</code></li><li><code>the signed record inside the app does not verify for this publisher key: …</code></li><li><code>the app has its signed record inside; remove record.json and sign again</code></li></ul>
+<p>The folder holds a signed record of the program, by another key or for other bytes. Signing over it would hide the change.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule build --replace</code>, then <code>elastos capsule sign</code>.</p>
+<h3 id="the-signature-file-cannot-stand-there"><a href="#the-signature-file-cannot-stand-there">The signature file cannot stand there</a></h3>
+<ul class="said"><li><code>the signature file would sit inside the bundle and change its name</code></li><li><code>Home keeps its bundles and signatures in capsules/by-cid. Use --out to save the signature outside that folder, for example in Documents.</code></li><li><code>the bundle folder has no name, so pass --out</code></li><li><code>the bundle folder has no parent, so pass --out</code></li><li><code>the signature file has no name</code></li><li><code>the signature path has too many symlinks</code></li><li><code>the opened signature path cannot be resolved on this operating system</code></li></ul>
+<p>A file inside the app's folder would change the app that it signs, and Home's own store is not for your files.</p>
+<p><strong>What to do.</strong> Leave <code>--out</code> away. The signature then lies beside the folder, as <code>dist/bundle.sig.json</code>.</p>
+<h3 id="the-publisher-key-is-not-usable"><a href="#the-publisher-key-is-not-usable">The publisher key is not usable</a></h3>
+<ul class="said"><li><code>the publisher key stays out of the temporary data folder</code></li><li><code>publisher key custody is unsupported on this operating system</code></li><li><code>the publisher key lock is not a regular file</code></li><li><code>the publisher key lock could not be held</code></li><li><code>the publisher key file is not a regular file</code></li><li><code>the publisher key file is corrupt</code></li><li><code>the publisher key file is truncated</code></li><li><code>the publisher key stays in the ElastOS folder</code></li><li><code>On another computer the copy opens with the passphrase that your Home has today. Write it down with the copy.</code></li></ul>
+<p>The key is one ordinary file in your ElastOS folder that nobody else may change. A link, a cut-off file or another program that holds it stops the command.</p>
+<p><strong>What to do.</strong> Close other <code>elastos</code> commands and try again. If the file is damaged, put your private copy of the <code>publisher</code> folder back. Never make a new key for an app that people already have: they could not get its updates.</p>
+<h3 id="the-saved-public-half-of-your-key-is-damaged"><a href="#the-saved-public-half-of-your-key-is-damaged">The saved public half of your key is damaged</a></h3>
+<ul class="said"><li><code>the saved public key is not a regular file</code></li><li><code>the saved public key is damaged; sign the app again to replace it</code></li></ul>
+<p>The preview reads only the public half, so that no app runs beside your secret key.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule sign</code> again. It writes that file anew.</p>
+<h2 id="the-preview"><a href="#the-preview">The preview</a></h2>
+<p>These come from <code>elastos capsule dev</code>. The preview uses the same checks as Home, so the refusals under <a href="#the-checks-at-install-and-at-every-start">The checks at install and at every start</a> can appear here too.</p>
+<h3 id="the-preview-shows-only-an-app-that-you-built-and-signed"><a href="#the-preview-shows-only-an-app-that-you-built-and-signed">The preview shows only an app that you built and signed</a></h3>
+<ul class="said"><li><code>… The preview shows only an app that you built and signed. In your app's folder, run: elastos capsule build --replace elastos capsule sign elastos capsule dev</code></li></ul>
+<p>The line above it names the check that failed.</p>
+<p><strong>What to do.</strong> Run the three commands that the message prints: build, sign, dev.</p>
+<h3 id="the-app-ended-before-it-showed-a-screen"><a href="#the-app-ended-before-it-showed-a-screen">The app ended before it showed a screen</a></h3>
+<ul class="said"><li><code>The app ended before it showed a screen: …</code></li><li><code>no reason was given</code></li></ul>
+<p>The app returned, or it broke, before its first call of <code>present</code>.</p>
+<p><strong>What to do.</strong> Read the reason behind the colon. <code>cargo test</code> in your project shows most of these mistakes.</p>
+<h3 id="the-preview-cannot-draw-the-larger-screen-yet"><a href="#the-preview-cannot-draw-the-larger-screen-yet">The preview cannot draw the larger screen yet</a></h3>
+<ul class="said"><li><code>This preview draws apps with elastos:ui@0.2. This app has the larger screen, elastos:ui@0.3: test it with cargo test, or install it and open it in Home.</code></li></ul>
+<p>Home draws the larger screen, and the preview does not have that part yet.</p>
+<p><strong>What to do.</strong> Test with <code>cargo test</code>, or install the app and open it in Home.</p>
+<h3 id="the-page-of-the-preview-is-not-the-right-one"><a href="#the-page-of-the-preview-is-not-the-right-one">The page of the preview is not the right one</a></h3>
+<ul class="said"><li><code>Open the preview at its local address.</code></li><li><code>Reload the preview to get a valid token.</code></li><li><code>The preview is busy. Try again.</code></li><li><code>Wrong preview app.</code></li></ul>
+<p>The page belongs to one start of the preview. An older tab, another address or very many requests at once are refused.</p>
+<p><strong>What to do.</strong> Open the address that the command printed last, and reload the page.</p>
+<h3 id="the-preview-cannot-start-here"><a href="#the-preview-cannot-start-here">The preview cannot start here</a></h3>
+<ul class="said"><li><code>it is not available on this system</code></li><li><code>… is no longer this preview's folder, so it was not deleted</code></li><li><code>Start the preview outside the managed Home.</code></li><li><code>Cannot create a preview token: …</code></li><li><code>app_worker_unavailable: this app did not start in a process of its own: …</code></li><li><code>app_worker_unavailable: this Home has no program to run apps separately</code></li></ul>
+<p>The preview runs the app in a separate program, as Home does, and keeps its files in a temporary folder of its own.</p>
+<p><strong>What to do.</strong> Run <code>elastos setup</code> once, which brings that program. Run the preview on macOS or Linux, in your project and not in Home's own folder.</p>
+<h3 id="the-preview-needs-what-the-app-asks-for"><a href="#the-preview-needs-what-the-app-asks-for">The preview needs what the app asks for</a></h3>
+<ul class="said"><li><code>A signed app cannot have `…`. In capsule.json, name what your app may ask for in `asks`, for example:</code></li></ul>
+<p>The older way to name rights has no place in a signed app.</p>
+<p><strong>What to do.</strong> Move the rights into <code>asks</code>, then build, sign and start the preview again.</p>
+<h3 id="the-app-ended-in-the-preview"><a href="#the-app-ended-in-the-preview">The app ended in the preview</a></h3>
+<ul class="said"><li><code>The app ended.</code></li><li><code>The app ended: …</code></li><li><code>The app ended because of an error.</code></li></ul>
+<p>The program of the app returned, or it stopped at a fault. The preview says the reason when there is one.</p>
+<p><strong>What to do.</strong> Look at the last lines that the app wrote, repair it, and start the preview again.</p>
+<h2 id="what-a-screen-may-hold"><a href="#what-a-screen-may-hold">What a screen may hold</a></h2>
+<p>The app library checks a screen before Home sees it, and Home checks it again. <code>Document</code> returns the refusal as an error, and <code>Bus::present</code> as <code>HostError::Invalid</code> or <code>HostError::Denied</code>. The page about <a href="limits.html">limits</a> has all numbers.</p>
+<h3 id="the-screen-is-too-large"><a href="#the-screen-is-too-large">The screen is too large</a></h3>
+<ul class="said"><li><code>a document has at most … …</code></li><li><code>a text has at most … bytes</code></li><li><code>a document has at most … buttons</code></li><li><code>a document has 1 to … blocks</code></li><li><code>a document has at most … blocks</code></li><li><code>a document has at most … quote paragraphs</code></li><li><code>a document has at most … list items</code></li><li><code>a document has at most … spans</code></li><li><code>size cap …</code></li><li><code>the answer does not fit</code></li></ul>
+<p>One screen has at most 32 blocks, 64 pieces of text, 32 list entries, 8 controls and 16 KiB of text, and one text has at most 1,000 bytes.</p>
+<p><strong>What to do.</strong> Show less at once: pages with a button for the next one, tabs, or a shorter list. Cut a long text into several.</p>
+<h3 id="a-text-has-a-sign-that-a-screen-does-not-take"><a href="#a-text-has-a-sign-that-a-screen-does-not-take">A text has a sign that a screen does not take</a></h3>
+<ul class="said"><li><code>a text has a control character other than newline or tab</code></li><li><code>the bytes are not utf-8 text</code></li></ul>
+<p>A text is UTF-8 with new lines and tabs. Other control signs could hide or change what a person reads.</p>
+<p><strong>What to do.</strong> Leave them out: <code>text.chars().filter(|ch| !ch.is_control())</code>.</p>
+<h3 id="the-name-of-an-action-is-not-possible-or-stands-twice"><a href="#the-name-of-an-action-is-not-possible-or-stands-twice">The name of an action is not possible or stands twice</a></h3>
+<ul class="said"><li><code>an action has 1 to 64 bytes from [a-z0-9._-]</code></li><li><code>actions are unique within a frame</code></li><li><code>a control names an action</code></li></ul>
+<p>Home sends the name back when the person uses the control, so each one is different on a screen.</p>
+<p><strong>What to do.</strong> Use 1 to 64 signs from <code>a-z</code>, <code>0-9</code>, <code>.</code>, <code>_</code> and <code>-</code>, for example <code>remove-3</code>.</p>
+<h3 id="a-control-names-a-permission-that-is-not-there"><a href="#a-control-names-a-permission-that-is-not-there">A control names a permission that is not there</a></h3>
+<ul class="said"><li><code>a control names a grant</code></li><li><code>… is spent</code></li><li><code>the button grant has expired</code></li><li><code>the composer grant has expired</code></li><li><code>the choice grant has expired</code></li></ul>
+<p>A button, a field or a choice can depend on a permission. Without it the control would do nothing.</p>
+<p><strong>What to do.</strong> Use the <code>id</code> of the grant that Home gave this run, and draw the screen again after <a href="permissions.html">the end of a permission</a>.</p>
+<h3 id="blocks-stand-inside-each-other-in-a-way-that-a-screen-has-not"><a href="#blocks-stand-inside-each-other-in-a-way-that-a-screen-has-not">Blocks stand inside each other in a way that a screen has not</a></h3>
+<ul class="said"><li><code>depth cap …</code></li><li><code>a nested block stays in the nested set</code></li><li><code>a … belongs at the top level</code></li></ul>
+<p>A list may hold blocks, and those hold only text. Tabs, tables, cards, badges, questions, pictures and the file button stand at the top.</p>
+<p><strong>What to do.</strong> Move the block out of the list.</p>
+<h3 id="a-heading-a-table-a-choice-a-tab-or-a-badge-is-not-complete"><a href="#a-heading-a-table-a-choice-a-tab-or-a-badge-is-not-complete">A heading, a table, a choice, a tab or a badge is not complete</a></h3>
+<ul class="said"><li><code>a heading level is 1 to 6</code></li><li><code>a select has 1 to … options</code></li><li><code>a select option is a unique action id</code></li><li><code>a select names a declared option</code></li><li><code>a table has 1 to … columns</code></li><li><code>a table has at most … rows</code></li><li><code>a table row has one cell per column</code></li><li><code>tab count is outside the document item budget</code></li><li><code>a status badge names a label and a state</code></li><li><code>a select needs 1 to … unique option ids and a declared selection</code></li></ul>
+<p>A heading has a level from 1 to 6. A table has 1 to 8 columns, at most 32 rows and a cell for each column. A choice has 1 to 16 different options, one of them chosen. A badge has a label and a state.</p>
+<p><strong>What to do.</strong> Fill in what the message names.</p>
+<h3 id="a-picture-is-refused"><a href="#a-picture-is-refused">A picture is refused</a></h3>
+<ul class="said"><li><code>a document has at most one picture</code></li><li><code>a picture names a file the app has read</code></li><li><code>one top-level media surface is allowed</code></li><li><code>… media exceeds … bytes</code></li><li><code>… media measures too many pixels, or does not say how many</code></li><li><code>… media type is not allowed</code></li><li><code>… has no completed media read</code></li><li><code>… is not an image</code></li><li><code>… does not allow read</code></li></ul>
+<p>A screen shows one PNG, JPEG or WebP picture of at most 12 KiB and 2,048 by 2,048 points that does not move, from a file that the app has read.</p>
+<p><strong>What to do.</strong> Read the file first, ask <code>fits_as_picture(&amp;bytes)</code>, and show the picture only then.</p>
+<h3 id="a-press-came-for-an-earlier-screen"><a href="#a-press-came-for-an-earlier-screen">A press came for an earlier screen</a></h3>
+<ul class="said"><li><code>the frame revision is stale</code></li><li><code>the frame does not declare this action</code></li><li><code>the composer is disabled</code></li><li><code>the choice is disabled</code></li><li><code>the button is disabled</code></li><li><code>the composer already submitted</code></li><li><code>the choice already changed</code></li><li><code>the button was already pressed</code></li><li><code>the file picker request was already answered</code></li><li><code>the action type does not match the file picker</code></li><li><code>this app cannot use the file picker</code></li><li><code>a toggle value must be a boolean</code></li><li><code>the select does not declare this option</code></li><li><code>the control is not declared</code></li><li><code>text exceeds 1000 UTF-8 bytes</code></li></ul>
+<p>Each screen takes each control once. After it the app shows a new screen, and a press on the old one counts for nothing.</p>
+<p><strong>What to do.</strong> In an app you need do nothing: the person's page loads the new screen. In a test of your own, read the screen again and send its <code>revision</code>.</p>
+<h2 id="asking-for-permissions-and-calls-to-home"><a href="#asking-for-permissions-and-calls-to-home">Asking for permissions, and calls to Home</a></h2>
+<p>These reach the app as an error of its call: <code>HostError</code> in the app library, <code>bus-error</code> in the interface. A refusal is an answer. An app that goes on without the thing is better than one that ends.</p>
+<h3 id="the-app-did-not-say-in-its-manifest-that-it-may-ask-for-this"><a href="#the-app-did-not-say-in-its-manifest-that-it-may-ask-for-this">The app did not say in its manifest that it may ask for this</a></h3>
+<ul class="said"><li><code>capsule manifest does not declare authority to … …</code></li><li><code>capsule manifest does not declare authority for …</code></li><li><code>this capsule was started with no authority: it has no bridge</code></li></ul>
+<p>The person who installs the app reads in advance what it may ask for, so it cannot ask for more later.</p>
+<p><strong>What to do.</strong> Add the place and the action to <code>asks</code> in <code>capsule.json</code>, then build, sign and install a new version. An app without <code>asks</code> can ask for nothing.</p>
+<h3 id="the-person-said-no"><a href="#the-person-said-no">The person said no</a></h3>
+<ul class="said"><li><code>Denied by user</code></li></ul>
+<p>The person who is asked decides, and does not have to say why.</p>
+<p><strong>What to do.</strong> Show what the app can do without it, and offer the button again. Do not ask again by yourself.</p>
+<h3 id="the-person-has-no-public-name-to-give"><a href="#the-person-has-no-public-name-to-give">The person has no public name to give</a></h3>
+<ul class="said"><li><code>the Profile names this computer's identity</code></li><li><code>this app runs for nobody with a public identity</code></li></ul>
+<p>Somebody without a profile in this Home, and this computer itself, have none.</p>
+<p><strong>What to do.</strong> Go on without a name. <code>principal-did</code> stays empty.</p>
+<h3 id="the-person-did-not-answer-in-time"><a href="#the-person-did-not-answer-in-time">The person did not answer in time</a></h3>
+<ul class="said"><li><code>This question still waits for your answer in Inbox.</code></li><li><code>Request timed out</code></li><li><code>capability request expired</code></li><li><code>Home gave no answer in time</code></li></ul>
+<p>One call waits 30 seconds. Nobody said no: the question stays in Inbox until the person answers it or the app ends. The app can also get only the word <code>timeout</code>.</p>
+<p><strong>What to do.</strong> Say on your screen that the question waits in Inbox, and offer the button again. The next <code>request_grant</code> for the same thing takes the same question up, or gets the answer that came.</p>
+<h3 id="one-question-names-several-actions"><a href="#one-question-names-several-actions">One question names several actions</a></h3>
+<ul class="said"><li><code>component capability requests currently require exactly one action</code></li></ul>
+<p>A person decides about one thing at a time.</p>
+<p><strong>What to do.</strong> Ask once for each action: first <code>read</code>, then <code>write</code>.</p>
+<h3 id="the-call-names-no-permission-or-one-that-is-over"><a href="#the-call-names-no-permission-or-one-that-is-over">The call names no permission, or one that is over</a></h3>
+<ul class="said"><li><code>resource invoke requires a capability grant</code></li><li><code>the grant is …</code></li><li><code>the grant does not read that resource</code></li><li><code>the grant is closed</code></li><li><code>the grant is spent</code></li><li><code>the runtime did not count the grant</code></li><li><code>use_spent</code></li><li><code>the grant was revoked</code></li><li><code>the grant book is closed</code></li><li><code>… is not a grant this guest holds</code></li><li><code>… was revoked</code></li><li><code>… is not among the …</code></li><li><code>resource_invoke requires a capability token</code></li><li><code>invalid_token</code></li><li><code>Invalid capability token</code></li><li><code>capability_denied</code></li><li><code>Capability validation failed</code></li><li><code>the grant was not stored</code></li><li><code>this call has ended</code></li><li><code>this app has ended</code></li><li><code>this app may no longer read this</code></li><li><code>Home could not issue the grant</code></li><li><code>the person did not allow this app that</code></li><li><code>this right was taken back</code></li><li><code>the app does not hold this right, or it is over</code></li></ul>
+<p>Every call carries the permission for exactly its place and action. The permission ends when the person takes it back, when its time or its number of uses is over, and when the app stops.</p>
+<p><strong>What to do.</strong> Listen for <code>GrantRevoked</code>, and ask again when the person next wants the thing. Do not keep the <code>id</code> for a later start.</p>
+<h3 id="nobody-could-sign-the-permission"><a href="#nobody-could-sign-the-permission">Nobody could sign the permission</a></h3>
+<ul class="said"><li><code>not_signed</code></li><li><code>nobody could sign the permission</code></li><li><code>nobody could sign the permission; try again</code></li></ul>
+<p>The key that signs permissions is in a program of its own. It answers only while Home is open, and it had just ended or Home was locked. Nothing was used up.</p>
+<p><strong>What to do.</strong> Ask again when Home is open.</p>
+<h3 id="the-document-was-already-read"><a href="#the-document-was-already-read">The document was already read</a></h3>
+<ul class="said"><li><code>document_read_spent</code></li><li><code>this document was already read</code></li></ul>
+<p>The document that somebody opened with your app may be read once for each start.</p>
+<p><strong>What to do.</strong> Keep what you read for as long as the app runs, and do not ask a second time.</p>
+<h3 id="the-app-asks-for-a-file-that-it-was-not-given"><a href="#the-app-asks-for-a-file-that-it-was-not-given">The app asks for a file that it was not given</a></h3>
+<ul class="said"><li><code>this app was not given such a file</code></li></ul>
+<p>The name of a file in an answer of Home is good for the run that got the answer, and as long as the person leaves the app its right. It is good to <code>read</code>.</p>
+<p><strong>What to do.</strong> Ask Home for the file again, and then for the right by the name in the new answer.</p>
+<h3 id="the-app-names-the-proof-of-a-pass-and-sells-nothing"><a href="#the-app-names-the-proof-of-a-pass-and-sells-nothing">The app names the proof of a pass and sells nothing</a></h3>
+<ul class="said"><li><code>access_item_missing: wit_interfaces names elastos:access@0.1, and access names no item that the app sells</code></li></ul>
+<p>Only an app whose <code>capsule.json</code> names the item that it sells may ask who holds the pass.</p>
+<p><strong>What to do.</strong> Name the item in <code>access</code>, see the page about paid apps, or take <code>elastos:access@0.1</code> out of <code>wit_interfaces</code>.</p>
+<h3 id="the-app-keeps-too-many-handles"><a href="#the-app-keeps-too-many-handles">The app keeps too many handles</a></h3>
+<ul class="said"><li><code>this app has too many handles, and has to let go of some</code></li></ul>
+<p>Each right and each person that an app gets is a handle until the app lets go of it. One run has at most 65,536.</p>
+<p><strong>What to do.</strong> Let go of a handle when you no longer need it. In Rust, drop it.</p>
+<h3 id="the-place-cannot-be-reached-by-an-app"><a href="#the-place-cannot-be-reached-by-an-app">The place cannot be reached by an app</a></h3>
+<ul class="said"><li><code>Runtime owns this backend</code></li><li><code>Carrier-by-DID is not yet available</code></li><li><code>peer calls are not available</code></li><li><code>providers are not available in this slice</code></li><li><code>system backends are not app capabilities; use elastos://content</code></li><li><code>launch names are answered by this Runtime only</code></li><li><code>generic Wallet dispatch is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations</code></li><li><code>Unsupported provider operation action mapping: …/…</code></li><li><code>Unsupported provider scheme: …</code></li><li><code>generic Wallet access is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations</code></li><li><code>no content launch binds this name for this capsule</code></li><li><code>this service has its own interface; the app must pin it</code></li><li><code>the general call does not reach this; docs/BUS_V2.md lists what it does reach</code></li><li><code>no content launch binds this name</code></li><li><code>this is not available on this Home</code></li><li><code>This service is not on this Home.</code></li><li><code>this service needs a Home</code></li></ul>
+<p>Some services belong to Home alone, some have an interface of their own, and some calls to people are not there yet.</p>
+<p><strong>What to do.</strong> For messages use <a href="interface-messaging.html">the messages interface</a>. For files use the app's own folder or the file button. Other services appear on the page about <a href="permissions.html">permissions</a>.</p>
+<h3 id="a-service-of-home-is-asked-for-by-its-whole-name"><a href="#a-service-of-home-is-asked-for-by-its-whole-name">A service of Home is asked for by its whole name</a></h3>
+<ul class="said"><li><code>this right is for another service</code></li><li><code>this is not the name of a service</code></li><li><code>a service of Home is asked for by its exact name, to read or to write</code></li></ul>
+<p>The person reads which service it is and whether the app only looks or also changes something.</p>
+<p><strong>What to do.</strong> Ask for one service at a time, by its exact name and with <code>read</code> or <code>write</code>.</p>
+<h3 id="only-an-app-of-home-itself-can-ask-for-this"><a href="#only-an-app-of-home-itself-can-ask-for-this">Only an app of Home itself can ask for this</a></h3>
+<ul class="said"><li><code>this service belongs to one app of Home, and no other app can ask for it</code></li><li><code>only the app that comes with this Home can ask for this</code></li><li><code>only Home's own People app can ask for this</code></li><li><code>only Home's own Chat app can ask for this</code></li><li><code>only Home's own Wallet can show the wallet of a person</code></li><li><code>Only Archive can look into an archive you opened.</code></li><li><code>this is not a name of Home's own app</code></li><li><code>Invalid sharing URI</code></li><li><code>Invalid system URI</code></li></ul>
+<p>Some names belong to one app that comes with Home, and no yes of a person gives them to another app.</p>
+<p><strong>What to do.</strong> Use the services on the page about <a href="permissions.html">permissions</a>, or let the person open Home's own app.</p>
+<h3 id="the-operation-is-unknown"><a href="#the-operation-is-unknown">The operation is unknown</a></h3>
+<ul class="said"><li><code>Unsupported chain provider operation: …</code></li><li><code>Unsupported … operation: …</code></li><li><code>Unsupported … provider operation: …</code></li><li><code>Unsupported localhost provider operation: …</code></li><li><code>Unsupported content provider operation: …</code></li><li><code>Unsupported inspect provider operation: …</code></li><li><code>Unsupported exit provider operation: …</code></li><li><code>Unsupported browser-engine provider operation: …</code></li><li><code>Unsupported net provider operation: …</code></li><li><code>Unsupported wallet provider operation: …</code></li><li><code>Unsupported model provider operation: …</code></li><li><code>resource_invoke missing operation</code></li><li><code>resource_invoke missing uri</code></li><li><code>Unknown action: …</code></li></ul>
+<p>Each service has a fixed list of operations, and one operation belongs to one action.</p>
+<p><strong>What to do.</strong> Compare the word with the table on the page about <a href="interface-core.html">the core interface</a>. For the person's files they are <code>read</code> and <code>write</code>.</p>
+<h3 id="the-values-of-the-call-are-not-as-they-should-be"><a href="#the-values-of-the-call-are-not-as-they-should-be">The values of the call are not as they should be</a></h3>
+<ul class="said"><li><code>this call is not complete</code></li><li><code>write content is no base64: …</code></li><li><code>component invoke body must be JSON: …</code></li><li><code>provider invoke body must be JSON: …</code></li><li><code>invoke body must be a JSON object</code></li><li><code>document is not JSON</code></li><li><code>duplicate key …</code></li><li><code>a utf-16 surrogate is not a pair</code></li><li><code>resource_invoke body must be a JSON object</code></li><li><code>invoke body was not opened</code></li><li><code>invoke body was not finished</code></li><li><code>Invalid JSON from guest</code></li></ul>
+<p><code>params</code> is one JSON object without repeated names, and a body that was begun has to be finished.</p>
+<p><strong>What to do.</strong> Build the text with a JSON library, or check it with <code>cargo test</code>.</p>
+<h3 id="the-call-is-too-large-or-too-many-are-open"><a href="#the-call-is-too-large-or-too-many-are-open">The call is too large, or too many are open</a></h3>
+<ul class="said"><li><code>invoke body is over the cap</code></li><li><code>provider invoke is over the bridge frame</code></li><li><code>the host read cap is already in use</code></li><li><code>the host transfer cap is already in use</code></li><li><code>resource frame exceeds maximum size</code></li><li><code>resource response exceeds maximum size</code></li><li><code>too many app calls</code></li><li><code>too many apps ask at the same time</code></li></ul>
+<p>One call carries at most 1 MiB, one read 16 MiB, and all open calls of an app share a fixed amount of memory.</p>
+<p><strong>What to do.</strong> Send large things in pieces, and wait for one call before you start the next.</p>
+<h3 id="the-app-asks-too-often"><a href="#the-app-asks-too-often">The app asks too often</a></h3>
+<ul class="said"><li><code>too many questions in one minute</code></li><li><code>this app answers too many services</code></li><li><code>too many calls in one minute</code></li><li><code>this app asks its services too much at once</code></li></ul>
+<p>Home counts what an app asks in a minute, and how many questions are open at the same time.</p>
+<p><strong>What to do.</strong> Wait a moment and ask again. Keep what you have and ask for what is new.</p>
+<h3 id="the-question-to-the-person-is-over"><a href="#the-question-to-the-person-is-over">The question to the person is over</a></h3>
+<ul class="said"><li><code>Capability request not found</code></li><li><code>Capability request is no longer pending</code></li><li><code>the app no longer waits for an answer</code></li><li><code>Cannot cancel another session's request</code></li><li><code>Capability request exceeds maximum field size</code></li><li><code>Revocation could not be saved</code></li></ul>
+<p>A question in Inbox counts once and only for the run of the app that asked. An answer that comes later, or for another run, changes nothing.</p>
+<p><strong>What to do.</strong> Ask again when the app needs the permission. If the message says that something could not be saved, look whether the disk is full, and press again.</p>
+<h3 id="the-person-signed-out-before-they-answered"><a href="#the-person-signed-out-before-they-answered">The person signed out before they answered</a></h3>
+<ul class="said"><li><code>This question was for another session.</code></li></ul>
+<p>Home puts a question to one sign-in of a person. It ends with that sign-in, and an answer from anywhere else does not count.</p>
+<p><strong>What to do.</strong> Ask again when the person is back and uses that part of your app.</p>
+<h3 id="nobody-knows-what-the-wallet-did"><a href="#nobody-knows-what-the-wallet-did">Nobody knows what the wallet did</a></h3>
+<ul class="said"><li><code>Home does not know what your wallet did.</code></li></ul>
+<p>The person signed out after their yes, while their wallet was at work. It may have signed or sent.</p>
+<p><strong>What to do.</strong> Do not send it a second time. Look first whether the payment or the signature is there, and say so to the person.</p>
+<h3 id="home-could-not-finish-the-call"><a href="#home-could-not-finish-the-call">Home could not finish the call</a></h3>
+<ul class="said"><li><code>this is not available on this system</code></li><li><code>provider invoke was not encoded</code></li><li><code>unexpected component bridge response: …</code></li><li><code>Provider operation failed</code></li><li><code>Guest file access failed.</code></li><li><code>component bridge is not configured</code></li><li><code>provider result is not JSON</code></li><li><code>failed to encode provider result: …</code></li><li><code>app call panicked</code></li><li><code>provider reply for …/… was not JSON (HTTP …)</code></li><li><code>the provider ended without a result</code></li></ul>
+<p>Something on this computer failed, not your values.</p>
+<p><strong>What to do.</strong> Try once more. For a write, read first whether the content is already there. If it stays, look into Home's log.</p>
+<h3 id="home-is-locked"><a href="#home-is-locked">Home is locked</a></h3>
+<ul class="said"><li><code>Unlock Home to use these files.</code></li><li><code>home_locked</code></li><li><code>Unlock Home first.</code></li></ul>
+<p>Private files stay closed until the owner types the passphrase.</p>
+<p><strong>What to do.</strong> Show the message, and let the person try again after unlocking Home.</p>
+<h3 id="a-part-that-others-can-use-is-asked-wrongly"><a href="#a-part-that-others-can-use-is-asked-wrongly">A part that others can use is asked wrongly</a></h3>
+<ul class="said"><li><code>this is not a name of the command set</code></li><li><code>this session runs no app</code></li></ul>
+<p>Only a running app can ask another one, by a name that both know.</p>
+<p><strong>What to do.</strong> Use the names of <code>docs/COMMAND_SET.md</code>, and call from the app itself.</p>
+<h3 id="the-person-took-the-answer-back"><a href="#the-person-took-the-answer-back">The person took the answer back</a></h3>
+<ul class="said"><li><code>the answer behind it was taken back</code></li></ul>
+<p>The person had allowed this for longer than one run, and ended it in This Home &gt; Permissions.</p>
+<p><strong>What to do.</strong> Ask again when the person uses that part of your app, and go on without it when the answer is no.</p>
+<h3 id="the-picture-of-the-screen-is-cut-off"><a href="#the-picture-of-the-screen-is-cut-off">The picture of the screen is cut off</a></h3>
+<ul class="said"><li><code>the frame is not complete</code></li></ul>
+<p>Home got only the first part of what the app sent.</p>
+<p><strong>What to do.</strong> Send the whole screen again. With the app library this does not happen.</p>
+<h2 id="files-and-saved-data"><a href="#files-and-saved-data">Files and saved data</a></h2>
+<h3 id="a-read-names-no-size-or-a-wrong-one"><a href="#a-read-names-no-size-or-a-wrong-one">A read names no size, or a wrong one</a></h3>
+<ul class="said"><li><code>a read names a positive byte cap</code></li><li><code>read params …; expected {"offset": O, "length": L} or {"max_bytes": N}</code></li><li><code>are over 256 bytes</code></li><li><code>are not JSON</code></li><li><code>are not an object</code></li><li><code>read params …</code></li><li><code>invalid range fields</code></li><li><code>length is outside 1..=16 MiB</code></li><li><code>offset + length overflow</code></li><li><code>have other keys</code></li><li><code>have no whole max_bytes</code></li><li><code>ask for 0 bytes</code></li><li><code>ranged must be a boolean</code></li><li><code>if_revision must be a non-empty string</code></li><li><code>offset is not a u64</code></li><li><code>ranged read of a whole-object store is limited to 16 MiB until a chunked format exists</code></li></ul>
+<p>An app says how much it is ready to take, so a large file cannot fill its memory.</p>
+<p><strong>What to do.</strong> Send <code>{"max_bytes": 65536}</code>, or <code>{"offset": 0, "length": 65536}</code> for a piece. The largest is 16 MiB.</p>
+<h3 id="the-file-is-larger-than-the-app-allowed"><a href="#the-file-is-larger-than-the-app-allowed">The file is larger than the app allowed</a></h3>
+<ul class="said"><li><code>object is … bytes, over the cap of …</code></li><li><code>Home sent more than the … bytes asked for; none are used</code></li><li><code>object is over the read cap</code></li></ul>
+<p>The app gets a whole file or none of it, never a cut one.</p>
+<p><strong>What to do.</strong> Ask for more bytes, or read the file in pieces.</p>
+<h3 id="the-file-changed-between-two-pieces"><a href="#the-file-changed-between-two-pieces">The file changed between two pieces</a></h3>
+<ul class="said"><li><code>ranged read needs revision</code></li><li><code>the object changed during the read</code></li></ul>
+<p>Pieces of two versions would give a file that never was.</p>
+<p><strong>What to do.</strong> Send the <code>revision</code> of the first piece as <code>if_revision</code> with each next one, and begin again when it no longer fits.</p>
+<h3 id="the-read-broke-off"><a href="#the-read-broke-off">The read broke off</a></h3>
+<ul class="said"><li><code>the read was cut short</code></li><li><code>read ended after … of … bytes; the trailer is not ok</code></li><li><code>Home could not read the shared file</code></li><li><code>read result has no content</code></li><li><code>read content is not bytes</code></li></ul>
+<p>The last word of a read says whether all of it came. Here it did not, so the app gets nothing.</p>
+<p><strong>What to do.</strong> Read again. If the person took the file back, the app also hears <code>GrantRevoked</code>.</p>
+<h3 id="the-file-is-not-there"><a href="#the-file-is-not-there">The file is not there</a></h3>
+<ul class="said"><li><code>failed to read: the file is not there</code></li></ul>
+<p>No file has this name now. The word in front is <code>not_found</code>, so an app can tell it from a file that Home cannot open.</p>
+<p><strong>What to do.</strong> Begin with an empty document, or let the person choose another file.</p>
+<h3 id="a-read-got-something-to-send"><a href="#a-read-got-something-to-send">A read got something to send</a></h3>
+<ul class="said"><li><code>a read takes no body</code></li></ul>
+<p><code>read</code> takes its values in <code>params</code> and no body.</p>
+<p><strong>What to do.</strong> Pass <code>None</code> as the body.</p>
+<h3 id="a-write-has-no-content"><a href="#a-write-has-no-content">A write has no content</a></h3>
+<ul class="said"><li><code>write request missing content</code></li><li><code>write content must be bytes or string: …</code></li></ul>
+<p>The content of a file is a text or a list of bytes, in the field <code>content</code>.</p>
+<p><strong>What to do.</strong> Send <code>{"content": "my text"}</code>.</p>
+<h3 id="the-write-names-two-rules-at-once"><a href="#the-write-names-two-rules-at-once">The write names two rules at once</a></h3>
+<ul class="said"><li><code>create_only must be a boolean</code></li><li><code>create_only and if_revision cannot both be set</code></li><li><code>create_only and if_revision need principal-root protection</code></li></ul>
+<p><code>create_only</code> writes only a new file, and <code>if_revision</code> only over the version that you read.</p>
+<p><strong>What to do.</strong> Send one of the two, or none.</p>
+<h3 id="this-is-another-apps-folder"><a href="#this-is-another-apps-folder">This is another app's folder</a></h3>
+<ul class="said"><li><code>An app keeps its files in its own folder, localhost://Users/self/.AppData/&lt;its name&gt;/.</code></li><li><code>This folder is no longer open to apps. Files an older app saved there are still on this computer.</code></li><li><code>This folder belongs to another app</code></li><li><code>…: … is not this app's own folder</code></li></ul>
+<p>Each publisher's app has a folder of its own, and nobody else gets into it.</p>
+<p><strong>What to do.</strong> Write <code>localhost://Users/self/.AppData/&lt;your app's name&gt;/…</code>, with exactly the name from your <code>capsule.json</code>. To share a file, let the person save it in Documents.</p>
+<h3 id="the-path-belongs-to-another-person-or-to-nobody"><a href="#the-path-belongs-to-another-person-or-to-nobody">The path belongs to another person or to nobody</a></h3>
+<ul class="said"><li><code>localhost://Users roots must use Users/self or the active principal root</code></li><li><code>Capsules cannot access a localhost user area root</code></li><li><code>… requires a principal-scoped launch context</code></li><li><code>… is not this principal's root area</code></li><li><code>localhost://… roots must use …/self or the active principal root</code></li><li><code>root_not_offered</code></li><li><code>… is not offered</code></li><li><code>invalid principal-root object path</code></li><li><code>Managed Home principal paths require an operation supported by protected parent storage</code></li><li><code>principal-root storage requires a local runtime data directory</code></li><li><code>principal-root storage requires an in-runtime protected storage bridge</code></li></ul>
+<p><code>self</code> is the person who opened the app. An app never works for somebody else, and never without a person.</p>
+<p><strong>What to do.</strong> Begin with <code>localhost://Users/self/</code>. Open the app from Home or in the preview.</p>
+<h3 id="the-file-that-the-person-wanted-to-hand-over"><a href="#the-file-that-the-person-wanted-to-hand-over">The file that the person wanted to hand over</a></h3>
+<ul class="said"><li><code>the file store is unavailable</code></li><li><code>unlock Home to choose a file</code></li><li><code>Home could not open this folder</code></li><li><code>sign in again to share a file</code></li><li><code>the selected file is not available</code></li><li><code>the app cannot read this file</code></li><li><code>this app does not ask for files like this one</code></li><li><code>this folder is not there</code></li><li><code>this Home has no Library</code></li></ul>
+<p>Home shows the person their files, and this one is gone, lies outside what the app named in <code>asks</code>, or Home is locked.</p>
+<p><strong>What to do.</strong> Name the folder in <code>asks</code> with <code>read</code>, and offer the button again.</p>
+<h3 id="a-viewer-goes-beyond-what-its-window-was-opened-with"><a href="#a-viewer-goes-beyond-what-its-window-was-opened-with">A viewer goes beyond what its window was opened with</a></h3>
+<ul class="said"><li><code>the file that a window was opened with is read only</code></li><li><code>a saved game is loaded and kept by its name under …</code></li><li><code>a viewer is opened by a person of this Home</code></li></ul>
+<p>A window with a file reads that file, and keeps saved games only under the name that Home gave it.</p>
+<p><strong>What to do.</strong> Read the file by the name that the start gives, and keep a saved game with <code>load</code> and <code>keep</code>.</p>
+<h3 id="a-visitors-app-wants-saved-files"><a href="#a-visitors-app-wants-saved-files">A visitor's app wants saved files</a></h3>
+<ul class="said"><li><code>Guests cannot save the Assistant workspace.</code></li><li><code>Guests cannot read the saved Assistant workspace.</code></li><li><code>Guests can use only local scratch files.</code></li></ul>
+<p>A visitor of a Home has no saved files there.</p>
+<p><strong>What to do.</strong> Tell the person that this needs an account of their own.</p>
+<h3 id="too-many-files-of-a-shared-space-at-once"><a href="#too-many-files-of-a-shared-space-at-once">Too many files of a shared space at once</a></h3>
+<ul class="said"><li><code>too many files in one minute</code></li><li><code>Home gave no answer in time. Look whether it changed before you try again.</code></li></ul>
+<p>Home limits how often one app opens files in a shared space, and a change can arrive although its answer is late.</p>
+<p><strong>What to do.</strong> Wait a minute. Before you write again, read the file and look whether your change is there.</p>
+<h2 id="parts-of-an-app"><a href="#parts-of-an-app">Parts of an app</a></h2>
+<h3 id="the-app-has-no-part-of-this-name"><a href="#the-app-has-no-part-of-this-name">The app has no part of this name</a></h3>
+<ul class="said"><li><code>the app has no part named …</code></li><li><code>dependency not declared in signed module record</code></li><li><code>missing dependency: …</code></li><li><code>extra dependency: …</code></li><li><code>duplicate supplied dependency</code></li><li><code>duplicate supplied dependency: …</code></li><li><code>is not one the app's signature names</code></li><li><code>module bundle is missing</code></li><li><code>a verified module bundle is required</code></li></ul>
+<p>Your app and Home both check the parts, and only those run that the app's signature names. When one is missing or one too many came along, none runs.</p>
+<p><strong>What to do.</strong> Give <code>run_part</code> the name of the folder in <code>parts/</code>, then build and sign again.</p>
+<h3 id="a-part-does-not-match-its-signature"><a href="#a-part-does-not-match-its-signature">A part does not match its signature</a></h3>
+<ul class="said"><li><code>dependency hash mismatch</code></li><li><code>dependency hash mismatch: …</code></li><li><code>module hash mismatch</code></li><li><code>dependency list mismatch</code></li><li><code>was changed after the app was signed</code></li><li><code>was signed by someone else</code></li><li><code>has a signature of its own that is damaged or does not fit it</code></li><li><code>has no signature this Home accepts</code></li><li><code>module bundle is in use</code></li><li><code>module bundle root mismatch</code></li></ul>
+<p>Somebody or something changed the file after the build. Your app refuses such a part itself, also when a Home hands it over.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule build --replace</code> and <code>elastos capsule sign</code>.</p>
+<h3 id="a-part-is-not-a-program-that-home-runs"><a href="#a-part-is-not-a-program-that-home-runs">A part is not a program that Home runs</a></h3>
+<ul class="said"><li><code>child compilation failed</code></li><li><code>expected a core module</code></li><li><code>child imports are forbidden</code></li><li><code>expected core exports</code></li><li><code>invalid memory, alloc or run export</code></li><li><code>more memory or tables than a part may have</code></li><li><code>WebAssembly that Home does not run</code></li><li><code>is not a file an app can load</code></li><li><code>module is not wasm</code></li></ul>
+<p>A part imports nothing and gives out <code>memory</code>, <code>alloc</code> and <code>run</code>. It has no files, no clock and no calls.</p>
+<p><strong>What to do.</strong> Start from the part that <code>elastos capsule init &lt;name&gt; --with-part</code> writes.</p>
+<h3 id="a-part-its-input-or-its-answer-is-too-large"><a href="#a-part-its-input-or-its-answer-is-too-large">A part, its input or its answer is too large</a></h3>
+<ul class="said"><li><code>dependency size must be 1 to 2097152 bytes</code></li><li><code>child input exceeds 1048576 bytes</code></li><li><code>child input exceeds 4294967295 bytes</code></li><li><code>child output exceeds 1048576 bytes</code></li><li><code>is empty or too large; one part may have 2 MiB and all parts 8 MiB</code></li><li><code>too many dependencies</code></li></ul>
+<p>One part has at most 2 MiB, an input and an answer at most 1 MiB.</p>
+<p><strong>What to do.</strong> Give the part its work in pieces.</p>
+<h3 id="a-part-broke-or-used-more-than-the-app-could-lend"><a href="#a-part-broke-or-used-more-than-the-app-could-lend">A part broke, or used more than the app could lend</a></h3>
+<ul class="said"><li><code>the part used up the computing time its app could lend</code></li><li><code>input outside child memory</code></li><li><code>child execution stopped</code></li><li><code>output outside child memory</code></li><li><code>child could not start</code></li><li><code>child fuel setup failed</code></li><li><code>the app has no memory left to run another part</code></li></ul>
+<p>A part runs on the computing time and memory of its app. It ended without an answer; the app goes on.</p>
+<p><strong>What to do.</strong> Give it less work in one call. A panic in the part ends it too: test it with <code>cargo test</code> in its own folder.</p>
+<h3 id="home-had-no-time-for-a-part"><a href="#home-had-no-time-for-a-part">Home had no time for a part</a></h3>
+<ul class="said"><li><code>compiler wait expired: …</code></li><li><code>compiler is closed: …</code></li><li><code>module worker stopped: …</code></li><li><code>engine setup failed</code></li></ul>
+<p>Compiling a part waits its turn. Home was busy or was stopping.</p>
+<p><strong>What to do.</strong> Try again after a moment.</p>
+<h3 id="the-signed-record-is-damaged"><a href="#the-signed-record-is-damaged">The signed record is damaged</a></h3>
+<ul class="said"><li><code>record too deep</code></li><li><code>noncanonical creator did</code></li><li><code>empty trusted creator set</code></li><li><code>blank trusted creator</code></li><li><code>noncanonical trusted creator</code></li><li><code>missing module record section</code></li><li><code>duplicate elastos.module.v1 custom section</code></li><li><code>module signed under another name</code></li></ul>
+<p>The record inside the app names its parts, its publisher and their digests in one exact form.</p>
+<p><strong>What to do.</strong> Build and sign again with the installed <code>elastos</code>. Do not write or change the record by hand.</p>
+<h2 id="messages-to-people"><a href="#messages-to-people">Messages to people</a></h2>
+<p>These are the cases of <code>messaging-error</code>. The page about <a href="interface-messaging.html">the messages interface</a> shows an app that answers them.</p>
+<h3 id="the-app-may-not-send-or-receive-yet"><a href="#the-app-may-not-send-or-receive-yet">The app may not send or receive yet</a></h3>
+<ul class="said"><li><code>missing message capability for …</code></li><li><code>this is no right for …, or it is over</code></li><li><code>this app names no right to write to people or to ask them, so it cannot ask for a person</code></li></ul>
+<p>Sending, receiving and telling that a message was shown are three permissions, and the person gives each one. Each call takes the right for itself.</p>
+<p><strong>What to do.</strong> Ask for <code>message</code> on <code>elastos://messaging/inbox/send</code>, on <code>elastos://messaging/inbox/next_event</code> to receive, and on <code>elastos://messaging/inbox/shown</code> to tell. Name them in <code>asks</code>. An app that asks the apps of a contact names <code>elastos://connections/ask/</code> with its service instead.</p>
+<h3 id="a-person-is-chosen-and-gives-no-right"><a href="#a-person-is-chosen-and-gives-no-right">A person is chosen, and gives no right</a></h3>
+<ul class="said"><li><code>an app asks for a person with people.choose, and gets no right</code></li><li><code>this app already asks for a person</code></li></ul>
+<p>Home shows the contacts, and the person chooses one. The app gets that person as a handle.</p>
+<p><strong>What to do.</strong> Call <code>choose</code> and wait for its answer before you ask again.</p>
+<h3 id="nobody-has-the-message-on-the-screen"><a href="#nobody-has-the-message-on-the-screen">Nobody has the message on the screen</a></h3>
+<ul class="said"><li><code>nobody looks at this app now</code></li></ul>
+<p>Home tells a sender that a message was shown only while the person has the app in front of them.</p>
+<p><strong>What to do.</strong> Call <code>shown</code> when the message is on the screen. After <code>opened</code>, and with the next thing that the person does in your app, try again.</p>
+<h3 id="the-app-may-not-read-what-it-wants-to-attach"><a href="#the-app-may-not-read-what-it-wants-to-attach">The app may not read what it wants to attach</a></h3>
+<ul class="said"><li><code>this app may not read an attachment</code></li></ul>
+<p>An app can attach only what it could read itself.</p>
+<p><strong>What to do.</strong> Ask for <code>read</code> on that place first.</p>
+<h3 id="the-message-is-too-large"><a href="#the-message-is-too-large">The message is too large</a></h3>
+<ul class="said"><li><code>message exceeds the frame size limit</code></li><li><code>message body exceeds 32 KiB</code></li><li><code>too many attachments (maximum 16)</code></li><li><code>attachment reference exceeds 512 bytes</code></li></ul>
+<p>A message has at most 32 KiB of text and 16 attachments, each named in at most 512 bytes.</p>
+<p><strong>What to do.</strong> Shorten the text, or attach a file that the other person can open.</p>
+<h3 id="nobody-knows-yet-whether-the-message-arrived"><a href="#nobody-knows-yet-whether-the-message-arrived">Nobody knows yet whether the message arrived</a></h3>
+<ul class="said"><li><code>messaging operation timed out</code></li></ul>
+<p>Home could not say in time whether it has the message. The answer holds the name of the message.</p>
+<p><strong>What to do.</strong> Show the message as not certain, and ask with <code>look-up</code> later. Do not send it again by yourself.</p>
+<h3 id="the-message-was-refused"><a href="#the-message-was-refused">The message was refused</a></h3>
+<ul class="said"><li><code>message request was refused</code></li><li><code>could not encode message request</code></li><li><code>this is not text</code></li><li><code>messaging service returned an invalid reply</code></li><li><code>unexpected reply from messaging service</code></li><li><code>Home's answer cannot be read</code></li></ul>
+<p>You can write only to your accepted contacts, and the other Home decides by the same rule.</p>
+<p><strong>What to do.</strong> Tell the person to add the contact in People first.</p>
+<h3 id="messages-are-not-to-be-had-now"><a href="#messages-are-not-to-be-had-now">Messages are not to be had now</a></h3>
+<ul class="said"><li><code>messaging service is unavailable</code></li><li><code>this app is stopping</code></li><li><code>the activation was stopped</code></li><li><code>this app already waits for a message</code></li><li><code>too many messages in one minute</code></li><li><code>this app has no Home that knows people</code></li><li><code>this app was not made for messages: write export_app!(MyApp, messages)</code></li></ul>
+<p>Home's messages are not running, the app is ending, or it already waits for a message.</p>
+<p><strong>What to do.</strong> Wait for one <code>next_event</code> at a time, and try again later.</p>
+<h3 id="a-number-cannot-be-asked-now"><a href="#a-number-cannot-be-asked-now">A number cannot be asked now</a></h3>
+<ul class="said"><li><code>too many numbers in one minute</code></li><li><code>the number could not be looked up now</code></li><li><code>Home did not say whom this number reaches</code></li></ul>
+<p>An app reached for a person by their number. Home limits how often one app looks numbers up, and the devices that know the number did not answer.</p>
+<p><strong>What to do.</strong> Wait a minute and ask again. A number that never answers is mistyped or was given back: let the person check it.</p>
+<h3 id="a-visitor-has-no-numbers-to-call"><a href="#a-visitor-has-no-numbers-to-call">A visitor has no numbers to call</a></h3>
+<ul class="said"><li><code>a visitor reaches nobody by a number</code></li></ul>
+<p>Whom a number reaches stands in the book of a person with an account of this Home. A visitor has none.</p>
+<p><strong>What to do.</strong> Tell the person that this needs an account of their own.</p>
+<h3 id="a-message-that-came-in-is-damaged"><a href="#a-message-that-came-in-is-damaged">A message that came in is damaged</a></h3>
+<ul class="said"><li><code>messaging reply omitted message id</code></li><li><code>received message is missing required identity fields</code></li><li><code>delivered event omitted message id</code></li><li><code>read event omitted message id</code></li><li><code>messaging reply carried an unknown inbox event</code></li></ul>
+<p>Home gave the app something that is no message.</p>
+<p><strong>What to do.</strong> Ask for the next one. If it stays, report it.</p>
+<h2 id="the-checks-at-install-and-at-every-start"><a href="#the-checks-at-install-and-at-every-start">The checks at install and at every start</a></h2>
+<p>Home checks an app when somebody installs it and again at every start. The first word is a code that never changes, so you can look for it here.</p>
+<h3 id="the-app-is-not-signed"><a href="#the-app-is-not-signed">The app is not signed</a></h3>
+<ul class="said"><li><code>bundle_unsigned</code></li><li><code>…: no signature file beside the bundle</code></li></ul>
+<p>Home installs only what a publisher signed.</p>
+<p><strong>What to do.</strong> Run <code>elastos capsule sign</code>, and pass the file with <code>--signature dist/bundle.sig.json</code>.</p>
+<h3 id="nobody-on-this-home-approved-the-publisher"><a href="#nobody-on-this-home-approved-the-publisher">Nobody on this Home approved the publisher</a></h3>
+<ul class="said"><li><code>bundle_trust_set_empty</code></li><li><code>…: this Home trusts no signing key and no approved publisher</code></li><li><code>bundle_signature_not_accepted</code></li><li><code>…: the bundle's signature is not accepted</code></li><li><code>bundle_not_release_row</code></li><li><code>… is not a signed member of this Home's release</code></li><li><code>Capsule signature verification has no trusted keys configured</code></li><li><code>Capsule '…' is unsigned and not from the installed signed release: …</code></li><li><code>Capsule '…' is unsigned; only a source or development Home with dev_mode = true runs unsigned capsules</code></li><li><code>Capsule signature verification failed for the installed publisher</code></li></ul>
+<p>The signature is right, but this Home does not know the key behind it. In the preview it means that another key than yours signed the app.</p>
+<p><strong>What to do.</strong> Let the owner compare the key and approve it in Home, then run the command again. See <a href="publish.html">Publish an app</a>. In the preview, sign the app yourself.</p>
+<h3 id="the-signature-file-is-damaged"><a href="#the-signature-file-is-damaged">The signature file is damaged</a></h3>
+<ul class="said"><li><code>bundle_signature_unparsed</code></li><li><code>could not read the signature file: …</code></li><li><code>the signature file is over … bytes</code></li><li><code>schema is not …</code></li><li><code>signature is not 128 lower-case hex characters</code></li></ul>
+<p>The file is not what <code>elastos capsule sign</code> writes.</p>
+<p><strong>What to do.</strong> Sign again.</p>
+<h3 id="the-app-changed-after-it-was-signed"><a href="#the-app-changed-after-it-was-signed">The app changed after it was signed</a></h3>
+<ul class="said"><li><code>bundle_signature_names_another_cid</code></li><li><code>…: the signature file names …, the bundle is …</code></li><li><code>bundle_cid_mismatch</code></li><li><code>…: the store's slot for … holds files that are …</code></li><li><code>bundle_record_hash_mismatch</code></li><li><code>…: the module record names different entrypoint bytes</code></li><li><code>bundle_cid_mismatch: WASM folder changed after admission</code></li><li><code>bundle_cid_mismatch: folder manifest changed before admission</code></li><li><code>Capsule '…' changed while its folder was walked: its manifest is no longer a component manifest</code></li><li><code>Capsule manifest differs from the admitted bytes</code></li><li><code>Capsule signature verification failed</code></li></ul>
+<p>One byte more or less gives another app. The signature belongs to the one before.</p>
+<p><strong>What to do.</strong> Sign again after every build. If you got the app from somebody, get it again.</p>
+<h3 id="the-signature-inside-the-app-is-from-another-key"><a href="#the-signature-inside-the-app-is-from-another-key">The signature inside the app is from another key</a></h3>
+<ul class="said"><li><code>bundle_record_creator_mismatch</code></li><li><code>…: creator_did is not the bundle signer</code></li><li><code>bundle_record_missing</code></li><li><code>bundle_record_unparsed</code></li><li><code>…: a Carrier bundle has no record.json</code></li><li><code>a Carrier bundle was not walked, so its record cannot be checked</code></li></ul>
+<p>The record of the program and the signature of the whole app must be by the same publisher.</p>
+<p><strong>What to do.</strong> Remove <code>record.json</code> from the folder, or build again, then sign with your key.</p>
+<h3 id="a-part-of-the-app-is-refused"><a href="#a-part-of-the-app-is-refused">A part of the app is refused</a></h3>
+<ul class="said"><li><code>bundle_part_changed</code></li><li><code>bundle_part_missing</code></li><li><code>bundle_part_not_pinned</code></li><li><code>bundle_part_other_signer</code></li><li><code>bundle_part_bad_record</code></li><li><code>bundle_part_no_signature</code></li><li><code>bundle_part_unsigned</code></li><li><code>bundle_part_bad_file</code></li><li><code>bundle_part_too_large</code></li><li><code>…: the app's part "…" …</code></li></ul>
+<p>The message names the part and says what is wrong with it.</p>
+<p><strong>What to do.</strong> Look under <a href="#parts-of-an-app">Parts of an app</a>, then build and sign again.</p>
+<h3 id="the-manifest-has-a-field-that-an-installed-app-may-not-have"><a href="#the-manifest-has-a-field-that-an-installed-app-may-not-have">The manifest has a field that an installed app may not have</a></h3>
+<ul class="said"><li><code>bundle_manifest_field_refused</code></li><li><code>bundle_manifest_invalid</code></li><li><code>the bundle has no …</code></li></ul>
+<p>Home knows each field of an app and refuses the others by name, so nothing is overlooked.</p>
+<p><strong>What to do.</strong> Remove the field that the message names. The page about <a href="manifest.html">capsule.json</a> lists the ones that are allowed.</p>
+<h3 id="the-program-is-not-an-app-that-home-can-start"><a href="#the-program-is-not-an-app-that-home-can-start">The program is not an app that Home can start</a></h3>
+<ul class="said"><li><code>bundle_not_a_component</code></li><li><code>entrypoint … is not a file of the bundle</code></li><li><code>role …, type …, runtime_abi …, execution …, bus_contract …</code></li><li><code>ComponentProvider only accepts elastos.component/v1 manifests</code></li><li><code>This Runtime cannot link …</code></li><li><code>Component does not match the v2 contract</code></li><li><code>failed to parse component entrypoint: …</code></li><li><code>component entrypoint must be a WebAssembly component</code></li><li><code>failed to parse component import section: …</code></li><li><code>component generated type import "…" must be a type import</code></li><li><code>component generated run import must be a function import</code></li><li><code>component import "…" is not allowed; allowed imports: …</code></li><li><code>component import "…" must be an interface instance import</code></li><li><code>failed to parse component core import section: …</code></li><li><code>component contains more than one … section</code></li><li><code>component must export elastos:core/lifecycle@0.1.0</code></li><li><code>component entrypoint is empty</code></li><li><code>component core module import "…::…" is forbidden</code></li><li><code>component core module import "…::…" is not allowed; use only the interfaces that the app names</code></li><li><code>App installation requires Bus v2</code></li><li><code>a resident bundle start needs the interfaces of the app in wit_interfaces, got bus_contract …</code></li><li><code>Apps that name their interfaces in wit_interfaces run as Home residents. Start this app with POST /api/capsules.</code></li><li><code>Component folders must use the staged Component start</code></li><li><code>WASM capsule must use runtime_abi="elastos.component/v1"</code></li><li><code>Capsule '…' entrypoint '…' is not a file of its bundle</code></li><li><code>Entrypoint must be a relative path within the capsule directory</code></li><li><code>Failed to read entrypoint …: …</code></li><li><code>failed to read component entrypoint …: …</code></li></ul>
+<p>The kind, the interfaces and the program in the folder have to fit together.</p>
+<p><strong>What to do.</strong> Build the folder with <code>elastos capsule build</code> and change nothing in it.</p>
+<h3 id="the-program-is-too-large"><a href="#the-program-is-too-large">The program is too large</a></h3>
+<ul class="said"><li><code>component file is larger than the … byte limit</code></li><li><code>component is larger than the … byte limit</code></li><li><code>component has more than … functions</code></li><li><code>component function body of … bytes is over the … byte limit</code></li><li><code>component function declares … locals, over the … limit</code></li><li><code>component has more than … canonical functions</code></li><li><code>failed to parse component function locals: …</code></li></ul>
+<p>One program has at most 8 MiB.</p>
+<p><strong>What to do.</strong> Keep <code>opt-level = "s"</code>, <code>lto = true</code> and <code>strip = true</code> in <code>Cargo.toml</code>, and put data into files or parts.</p>
+<h3 id="home-is-just-being-stopped"><a href="#home-is-just-being-stopped">Home is just being stopped</a></h3>
+<ul class="said"><li><code>this Home is ending</code></li></ul>
+<p>Somebody stopped Home while the app was starting, or while it asked for something. Home starts nothing new then.</p>
+<p><strong>What to do.</strong> Start Home again, and open the app once more.</p>
+<h3 id="the-app-does-not-start"><a href="#the-app-does-not-start">The app does not start</a></h3>
+<ul class="said"><li><code>bundle_start_failed</code></li><li><code>Failed to compile component capsule: …</code></li><li><code>Failed to instantiate component capsule</code></li><li><code>Failed to instantiate v2 component</code></li><li><code>Component compiler is unavailable</code></li><li><code>Timed out waiting for the component compiler</code></li><li><code>its program could not be compiled, or failed while it started</code></li><li><code>component run ended before the guest started</code></li><li><code>Component run ended without publishing an outcome</code></li><li><code>the app did not start: …</code></li><li><code>its start was lost</code></li><li><code>nobody waited for it to open</code></li><li><code>activation task ended before its outcome</code></li><li><code>the program was not admitted</code></li><li><code>No component compute provider is configured</code></li><li><code>No compute provider supports capsule type: …</code></li><li><code>missing component provider</code></li></ul>
+<p>Home compiled the app and opened it once, and that did not work.</p>
+<p><strong>What to do.</strong> Try <code>elastos capsule dev</code>: it shows the reason. If Home is busy, try again after a moment.</p>
+<h3 id="the-app-asks-for-too-much"><a href="#the-app-asks-for-too-much">The app asks for too much</a></h3>
+<ul class="said"><li><code>bundle_ask_too_wide</code></li><li><code>…: the ask for … covers a whole scheme</code></li><li><code>bundle_asks_for_another_apps_data</code></li></ul>
+<p>An app cannot ask for everything of a kind, nor for the folder of another app.</p>
+<p><strong>What to do.</strong> Name the places that you need, one entry for each.</p>
+<h3 id="the-name-of-the-app-cannot-be-used"><a href="#the-name-of-the-app-cannot-be-used">The name of the app cannot be used</a></h3>
+<ul class="said"><li><code>resident_name_reserved</code></li><li><code>an app's name may hold only letters, digits, dots, dashes and underscores, starts with a letter or digit, and is at most 64 characters long</code></li></ul>
+<p>Home opens an app by its name. Home's own apps keep theirs.</p>
+<p><strong>What to do.</strong> Choose another name in <code>capsule.json</code>: letters, digits, dots, hyphens and underscores.</p>
+<h3 id="the-publisher-withdrew-the-app"><a href="#the-publisher-withdrew-the-app">The publisher withdrew the app</a></h3>
+<ul class="said"><li><code>The publisher withdrew this version, so Home did not install it.</code></li><li><code>bundle_revoked</code></li><li><code>…: the publisher withdrew bundle …. …</code></li></ul>
+<p>The publisher signed a notice that says so, with the reason.</p>
+<p><strong>What to do.</strong> Look for a newer version of the app. As its publisher, publish one. See <a href="withdraw.html">Withdraw an app</a>.</p>
+<h3 id="another-version-is-installed"><a href="#another-version-is-installed">Another version is installed</a></h3>
+<ul class="said"><li><code>bundle_not_active_version</code></li><li><code>…: Home has another version of this app installed</code></li></ul>
+<p>Home opens only the version that is in its list.</p>
+<p><strong>What to do.</strong> Open the app from Home, or install this version first.</p>
+<h3 id="another-publisher-has-the-same-files-here"><a href="#another-publisher-has-the-same-files-here">Another publisher has the same files here</a></h3>
+<ul class="said"><li><code>bundle_installed_from_another_publisher</code></li><li><code>bundle_publisher_changed</code></li><li><code>These files are installed from another publisher. Remove that app first. Its saved data stays.</code></li><li><code>The files of this app now carry another publisher's signature. Get the app again from the publisher with the key …. Your saved data is still there.</code></li></ul>
+<p>One set of files has one signature on a Home, so nobody can take over somebody else's app.</p>
+<p><strong>What to do.</strong> Remove the installed app first; its saved data stays. Or get the app from the publisher whose key the message names.</p>
+<h3 id="this-app-needs-others"><a href="#this-app-needs-others">This app needs others</a></h3>
+<ul class="said"><li><code>bundle_requirement_name_invalid</code></li><li><code>bundle_requirement_unpinned</code></li><li><code>bundle_requirement_mismatch</code></li><li><code>bundle_closure_too_deep</code></li><li><code>bundle_closure_too_many</code></li><li><code>…: the bundle staged under the pin is called …</code></li><li><code>…: a pin sits below depth …</code></li><li><code>…: more than … bundles</code></li><li><code>… (requirement …)</code></li><li><code>explicit CIDs below the first dependency level are not supported yet</code></li><li><code>pinned requirements need signed bundle admission</code></li><li><code>Capsule '…' requires provider for scheme '…' which is not registered</code></li><li><code>This app needs …. Get … again from the publisher, then try again.</code></li></ul>
+<p>Each needed app is named by its ID, is on this Home already, and there are at most 16 of them, four levels deep.</p>
+<p><strong>What to do.</strong> Install the needed apps first, and name them in <code>requires</code> with their IDs.</p>
+<h3 id="the-app-is-not-on-this-home"><a href="#the-app-is-not-on-this-home">The app is not on this Home</a></h3>
+<ul class="said"><li><code>bundle_missing</code></li><li><code>…: this Home's store holds no bundle …</code></li><li><code>bundle_cid_form_invalid</code></li><li><code>…: … is not a bundle's CID</code></li><li><code>Capsule '…' is not installed: its folder walk CID … is not a by-CID bundle this Home accepted and no install recorded it</code></li></ul>
+<p>The command got an ID, and Home has no app with it.</p>
+<p><strong>What to do.</strong> Copy the whole ID, which begins with <code>baf</code>, and run <code>elastos stage-bundle</code> first.</p>
+<h3 id="the-folder-holds-something-that-is-no-part-of-an-app"><a href="#the-folder-holds-something-that-is-no-part-of-an-app">The folder holds something that is no part of an app</a></h3>
+<ul class="said"><li><code>bundle_walk_over_budget</code></li><li><code>bundle_walk_no_manifest</code></li><li><code>bundle_walk_manifest_unparsed</code></li><li><code>bundle_walk_manifest_invalid</code></li><li><code>bundle_walk_not_regular_file</code></li><li><code>bundle_walk_non_utf8_name</code></li><li><code>bundle_walk_duplicate_path</code></li><li><code>bundle_walk_bad_path_part</code></li><li><code>bundle_walk_file_and_directory</code></li><li><code>bundle_walk_file_over_chunk_limit</code></li><li><code>bundle_walk_file_over_leaf_limit</code></li><li><code>bundle_walk_directory_over_block_limit</code></li><li><code>bundle_walk_changed</code></li><li><code>bundle_walk_unreadable</code></li><li><code>bundle_walk_invalid_root_path</code></li><li><code>bundle_walk_pin_refused</code></li><li><code>bundle_walk_manifest_replaced</code></li><li><code>bundle_walk_not_a_cid</code></li><li><code>bundle_walk_name_mismatch</code></li><li><code>… has no parent folder</code></li><li><code>folder has no capsule.json</code></li><li><code>bundle_walk_no_manifest: capsule.json not found in …</code></li><li><code>Failed to parse capsule.json: …</code></li><li><code>capsule.json not found in …</code></li><li><code>Failed to read capsule.json: …</code></li><li><code>Folder … is not a bundle a folder start accepts: …</code></li></ul>
+<p>An app is a folder of ordinary files with readable names, without links, up to 64 MiB, with <code>capsule.json</code> in it.</p>
+<p><strong>What to do.</strong> Use the folder <code>dist/bundle</code> that the build made, and do not add files to it.</p>
+<h3 id="homes-store-has-a-problem"><a href="#homes-store-has-a-problem">Home's store has a problem</a></h3>
+<ul class="said"><li><code>bundle_slot_differs</code></li><li><code>bundle_store_io</code></li><li><code>…: the store's slot for … does not hold that bundle: …</code></li><li><code>could not look into the bundle store at …: not a directory</code></li><li><code>could not look into the bundle store at …: …</code></li><li><code>could not look at the slot for …: …</code></li><li><code>the stored signature changed while the app was checked</code></li><li><code>Signed capsule staging is unavailable on this platform</code></li></ul>
+<p>The files on this computer are not what Home stored.</p>
+<p><strong>What to do.</strong> Install the app again. If it stays, look at the disk and at Home's log.</p>
+<h3 id="documents-with-a-program-in-them"><a href="#documents-with-a-program-in-them">Documents with a program in them</a></h3>
+<ul class="said"><li><code>bundle_content_not_passive</code></li><li><code>bundle_content_requires_invalid</code></li><li><code>bundle_content_listing_too_long</code></li><li><code>…: content pins its one viewer; this pins …</code></li><li><code>…: the listing of the content's files is … bytes</code></li><li><code>bundle_viewer_core_invalid</code></li><li><code>bundle_member_kind_refused</code></li><li><code>… is a service from outside this Home's release. This Home takes services only from its release, so nothing was added</code></li></ul>
+<p>Documents are data. They name the one app that shows them, and nothing else.</p>
+<p><strong>What to do.</strong> Start with <code>elastos init &lt;name&gt; --type content</code>. A service from outside Home's release cannot be installed yet.</p>
+<h3 id="visitors-cannot-open-it"><a href="#visitors-cannot-open-it">Visitors cannot open it</a></h3>
+<ul class="said"><li><code>bundle_closed_to_visitors</code></li><li><code>Visitors cannot open installed apps on this Home.</code></li><li><code>a resident bundle start requires a verified human principal</code></li><li><code>this app was not opened from Home</code></li></ul>
+<p>The owner of this Home keeps installed apps for people with an account.</p>
+<p><strong>What to do.</strong> Open the app with your own account on this Home.</p>
+<h3 id="home-could-not-check-the-app-now"><a href="#home-could-not-check-the-app-now">Home could not check the app now</a></h3>
+<ul class="said"><li><code>Home could not check this app now. It was not installed. Try again.</code></li><li><code>Home is being updated. Install the app afterwards.</code></li><li><code>bundle_not_tried</code></li><li><code>bundle_home_is_updating</code></li><li><code>An update of Home has not finished yet. Trust this publisher when it has finished.</code></li></ul>
+<p>Home was busy with something else, or an update of Home itself was not at its end. Your app is not the reason.</p>
+<p><strong>What to do.</strong> Try again a little later.</p>
+<h3 id="the-app-is-larger-than-home-takes"><a href="#the-app-is-larger-than-home-takes">The app is larger than Home takes</a></h3>
+<ul class="said"><li><code>app_too_large</code></li></ul>
+<p>One app may take only so much memory when it starts.</p>
+<p><strong>What to do.</strong> Make the program smaller. Large data belongs into files that the app reads when it needs them.</p>
+<h2 id="the-approval-of-a-publisher"><a href="#the-approval-of-a-publisher">The approval of a publisher</a></h2>
+<p>These come from <code>elastos stage-bundle</code> and from the question in Home.</p>
+<h3 id="nobody-has-approved-you-yet"><a href="#nobody-has-approved-you-yet">Nobody has approved you yet</a></h3>
+<ul class="said"><li><code>Nobody on this Home has approved this app's publisher (key …). Open Home, compare the key and approve it, then try again.</code></li></ul>
+<p>Home does not install an app of an unknown publisher. The command has asked for you: the question now waits in Home.</p>
+<p><strong>What to do.</strong> Open Home, compare the key with the one that <code>elastos keys publisher</code> prints, approve it, and run the same command again.</p>
+<h3 id="home-is-not-running-or-is-locked"><a href="#home-is-not-running-or-is-locked">Home is not running, or is locked</a></h3>
+<ul class="said"><li><code>Start Home first.</code></li><li><code>Home is locked. Open Home and type your passphrase, then run this command again.</code></li><li><code>Start Home first. This command needs a running Home.</code></li><li><code>Home is not running. Start Home, then request the terminal grant again.</code></li><li><code>Home did not answer. Request the terminal grant again.</code></li></ul>
+<p>Only the running, unlocked Home can ask its owner.</p>
+<p><strong>What to do.</strong> Start Home with <code>elastos home --browser</code>, type the passphrase, then run the command again.</p>
+<h3 id="home-could-not-take-the-question"><a href="#home-could-not-take-the-question">Home could not take the question</a></h3>
+<ul class="said"><li><code>Home could not take this publisher request.</code></li><li><code>Home URL is not valid: …</code></li><li><code>Home URL must not include a query or fragment</code></li><li><code>random source unavailable</code></li><li><code>invalid publisher requester secret</code></li><li><code>publisher request origin refused</code></li><li><code>invalid publisher app name</code></li><li><code>publisher request lock unavailable</code></li><li><code>publisher request capacity</code></li><li><code>publisher request unavailable</code></li></ul>
+<p>Home keeps a small number of open questions, each with a plain name and a key.</p>
+<p><strong>What to do.</strong> Answer the questions that wait in Home, then run the command again.</p>
+<h3 id="the-approval-was-not-saved"><a href="#the-approval-was-not-saved">The approval was not saved</a></h3>
+<ul class="said"><li><code>publisher registry lock unavailable</code></li><li><code>Home could not read or save publisher approvals. Check config.toml and its lock, then try again.</code></li><li><code>publisher request is not waiting</code></li><li><code>trusted_publishers must be an array</code></li><li><code>publisher DID missing</code></li><li><code>publisher fingerprint mismatch</code></li><li><code>publisher approval time missing</code></li></ul>
+<p>The list of approved publishers in <code>config.toml</code> cannot be read, or the question is no longer open.</p>
+<p><strong>What to do.</strong> Ask again. If you changed <code>config.toml</code> by hand, put it back.</p>
+<h3 id="the-publisher-is-no-longer-approved-but-its-apps-may-still-run"><a href="#the-publisher-is-no-longer-approved-but-its-apps-may-still-run">The publisher is no longer approved, but its apps may still run</a></h3>
+<ul class="said"><li><code>The publisher is no longer approved, but Home could not make sure that all its open apps have stopped. Restart Home.</code></li></ul>
+<p>Home ends the open apps of a publisher whose approval is taken back, and one did not answer.</p>
+<p><strong>What to do.</strong> Restart Home.</p>
+<h2 id="installing-updating-and-removing"><a href="#installing-updating-and-removing">Installing, updating and removing</a></h2>
+<p>These come from <code>elastos capsule install</code> and <code>remove</code>, and from Marketplace.</p>
+<h3 id="the-app-is-not-on-this-home-yet"><a href="#the-app-is-not-on-this-home-yet">The app is not on this Home yet</a></h3>
+<ul class="said"><li><code>This app is not here yet. Run stage-bundle first.</code></li><li><code>this app is not installed</code></li><li><code>The files of this app were changed.</code></li></ul>
+<p><code>install</code> takes an app that <code>elastos stage-bundle</code> has stored, with exactly the files of its ID.</p>
+<p><strong>What to do.</strong> Run <code>elastos stage-bundle dist/bundle --signature dist/bundle.sig.json</code>, then install the ID that it prints.</p>
+<h3 id="the-owner-did-not-approve"><a href="#the-owner-did-not-approve">The owner did not approve</a></h3>
+<ul class="said"><li><code>Home declined. …</code></li><li><code>Check the approval in Home.</code></li><li><code>This was not approved in Home. Nothing changed.</code></li><li><code>cli mint request was cancelled</code></li><li><code>cli mint request was refused</code></li><li><code>cli mint request expired</code></li><li><code>cli mint request timed out</code></li><li><code>a human Home owner is required</code></li><li><code>admin passkey required</code></li></ul>
+<p>Every install, update and removal needs the owner's passkey. The words behind it say more.</p>
+<p><strong>What to do.</strong> Run the command again and approve it in Home.</p>
+<h3 id="the-app-is-already-here-or-newer"><a href="#the-app-is-already-here-or-newer">The app is already here, or newer</a></h3>
+<ul class="said"><li><code>Cannot downgrade an installed app</code></li><li><code>This version already has an active bundle</code></li><li><code>You have a newer version of this app. It stays.</code></li><li><code>You have this version with other files. It stays. The publisher has to give the new files a higher version number.</code></li></ul>
+<p>Home never goes back to an older version by itself, and one version number means one set of files.</p>
+<p><strong>What to do.</strong> Give your new build a higher <code>version</code> in <code>capsule.json</code>.</p>
+<h3 id="the-name-is-taken"><a href="#the-name-is-taken">The name is taken</a></h3>
+<ul class="said"><li><code>An installed app has the same name, with other capital letters. Remove that one first.</code></li><li><code>One of Home's own apps has this name, or it starts with "home" or "wallet". Ask the publisher for this app under another name.</code></li><li><code>Home keeps this name for its own apps, like every name that starts with "home" or "wallet". No Home would install your app. Choose another name.</code></li><li><code>An app with this name from another publisher is already installed. Remove that one first. Its saved data stays.</code></li></ul>
+<p>Home opens apps by their name, and a person has to be able to tell two apps apart.</p>
+<p><strong>What to do.</strong> Remove the other app first; its saved data stays. As a publisher, choose a name that nobody else uses.</p>
+<h3 id="the-app-is-not-installed"><a href="#the-app-is-not-installed">The app is not installed</a></h3>
+<ul class="said"><li><code>This app is not installed.</code></li><li><code>This app is not installed</code></li><li><code>Two publishers have an app of this name. Choose one with --publisher.</code></li></ul>
+<p>There is no installed app with this name, or there are two.</p>
+<p><strong>What to do.</strong> Copy the name from Home. With two publishers add <code>--publisher &lt;key&gt;</code>.</p>
+<h3 id="something-changed-while-you-were-deciding"><a href="#something-changed-while-you-were-deciding">Something changed while you were deciding</a></h3>
+<ul class="said"><li><code>The publisher does not offer this version any more, so Home installed nothing. Inbox shows a newer one if there is one.</code></li><li><code>This news is no longer current. Your app was updated or removed, or its publisher has another version now.</code></li><li><code>The installed apps changed since this was asked</code></li><li><code>This app was installed again since you asked. Look at it and ask again.</code></li><li><code>Pending app update changed</code></li><li><code>This app has no pending update</code></li><li><code>This app update is no longer pending.</code></li></ul>
+<p>An approval counts for exactly what you saw.</p>
+<p><strong>What to do.</strong> Look at the app again and repeat the command.</p>
+<h3 id="the-app-needs-a-helper-program"><a href="#the-app-needs-a-helper-program">The app needs a helper program</a></h3>
+<ul class="said"><li><code>This app needs a helper program of its own. Home cannot install such apps yet.</code></li></ul>
+<p>Home installs services only from its own release for now.</p>
+<p><strong>What to do.</strong> As the publisher, do without the service. As the owner, choose another app.</p>
+<h3 id="the-app-needs-another-app-of-yours"><a href="#the-app-needs-another-app-of-yours">The app needs another app of yours</a></h3>
+<ul class="said"><li><code>This app needs …, and you do not offer that one. Publish … first. A helper program cannot come along, only another app.</code></li><li><code>This app needs too many other apps. At most … can come along.</code></li></ul>
+<p>What an app names under <code>requires</code> comes with it, so people have to be able to get it from you.</p>
+<p><strong>What to do.</strong> Publish the other app first, then this one.</p>
+<h3 id="a-picture-for-marketplace-cannot-be-shown"><a href="#a-picture-for-marketplace-cannot-be-shown">A picture for Marketplace cannot be shown</a></h3>
+<ul class="said"><li><code>The pictures in screenshots/ are too large. Together they may have 24 KiB.</code></li><li><code>screenshots/….png is no PNG picture of at most 2048 by 2048 pixels.</code></li></ul>
+<p>The pictures travel with every offer of the app, also to people who only look.</p>
+<p><strong>What to do.</strong> Make them smaller, or leave them out.</p>
+<h3 id="the-app-asks-for-something-that-home-does-not-allow"><a href="#the-app-asks-for-something-that-home-does-not-allow">The app asks for something that Home does not allow</a></h3>
+<ul class="said"><li><code>This app asks for the saved data of another app. Home does not allow that.</code></li><li><code>This app asks for more than one app may have. Home does not allow that.</code></li><li><code>The publisher withdrew this app. It was not installed.</code></li></ul>
+<p>These are the owner's words for a refusal of the checks above.</p>
+<p><strong>What to do.</strong> As the publisher, look up the refusal under <a href="#the-checks-at-install-and-at-every-start">The checks at install and at every start</a>.</p>
+<h3 id="home-cannot-take-more-apps-or-is-busy"><a href="#home-cannot-take-more-apps-or-is-busy">Home cannot take more apps, or is busy</a></h3>
+<ul class="said"><li><code>Too many installed apps</code></li><li><code>Too many apps are being removed</code></li><li><code>install_store_full</code></li><li><code>Home is busy with other files. Try again.</code></li><li><code>Installed app ledger too large</code></li><li><code>The other version of this app is still closing. Try again.</code></li><li><code>cli mint request capacity</code></li></ul>
+<p>Home keeps at most 128 apps from other people and does one change at a time.</p>
+<p><strong>What to do.</strong> Remove an app that nobody uses, or try again after a moment.</p>
+<h3 id="home-cannot-read-its-list-of-apps"><a href="#home-cannot-read-its-list-of-apps">Home cannot read its list of apps</a></h3>
+<ul class="said"><li><code>Unknown installed app ledger format</code></li><li><code>The installed app list has an invalid publisher key for a dependency.</code></li><li><code>Duplicate installed app</code></li><li><code>Invalid previous app version</code></li><li><code>Invalid pending app update</code></li><li><code>Expected a regular installed app ledger</code></li><li><code>Invalid installed app directory</code></li><li><code>The app has no publisher</code></li><li><code>Installed app lock failed</code></li><li><code>Installed app storage unsupported</code></li></ul>
+<p>The list on the disk is not what Home wrote.</p>
+<p><strong>What to do.</strong> Put the file back from your backup of Home. Do not edit it by hand.</p>
+<h3 id="marketplace-could-not-get-the-app"><a href="#marketplace-could-not-get-the-app">Marketplace could not get the app</a></h3>
+<ul class="said"><li><code>publisher_not_reached</code></li><li><code>publisher_busy</code></li><li><code>transfer_failed</code></li><li><code>not_published</code></li><li><code>offer_ended</code></li><li><code>catalog_download_failed</code></li><li><code>catalog_staging_failed</code></li><li><code>catalog_refresh_unavailable</code></li><li><code>Catalog refresh unsupported</code></li><li><code>published bundle stream deadline</code></li><li><code>published bundle request deadline</code></li><li><code>published bundle request was refused</code></li><li><code>published bundle header is not usable</code></li><li><code>published signature exceeds its cap</code></li><li><code>published bundle signature is missing</code></li><li><code>published bundle has no files</code></li><li><code>published bundle was truncated</code></li><li><code>published bundle has extra bytes</code></li><li><code>fetched bundle CID mismatch</code></li><li><code>published bundle header deadline</code></li><li><code>published bundle header is too large</code></li><li><code>published bundle header was truncated</code></li><li><code>published bundle idle deadline</code></li><li><code>published bundle paths conflict</code></li><li><code>published bundle parent is missing</code></li><li><code>No trusted source for this publisher</code></li></ul>
+<p>The publisher's Home hands the app out itself, so it has to be running and reachable. An offer also ends after a day, or when the publisher withdraws it.</p>
+<p><strong>What to do.</strong> Try again later. As the publisher, keep your Home running.</p>
+<h3 id="the-offer-and-the-app-do-not-fit-together"><a href="#the-offer-and-the-app-do-not-fit-together">The offer and the app do not fit together</a></h3>
+<ul class="said"><li><code>announcement_manifest_mismatch</code></li><li><code>publisher_mismatch</code></li><li><code>invalid_holder</code></li><li><code>invalid_announcement</code></li><li><code>announcement_too_large</code></li><li><code>stale_announcement</code></li><li><code>inventory_unavailable</code></li><li><code>app_cannot_open</code></li><li><code>installed_from_another_publisher</code></li></ul>
+<p>Home compares the app that arrived with every word of the signed offer.</p>
+<p><strong>What to do.</strong> As the owner, do not install it. As the publisher, publish the app again with the installed <code>elastos</code>.</p>
+<h3 id="marketplace-shows-no-more-offers"><a href="#marketplace-shows-no-more-offers">Marketplace shows no more offers</a></h3>
+<ul class="said"><li><code>discovery_full</code></li></ul>
+<p>It keeps 256 offers, at most 8 from one publisher.</p>
+<p><strong>What to do.</strong> As the publisher, withdraw apps that you no longer offer.</p>
+<h3 id="the-app-was-removed-while-its-update-was-loading"><a href="#the-app-was-removed-while-its-update-was-loading">The app was removed while its update was loading</a></h3>
+<ul class="said"><li><code>You removed this app while another window was loading it. It stays removed.</code></li><li><code>You removed this app while its update was loading. It stays removed.</code></li></ul>
+<p>The later wish counts.</p>
+<p><strong>What to do.</strong> Install the app again if you want it back. Its saved data is still there.</p>
+<h2 id="publishing-and-withdrawing"><a href="#publishing-and-withdrawing">Publishing and withdrawing</a></h2>
+<p>These come from <code>elastos publish --bundle</code> and <code>elastos catalog</code>.</p>
+<h3 id="home-has-to-have-started-once"><a href="#home-has-to-have-started-once">Home has to have started once</a></h3>
+<ul class="said"><li><code>Start Home once before you publish an app</code></li></ul>
+<p>Your Home hands the app to other people, and it gets its own address at its first start.</p>
+<p><strong>What to do.</strong> Run <code>elastos home --browser</code> once, then publish again.</p>
+<h3 id="another-key-than-yours"><a href="#another-key-than-yours">Another key than yours</a></h3>
+<ul class="said"><li><code>Choose this Home's publisher key, …, or leave --key out.</code></li><li><code>This Home has no publisher key yet. `elastos capsule sign` makes it. If you published apps before, put your copy of the folder … back first.</code></li></ul>
+<p>An app is published with the publisher key of this Home.</p>
+<p><strong>What to do.</strong> Pass the file that <code>elastos keys publisher</code> prints.</p>
+<h3 id="the-app-is-made-for-the-old-interface"><a href="#the-app-is-made-for-the-old-interface">The app is made for the old interface</a></h3>
+<ul class="said"><li><code>app_requires_bus_v2</code></li></ul>
+<p>Other Homes install apps of the present interface only.</p>
+<p><strong>What to do.</strong> Move the app: <a href="bus-v1.html">Moving from Bus v1</a>.</p>
+<h3 id="an-app-and-a-service-have-one-name"><a href="#an-app-and-a-service-have-one-name">An app and a service have one name</a></h3>
+<ul class="said"><li><code>You offer an app and a service under one name. Give this one another name.</code></li></ul>
+<p>In your list the one would take the place of the other for everybody.</p>
+<p><strong>What to do.</strong> Give the new one another <code>name</code> in <code>capsule.json</code>, then build, sign and publish.</p>
+<h3 id="the-version-has-the-wrong-form"><a href="#the-version-has-the-wrong-form">The version has the wrong form</a></h3>
+<ul class="said"><li><code>Set version in capsule.json to a value like 1.0.0. Then run elastos capsule build --replace and publish again.</code></li></ul>
+<p>Marketplace needs a version number that Home can compare with the previous one.</p>
+<p><strong>What to do.</strong> Use three numbers separated by dots. Use a higher version for an update.</p>
+<h3 id="the-version-is-not-newer"><a href="#the-version-is-not-newer">The version is not newer</a></h3>
+<ul class="said"><li><code>Publish a newer app version: raise `version` in capsule.json and build again</code></li><li><code>Give a repaired version a higher number than the withdrawn one. A Home that has the withdrawn version updates only to a higher one.</code></li></ul>
+<p>People who have the app get only a higher version.</p>
+<p><strong>What to do.</strong> Raise <code>version</code> in <code>capsule.json</code>, then build, sign and publish.</p>
+<h3 id="you-cannot-publish-a-withdrawn-version-again"><a href="#you-cannot-publish-a-withdrawn-version-again">You cannot publish a withdrawn version again</a></h3>
+<ul class="said"><li><code>This app version was revoked</code></li></ul>
+<p>A withdrawal stays.</p>
+<p><strong>What to do.</strong> Publish a higher version.</p>
+<h3 id="too-many-apps-or-withdrawals"><a href="#too-many-apps-or-withdrawals">Too many apps or withdrawals</a></h3>
+<ul class="said"><li><code>Catalog exceeds … apps</code></li><li><code>Catalog exceeds … withdrawals</code></li><li><code>Signed catalog exceeds … bytes</code></li><li><code>published capsule store is full</code></li></ul>
+<p>One publisher's list holds 48 apps, 64 withdrawals and 64 KiB in all.</p>
+<p><strong>What to do.</strong> Shorten the reasons of your next withdrawals, and withdraw apps that you no longer keep up.</p>
+<h3 id="you-do-not-offer-this-app"><a href="#you-do-not-offer-this-app">You do not offer this app</a></h3>
+<ul class="said"><li><code>Nothing was withdrawn. You offer no app with this ID now. Publishing can give an app another ID than its build had. … To withdraw an app that is not listed, such as an earlier version, add --unlisted.</code></li></ul>
+<p>Publishing signs a copy of your app, and that gives it another ID than the build printed. Nothing was withdrawn.</p>
+<p><strong>What to do.</strong> Take the ID from the list in the message. For an earlier version add <code>--unlisted</code>.</p>
+<h3 id="the-place-of-your-published-apps-is-not-usable"><a href="#the-place-of-your-published-apps-is-not-usable">The place of your published apps is not usable</a></h3>
+<ul class="said"><li><code>published capsule store</code></li><li><code>published capsule store is not usable</code></li><li><code>published capsule store contains an invalid CID</code></li><li><code>published capsule writer unavailable</code></li><li><code>published capsule lock is not usable</code></li><li><code>published capsule store is busy</code></li><li><code>published path is a reparse point</code></li><li><code>… must be a regular file</code></li><li><code>… is too large</code></li><li><code>published folder is not usable</code></li><li><code>published folder is not a directory</code></li><li><code>published signature is not usable</code></li><li><code>published slot does not match its CID</code></li><li><code>published index replaced but directory sync failed</code></li></ul>
+<p>Home keeps a copy of each app that you offer, and one was changed or cannot be written.</p>
+<p><strong>What to do.</strong> Publish the app again. If it stays, look at the disk, and put the folder <code>marketplace-published</code> back from your backup of Home.</p>
+<h3 id="the-folder-cannot-be-published"><a href="#the-folder-cannot-be-published">The folder cannot be published</a></h3>
+<ul class="said"><li><code>No capsule.json found at …</code></li><li><code>Invalid manifest: …</code></li><li><code>Entrypoint … not found</code></li><li><code>Expected an app component</code></li><li><code>Bundle changed after signing</code></li><li><code>published_slot_mismatch</code></li><li><code>published bundle exceeds the staging budget</code></li><li><code>published bundle path is not allowed</code></li></ul>
+<p>Only the folder of a built app can be published, and it may not change meanwhile.</p>
+<p><strong>What to do.</strong> Publish <code>dist/bundle</code> after <code>elastos capsule build</code>.</p>
+<h3 id="your-list-of-published-apps-is-missing-or-does-not-fit"><a href="#your-list-of-published-apps-is-missing-or-does-not-fit">Your list of published apps is missing or does not fit</a></h3>
+<ul class="said"><li><code>Catalog state differs from publisher</code></li><li><code>Published catalog conflicts with state</code></li><li><code>Publisher catalog state is missing</code></li><li><code>Catalog sequence exhausted</code></li><li><code>Catalog lock failed</code></li><li><code>Expected a regular catalog file</code></li><li><code>Catalog files are unsupported on this platform</code></li><li><code>Publisher key changed</code></li></ul>
+<p>Other Homes accept only a list that goes on from the last one they read. It lies in your <code>publisher</code> folder beside your key.</p>
+<p><strong>What to do.</strong> Put your private copy of the whole <code>publisher</code> folder back, then publish again. See <a href="publish.html">Publish an app</a>.</p>
+<h3 id="another-publishers-list-is-not-in-order"><a href="#another-publishers-list-is-not-in-order">Another publisher's list is not in order</a></h3>
+<ul class="said"><li><code>Unknown catalog schema</code></li><li><code>Catalog signer differs from publisher</code></li><li><code>Invalid catalog sequence</code></li><li><code>Another publisher signed a withdrawal</code></li><li><code>Missing or duplicate app name</code></li><li><code>Invalid catalog archive</code></li><li><code>Unexpected catalog publisher</code></li><li><code>Too many publisher cursors</code></li><li><code>Catalog cursor lock failed</code></li><li><code>Catalog storage unsupported</code></li></ul>
+<p>Home takes a list only when its publisher signed it whole and it is newer than the last one.</p>
+<p><strong>What to do.</strong> Try <code>elastos catalog refresh</code> again later. If it stays, ask the publisher.</p>
+<h3 id="the-notices-of-withdrawn-apps-cannot-be-read"><a href="#the-notices-of-withdrawn-apps-cannot-be-read">The notices of withdrawn apps cannot be read</a></h3>
+<ul class="said"><li><code>expected one revocation signature</code></li><li><code>expected a regular file</code></li><li><code>invalid revocation directory</code></li><li><code>revocation store too large</code></li><li><code>Cannot verify the bundle revocation store</code></li><li><code>too many revocations</code></li><li><code>revocation lock failed</code></li><li><code>this publisher's share of the revocations is full</code></li><li><code>revocation storage unsupported</code></li></ul>
+<p>Home opens no app while it cannot tell which ones were withdrawn.</p>
+<p><strong>What to do.</strong> Restart Home. If it stays, put the files back from your backup.</p>
+<h3 id="the-app-needs-a-service-that-is-not-here"><a href="#the-app-needs-a-service-that-is-not-here">The app needs a service that is not here</a></h3>
+<ul class="said"><li><code>app_needs_service</code></li><li><code>service_not_here</code></li></ul>
+<p>An app can ask for a service of another maker. Home installs the app only when that service is here.</p>
+<p><strong>What to do.</strong> Let the person install the app in Marketplace, which shows the service and brings it too. On the command line the service comes first.</p>
+<h3 id="the-files-of-a-service-break-a-rule"><a href="#the-files-of-a-service-break-a-rule">The files of a service break a rule</a></h3>
+<ul class="said"><li><code>bundle_service_refused</code></li></ul>
+<p>A service answers other apps, so Home checks its names and its operations too. The words behind the code say which rule it is.</p>
+<p><strong>What to do.</strong> Change what the words name, then build and sign again.</p>
+<h3 id="you-offer-as-many-apps-as-other-homes-show"><a href="#you-offer-as-many-apps-as-other-homes-show">You offer as many apps as other Homes show</a></h3>
+<ul class="said"><li><code>Other Homes show 8 apps of one publisher, and you offer 8 already. A new version of an app that you offer can always be published. An app makes room when you have withdrawn every version of it that you offer. `elastos catalog revoke` withdraws one version and lists what you still offer. A withdrawn version also stops for the people who have it.</code></li></ul>
+<p>Marketplace shows a limited number of apps of each publisher.</p>
+<p><strong>What to do.</strong> Withdraw an app that nobody needs any more, or publish the new one in place of another.</p>
+<h3 id="the-catalog-of-a-publisher-was-not-renewed"><a href="#the-catalog-of-a-publisher-was-not-renewed">The catalog of a publisher was not renewed</a></h3>
+<ul class="said"><li><code>Home stopped before the refresh ended. Start Home, then run this command again.</code></li><li><code>The files of this publisher did not load from where Home saved them. Start Home, then run this command again. A running Home also finds a publisher who has a new address or a new computer.</code></li></ul>
+<p>The command asks the running Home, which loads the files from the publisher.</p>
+<p><strong>What to do.</strong> Start Home and run the command again.</p>
+<h3 id="a-service-says-what-it-can-do"><a href="#a-service-says-what-it-can-do">A service says what it can do</a></h3>
+<ul class="said"><li><code>Say in service.json, under "says", what each operation is for, what it takes and what it gives. Apps and agents read it. A new project from elastos service init shows how.</code></li></ul>
+<p>Nobody can use an operation that is only a name. Home shows your words to people and to programs, and holds the service to them.</p>
+<p><strong>What to do.</strong> Describe each operation under <code>says</code>. Look at the <code>service.json</code> of a new project from <code>elastos service init</code>.</p>
+<h2 id="paid-apps"><a href="#paid-apps">Paid apps</a></h2>
+<p>The page about <a href="paid.html">paid apps</a> shows when Home asks.</p>
+<h3 id="the-paid-app-has-no-pass-yet"><a href="#the-paid-app-has-no-pass-yet">The paid app has no pass yet</a></h3>
+<ul class="said"><li><code>This app has no pass yet, so nothing was built. In Home, open Marketplace, choose Paid apps, and put its pass up for sale. Then run elastos capsule pass in this folder. For an app without a price, take elastos:access@0.1 out of wit_interfaces in capsule.json</code></li></ul>
+<p>The program compares its own item with the one that Home answers for, so it needs the item before it is built.</p>
+<p><strong>What to do.</strong> Put the pass up for sale in Marketplace, run <code>elastos capsule pass</code>, then build.</p>
+<h3 id="the-installation-needs-a-pass-holder"><a href="#the-installation-needs-a-pass-holder">The installation needs a pass holder</a></h3>
+<ul class="said"><li><code>bundle_paid_app_not_installable</code></li><li><code>Home cannot install a paid app yet.</code></li></ul>
+<p>Home needs a person whose pass it can check. An automatic refresh has nobody to ask.</p>
+<p><strong>What to do.</strong> Open Marketplace in the Home that holds the pass and install the app there.</p>
+<h3 id="a-new-version-of-a-paid-app-does-not-come-by-itself"><a href="#a-new-version-of-a-paid-app-does-not-come-by-itself">A new version of a paid app does not come by itself</a></h3>
+<ul class="said"><li><code>A paid app has a new version. Whoever holds its pass can update it in Marketplace.</code></li></ul>
+<p>Installing it asks for the pass of one person, so nobody else's update can do it.</p>
+<p><strong>What to do.</strong> Tell people in the app that a new version is there.</p>
+<h3 id="the-person-does-not-hold-the-item"><a href="#the-person-does-not-hold-the-item">The person does not hold the item</a></h3>
+<ul class="said"><li><code>this person does not hold the paid item</code></li><li><code>access_not_held</code></li><li><code>access_denied</code></li><li><code>You need the pass for this app. Add the wallet that holds it to Home, then install the app.</code></li></ul>
+<p>Home asked the chain, and no wallet of this person has the item.</p>
+<p><strong>What to do.</strong> Let the person buy the item, or choose the wallet that holds it in Wallet.</p>
+<h3 id="there-is-no-person-or-no-wallet-to-ask-about"><a href="#there-is-no-person-or-no-wallet-to-ask-about">There is no person, or no wallet to ask about</a></h3>
+<ul class="said"><li><code>a paid app starts only for a signed-in person</code></li><li><code>no verified wallet on this Home can be checked for this paid item</code></li><li><code>access_sign_in</code></li><li><code>access_no_wallet</code></li></ul>
+<p>Home checks a wallet that it knows to be this person's.</p>
+<p><strong>What to do.</strong> Sign in, and add or connect a wallet in Wallet.</p>
+<h3 id="home-cannot-check-this-item"><a href="#home-cannot-check-this-item">Home cannot check this item</a></h3>
+<ul class="said"><li><code>this Home has no rights check configured, so a paid app does not start</code></li><li><code>this Home has no rights check for chain …</code></li><li><code>access_not_supported</code></li><li><code>This Home cannot check the pass for this app. The app was not installed.</code></li></ul>
+<p>This Home has no check for the chain that the app names.</p>
+<p><strong>What to do.</strong> Name a chain that Home knows, as the page about paid apps shows.</p>
+<h3 id="the-check-could-not-be-made-now"><a href="#the-check-could-not-be-made-now">The check could not be made now</a></h3>
+<ul class="said"><li><code>the rights check is unavailable: …</code></li><li><code>access_web</code></li><li><code>access_unchecked</code></li><li><code>the rights check is unavailable until the owner allows it:</code></li><li><code>Home may not ask for your pass yet. The app was not installed. An owner can allow it in System &gt; Models &gt; Web access.</code></li><li><code>Home could not check your pass right now. The app was not installed. Try again.</code></li><li><code>allow it in System &gt; Models &gt; Web access</code></li><li><code>it took too long</code></li><li><code>a check is still open</code></li><li><code>Home could not sign the proof</code></li><li><code>access_unavailable</code></li></ul>
+<p>The chain did not answer, or the owner has not allowed the web address that Home needs for it. No answer is not a yes.</p>
+<p><strong>What to do.</strong> Allow the address in System &gt; Models &gt; Web access, or try again.</p>
+<h3 id="the-wallet-has-not-said-yes-yet"><a href="#the-wallet-has-not-said-yes-yet">The wallet has not said yes yet</a></h3>
+<ul class="said"><li><code>the wallet with the pass has to say yes first</code></li><li><code>access_wallet_yes</code></li><li><code>Your wallet has to say yes once for this app. The app was not installed. Answer the request in Wallet, then install the app again.</code></li></ul>
+<p>The app names witnesses in its manifest, and they want to see that the wallet belongs to the person who opens the app.</p>
+<p><strong>What to do.</strong> Answer the request in Wallet, then open the app again. The yes lasts 30 days.</p>
+<h3 id="only-a-contract-wallet-holds-the-pass"><a href="#only-a-contract-wallet-holds-the-pass">Only a contract wallet holds the pass</a></h3>
+<ul class="said"><li><code>a wallet that is a contract cannot say yes to this app</code></li><li><code>access_contract_wallet</code></li><li><code>The pass for this app is in a contract wallet, and this app cannot take its yes. The app was not installed. It opens when an ordinary wallet holds the pass.</code></li></ul>
+<p>The witnesses check the signature of the wallet's own key, and a wallet that is a contract has none.</p>
+<p><strong>What to do.</strong> Open the app with the pass in an ordinary wallet. An app without witnesses also opens with a contract wallet.</p>
+<h3 id="the-witnesses-of-the-app-did-not-answer"><a href="#the-witnesses-of-the-app-did-not-answer">The witnesses of the app did not answer</a></h3>
+<ul class="said"><li><code>too few of the nodes that this app believes gave an answer</code></li><li><code>nobody else answered this question of the app</code></li></ul>
+<p>More than half of the witnesses in the manifest have to say yes. Fewer is not a no.</p>
+<p><strong>What to do.</strong> Try again later.</p>
+<h3 id="the-witnesses-in-the-manifest-do-not-fit"><a href="#the-witnesses-in-the-manifest-do-not-fit">The witnesses in the manifest do not fit</a></h3>
+<ul class="said"><li><code>access_policy_invalid_witnesses: … is not … to …</code></li><li><code>access_policy_invalid_witnesses: … is not an Ed25519 did:key</code></li><li><code>access_policy_invalid_witnesses: … is not https:// and a lowercase host</code></li><li><code>access_policy_invalid_witnesses: … or its address is named twice</code></li></ul>
+<p>Nobody may count twice, and more than half of three to seven nodes have to agree.</p>
+<p><strong>What to do.</strong> Name 3 to 7 witnesses, each with a key and an address of its own. The address has no path and no <code>/</code> at the end.</p>
+<h3 id="the-proof-that-the-app-asks-for-is-refused"><a href="#the-proof-that-the-app-asks-for-is-refused">The proof that the app asks for is refused</a></h3>
+<ul class="said"><li><code>not_found</code></li><li><code>this session has no paid launch</code></li><li><code>supply 16 to 64 challenge bytes with at least one nonzero byte</code></li><li><code>Home has no data folder</code></li><li><code>this session has ended</code></li></ul>
+<p>A proof answers a fresh question of a running paid app. The question has 16 to 64 bytes.</p>
+<p><strong>What to do.</strong> Take the bytes from <code>random.fill</code>, and ask again for each new check.</p>
+<h3 id="a-numbered-copy-is-missing"><a href="#a-numbered-copy-is-missing">A numbered copy is missing</a></h3>
+<ul class="said"><li><code>You have no copy of this app that you can open now. The app was not installed. Look under Your copies in Marketplace.</code></li><li><code>access_no_copy</code></li><li><code>this person has no copy that opens now</code></li></ul>
+<p>This app opens only for somebody who has a numbered copy that is not sold or lent.</p>
+<p><strong>What to do.</strong> Look under Your copies in Marketplace. Buy a copy, or ask for the one you lent.</p>
+<h2 id="when-a-running-app-ends"><a href="#when-a-running-app-ends">When a running app ends</a></h2>
+<p>The person sees that the app closed. In the preview the command prints the words.</p>
+<h3 id="the-app-made-room-for-another-one"><a href="#the-app-made-room-for-another-one">The app made room for another one</a></h3>
+<ul class="said"><li><code>Home runs this app once. It was opened again, so it ended here.</code></li><li><code>nobody looked at it, and another app needed its place</code></li></ul>
+<p>A Home runs a limited number of apps at the same time. When one more is opened, an app that nobody has looked at for a while ends.</p>
+<p><strong>What to do.</strong> Keep what the person must not lose in the app's own folder. Opening the app again starts it anew.</p>
+<h3 id="the-app-ended-by-itself"><a href="#the-app-ended-by-itself">The app ended by itself</a></h3>
+<ul class="said"><li><code>the app ended:</code></li><li><code>Component capsule denied:</code></li><li><code>V2 lifecycle run failed: (ending: …)</code></li><li><code>V2 lifecycle run failed</code></li><li><code>Component lifecycle run failed</code></li><li><code>worker guest trapped</code></li></ul>
+<p>The app returned an error, or it broke. Behind it stands the app's own text or the name of the ending: <code>fuel-exhausted</code> and <code>execution-bound</code> mean too much computing in one go, <code>epoch-deadline</code> too long without a pause.</p>
+<p><strong>What to do.</strong> Handle the error in <code>on_event</code> and show it, instead of returning it. Divide long work, and wait for an event in between.</p>
+<h3 id="the-app-used-more-than-an-app-may-have"><a href="#the-app-used-more-than-an-app-may-have">The app used more than an app may have</a></h3>
+<ul class="said"><li><code>worker execution limit</code></li><li><code>random.fill request of … bytes exceeds the … byte limit</code></li><li><code>frame revisions exhausted</code></li></ul>
+<p>An app has 128 MiB of memory and a limited amount of computing time that fills up again while it waits.</p>
+<p><strong>What to do.</strong> Keep less in memory. Ask <code>random.fill</code> for at most 64 KiB at once.</p>
+<h3 id="your-open-apps-fill-your-share-of-home"><a href="#your-open-apps-fill-your-share-of-home">Your open apps fill your share of Home</a></h3>
+<ul class="said"><li><code>v2 person share is used up</code></li></ul>
+<p>Home reserves room for other people.</p>
+<p><strong>What to do.</strong> Close one of your apps and try again.</p>
+<h3 id="home-is-busy-opening-apps"><a href="#home-is-busy-opening-apps">Home is busy opening apps</a></h3>
+<ul class="said"><li><code>v2 places are busy</code></li></ul>
+<p>Home cannot make room for another app yet.</p>
+<p><strong>What to do.</strong> Wait for the other apps to open and try again.</p>
+<h3 id="too-many-apps-run-at-the-same-time"><a href="#too-many-apps-run-at-the-same-time">Too many apps run at the same time</a></h3>
+<ul class="said"><li><code>v2 resident cap …</code></li><li><code>v2 component is already running</code></li><li><code>component … is already running</code></li></ul>
+<p>One Home runs 16 apps at once, and lets the others rest. A person can keep about 40 small ones open.</p>
+<p><strong>What to do.</strong> Wait a moment. If it stays, close an app that you do not need: after 2 minutes it makes room.</p>
+<h3 id="the-person-signed-out-or-the-app-was-closed"><a href="#the-person-signed-out-or-the-app-was-closed">The person signed out, or the app was closed</a></h3>
+<ul class="said"><li><code>the person who opened it is no longer signed in</code></li><li><code>the sign-in that opened it was removed</code></li><li><code>the app was not found</code></li><li><code>the app is not running</code></li><li><code>the app has no frame</code></li><li><code>the frame belongs to another principal</code></li><li><code>the app has stopped</code></li><li><code>the guest event pipe is closed</code></li><li><code>the guest is not reading events</code></li><li><code>component was stopped before its run began</code></li><li><code>v2 guest was stopped before it was published</code></li><li><code>Compute error: stopped by request</code></li><li><code>guest … is still running</code></li><li><code>the app has ended</code></li><li><code>Guest session ended.</code></li><li><code>stopped by request</code></li><li><code>Revoked by user via API</code></li><li><code>Revoked by user</code></li></ul>
+<p>An app runs for the person who opened it, as long as that person is signed in.</p>
+<p><strong>What to do.</strong> Save what matters when it changes. Do not wait for <code>Closed</code>.</p>
+<h3 id="the-apps-own-process-did-not-go-on"><a href="#the-apps-own-process-did-not-go-on">The app's own process did not go on</a></h3>
+<ul class="said"><li><code>worker ended before GuestReady: …</code></li><li><code>late worker write</code></li><li><code>deadline has elapsed</code></li><li><code>an app runs from its compiled program</code></li><li><code>unconfirmed worker stop</code></li><li><code>worker pipe closed</code></li><li><code>output after Ended</code></li><li><code>invalid worker length</code></li><li><code>start caller left</code></li><li><code>app message cut off by Ended</code></li><li><code>missing worker status</code></li><li><code>incomplete worker event</code></li><li><code>unexpected worker EOF</code></li><li><code>abnormal worker exit</code></li><li><code>v2 guest start task ended without answering</code></li></ul>
+<p>Each app runs in a process of its own, and this one ended without a proper goodbye.</p>
+<p><strong>What to do.</strong> Open the app again. If it stays, run <code>elastos capsule dev</code> and report what it prints.</p>
+<h2 id="models-and-agents"><a href="#models-and-agents">Models and agents</a></h2>
+<p>An app that works with an AI model of this Home, or that is an agent, can also meet these.</p>
+<h3 id="the-call-to-a-model-is-not-complete"><a href="#the-call-to-a-model-is-not-complete">The call to a model is not complete</a></h3>
+<ul class="said"><li><code>model provider request missing offer_id</code></li><li><code>model provider request missing run_id</code></li><li><code>model run_id must be a canonical run:sha256 identifier</code></li><li><code>model offer_id must be a trimmed non-empty string</code></li><li><code>model offer_id exceeds 256 bytes</code></li><li><code>model runs_create needs offer_id, operation, request_id and input</code></li><li><code>model offer must be listed before a run</code></li><li><code>invalid model input</code></li><li><code>invalid model run binding</code></li><li><code>request_id conflicts with an existing model hold</code></li></ul>
+<p>A run names an offer that the app has listed before, an operation, a name of its own for the request and the input.</p>
+<p><strong>What to do.</strong> Call <code>offers_list</code> first, and use a new <code>request_id</code> for each run.</p>
+<h3 id="the-budget-of-the-agent-is-used-up"><a href="#the-budget-of-the-agent-is-used-up">The budget of the agent is used up</a></h3>
+<ul class="said"><li><code>model_budget_exceeded: signed ceiling is …</code></li><li><code>model_budget_exceeded: agent account unavailable</code></li><li><code>model_budget_exceeded: run needs … tokens; … of … held</code></li><li><code>model_budget_exceeded: holds are full</code></li><li><code>The agent record cannot be charged for this run.</code></li><li><code>model budget worker failed</code></li><li><code>model budget admission worker failed</code></li><li><code>model budget admission refused: …</code></li><li><code>the model-token ceiling is the one admission recorded</code></li><li><code>a model run did not confirm its end and may still go on</code></li></ul>
+<p>An agent has a signed limit for the words it may use with a model.</p>
+<p><strong>What to do.</strong> Let the person who owns the agent give it more, or ask the model for less.</p>
+<h3 id="the-agent-was-stopped-or-is-not-the-one-it-was"><a href="#the-agent-was-stopped-or-is-not-the-one-it-was">The agent was stopped, or is not the one it was</a></h3>
+<ul class="said"><li><code>the agent was stopped before this step was sent</code></li><li><code>the agent was stopped</code></li><li><code>agent can no longer dispatch</code></li><li><code>the agent's identity is not the one this run was started with</code></li><li><code>agent plan submission requires an agent principal</code></li><li><code>agent plan submission requires an admitted agent principal</code></li><li><code>agent plan submission requires the Runtime data directory</code></li><li><code>agent '…' cannot start after it was turned off</code></li><li><code>agent launch grant expired</code></li><li><code>agent launch grant was already used</code></li><li><code>this agent is stopping</code></li><li><code>this agent is already running</code></li><li><code>Capsule '…' declares an agent but no trusted key signed it</code></li><li><code>an agent knows its own identity and cannot ask for the person's</code></li><li><code>an agent cannot ask for what is only about a person</code></li><li><code>an agent cannot ask for one of Home's services</code></li><li><code>a paid app does not start as an agent</code></li></ul>
+<p>A person can stop an agent at any time, and a stopped one does nothing more.</p>
+<p><strong>What to do.</strong> Start the agent again in System.</p>
+<h3 id="a-step-of-the-agents-plan-was-refused"><a href="#a-step-of-the-agents-plan-was-refused">A step of the agent's plan was refused</a></h3>
+<ul class="said"><li><code>the model or its settings changed since this plan was made</code></li><li><code>too many agents are waiting for a plan decision</code></li><li><code>agent plan has no settled result</code></li><li><code>agent plan result worker failed</code></li><li><code>plan dispatch abandoned</code></li><li><code>admission_missing</code></li><li><code>agent plan admission is unavailable</code></li><li><code>admission_mismatch</code></li><li><code>agent plan admission changed</code></li><li><code>agent plan step changed</code></li><li><code>invalid_step</code></li><li><code>agent plan step is invalid</code></li><li><code>agent plan resource invoke was refused</code></li><li><code>agent needs an admin capability grant for this resource</code></li><li><code>agent plan grant was not registered</code></li><li><code>one-use plan grant spent</code></li><li><code>plan effect did not succeed</code></li><li><code>agent plan authority lock is poisoned</code></li><li><code>grant not registered</code></li><li><code>plan_file_not_named</code></li><li><code>this plan cannot open that file</code></li><li><code>a dispatch cannot survive a restart</code></li></ul>
+<p>Each step runs once, with the permission that the person gave to exactly this step.</p>
+<p><strong>What to do.</strong> Read which step it was, make a new plan with the rest, and let the person decide again.</p>
+<h3 id="an-agents-plan-names-files-in-a-way-that-home-does-not-take"><a href="#an-agents-plan-names-files-in-a-way-that-home-does-not-take">An agent's plan names files in a way that Home does not take</a></h3>
+<ul class="said"><li><code>an agent plan names a file as Home names it</code></li><li><code>an agent plan with these files must be one that its card says in full</code></li><li><code>an agent plan with a file of the owner uses only the owner's and the agent's files</code></li><li><code>an agent plan names a file of the owner that it writes only once</code></li><li><code>an agent plan names a file of the owner that it writes only once, and names that differ only in upper and lower case count as one</code></li></ul>
+<p>A person reads on one card which files a plan reads and writes. So a plan names a file of the person as <code>localhost://Users/self/…</code> and a file of the agent as <code>localhost://UsersAI/self/…</code>, and each step only reads or writes that file.</p>
+<p><strong>What to do.</strong> Name each file in one of these two ways, and name a file of the person that the plan writes in one step only.</p>
+<h3 id="a-file-of-the-person-that-an-agents-plan-names-was-not-opened"><a href="#a-file-of-the-person-that-an-agents-plan-names-was-not-opened">A file of the person that an agent's plan names was not opened</a></h3>
+<ul class="said"><li><code>plan_file_link</code></li><li><code>plan_file_moved</code></li><li><code>plan_file_not_there</code></li><li><code>plan_file_folder</code></li><li><code>plan_file_unseen</code></li><li><code>plan_file_older</code></li><li><code>plan_file_replaced</code></li><li><code>plan_file_too_large</code></li></ul>
+<p>The result of the step holds this code. The name is a link or stands beside one, the file or its folder was moved, the file was missing, the name is a folder, Home could not look at the file when the plan was made, an earlier Home stored the plan, the file was replaced or changed since, or the file is longer than a plan takes.</p>
+<p><strong>What to do.</strong> Make a new plan that names one file of the person, and let the person decide again.</p>
+<h3 id="a-file-that-browser-keeps-among-the-persons-own"><a href="#a-file-that-browser-keeps-among-the-persons-own">A file that Browser keeps among the person's own</a></h3>
+<ul class="said"><li><code>Browser keeps this file, and no app reaches it</code></li></ul>
+<p>Browser has the person's sign-ins to websites in <code>BrowserProfiles/default</code>. They are not among the files that a person can give to an app.</p>
+<p><strong>What to do.</strong> Ask for another place in the person's files.</p>
+<h3 id="the-place-of-an-agents-own-records"><a href="#the-place-of-an-agents-own-records">The place of an agent's own records</a></h3>
+<ul class="said"><li><code>Runtime protects this agent's signing key</code></li><li><code>This folder holds an agent's signing key and cannot be deleted</code></li><li><code>only read and write are allowed under .AppData/Agents/</code></li><li><code>paths under .AppData/Agents/ must be spelled exactly, with lower-case segments of letters, digits, '.', '_' or '-' that do not end in '.'</code></li><li><code>Agent journals under .AppData/Agents/ require principal-root protection</code></li><li><code>append is read-then-write; Agent journals are written whole with a revision precondition</code></li><li><code>append does not take create_only or if_revision</code></li><li><code>Agent journal writes need create_only or if_revision</code></li></ul>
+<p>An agent's records are written whole and never over a version that somebody else wrote. Its key stays closed to every app.</p>
+<p><strong>What to do.</strong> Read the record, keep its <code>revision</code>, and write with <code>if_revision</code>; a new record with <code>create_only</code>.</p>
+<h3 id="the-files-that-came-with-one-start"><a href="#the-files-that-came-with-one-start">The files that came with one start</a></h3>
+<ul class="said"><li><code>a launch's output is named by a name under …</code></li><li><code>a digest names content, not the output</code></li><li><code>a launch name is … or …, or a name under one of them</code></li><li><code>a launch's content is read only</code></li><li><code>a digest names one file of a launch's content, under …, not its listing</code></li><li><code>a launch's output is one plain name directly under it</code></li><li><code>a launch's output may hold 64 KiB in all, names included, and 16 names</code></li><li><code>launch reads use max_bytes</code></li></ul>
+<p>An app that was started with files of its own reads them under one name and leaves its results under another, up to 64 KiB.</p>
+<p><strong>What to do.</strong> Use the two names as Home gave them, with one plain name behind the second.</p>
+<h3 id="the-call-belongs-to-assistant-or-to-a-wallet"><a href="#the-call-belongs-to-assistant-or-to-a-wallet">The call belongs to Assistant or to a wallet</a></h3>
+<ul class="said"><li><code>chain provider request missing network</code></li><li><code>Invalid chain network: …</code></li><li><code>object requests require a principal-scoped launch context</code></li><li><code>object_principal_mismatch</code></li><li><code>object request principal_id must match the principal this capsule was launched for</code></li><li><code>Invalid Assistant workspace URI</code></li><li><code>Open Assistant on the Home that stores your workspace.</code></li><li><code>model runs require the in-runtime Bus bridge, which binds them to a principal</code></li></ul>
+<p>These calls work for one signed-in person of this Home, with values that the service knows.</p>
+<p><strong>What to do.</strong> Open the app from Home as that person, and compare the values with the service's own page.</p>
+<h3 id="the-model-gave-no-answer"><a href="#the-model-gave-no-answer">The model gave no answer</a></h3>
+<ul class="said"><li><code>Home's models do not answer. Open Assistant and look there.</code></li><li><code>The app of this agent may not ask the model you chose. Open Assistant and choose another model.</code></li><li><code>Installed apps cannot use Library or the AI of this Home yet.</code></li><li><code>model_failed</code></li><li><code>model_no_answer</code></li><li><code>model_run_wait_timeout</code></li></ul>
+<p>An app asks the model that the person chose in Assistant. It may be switched off, still loading, or not allowed for this app.</p>
+<p><strong>What to do.</strong> Show the person that the model did not answer, and go on without it. In your own Home, open Assistant and look whether it answers there.</p>
+<h2 id="faults-of-home-itself"><a href="#faults-of-home-itself">Faults of Home itself</a></h2>
+<p>These are not about your app.</p>
+<h3 id="home-could-not-set-up-the-program"><a href="#home-could-not-set-up-the-program">Home could not set up the program</a></h3>
+<ul class="said"><li><code>the app was not linked to its interfaces</code></li><li><code>Compute error: …</code></li><li><code>a person or an agent cannot have this computer's identity</code></li><li><code>launch context is already in use</code></li><li><code>launch selector unavailable</code></li><li><code>launch selector refused</code></li><li><code>launch selector queue full</code></li><li><code>deadline ticker: …</code></li><li><code>Failed to configure component engine: …</code></li><li><code>v2 deadline ticker: …</code></li><li><code>Failed to configure v2 component engine: …</code></li><li><code>Component load task join error: …</code></li><li><code>v2 guest runtime: …</code></li><li><code>v2 guest thread: …</code></li><li><code>v2 guest thread ended before it started</code></li><li><code>v2 guest thread ended</code></li><li><code>Component check task join error: …</code></li><li><code>Failed to link bus imports: …</code></li><li><code>Failed to set component fuel: …</code></li><li><code>v2 fuel slice</code></li><li><code>Failed to open v2 events</code></li><li><code>worker activation order is missing</code></li><li><code>worker already claimed</code></li><li><code>Component task join error: …</code></li><li><code>component file not found: …</code></li><li><code>Failed to read component capsule: …</code></li></ul>
+<p>Something in Home or on this computer failed before the app had its turn.</p>
+<p><strong>What to do.</strong> Restart Home. If it stays, report the words and the version that <code>elastos --version</code> prints.</p>
+<h3 id="the-question-from-the-terminal-and-the-answer-in-home-do-not-fit"><a href="#the-question-from-the-terminal-and-the-answer-in-home-do-not-fit">The question from the terminal and the answer in Home do not fit</a></h3>
+<ul class="said"><li><code>cli mint owner session mismatch</code></li><li><code>cli mint request is not waiting for approval</code></li><li><code>cli mint request is already decided</code></li><li><code>cli mint request is already waiting for approval</code></li><li><code>cli mint request asks for something that this page does not show</code></li><li><code>cli mint request is not approved</code></li><li><code>cli mint grant was already delivered</code></li><li><code>cli mint requester secret does not match</code></li><li><code>cli mint request mismatch</code></li><li><code>cli mint passkey origin mismatch</code></li><li><code>cli mint request origin is refused</code></li><li><code>cli mint passkey credential is unavailable</code></li><li><code>cli mint used a different registered passkey</code></li><li><code>Home did not answer the terminal. A grant may already have been delivered. Do not approve again.</code></li><li><code>unsupported cli mint request schema</code></li><li><code>unsupported cli mint begin schema</code></li><li><code>unsupported cli mint approve schema</code></li><li><code>unsupported cli mint claim schema</code></li><li><code>unsupported cli mint cancel schema</code></li><li><code>unsupported cli mint waiting schema</code></li><li><code>cli mint state lock is poisoned</code></li><li><code>cli mint requester secret is not a 43 to 128 character base64url value</code></li><li><code>missing home launch token</code></li><li><code>Approve terminal request</code></li></ul>
+<p>Each command asks once, and one answer with one passkey belongs to it.</p>
+<p><strong>What to do.</strong> Look first whether the change is already there. If not, run the command again and answer in one window of Home.</p>
+<h3 id="home-could-not-answer"><a href="#home-could-not-answer">Home could not answer</a></h3>
+<ul class="said"><li><code>Guest identity is unavailable.</code></li><li><code>the system clock is before the Unix epoch</code></li><li><code>no bridge context</code></li><li><code>attached component bridge requires a local runtime API URL; rejecting remote transport: …</code></li><li><code>capability response missing request_id</code></li><li><code>Resource frame ended before the newline</code></li><li><code>Resource frame was not finished in time</code></li><li><code>installed app list unavailable</code></li><li><code>installed component inventory unavailable</code></li><li><code>… capsule did not stop cleanly</code></li><li><code>an app of a revoked publisher did not stop</code></li><li><code>revocation store unreadable</code></li><li><code>revoked capsule did not stop cleanly</code></li><li><code>revocation not saved: …</code></li><li><code>revocation not saved: no pending list for the unlisted tokens</code></li><li><code>Revocation could not be saved: …</code></li><li><code>guest storage wipe failed</code></li><li><code>This app's earlier files could not be removed yet. Try again, or sign out first.</code></li></ul>
+<p>The connection between the app and Home broke, or this computer's clock stands before 1970.</p>
+<p><strong>What to do.</strong> Open the app again, and set the clock if it is wrong.</p>
+      <nav class="turn" aria-label="Pages before and after"><a class="before" href="bus-v1.html">Moving from Bus v1</a><a class="next" href="examples.html">The example apps</a></nav>
+    </main>
+  </div>
+  <footer>Built from the ElastOS source. These pages load nothing from other places and count nobody.</footer>
+</body>
+</html>

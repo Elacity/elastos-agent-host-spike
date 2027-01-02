@@ -37,6 +37,8 @@ const PASSKEY_STEP_UP_TTL_SECS: u64 = 180;
 const PASSKEY_STEP_UP_CEREMONY_TTL_SECS: u64 = 120;
 const PASSKEY_STEP_UP_PENDING_CAPACITY: usize = 64;
 const PASSKEY_STEP_UP_CONSUMED_CAPACITY: usize = 1024;
+/// Used approvals that stay on record after their end: those that ended last.
+const PASSKEY_STEP_UP_ENDED_KEPT: usize = 64;
 const PASSKEY_STEP_UP_MAX_OPERATION_BYTES: usize = 128;
 const PASSKEY_STEP_UP_MAX_REQUEST_BYTES: usize = crate::provider_install::MAX_REQUEST_BYTES;
 const PASSKEY_STEP_UP_MAX_TOKEN_BYTES: usize = 32 * 1024;
@@ -242,6 +244,33 @@ pub(super) async fn passkey_step_up_cancel(
 }
 
 #[rustfmt::skip]
+/// Home put a question to this person because an app with the larger screen
+/// asked for one of its services, and that question needs this very step. The
+/// proof is for the page of Home whose function takes it, never for the app.
+fn launch_of_question(
+    state: &GatewayState,
+    person: &HomeLaunchTokenContext,
+    input: &PasskeyStepUpBeginRequest,
+) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use super::super::home_door;
+        let open = home_door::open_apps(&state.data_dir, person);
+        let open: Vec<&str> = open.iter().map(String::as_str).collect();
+        let asker = require_carried_home_launch_token(&state.data_dir, &input.app_token, &open);
+        let asker = asker.ok()?.context;
+        let same = asker.principal_id() == person.principal_id()
+            && asker.session_id() == person.session_id();
+        let services = home_door::services_of(&state.data_dir).filter(|_| same)?;
+        services.step(person, &input.operation, &input.request)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, person, input);
+        None
+    }
+}
+
 async fn passkey_step_up_begin_inner(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -251,9 +280,18 @@ async fn passkey_step_up_begin_inner(
         anyhow::bail!("unsupported passkey step-up begin request schema");
     }
     let host_context = require_home_token_context(&state.data_dir, headers)?;
+    // The page of a tab is not here. It asked Home for exactly this step.
+    let of_tab = gateway_home_tab::token_for_step(
+        &state.data_dir,
+        &host_context,
+        &input.app_token,
+        &input.operation,
+        &input.request,
+    );
+    let of_question = of_tab.or_else(|| launch_of_question(state, &host_context, &input));
     let launch = require_carried_home_launch_token(
         &state.data_dir,
-        &input.app_token,
+        of_question.as_deref().unwrap_or(&input.app_token),
         PASSKEY_STEP_UP_ACTORS,
     )?;
     require_hosted_step_up_launch(&host_context, &launch)?;
@@ -296,9 +334,14 @@ async fn passkey_step_up_begin_inner(
         gateway_wallet_signin::approval_for_launch(state, &launch, &input.request)?.into()
     } else if operation == crate::provider_install::APPROVE {
         super::gateway_inbox::provider_install_owner(&state.data_dir, &launch)?;
-        let cid = input.request["bundle_cid"].as_str().context("provider install request is not pending")?;
+        let cid = input.request["bundle_cid"]
+            .as_str()
+            .context("provider install request is not pending")?;
         let stored = crate::provider_install::pending_step_up_request(&state.data_dir, cid)?;
-        anyhow::ensure!(*input.request == stored, "passkey step-up install request changed");
+        anyhow::ensure!(
+            *input.request == stored,
+            "passkey step-up install request changed"
+        );
         stored.into()
     } else {
         input.request
@@ -359,8 +402,12 @@ async fn passkey_step_up_begin_inner(
     }
     // Visitors together leave half of the places to the owners of this Home.
     if gateway_guest_saves::from_a_visitor(&state.data_dir, headers) {
-        let held = committed_record_paths(&pending_root(&state.data_dir)?, "passkey step-up state")?;
-        anyhow::ensure!(held.len() < PASSKEY_STEP_UP_PENDING_CAPACITY / 2, "passkey step-up ceremony capacity exceeded");
+        let held =
+            committed_record_paths(&pending_root(&state.data_dir)?, "passkey step-up state")?;
+        anyhow::ensure!(
+            held.len() < PASSKEY_STEP_UP_PENDING_CAPACITY / 2,
+            "passkey step-up ceremony capacity exceeded"
+        );
     }
     let matching_credentials = manager
         .credentials()
@@ -549,6 +596,28 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
     operation: &str,
     request: &serde_json::Value,
 ) -> anyhow::Result<String> {
+    consume_passkey_step_up_token_after(
+        data_dir,
+        token,
+        launch,
+        max_age_secs,
+        operation,
+        request,
+        || Ok(()),
+    )
+}
+
+/// The same, and `prepare` runs once the approval is checked and before it is used
+/// up. When it fails, the approval stays for the next try.
+pub(in crate::api) fn consume_passkey_step_up_token_after(
+    data_dir: &Path,
+    token: &str,
+    launch: &RequiredHomeLaunchToken,
+    max_age_secs: u64,
+    operation: &str,
+    request: &serde_json::Value,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         anyhow::bail!("missing passkey step-up token");
@@ -575,7 +644,15 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
                 .unwrap_or_default(),
         "passkey step-up session proof mismatches active launch proof"
     );
-    consume_passkey_step_up_token(data_dir, token, launch, max_age_secs, operation, request)?;
+    consume_passkey_step_up_for_effect(
+        data_dir,
+        token,
+        launch,
+        max_age_secs,
+        operation,
+        request,
+        (false, |_| prepare()),
+    )?;
     Ok(approver.passkey_binding_id().to_string())
 }
 
@@ -1001,13 +1078,10 @@ fn issue_step_up_token(
         non_delegatable: true,
     };
     payload.validate(issued_at, PASSKEY_STEP_UP_TTL_SECS)?;
-    let (signing_key, _did) = elastos_identity::load_or_create_did(data_dir)?;
+    let signing_key = elastos_identity::runtime_signer(data_dir)?.for_person(&payload.principal_id);
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &signing_key,
-        PASSKEY_STEP_UP_DOMAIN,
-        canonical.as_bytes(),
-    );
+    let (signature, signer_did) =
+        crate::crypto::sign_in_domain(&signing_key, PASSKEY_STEP_UP_DOMAIN, canonical.as_bytes())?;
     let envelope = PasskeyStepUpEnvelope {
         payload,
         signature,
@@ -1191,19 +1265,25 @@ fn prepare_pending_capacity(data_dir: &Path, now: u64) -> anyhow::Result<Vec<Str
 fn prepare_consumed_capacity(data_dir: &Path, now: u64) -> anyhow::Result<()> {
     let root = consumed_root(data_dir)?;
     let mut active = 0usize;
-    let mut removed = false;
+    let mut ended = Vec::new();
     for path in committed_record_paths(&root, "passkey step-up consumed state")? {
         let marker: ConsumedPasskeyStepUp =
             read_strict_json(&path, "passkey step-up consumed state")?;
         marker.validate()?;
         if marker.expires_at <= now {
-            std::fs::remove_file(path)?;
-            removed = true;
+            ended.push((marker.expires_at, path));
         } else {
             active = active.saturating_add(1);
         }
     }
-    if removed {
+    // The clock can be put back. Then the approvals that ended last have time left
+    // again, and only their records say that they were used.
+    ended.sort();
+    ended.truncate(ended.len().saturating_sub(PASSKEY_STEP_UP_ENDED_KEPT));
+    for (_, path) in &ended {
+        std::fs::remove_file(path)?;
+    }
+    if !ended.is_empty() {
         sync_directory(&root)?;
     }
     if active >= PASSKEY_STEP_UP_CONSUMED_CAPACITY {
@@ -1377,277 +1457,15 @@ fn consumed_path(data_dir: &Path, step_up_id: &str) -> anyhow::Result<PathBuf> {
     )))
 }
 
-fn read_strict_json<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> anyhow::Result<T> {
-    #[cfg(windows)]
-    Err::<(), _>(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "passkey step-up record custody is unsupported on Windows",
-    ))?;
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(|_| anyhow::anyhow!("{label} is unavailable"))?;
-    if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 {
-        anyhow::bail!("malformed {label}");
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let mut file = options
-        .open(path)
-        .map_err(|_| anyhow::anyhow!("malformed {label}"))?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > 64 * 1024 {
-        anyhow::bail!("malformed {label}");
-    }
-    set_private_open_file_permissions(&file)?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    (&mut file).take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 64 * 1024 {
-        anyhow::bail!("malformed {label}");
-    }
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("malformed {label}"))
-}
-
-fn persist_new_json<T>(
-    path: &Path,
-    value: &T,
-    label: &str,
-    validate_existing: impl FnOnce(&T) -> anyhow::Result<()>,
-) -> anyhow::Result<()>
-where
-    T: Serialize + serde::de::DeserializeOwned,
-{
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("passkey step-up state root is unavailable"))?;
-    ensure_private_record_root(parent)?;
-    let record_digest = committed_record_digest(
-        path.file_name()
-            .ok_or_else(|| anyhow::anyhow!("passkey step-up state path has no file name"))?,
-    )
-    .ok_or_else(|| anyhow::anyhow!("invalid passkey step-up state path"))?;
-    let bytes = serde_json::to_vec_pretty(value)?;
-    if bytes.len() > 64 * 1024 {
-        anyhow::bail!("{label} is too large");
-    }
-    let (staging_path, mut staging_file) = create_staging_file(parent, record_digest)?;
-    let staged = (|| -> anyhow::Result<()> {
-        staging_file.write_all(&bytes)?;
-        staging_file.sync_all()?;
-        Ok(())
-    })();
-    drop(staging_file);
-    if let Err(err) = staged {
-        remove_staging_and_sync(&staging_path, parent)?;
-        return Err(err);
-    }
-
-    match std::fs::hard_link(&staging_path, path) {
-        Ok(()) => {
-            set_private_file_permissions(path)?;
-            remove_staging_and_sync(&staging_path, parent)?;
-            Ok(())
-        }
-        Err(publish_err) => {
-            remove_staging_and_sync(&staging_path, parent)?;
-            if publish_err.kind() == ErrorKind::AlreadyExists {
-                let existing: T = read_strict_json(path, label)?;
-                validate_existing(&existing)?;
-            }
-            Err(publish_err.into())
-        }
-    }
-}
-
-fn create_staging_file(parent: &Path, record_digest: &str) -> anyhow::Result<(PathBuf, File)> {
-    #[cfg(windows)]
-    Err::<(), _>(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "passkey step-up private staging is unsupported on Windows",
-    ))?;
-    for _ in 0..8 {
-        let nonce = gateway_home_token::uuid_like_token();
-        let path = parent.join(format!(
-            "{PASSKEY_STEP_UP_STAGING_PREFIX}{record_digest}-{nonce}{PASSKEY_STEP_UP_STAGING_SUFFIX}"
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        match options.open(&path) {
-            Ok(file) => {
-                if !file.metadata()?.is_file() {
-                    anyhow::bail!("passkey step-up staging entry is not a regular file");
-                }
-                set_private_file_permissions(&path)?;
-                return Ok((path, file));
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    anyhow::bail!("passkey step-up staging capacity exceeded")
-}
-
-fn remove_staging_and_sync(path: &Path, parent: &Path) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    Err::<(), _>(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "passkey step-up private staging cleanup is unsupported on Windows",
-    ))?;
-    std::fs::remove_file(path)?;
-    sync_directory(parent)
-}
-
-fn committed_record_paths(root: &Path, label: &str) -> anyhow::Result<Vec<PathBuf>> {
-    ensure_private_record_root(root)?;
-    let mut committed = Vec::new();
-    let mut removed_staging = false;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("malformed {label}"))?;
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if is_private_staging_name(&name) {
-            if metadata.file_type().is_symlink() || metadata.file_type().is_file() {
-                std::fs::remove_file(path)?;
-                removed_staging = true;
-                continue;
-            }
-            anyhow::bail!("malformed {label}");
-        }
-        if committed_record_digest(OsStr::new(&name)).is_none()
-            || metadata.file_type().is_symlink()
-            || !metadata.file_type().is_file()
-        {
-            anyhow::bail!("malformed {label}");
-        }
-        committed.push(path);
-    }
-    if removed_staging {
-        sync_directory(root)?;
-    }
-    Ok(committed)
-}
-
-fn committed_record_digest(name: &OsStr) -> Option<&str> {
-    let name = name.to_str()?;
-    let digest = name.strip_suffix(".json")?;
-    is_lower_hex(digest, 64).then_some(digest)
-}
-
-fn is_private_staging_name(name: &str) -> bool {
-    let Some(body) = name
-        .strip_prefix(PASSKEY_STEP_UP_STAGING_PREFIX)
-        .and_then(|value| value.strip_suffix(PASSKEY_STEP_UP_STAGING_SUFFIX))
-    else {
-        return false;
-    };
-    let Some((record_digest, nonce)) = body.split_once('-') else {
-        return false;
-    };
-    is_lower_hex(record_digest, 64) && is_lower_hex(nonce, 32)
-}
-
-fn is_lower_hex(value: &str, expected_len: usize) -> bool {
-    value.len() == expected_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn ensure_private_record_root(root: &Path) -> anyhow::Result<()> {
-    let state = root
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("passkey step-up state root is unavailable"))?;
-    ensure_private_directory(state)?;
-    ensure_private_directory(root)
-}
-
-fn ensure_private_directory(path: &Path) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    Err::<(), _>(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "passkey step-up record custody is unsupported on Windows",
-    ))?;
-    let (metadata, created) = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => (metadata, false),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            let mut builder = builder;
-            #[cfg(unix)]
-            builder.mode(0o700);
-            match builder.create(path) {
-                Ok(()) => (std::fs::symlink_metadata(path)?, true),
-                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                    (std::fs::symlink_metadata(path)?, false)
-                }
-                Err(create_err) => return Err(create_err.into()),
-            }
-        }
-        Err(err) => return Err(err.into()),
-    };
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-        anyhow::bail!("passkey step-up state path must use regular non-symlink directories");
-    }
-    set_private_directory_permissions(path)?;
-    sync_directory(path)?;
-    if created {
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("passkey step-up state root is unavailable"))?;
-        sync_directory(parent)?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_directory_permissions(path: &Path) -> anyhow::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_directory_permissions(_path: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("passkey step-up directory custody is unsupported on Windows")
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> anyhow::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("passkey step-up file custody is unsupported on Windows")
-}
-
-#[cfg(unix)]
-fn set_private_open_file_permissions(file: &File) -> anyhow::Result<()> {
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_open_file_permissions(_file: &File) -> anyhow::Result<()> {
-    anyhow::bail!("passkey step-up file custody is unsupported on Windows")
-}
-
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> anyhow::Result<()> {
-    File::open(path)?.sync_all()?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("passkey step-up directory sync is unsupported on Windows")
-}
+/// How the records lie on disk.
+#[path = "gateway_passkey_step_up_records.rs"]
+mod records;
+#[cfg(all(test, unix))]
+use records::is_private_staging_name;
+use records::{
+    committed_record_paths, ensure_private_record_root, persist_new_json, read_strict_json,
+    sync_directory,
+};
 
 fn passkey_step_up_error_response(err: anyhow::Error) -> Response {
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
@@ -2931,6 +2749,50 @@ mod tests {
                 .to_string()
                 .contains("consumption capacity exceeded")
         );
+    }
+
+    /// The clock goes past the end of a used approval, somebody approves the next thing,
+    /// and the clock is put back. The used one has time left again and is still used.
+    #[cfg(unix)]
+    #[test]
+    fn a_used_approval_stays_used_when_the_clock_is_put_back() {
+        let fixture = fixture();
+        let dir = fixture.data_dir.path();
+        let request = serde_json::json!({ "request_id": "inspect-action-1" });
+        let approve = || {
+            issue_passkey_step_up_token_for_test(
+                dir,
+                &fixture.app_token,
+                INBOX_CAPSULE_ID,
+                "inspect.approve",
+                &request,
+            )
+            .unwrap()
+        };
+        let act = |token: &str| {
+            consume_passkey_step_up_token(
+                dir,
+                token,
+                &fixture.launch,
+                180,
+                "inspect.approve",
+                &request,
+            )
+        };
+        let used = approve();
+        act(&used).unwrap();
+        // What the next approval does first, after the first one has ended.
+        prepare_consumed_capacity(dir, now_ts() + PASSKEY_STEP_UP_TTL_SECS + 1).unwrap();
+        let refused = act(&used).unwrap_err().to_string();
+        assert!(refused.contains("already been used"), "{refused}");
+        // Only so many stay.
+        for _ in 0..PASSKEY_STEP_UP_ENDED_KEPT {
+            act(&approve()).unwrap();
+        }
+        let kept = || consumed_passkey_step_up_count_for_test(dir);
+        assert_eq!(kept(), PASSKEY_STEP_UP_ENDED_KEPT + 1);
+        prepare_consumed_capacity(dir, now_ts() + PASSKEY_STEP_UP_TTL_SECS + 1).unwrap();
+        assert_eq!(kept(), PASSKEY_STEP_UP_ENDED_KEPT);
     }
 
     #[test]

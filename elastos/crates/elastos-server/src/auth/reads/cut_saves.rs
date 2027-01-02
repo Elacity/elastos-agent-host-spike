@@ -76,6 +76,11 @@ fn target_of(second: &str) -> Option<Option<&str>> {
     ours.then_some(target)
 }
 
+/// Whether a file with this name can be the second file of a save.
+pub(crate) fn is_second_file(name: &str) -> bool {
+    target_of(name).is_some()
+}
+
 /// Whether this is a second file: by its name, and because its label names the
 /// target in the same folder or was cut before its end. A person's own file of
 /// such a name carries its own label and stays. Since `labels` Library writes a

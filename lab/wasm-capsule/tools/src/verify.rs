@@ -1,17 +1,17 @@
 //! wc-004: the RUN side's one verify path, as library calls.
 //!
 //! [`verify_checked`] takes a [`CheckedBundle`] (the lab CID together with the
-//! bytes cc-capsule-identity's one walk read), its in-memory name signature,
+//! bytes capsule-identity's one walk read), its in-memory name signature,
 //! and the accepted signer DIDs. Its checks, in order:
 //!
 //! 1. a bundle with no signature is refused as unsigned;
-//! 2. cc-capsule-identity's `verify_checked_signature` checks the signature
+//! 2. capsule-identity's `verify_checked_signature` checks the signature
 //!    on the checked value: a canonical `did:key`, the accepted list, the
 //!    signed name against the checked bytes, then Ed25519;
 //! 3. the manifest's `entrypoint`, read from the checked `capsule.json` with
 //!    the Runtime's `CapsuleManifest`, names the module among the checked
 //!    entries;
-//! 4. the cx-wasm-audit crate's `audit` reads that module's checked bytes,
+//! 4. the wasm-audit crate's `audit` reads that module's checked bytes,
 //!    with an empty declared list (task 065): the module may import nothing,
 //!    and its first import is refused by its own name.
 //!
@@ -41,8 +41,8 @@
 //! run": it makes no admission, launch or publisher-trust decision.
 //!
 //! The module's own import section in the signed `capsule.wasm` is the
-//! declaration (Rong's ruling (c)); the audit is its one reader. Task 065
-//! (Rong's WC-1 and WC-2): the Runtime refuses every core-module import, so
+//! declaration (the import contract); the audit is its one reader. Task 065
+//! (WC-1 and WC-2): the Runtime refuses every core-module import, so
 //! the lab grants none. The audit gets an empty list, and a module with any
 //! core import is refused with the audit's own `undeclared import
 //! <module>.<name>`, before any engine starts.
@@ -53,7 +53,7 @@
 //! allowlist is the Runtime's own list, read from `ALLOWED_BUS_IMPORTS` in
 //! `elastos/crates/elastos-server/src/component.rs` by
 //! [`runtime_bus_interfaces`], the one allowlist read; the lab keeps no second
-//! copy. [`bus_imports`] passes a component to cx-wasm-audit's
+//! copy. [`bus_imports`] passes a component to wasm-audit's
 //! `audit_component` with exactly the names that read returned, with no check
 //! of its own. No Bus host exists in the lab, and no engine links or runs a
 //! component. A lab stand-in, not admission.
@@ -143,7 +143,7 @@ pub fn runtime_bus_interfaces_at(path: &Path) -> Result<Vec<String>, VerifyRefus
     Ok(names)
 }
 
-/// The Bus interfaces the lab would link for `component`: cx-wasm-audit's
+/// The Bus interfaces the lab would link for `component`: wasm-audit's
 /// `audit_component` with exactly the names [`runtime_bus_interfaces`] read
 /// from the Runtime, and nothing else. Its list is the component's own import
 /// names in section order; its refusal (an import outside Bus v1, or bytes
@@ -231,7 +231,7 @@ impl VerifiedBundle {
 pub enum VerifyRefusal {
     /// The bundle came with no signature.
     Unsigned,
-    /// cc-capsule-identity refused: the walk, or the signature check.
+    /// capsule-identity refused: the walk, or the signature check.
     Identity(IdentityRefusal),
     /// The Runtime's `CapsuleManifest` could not read the checked
     /// `capsule.json`. The walk runs the same parse and refuses first, so a
@@ -240,7 +240,7 @@ pub enum VerifyRefusal {
     ManifestUnreadable { reason: String },
     /// No checked entry has the manifest's `entrypoint` path.
     EntrypointMissing { entrypoint: String },
-    /// The cx-wasm-audit crate refused the entrypoint module, or (from
+    /// The wasm-audit crate refused the entrypoint module, or (from
     /// [`bus_imports`]) a component.
     Audit(AuditRefusal),
     /// The Runtime's `ALLOWED_BUS_IMPORTS` list could not be read: the file,
@@ -299,7 +299,7 @@ pub fn verify_checked(
     })
 }
 
-/// Verify the bundle at `bundle`: cc-capsule-identity's `checked_bundle`, the
+/// Verify the bundle at `bundle`: capsule-identity's `checked_bundle`, the
 /// one walk, and then [`verify_checked`] on what it read. It holds no check of
 /// its own, so a bundle the walk refuses is refused first, with the walk's
 /// own reason.

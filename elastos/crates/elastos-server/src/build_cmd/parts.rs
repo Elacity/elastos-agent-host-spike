@@ -1,7 +1,10 @@
-//! An app's own parts. Each folder `parts/<name>` is a crate; its build becomes
-//! `modules/<name>.wasm` in the bundle, pinned by the app's signed record.
+//! An app's own parts. Each folder `parts/<name>` is a program; its build becomes
+//! `modules/<name>.wasm` in the bundle. The part itself carries the signature of
+//! its maker over its name and its content, and the app's signed record pins the
+//! part together with that signature. A part that comes ready-made in `modules/`
+//! keeps the bytes that its maker gave out.
 
-use super::{modules, sign, Core};
+use super::{modules, sign, Core, Modules};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
@@ -27,6 +30,11 @@ pub(super) fn names(dir: &Path) -> Result<Vec<String>> {
             entry.file_type()?.is_dir(),
             "parts/{name} must be a folder with a crate"
         );
+        // A part in C has its files in src/ and needs no other.
+        if elastos_server::c_apps::is_c(&entry.path())? {
+            names.push(name);
+            continue;
+        }
         for file in ["Cargo.toml", "Cargo.lock"] {
             let meta = std::fs::symlink_metadata(entry.path().join(file));
             ensure!(
@@ -52,11 +60,66 @@ pub(super) fn check_module(wasm: &[u8]) -> Result<()> {
     elastos_compute::providers::check_part(wasm).map_err(anyhow::Error::msg)
 }
 
+/// The part with the maker's own record inside: its name, its content, who made
+/// it, and their signature.
+pub(super) fn sign_own(seed: &sign::SecretSeed, name: &str, part: &[u8]) -> Result<Vec<u8>> {
+    let signed = sign::sign_validated_wasm(seed.bytes(), name, part, &[]);
+    let signed = signed.map_err(|error| anyhow::anyhow!("the part {name}: {error}"))?;
+    Ok(signed.wasm)
+}
+
+/// The rule that Home applies at the install, told to the author at the build.
+/// A signature inside a part has to be this maker's, or that of the maker whom
+/// `makers` names for the part, and for this name. A part that came ready-made
+/// without one may be somebody else's, so nobody signs it here: it stays under
+/// the app's own signature, and the build says so.
+pub(super) fn check_signatures(
+    seed: &sign::SecretSeed,
+    modules: &Modules,
+    makers: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    use elastos_module_record as record;
+    let key = ed25519_dalek::SigningKey::from_bytes(seed.bytes()).verifying_key();
+    let own = record::encode_ed25519_did_key(key.as_bytes())?;
+    for (name, part) in modules {
+        let other = makers.get(name);
+        if other.is_none() && record::module_record_sections(part)? == 0 {
+            tell_error!("cli.the_part_name_came_ready_made", name = name);
+            continue;
+        }
+        let maker = other.unwrap_or(&own);
+        let signed = record::verify_signed_part(part, name, &[maker]).is_ok();
+        if other.is_some() {
+            ensure!(
+                signed,
+                say!("cli.the_part_name_does_not_carry_the_signature_of"),
+                name = name
+            );
+        }
+        ensure!(
+            signed,
+            say!("cli.the_part_name_has_a_signature_already_and_it_is"),
+            name = name
+        );
+    }
+    Ok(())
+}
+
 /// This person's publisher key, made at first use, for the app's record.
 pub(super) fn own_seed() -> Result<sign::SecretSeed> {
     use elastos_server::publisher_key::{open_publisher_key, publisher_key_data_dir};
+    crate::security_cmd::ask_for_signing_keys_here();
     let key = publisher_key_data_dir()
         .and_then(|dir| open_publisher_key(&dir))
-        .context("this app has parts, so its build needs your key; or pass --sign-key-file")?;
-    sign::read_seed_file(key.path())
+        .context(say!("cli.this_app_has_parts_so_its_build_needs_your"))?;
+    Ok(sign::SecretSeed::new(key.signing_key().to_bytes()))
+}
+
+/// The key that `--sign-key-file` names. This Home's own one can be under its
+/// lock, and its file is not the key itself then.
+pub(super) fn seed_in(file: &Path) -> Result<sign::SecretSeed> {
+    if crate::trust_cmd::own_publisher_key(file) {
+        return own_seed();
+    }
+    sign::read_seed_file(file)
 }

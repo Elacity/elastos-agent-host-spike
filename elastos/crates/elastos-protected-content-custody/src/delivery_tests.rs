@@ -178,8 +178,8 @@ fn delivery_secret_debug_is_redacted() {
 }
 
 // ---------------------------------------------------------------------------
-// Known-answer vector for the viewer-part seal (append-only; audit M6,
-// 2026-11-12): delivery secret `0x71`×32, AAD `MediaV1Init` with session
+// Known-answer vector for the viewer-part seal (append-only):
+// delivery secret `0x71`×32, AAD `MediaV1Init` with session
 // `0x5e`×16 and operation hash `0x0b`×32, clear part `0x42`×32, and the
 // seal randomness from `StdRng::from_seed([0x01; 32])`.
 // ---------------------------------------------------------------------------

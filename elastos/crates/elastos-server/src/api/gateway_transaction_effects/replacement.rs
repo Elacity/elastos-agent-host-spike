@@ -37,15 +37,15 @@ fn external_fee_replacement_admission_public_status(code: &str) -> (&'static str
     match code {
         "protected_content_transaction_evidence_pending" => (
             "awaiting_confirmation",
-            "Home is still waiting to confirm this replacement. Check again shortly.",
+            say!("server.home_is_still_waiting_to_confirm_this"),
         ),
         "invalid_protected_content_fee_replacement" => (
             "rejected_candidate",
-            "This transaction does not match a valid replacement for the original payment.",
+            say!("server.this_transaction_does_not_match_a_valid"),
         ),
         _ => (
             "unavailable",
-            "Runtime could not verify this replacement right now. Try again in a moment.",
+            say!("server.runtime_could_not_verify_this_replacement"),
         ),
     }
 }
@@ -69,7 +69,7 @@ fn external_fee_replacement_chain_response(
         crate::api::gateway::gateway_wallet::gateway_wallet_send::WalletChainProviderFailure::Unavailable(_) => {
             fee_replacement_plain_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Runtime could not verify this replacement right now. Try again in a moment.",
+                say!("server.runtime_could_not_verify_this_replacement"),
             )
         }
     }
@@ -95,7 +95,7 @@ pub(super) async fn observe_external_transaction(
     .map_err(|error| match error {
         ScopedTransactionChainError::BrowserInternetForbidden => (
             StatusCode::FORBIDDEN,
-            "Browser internet permission is required.".to_string(),
+            say!("server.browser_internet_permission_is_required").to_string(),
         ),
         ScopedTransactionChainError::Provider(failure) => {
             crate::api::gateway::gateway_wallet::gateway_wallet_send::wallet_chain_provider_failure_http(failure)
@@ -220,7 +220,7 @@ async fn record_external_fee_replacement(
     if !valid_effect_id(&input.effect_id) || validate_transaction_hash(&replacement_hash).is_err() {
         return Err(fee_replacement_plain_error(
             StatusCode::BAD_REQUEST,
-            "Enter a valid replacement transaction hash.",
+            say!("server.enter_a_valid_replacement_transaction_hash"),
         ));
     }
     let principal_id = authority.verified_context().principal_id();
@@ -235,7 +235,7 @@ async fn record_external_fee_replacement(
         .ok_or_else(|| {
             fee_replacement_plain_error(
                 StatusCode::NOT_FOUND,
-                "This Wallet transaction attempt was not found.",
+                say!("server.this_wallet_transaction_attempt_was_not_found"),
             )
         })?;
     super::store_validation::require_effect_principal_and_actor(&store.effects[index], authority)
@@ -243,14 +243,14 @@ async fn record_external_fee_replacement(
     if store.hash_used_by_other_effect(&replacement_hash, &input.effect_id) {
         return Err(fee_replacement_plain_error(
             StatusCode::BAD_REQUEST,
-            "This transaction hash belongs to another Wallet attempt.",
+            say!("server.this_transaction_hash_belongs_to_another"),
         ));
     }
     let effect = &store.effects[index];
     if !effect.allows_external_fee_recovery() {
         return Err(fee_replacement_plain_error(
             StatusCode::CONFLICT,
-            "Fee replacement is only available for external connector attempts.",
+            say!("server.fee_replacement_is_only_available_for"),
         ));
     }
     if let Some(recorded) = effect
@@ -267,7 +267,7 @@ async fn record_external_fee_replacement(
         } else {
             Err(fee_replacement_plain_error(
                 StatusCode::CONFLICT,
-                "This attempt already has a verified replacement.",
+                say!("server.this_attempt_already_has_a_verified"),
             ))
         };
     }
@@ -286,7 +286,7 @@ async fn record_external_fee_replacement(
     {
         return Err(fee_replacement_plain_error(
             StatusCode::CONFLICT,
-            "The replacement must be a new transaction for this attempt.",
+            say!("server.the_replacement_must_be_a_new_transaction_for"),
         ));
     }
 
@@ -337,7 +337,7 @@ async fn record_external_fee_replacement(
                 ScopedTransactionChainError::BrowserInternetForbidden => {
                     fee_replacement_plain_error(
                         StatusCode::FORBIDDEN,
-                        "Browser internet permission is required.",
+                        say!("server.browser_internet_permission_is_required"),
                     )
                 }
                 ScopedTransactionChainError::Provider(failure) => {
@@ -353,7 +353,7 @@ async fn record_external_fee_replacement(
         .map_err(|_| {
             fee_replacement_plain_error(
                 StatusCode::BAD_GATEWAY,
-                "Runtime could not verify this replacement right now. Try again in a moment.",
+                say!("server.runtime_could_not_verify_this_replacement"),
             )
         })?;
     let _ = old_hash;

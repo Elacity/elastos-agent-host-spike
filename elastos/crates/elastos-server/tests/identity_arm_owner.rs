@@ -5,6 +5,7 @@ use std::{fs, os::unix::fs::DirBuilderExt};
 
 #[test]
 fn arm_owner_on_owned_home_refuses_before_terminal_check() {
+    use elastos_common::test_process::TestCommand as _;
     let home = tempfile::tempdir().unwrap();
     #[cfg(target_os = "macos")]
     let data = home.path().join("Library/Application Support/elastos");
@@ -30,7 +31,7 @@ fn arm_owner_on_owned_home_refuses_before_terminal_check() {
         .env("ELASTOS_QUIET_RUNTIME_NOTICES", "1")
         .args(["identity", "arm-owner"])
         .args(["--origin=https://home.example", "--rp-id=home.example"])
-        .output()
+        .test_output()
         .unwrap();
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());

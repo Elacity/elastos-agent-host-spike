@@ -2,7 +2,7 @@
 # CC-2: the same locked source gives the same bundle CID on macOS and on Linux.
 # CI builds both halves live and compares them directly: Linux x86_64 and an Intel Mac.
 # Apple chips are covered by a record, tools/capsule-builder/macos-receipt.json, made on a
-# Mac Studio with this script. That record is not a live CI build.
+# Mac with this script. That record is not a live CI build.
 # Python's standard library handles JSON, hashing and file metadata on both hosts.
 set -eu
 exec python3 -I - "$0" "$@" <<'PY'
@@ -29,7 +29,7 @@ PIN = REPO / "tools/capsule-builder/builder-pin.json"
 SOURCE_LIST = REPO / "elastos/crates/elastos-server/src/build_cmd/source_digest.rs"
 APPLE_CHIP = ("darwin", "arm64")
 HOSTS = {APPLE_CHIP, ("darwin", "x86_64"), ("linux", "x86_64")}
-MADE_ON_MAC = "Made on a Mac Studio with elastos capsule build --hermetic. Not a live CI build."
+MADE_ON_MAC = "Local macOS sample from elastos capsule build --hermetic. Not a live CI build."
 REMAKE = """To make it again, on an Apple Silicon Mac with Docker or Podman and this commit checked out:
   scripts/cc2-remake-macos-receipt.sh
 Then commit tools/capsule-builder/macos-receipt.json."""
@@ -70,8 +70,8 @@ def load_other_half(path, inputs, host, commit):
     """Read the other system's receipt. Refuse it before any build if it cannot count.
 
     A receipt from an Intel Mac or from Linux must be the other live half of this same CI
-    run, built from exactly the same inputs. The Apple chip receipt is a record from a Mac
-    Studio: for it alone, newer build code is a warning here and stops a release."""
+    run, built from exactly the same inputs. The Apple chip receipt is a record from
+    another Mac: for it alone, newer build code is a warning here and stops a release."""
     receipt = json.loads(path.read_bytes())
     require(isinstance(receipt, dict), "the other half is not a receipt")
     other = receipt.get("host_os"), receipt.get("host_arch")
@@ -146,7 +146,7 @@ def compare(live, committed):
     for receipt in sorted((live, committed), key=lambda r: r["host_os"]):
         how = ("built by this job" if receipt is live else "built live by the other job of this CI run"
                if (receipt["host_os"], receipt["host_arch"]) != APPLE_CHIP
-               else "receipt from a Mac Studio, not a live build")
+               else "local macOS receipt, not a live build")
         print(f"CC-2: {receipt['host_os']} {receipt['host_arch']} ({how})\n"
               f"  bundle    {receipt['bundle_cid']}\n  component {receipt['component_sha256']}")
     recorded = (committed["host_os"], committed["host_arch"]) == APPLE_CHIP

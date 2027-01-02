@@ -9,16 +9,15 @@ falsifier that breaks the rule and sees that test fail. A rule with no failing f
 
 Items marked **(added)** come from the second viewer (`examples/docs-viewer`): the photo viewer did not need
 them, the documents viewer did. Why each was added is in `KIT-REPORT.md`, "What I had to change". Items
-marked **(review)** come from Codex's review of that viewer (#29): each is a rule the viewer first broke.
+marked **(review)** cover regressions found in the documents viewer.
 
 ## The four layers
 
-Rong's four layers are the frame for every pattern. Rong answered on 22 Oct 2026; this section follows that
-answer.
+Each pattern applies to one or more of these layers.
 
 | Layer | What it means for a capsule |
 |---|---|
-| **Own RTOS** | The capsule has its own runtime inside it: a Capsule Runtime that ElastOS provides, which runs the capsule's code and carries its own checks (pattern 7). Today that is the Wasmtime component the ElastOS Runtime runs and meters (fuel, epoch, slices), with no host OS, file, socket, clock or environment under it. Rong also named POSIX-compatible WASM inside the capsule as its RTOS, with Wasmer as a proof of concept: an **open engine question**, see below. |
+| **Own RTOS** | The capsule has its own runtime inside it: a Capsule Runtime that ElastOS provides, which runs the capsule's code and carries its own checks (pattern 7). Today that is the Wasmtime component the ElastOS Runtime runs and meters (fuel, epoch, slices), with no host OS, file, socket, clock or environment under it. Another option is POSIX-compatible WASM inside the capsule as its RTOS, with Wasmer as a proof of concept: an **open engine question**, see below. |
 | **Trap down** | Every act with authority leaves the capsule as a call down into the Runtime (`capabilities.request`, `providers.invoke`, `ui.present`, a routed read), and the Runtime decides. The capsule holds no authority of its own. |
 | **Component Model** | The boundary is typed: the capsule imports only the WIT interfaces it declares, and admission checks the imports. Nothing else can be linked. |
 | **Double-checking** | Neither side trusts the other's word. The Runtime checks every grant; the capsule checks every byte, answer and input it is given, and checks its own entitlement token (pattern 7); a bundle is re-hashed at every load. |
@@ -37,7 +36,7 @@ a token the local ElastOS signed would prove nothing to the vendor. The local El
 
 ### The clean design house
 
-Rong's "clean design house" is what this spike already has: the pinned container build (pattern 4) and
+The kit uses the pinned container build (pattern 4) and
 publisher signing (pattern 3). Anyone can rebuild the capsule from its source and get the same bytes, and the
 publisher's DID signs the CID of those bytes.
 
@@ -48,17 +47,17 @@ of the two checks the pattern serves.
 
 | Pattern | Own RTOS | Trap down | Component Model | Double-checking | Check |
 |---|---|---|---|---|---|
-| 1. Grant-only reads | yes: fixed fuel, no WASI | yes: every read is a granted `providers.invoke` | yes: `elastos:bus` imports only, checked at admission | yes: header, text, size and strict input checks | capability |
+| 1. Grant-only reads | yes: fixed fuel, no WASI | yes: every read is a granted `providers.invoke` | yes: admission checks imports against `wit_interfaces` | yes: header, text, size and strict input checks | capability |
 | 2. Render-only page | part: Home's sandbox and CSP, not the Runtime's meter | yes: one read route, by launch token | - (a web projection, not a component) | yes: the page checks the schema; Runtime checks the token | capability (the launch token is the Runtime's) |
-| 3. Signed bundle | - | part: Runtime admits by CID and policy | part: the manifest names the ABI and the WIT hash | yes: CID, signature and policy, re-hashed at every load | capability (admission); it also seals the issuer keys entitlement needs |
+| 3. Signed bundle | - | part: Runtime admits by CID and policy | part: the manifest names the ABI and each package digest | yes: CID, signature and policy, re-hashed at every load | capability (admission); it also seals the issuer keys entitlement needs |
 | 4. Reproducible build | - | - | - | yes: two machines, one hash | neither: the clean design house |
 | 5. Mutation tests | - | - | - | yes: every test is checked by a falsifier | neither: how every check is proven |
-| 6. Bus v2 slices and stop | yes: fuel slices, epoch, stop by close | yes: streamed `providers.invoke`, `ui.present` | yes: `elastos:bus/*@2.0.0` only | yes: credential checked against the pinned key | capability; its credential check is a first form of entitlement |
+| 6. Bus v2 slices and stop | yes: fuel slices, epoch, stop by close | yes: streamed `providers.invoke`, `ui.present` | yes: each imported package has its own version and digest | yes: credential checked against the pinned key | capability; its credential check is a first form of entitlement |
 | 7. Entitlement token check (**gap**) | yes: done by the Capsule Runtime inside the capsule | - (the capsule decides, nothing traps down) | - | yes: the capsule's own check | entitlement |
 
 ### Pattern 7 is a gap: the capsule checks its own entitlement token
 
-What Rong described:
+The proposed checks work as follows.
 - the token is in the user's wallet, outside the capsule;
 - it is signed by an issuer the capsule trusts: the vendor, a marketplace or a dKMS. Never by the local ElastOS;
 - the local ElastOS only carries the token to the capsule;
@@ -86,9 +85,9 @@ viewers in this spike are free first-party apps, so they need no entitlement tod
 
 ### Open engine question
 
-Rong said POSIX-compatible WASM runs inside the capsule as its RTOS, with Wasmer as a proof of concept. This
+One option runs POSIX-compatible WASM inside the capsule as its RTOS, with Wasmer as a proof of concept. This
 spike does not change engines: it stays on Wasmtime (36 in the Runtime, 48 in the Bus v2 proof). Whether the
-Capsule Runtime is a POSIX-compatible WASM layer, and on which engine, is open, and is for Rong and Anders.
+Capsule Runtime is a POSIX-compatible WASM layer, and on which engine, remains open.
 
 The seven patterns:
 
@@ -119,8 +118,8 @@ checks what it reads before it trusts it, and reads no more than it needs.
 
 **The core must:**
 
-- [ ] import only the `elastos:bus` interfaces it uses. No WASI, files, sockets, clock or environment
-      (`capsule.json` `bus_contract`, and the admission import check).
+- [ ] import only the interfaces it uses from packages named in `capsule.json` under `wit_interfaces`.
+      This reader uses no WASI, files, sockets, clock or environment directly.
 - [ ] bound its storage in `capsule.json` `permissions.storage` to the prefixes it needs, and no wider.
 - [ ] ask for a grant (`capabilities.request`) for each object, with exactly one action, before it reads or
       writes it. Never reuse one object's grant for another.
@@ -289,7 +288,9 @@ the toolchain from the current folder, not from `--manifest-path`.
 
 **The core must:**
 
-- [ ] import only `elastos:bus/*@2.0.0`, never v1 and v2 together.
+- [ ] name `elastos:core@0.1` in `wit_interfaces` in `capsule.json`. For this reader's `ui.present`, also
+      name `elastos:ui@0.2`. Give each package the SHA-256 of its own `wit/<name>-<version>/package.wit`.
+      Import only the interfaces the app uses. See [the package list](../../docs/CAPSULE_AUTHORING.md#the-interfaces-an-app-names).
 - [ ] stop when its events stream closes, and return. It must not depend on `stop-requested`.
 - [ ] **(added)** end the run on an authority failure (a refused grant, a denied read) with its reason; for
       content it cannot show, draw a frame that says so and go on.

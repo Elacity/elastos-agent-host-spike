@@ -20,7 +20,7 @@ use tokio::{net::TcpListener, sync, task::JoinHandle};
 
 #[derive(Clone)]
 pub struct DevHostConfig {
-    /// This computer's ElastOS. Its app worker runs the previewed app.
+    /// The folder of this computer's ElastOS, if installed.
     pub home: PathBuf,
     pub bundle_dir: PathBuf,
     pub signature_path: PathBuf,
@@ -64,6 +64,16 @@ fn component_digest(bundle: &CheckedBundle, cid: LabCid) -> anyhow::Result<Strin
     Ok(hex::encode(Sha256::digest(admitted.component)))
 }
 
+/// The page of this preview draws the small screen alone.
+fn shows_screen_of(bundle: &CheckedBundle) -> anyhow::Result<()> {
+    let manifest = bundle_admission::admit_bundle_manifest(bundle)?.manifest;
+    anyhow::ensure!(
+        !manifest.wit_interfaces.contains_key("elastos:ui@0.3"),
+        say!("cli.this_preview_draws_apps_with_elastos_ui_0_2")
+    );
+    Ok(())
+}
+
 // Windows refuses to remove read-only files. Reuse the staging walk (at most
 // 4,096 entries, no links) on this private slot, including on a failed start.
 #[cfg(any(windows, test))]
@@ -91,14 +101,13 @@ impl Drop for StagedFiles {
     }
 }
 
-/// The preview runs the app as Home does: in the installed worker, never in
-/// this program.
-fn preview_workers(home: &std::path::Path) -> ComponentProvider {
+/// The preview runs the app in a separate worker, as Home does.
+fn preview_workers(home: &std::path::Path, store: &std::path::Path) -> ComponentProvider {
     #[cfg(all(unix, not(test)))]
-    return crate::worker_load_home::preview_provider(home);
+    return crate::worker_load_home::preview_provider(home, store);
     #[cfg(any(not(unix), test))]
     {
-        let _ = home;
+        let _ = (home, store);
         #[cfg(test)]
         return ComponentProvider::new();
         #[cfg(not(test))]
@@ -241,10 +250,10 @@ impl DevHost {
         let dir = store.path();
         anyhow::ensure!(
             runtime::shared_home_bundle_and_trust_dir(dir) == dir,
-            "Start the preview outside the managed Home."
+            say!("cli.start_the_preview_outside_the_managed_home")
         );
         let storage = Arc::new(LocalFSProvider::new(dir.join("storage")).await?);
-        let provider = Arc::new(preview_workers(&config.home));
+        let provider = Arc::new(preview_workers(&config.home, dir));
         let ui = Some(provider.clone());
         let rt = runtime::Runtime::with_providers_and_component(storage, vec![], ui);
         let runtime = Arc::new(rt);
@@ -262,12 +271,14 @@ impl DevHost {
             slot: slot.clone(),
             signature: bundle_admission::bundle_signature_path(dir, &cid),
         };
-        let digest = component_digest(&stage_cmd::staged_bundle(&slot)?, cid)?;
+        let bundle = stage_cmd::staged_bundle(&slot)?;
+        shows_screen_of(&bundle)?;
+        let digest = component_digest(&bundle, cid)?;
         let empty = br#"{"external":{},"capsules":{},"profiles":{}}"#;
         std::fs::write(dir.join("components.json"), empty)?;
         let mut secret = [0; 32];
         getrandom::getrandom(&mut secret)
-            .map_err(|e| anyhow::anyhow!("Cannot create a preview token: {e}"))?;
+            .map_err(|e| anyhow::anyhow!(say!("cli.cannot_create_a_preview_token_e"), e = e))?;
         let (handle, accepted) = runtime
             .start_resident_by_bundle(dir, &staged.cid, Some(BridgePrincipal::for_ephemeral_dev()))
             .await?;
@@ -336,8 +347,8 @@ impl DevHost {
             if app.as_ref().is_none_or(|app| app.ended_at.is_some()) {
                 let cause = app.and_then(|app| app.cause);
                 anyhow::bail!(
-                    "The app ended before it showed a screen: {}",
-                    cause.as_deref().unwrap_or("no reason was given")
+                    say!("cli.the_app_ended_before_it_showed_a_screen_cause"),
+                    cause = cause.as_deref().unwrap_or("no reason was given")
                 );
             }
             if tokio::time::Instant::now() >= deadline {
@@ -385,8 +396,10 @@ impl DevHost {
 fn end_of(app: Option<runtime::RunningCapsuleInfo>) -> String {
     let words = app.as_ref().and_then(|app| app.last_words());
     match app.and_then(|app| app.cause).as_deref() {
-        None | Some(runtime::CAUSE_COMPLETED) => "The app ended.".into(),
-        Some(cause) => words.unwrap_or_else(|| format!("The app ended: {cause}")),
+        None | Some(runtime::CAUSE_COMPLETED) => say!("cli.the_app_ended").into(),
+        Some(cause) => {
+            words.unwrap_or_else(|| format!(say!("cli.the_app_ended_cause"), cause = cause))
+        }
     }
 }
 
@@ -404,17 +417,26 @@ async fn authorize(
         || !matches("origin", &url)
         || !matches("sec-fetch-site", "same-origin")
     {
-        return Err((Code::FORBIDDEN, "Open the preview at its local address."));
+        return Err((
+            Code::FORBIDDEN,
+            say!("cli.open_the_preview_at_its_local_address"),
+        ));
     }
     if req.method() == Method::POST {
         let valid =
             |v: &axum::http::HeaderValue| bool::from(v.as_bytes().ct_eq(p.token.as_bytes()));
         let mut tokens = h.get_all("x-elastos-dev-token").into_iter();
         if !tokens.next().is_some_and(valid) || tokens.next().is_some() {
-            return Err((Code::FORBIDDEN, "Reload the preview to get a valid token."));
+            return Err((
+                Code::FORBIDDEN,
+                say!("cli.reload_the_preview_to_get_a_valid_token"),
+            ));
         }
     }
-    let busy = (Code::TOO_MANY_REQUESTS, "The preview is busy. Try again.");
+    let busy = (
+        Code::TOO_MANY_REQUESTS,
+        say!("cli.the_preview_is_busy_try_again"),
+    );
     let _permit = p.requests.try_acquire().map_err(|_| busy)?;
     let mut res = next.run(req).await;
     res.headers_mut()
@@ -439,7 +461,12 @@ async fn frame(State(p): State<Session>) -> Result<impl axum::response::IntoResp
         Some(frame) => component::v2_frame_answer(&frame)
             .map_err(|reason| (Code::PAYLOAD_TOO_LARGE, reason))?,
     };
-    Ok(([("content-type", "application/json")], bytes))
+    // The page shows only a screen of the session that its banner names.
+    let headers = [
+        ("content-type", "application/json".to_string()),
+        ("x-elastos-dev-token", p.token.clone()),
+    ];
+    Ok((headers, bytes))
 }
 
 async fn input(
@@ -456,7 +483,7 @@ async fn input(
             .map_err(|_| (Code::BAD_REQUEST, "invalid button press JSON"))?),
     };
     if data["app"] != p.id {
-        return Err((Code::BAD_REQUEST, "Wrong preview app."));
+        return Err((Code::BAD_REQUEST, say!("cli.wrong_preview_app")));
     }
     let who = Some(BridgePrincipal::DEV_ID);
     let rev = data["revision"].as_u64().unwrap();
@@ -516,7 +543,7 @@ mod tests {
     fn a_new_preview_removes_only_stores_that_a_dead_preview_made() {
         let root = tempfile::tempdir().unwrap();
         let mut ended = std::process::Command::new("true").spawn().unwrap();
-        ended.wait().unwrap();
+        elastos_common::test_process::finish(&mut ended, None).unwrap();
         let folder = |name: &str, mark: Option<&str>| {
             let folder = root.path().join(name);
             fs::create_dir(&folder).unwrap();
@@ -675,6 +702,10 @@ mod tests {
         assert_eq!(meta["component_sha256"], hash);
         let token = meta["csrf_token"].as_str().unwrap();
         assert_eq!(token.len(), 64);
+        let screen = get("/api/dev/frame").body(Body::empty()).unwrap();
+        let screen = router.clone().oneshot(screen).await.unwrap();
+        assert_eq!(screen.headers()["content-type"], "application/json");
+        assert_eq!(screen.headers()["x-elastos-dev-token"], token);
         read(get(path).header("sec-fetch-site", "cross-site"), 403).await;
         read(get(path).header("origin", "null"), 403).await;
         let bad_hosts = "[::1]|LOCALHOST|LocalHost|localHosts|127.0.0.1:0?|127.0.0.1:0#||.|..";
@@ -737,27 +768,49 @@ mod tests {
         assert_eq!(ended.status, "stopped");
     }
 
-    /// The button of this app ends it with an error of its own, as `?` does on
-    /// a permission that nobody gave. The page and the terminal name the error.
-    #[tokio::test]
-    async fn an_app_that_ends_with_an_error_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut c = fixture(dir.path());
-        let app = include_str!("../../../tests/fixtures/components/v2-preview-app.wat")
+    /// The preview of an app that ends with an error of its own where it would
+    /// `show`, as `?` does on a permission that nobody gave.
+    async fn that_ends_at(show: &str, dir: &std::path::Path) -> DevHost {
+        let mut c = fixture(dir);
+        let app = include_str!("../../../tests/fixtures/components/v2-preview-app.wat");
+        assert_eq!(app.matches(show).count(), 1);
+        let ends = "i32.const 1 i32.const 0 i32.const 400 i32.const 14 call $done i32.const 0";
+        let app = app
             .replace("\"g\")", "\"g\") (data (i32.const 400) \"no camera here\")")
-            .replace(
-                "i32.const 6 i32.eq if i32.const 8 call $show",
-                "i32.const 6 i32.eq if i32.const 1 i32.const 0 i32.const 400 i32.const 14 \
-                 call $done i32.const 0",
-            );
+            .replace(show, ends);
         let app = wat::parse_str(app).unwrap();
         fs::write(c.bundle_dir.join("app.component.wasm"), app).unwrap();
         let cid = stage_cmd::bundle_cid(&c.bundle_dir).unwrap();
-        c.signature_path = dir.path().join("ends.sig.json");
+        c.signature_path = dir.join("ends.sig.json");
         fs::write(&c.signature_path, signed(&cid, &key(42))).unwrap();
-        let host = DevHost::prepare(c, dev_loader::verify_embedded_loader())
+        DevHost::prepare(c, dev_loader::verify_embedded_loader())
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// An app that fails before its first screen ends the preview at once. Its
+    /// maker reads why, and does not wait at an address that shows nothing.
+    #[tokio::test]
+    async fn an_app_that_fails_before_its_first_screen_ends_the_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = "call $new global.set $set i32.const 7 call $show";
+        let host = that_ends_at(first, dir.path()).await;
+        let shown = host.first_screen(Duration::from_secs(60)).await;
+        let why = shown.unwrap_err().to_string();
+        assert!(
+            why.starts_with("The app ended before it showed a screen: ")
+                && why.contains("no camera here"),
+            "{why}"
+        );
+        host.shutdown().await.unwrap();
+    }
+
+    /// The button of this app ends it with an error. The page and the terminal
+    /// name the error.
+    #[tokio::test]
+    async fn an_app_that_ends_with_an_error_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = that_ends_at("i32.const 8 call $show", dir.path()).await;
         let router = host.router();
         let addr = "127.0.0.1:0";
         let send = |r: Builder, b, s| fetch(&router, r.header("host", addr).body(b).unwrap(), s);

@@ -5,6 +5,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
 
+#[macro_use]
+mod words_en;
+#[macro_use]
+mod words;
+
 mod terminal;
 mod text;
 
@@ -29,9 +34,8 @@ thread_local! {
 const COMMAND_CONTRACT_JSON: &str = include_str!("commands.json");
 const TUI_TAB_ROW: u16 = 1;
 const DESCRIPTOR_AUTHORITY_COPY: &str = "descriptors are declared capabilities, not grants";
-const TUI_FOOTER_TEXT: &str =
-    " Keys: Up/Down select  Left/Right/Tab sections  Enter open  r refresh  q/Esc Desktop  ? help";
-const TUI_HELP_FOOTER_TEXT: &str = " Keys: ? close help  q/Esc Desktop  Left/Right/Tab sections";
+const TUI_FOOTER_TEXT: &str = say!("terminal.keys_up_down_select_left_right_tab_sections");
+const TUI_HELP_FOOTER_TEXT: &str = say!("terminal.keys_close_help_q_esc_desktop_left_right_tab");
 const PEOPLE_TARGET_ID: &str = "people";
 const INBOX_TARGET_ID: &str = "inbox";
 const INBOX_NOTIFICATION_HANDOFF_ACTION_PREFIX: &str = "inbox-review-notification:";
@@ -305,7 +309,7 @@ enum Tab {
 const DEFAULT_TABS: &[Tab] = &[Tab::Home, Tab::Inbox, Tab::People, Tab::Apps, Tab::System];
 /// On a Home whose release leaves out everything with other people.
 const TABS_ALONE: &[Tab] = &[Tab::Home, Tab::Inbox, Tab::Apps, Tab::System];
-const NO_PEOPLE_TEXT: &str = "This version of Home has no chats and no contacts.";
+const NO_PEOPLE_TEXT: &str = say!("terminal.this_version_of_home_has_no_chats_and_no");
 const HOME_ACTION_IDS: &[&str] = &["room-approve", "room-deny", "room-revoke-all"];
 
 #[derive(Debug, Clone)]

@@ -1,5 +1,6 @@
+import "./words.js";
 export const MAX_RECOVERY_KIT_FILE_BYTES = 32 * 1024 * 1024;
-export const RECOVERY_KIT_SIZE_MESSAGE = `This Recovery Kit exceeds the ${MAX_RECOVERY_KIT_FILE_BYTES / (1024 * 1024)} MiB limit after formatting is removed. Keep the original file. On the destination Home computer, run elastos recovery-kit stage --file <path> with its path, then choose the reference file the command creates.`;
+export const RECOVERY_KIT_SIZE_MESSAGE = `${say("home.this_recovery_kit_exceeds_the_max_recovery", { max_recovery_kit_file_bytes: MAX_RECOVERY_KIT_FILE_BYTES / (1024 * 1024) })} <path> ${say("home.with_its_path_then_choose_the_reference_file")}`;
 export const LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA = "elastos.full-recovery-bundle.local-reference/v1";
 
 export function recoveryKitKind(kit) {
@@ -18,10 +19,10 @@ export function recoveryKitKind(kit) {
 }
 
 // A kit of a later version is a kit: the file is right and this Home is too old for it.
-export const LATER_RECOVERY_KIT_MESSAGE = "A later version of Home made this Recovery Kit. Update Home first, then choose the kit again.";
+export const LATER_RECOVERY_KIT_MESSAGE = say("home.a_later_version_of_home_made_this_recovery");
 const isLaterKit = (kit) => /^elastos\.full-recovery-bundle(\.package|\.local-reference)?\/v([2-9]|[1-9]\d+)$/.test(kit?.schema);
 
-const INVALID_KIT = "Choose a valid full Recovery Kit JSON file.";
+const INVALID_KIT = say("home.choose_a_valid_full_recovery_kit_json_file");
 
 export async function readRecoveryKitFile(file) {
   try {

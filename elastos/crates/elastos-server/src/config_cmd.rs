@@ -2,6 +2,9 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
+use elastos_server::config_file::{NumberKeeper, COMMAND_SET, COMMAND_SET_FOLDER, NUMBERS_KEY};
+use elastos_server::owned_copies;
+use elastos_server::paid_apps::PAID_APPS_CONFIG_KEY;
 use elastos_server::protected_content_runtime::ENABLED_CONFIG_KEY;
 use elastos_server::sources::default_data_dir;
 
@@ -14,13 +17,18 @@ pub fn run_config(cmd: crate::ConfigCommand) -> anyhow::Result<()> {
                 let contents = std::fs::read_to_string(&config_path)?;
                 print!("{}", render_config_show(&config_path, &contents));
             } else {
-                println!("No config file found. Run `elastos serve` to create one at:");
+                tell!("cli.no_config_file_found_run_elastos_serve_to");
                 println!("  {}", config_path.display());
+                print!("{}", absent_protected_content_note(""));
             }
         }
         crate::ConfigCommand::Set { key, value } => {
             set_config(&data_dir, &key, &value)?;
-            println!("Set {} in {}", key, config_path.display());
+            tell!(
+                "cli.set_key_in_config_path",
+                key = key,
+                config_path = config_path.display()
+            );
         }
     }
     Ok(())
@@ -38,11 +46,14 @@ fn set_config(data_dir: &Path, key: &str, value: &str) -> anyhow::Result<()> {
 #[derive(Clone, Copy)]
 enum Takes {
     Switch,
+    SwitchOrFolder,
+    Folder,
     Number,
     Text,
     Address,
     Hosts,
     Proxy,
+    Numbers,
 }
 
 /// Every setting that Home reads and this command can write. A name that is not
@@ -51,6 +62,24 @@ const SETTINGS: &[(&str, Takes)] = &[
     ("developer_mode", Takes::Switch),
     ("dev_mode", Takes::Switch),
     (ENABLED_CONFIG_KEY, Takes::Switch),
+    (COMMAND_SET, Takes::Switch),
+    (COMMAND_SET_FOLDER, Takes::Folder),
+    (owned_copies::ENABLED_CONFIG_KEY, Takes::Switch),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    (elastos_server::paid_witness::SWITCH, Takes::Switch),
+    (elastos_server::c_apps::SWITCH, Takes::Switch),
+    (elastos_server::lasting::ENABLED_CONFIG_KEY, Takes::Switch),
+    #[cfg(unix)]
+    (elastos_server::person_move::SWITCH, Takes::Switch),
+    (NUMBERS_KEY, Takes::Numbers),
+    (elastos_server::household::SWITCH, Takes::Switch),
+    ("same_computer_pipe", Takes::SwitchOrFolder),
+    (elastos_server::sealed::SWITCH, Takes::Switch),
+    (elastos_server::abilities::ENABLED_CONFIG_KEY, Takes::Switch),
+    (elastos_server::connection_lines::SWITCH, Takes::Switch),
+    (elastos_server::built_webspaces::SWITCH, Takes::Switch),
+    ("wake_when_asked", Takes::Switch),
+    (PAID_APPS_CONFIG_KEY, Takes::Switch),
     ("public_metadata", Takes::Switch),
     ("protected_content_remote_dash_sealing", Takes::Switch),
     ("protected_content_remote_object_sealing", Takes::Switch),
@@ -80,10 +109,13 @@ impl Takes {
     fn words(self) -> &'static str {
         match self {
             Self::Switch => "true or false",
+            Self::SwitchOrFolder => "true, false or the full path of a folder",
+            Self::Folder => "the full path of a folder",
             Self::Number => "a whole number",
             Self::Text => "text",
             Self::Address => "an address with a port, for example 0.0.0.0:4433",
             Self::Hosts => "a JSON array of authorities, for example [\"home.example.com\"]",
+            Self::Numbers => "off, here, connection or the device ID of a Home",
             Self::Proxy => "the IP address of the proxy, or an empty text for none",
         }
     }
@@ -91,11 +123,14 @@ impl Takes {
 
 fn unknown_setting(key: &str) -> anyhow::Error {
     use std::fmt::Write as _;
-    let mut text = format!("Home has no setting '{key}', so nothing was changed. It has:");
+    let mut text = format!(
+        say!("cli.home_has_no_setting_key_so_nothing_was"),
+        key = key
+    );
     for (name, takes) in SETTINGS {
         let _ = write!(text, "\n  {name}: {}", takes.words());
     }
-    text.push_str("\nA list such as trusted_keys is changed in config.toml itself. `elastos config show` names the file.");
+    text.push_str(say!("cli.a_list_such_as_trusted_keys_is_changed_in"));
     anyhow::anyhow!(text)
 }
 
@@ -107,12 +142,25 @@ fn updated_config(contents: &str, key: &str, value: &str) -> anyhow::Result<Stri
     let requires = || format!("{key} requires {}", takes.words());
     let toml_val = match takes {
         Takes::Switch => toml::Value::Boolean(value.parse().with_context(requires)?),
+        Takes::SwitchOrFolder => match value.parse() {
+            Ok(on) => toml::Value::Boolean(on),
+            Err(_) if Path::new(value).is_absolute() => toml::Value::String(value.into()),
+            Err(error) => return Err(error).with_context(requires),
+        },
+        Takes::Folder => {
+            anyhow::ensure!(Path::new(value).is_absolute(), requires());
+            toml::Value::String(value.into())
+        }
         Takes::Number => toml::Value::Integer(value.parse::<u32>().with_context(requires)?.into()),
         Takes::Text => toml::Value::String(value.to_string()),
         Takes::Address => {
             value
                 .parse::<std::net::SocketAddr>()
                 .with_context(requires)?;
+            toml::Value::String(value.to_string())
+        }
+        Takes::Numbers => {
+            NumberKeeper::read(value)?;
             toml::Value::String(value.to_string())
         }
         Takes::Proxy => {
@@ -144,7 +192,7 @@ fn updated_config(contents: &str, key: &str, value: &str) -> anyhow::Result<Stri
     };
     let mut table: toml::Table = contents
         .parse()
-        .context("Invalid config.toml; existing settings preserved")?;
+        .context(say!("cli.invalid_config_toml_existing_settings"))?;
     table.insert(key.to_string(), toml_val);
     Ok(toml::to_string_pretty(&table)?)
 }
@@ -159,7 +207,19 @@ fn render_config_show(path: &Path, contents: &str) -> String {
             out.push('\n');
         }
     }
+    out.push_str(&absent_protected_content_note(contents));
     out
+}
+
+/// What an absent `protected_content` setting does.
+fn absent_protected_content_note(contents: &str) -> String {
+    match contents.parse::<toml::Table>() {
+        Ok(table) if !table.contains_key(ENABLED_CONFIG_KEY) => format!(
+            "# {}\n",
+            said!("cli.an_absent_protected_content_stays_on_for_a_home")
+        ),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -230,11 +290,92 @@ mod tests {
     }
 
     #[test]
-    fn the_exported_host_key_requires_a_boolean() {
-        assert!(super::updated_config("", super::ENABLED_CONFIG_KEY, "yes").is_err());
-        let updated = super::updated_config("", super::ENABLED_CONFIG_KEY, "true").unwrap();
+    fn the_switch_of_the_command_set_requires_a_boolean() {
+        assert!(super::updated_config("", super::COMMAND_SET, "yes").is_err());
+        let updated = super::updated_config("", super::COMMAND_SET, "true").unwrap();
         let table: toml::Table = updated.parse().unwrap();
-        assert_eq!(table[super::ENABLED_CONFIG_KEY].as_bool(), Some(true));
+        assert_eq!(table[super::COMMAND_SET].as_bool(), Some(true));
+        // Where the example of the command set lets its two Homes meet.
+        let key = super::COMMAND_SET_FOLDER;
+        for invalid in ["true", "between", ""] {
+            assert!(super::updated_config("", key, invalid).is_err());
+        }
+        let updated = super::updated_config("", key, "/tmp/between").unwrap();
+        let table: toml::Table = updated.parse().unwrap();
+        assert_eq!(table[key].as_str(), Some("/tmp/between"));
+    }
+
+    #[test]
+    fn the_switch_for_apps_in_c_requires_a_boolean() {
+        let key = elastos_server::c_apps::SWITCH;
+        for invalid in ["yes", "1", "True", ""] {
+            assert!(super::updated_config("", key, invalid).is_err());
+        }
+        let updated = super::updated_config("dev_mode = true\n", key, "true").unwrap();
+        let table: toml::Table = updated.parse().unwrap();
+        assert_eq!(table[key].as_bool(), Some(true));
+        assert_eq!(table["dev_mode"].as_bool(), Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_switch_for_moves_is_on_or_off() {
+        let switch = elastos_server::person_move::SWITCH;
+        for wrong in ["yes", "1", ""] {
+            assert!(super::updated_config("", switch, wrong).is_err(), "{wrong}");
+        }
+        let on: toml::Table = super::updated_config("", switch, "true")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(on[switch].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn the_household_switch_requires_a_boolean() {
+        let switch = elastos_server::household::SWITCH;
+        assert!(super::updated_config("", switch, "yes").is_err());
+        let updated = super::updated_config("", switch, "true").unwrap();
+        let table: toml::Table = updated.parse().unwrap();
+        assert_eq!(table[switch].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn the_exported_host_key_requires_a_boolean() {
+        for key in [
+            super::ENABLED_CONFIG_KEY,
+            elastos_server::abilities::ENABLED_CONFIG_KEY,
+        ] {
+            assert!(super::updated_config("", key, "yes").is_err());
+            let updated = super::updated_config("", key, "true").unwrap();
+            let table: toml::Table = updated.parse().unwrap();
+            assert_eq!(table[key].as_bool(), Some(true));
+        }
+    }
+
+    /// "off" would be stored as a word, and Home reads any word as a yes.
+    /// Falsifier: leave the switch out of the list of yes-or-no settings.
+    #[test]
+    fn the_sealing_switch_is_turned_off_by_the_word_that_turns_it_off() {
+        let switch = elastos_server::sealed::SWITCH;
+        let home = tempfile::tempdir().unwrap();
+        for (word, on) in [("true", true), ("false", false)] {
+            super::set_config(home.path(), switch, word).unwrap();
+            assert_eq!(elastos_server::sealed::is_on(home.path()), on);
+        }
+        for word in ["off", "no", "0", ""] {
+            assert!(super::set_config(home.path(), switch, word).is_err());
+        }
+        assert!(!elastos_server::sealed::is_on(home.path()));
+    }
+
+    #[test]
+    fn the_switch_for_owned_copies_requires_a_boolean() {
+        let key = super::owned_copies::ENABLED_CONFIG_KEY;
+        assert!(super::updated_config("", key, "on").is_err());
+        let updated = super::updated_config("", key, "true").unwrap();
+        let table: toml::Table = updated.parse().unwrap();
+        assert_eq!(table[key].as_bool(), Some(true));
     }
 
     #[test]
@@ -284,6 +425,20 @@ mod tests {
         assert!(super::updated_config("", "gateway_allowed_hosts", &too_many).is_err());
     }
 
+    /// Falsifier: save the value without `NumberKeeper::read`.
+    #[test]
+    fn the_switch_for_numbers_takes_only_what_home_can_read() {
+        let home = elastos_identity::derive_did(&[7; 32]).1;
+        for value in ["off", "here", "connection", home.as_str()] {
+            let updated = super::updated_config("", super::NUMBERS_KEY, value).unwrap();
+            let table: toml::Table = updated.parse().unwrap();
+            assert_eq!(table[super::NUMBERS_KEY].as_str(), Some(value));
+        }
+        for value in ["", "on", "true", "1", "Here", "did:key:z6Mk"] {
+            assert!(super::updated_config("", super::NUMBERS_KEY, value).is_err());
+        }
+    }
+
     #[test]
     fn a_trusted_proxy_is_one_address_or_nothing() {
         for value in ["127.0.0.1", "2001:db8::1", ""] {
@@ -326,6 +481,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_pipe_on_this_computer_is_switched_by_true_false_or_a_folder() {
+        for (value, saved) in [
+            ("true", toml::Value::Boolean(true)),
+            ("false", toml::Value::Boolean(false)),
+            ("/some/folder", toml::Value::String("/some/folder".into())),
+        ] {
+            let updated = super::updated_config("dev_mode = true", "same_computer_pipe", value);
+            let table: toml::Table = updated.unwrap().parse().unwrap();
+            assert_eq!(table["same_computer_pipe"], saved);
+            assert_eq!(table["dev_mode"].as_bool(), Some(true));
+        }
+        for wrong in ["yes", "1", "", "some/folder", "~/pipes"] {
+            assert!(super::updated_config("", "same_computer_pipe", wrong).is_err());
+        }
+    }
+
     use std::path::Path;
 
     use super::render_config_show;
@@ -344,5 +516,18 @@ mod tests {
         assert!(rendered.contains("dev_mode = true"));
         assert!(!rendered.contains("(empty config file)"));
         assert!(rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn render_config_show_says_what_an_absent_protected_content_setting_does() {
+        let path = Path::new("/tmp/config.toml");
+        let said = "protected_content stays on for a Home that already holds";
+        for absent in ["", "dev_mode = true\n"] {
+            let rendered = render_config_show(path, absent);
+            let line = rendered.lines().last().unwrap();
+            assert!(line.starts_with("# ") && line.contains(said), "{rendered}");
+        }
+        let set = render_config_show(path, "protected_content = false\n");
+        assert!(!set.contains(said), "{set}");
     }
 }

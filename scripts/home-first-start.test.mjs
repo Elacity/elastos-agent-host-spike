@@ -50,36 +50,121 @@ test("The first start of a Home", { timeout: 180_000 }, async (t) => {
     assert.equal(await sheetOf(page).isVisible(), false);
   });
 
-  // The passphrase that is set is the one that somebody wrote down in the first window.
-  for (const open of [true, false]) {
-    await t.test(`a second window says that the passphrase is set, with Home ${open ? "open" : "locked"}`, async (t) => {
-      const { home, page, address, context, errors } = await openDoor(t, browser);
+  // The passphrase that is set is the one that somebody wrote down in the first window. What was written down in the
+  // second opens nothing, so the second says that until its person goes on, whatever Home does meanwhile.
+  for (const way of ["open", "open, and locked later", "locked", "locked, and opened in the first window"]) {
+    await t.test(`a second window says that the passphrase is set, with Home ${way}`, async (t) => {
+      const { home, page, address, context, errors } = await openDoor(t, browser), open = way.startsWith("open");
       await begin(page);
       const first = await writtenDown(page);
       const second = await context.newPage();
-      second.setDefaultTimeout(10_000);
+      second.setDefaultTimeout(way.includes("first window") ? 25_000 : 10_000);
       await second.goto(address);
       const other = await writtenDown(second);
       assert.notEqual(other.phrase, first.phrase);
       // The first window is a moment earlier. A second window that has looked before its press shows the lock instead.
       const press = gate(home, "POST /api/auth/home/wrap-keys");
+      const anew = open ? null : second.waitForEvent("domcontentloaded");
+      // Before a locked Home the page goes at once. It does not wait for its next look at Home.
+      let stays = !open;
+      second.once("framenavigated", () => { stays = false; });
+      await second.route("**/api/apps/home/summary", (route) => stays ? route.abort() : route.fallback());
       await other.save();
       await press.reached;
       Object.assign(home, { kek: "passphrase-argon2id", phrase: first.phrase, locked: !open });
       home.refuse["POST /api/auth/home/wrap-keys"] = [422, "This Home has no plaintext recovery key to wrap"];
       press.open();
+      await anew;
       const dialog = second.locator("#home-keys");
-      await dialog.getByRole("status").getByText("Another window has set the passphrase of this Home. That one counts, not this one.", { exact: true }).waitFor();
+      const said = dialog.getByRole("status").getByText("Another window has set the passphrase of this Home. That one counts, not this one.", { exact: true });
+      await said.waitFor();
       assert.equal(await dialog.getByRole("button", { name: "Lock Home", exact: true }).count(), 0);
+      // The page looks at Home again, and loads again. Behind a locked Home stands no desktop.
+      for (const again of [() => second.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))), ...(open ? [] : [() => second.reload()])]) {
+        await again();
+        await second.waitForTimeout(1_000);
+        await said.waitFor();
+        if (!open) assert.equal(await second.locator("#desktop").count(), 0);
+      }
+      if (way.endsWith("later")) {
+        const locked = second.waitForEvent("domcontentloaded");
+        home.locked = true;
+        await second.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await locked;
+        await said.waitFor();
+        assert.equal(await second.locator("#desktop").count(), 0);
+      }
+      const unlock = dialog.getByRole("button", { name: "Unlock Home", exact: true }), go = dialog.getByRole("button", { name: "Open Home", exact: true });
+      if (way.includes("first window")) {
+        home.locked = false;
+        await go.waitFor();
+        await said.waitFor();
+      }
       const loaded = second.waitForEvent("domcontentloaded");
-      if (open) {
-        await dialog.getByRole("button", { name: "Open Home", exact: true }).press("Enter");
-      } else {
+      if (way === "locked" || way.endsWith("later")) {
         await dialog.locator("#keys-phrase").fill(first.phrase);
-        await dialog.getByRole("button", { name: "Unlock Home", exact: true }).click();
+        await unlock.click();
+      } else {
+        await go.press("Enter");
       }
       await loaded;
-      await second.frameLocator("#active-shell-frame").locator('body[data-home-status="ready"]').waitFor();
+      await second.locator('body[data-home-status="ready"] #desktop').waitFor();
+      assert.equal(home.locked, false);
+      // Once the person has gone on, nothing says it again.
+      await second.reload();
+      await second.locator('body[data-home-status="ready"] #desktop').waitFor();
+      await second.waitForTimeout(1_000);
+      assert.equal(await dialog.isVisible(), false);
+      assert.deepEqual(errors, []);
+    });
+  }
+
+  await t.test("a browser that keeps nothing with its page still goes on", async (t) => {
+    const { home, page, errors } = await openDoor(t, browser);
+    await page.evaluate(() => { history.replaceState = () => { throw new DOMException("refused", "SecurityError"); }; });
+    await begin(page);
+    const first = await writtenDown(page);
+    home.refuse["POST /api/auth/home/wrap-keys"] = [422, "This Home has no plaintext recovery key to wrap"];
+    Object.assign(home, { kek: "passphrase-argon2id", phrase: first.phrase });
+    await first.save();
+    const dialog = page.locator("#home-keys");
+    await dialog.getByRole("status").getByText("Another window has set the passphrase of this Home. That one counts, not this one.", { exact: true }).waitFor();
+    const loaded = page.waitForEvent("domcontentloaded");
+    await dialog.getByRole("button", { name: "Open Home", exact: true }).click();
+    await loaded;
+    await page.locator('body[data-home-status="ready"] #desktop').waitFor();
+    assert.deepEqual(errors, []);
+  });
+
+  // Both stay on their sheet: nobody else says the sentence for them, and a lock that comes later waits for the answer.
+  for (const who of ["a recovery", "a page that keeps nothing"]) for (const locked of [true, false]) {
+    await t.test(`${who} that came second hears which passphrase counts, and waits, with Home ${locked ? "locked" : "open"}`, async (t) => {
+      const { home, page, errors } = await openDoor(t, browser);
+      await page.evaluate(async (recovers) => {
+        if (!recovers) history.replaceState = () => { throw new DOMException("refused", "SecurityError"); };
+        const { setHomeAuthorityToken } = await import("./shell-core.js?v=home-wallpaper-20261030b"), keys = await import("./home-keys.js");
+        setHomeAuthorityToken("home-1");
+        window.way = "waits";
+        window.holds = keys.homeKeysChanging;
+        const on = () => { window.way = "goes on"; }, off = (error) => { window.way = error?.message || "closed"; };
+        if (recovers) keys.openHomeKeysForRecovery("admin").then(on, off);
+        else keys.manageHomeKeys(on, off, { role: "admin" });
+      }, who === "a recovery");
+      const sheet = sheetOf(page);
+      await sheet.waitFor();
+      await sheet.getByLabel("Written down? Type the last word").fill((await sheet.locator("#keys-ready").innerText()).split("-").at(-1));
+      Object.assign(home, { kek: "passphrase-argon2id", phrase: "seven maple lanterns", locked });
+      home.refuse["POST /api/auth/home/wrap-keys"] = [422, "This Home has no plaintext recovery key to wrap"];
+      await sheet.getByRole("button", { name: "Set passphrase", exact: true }).click();
+      const dialog = page.locator("#home-keys");
+      await dialog.getByRole("status").getByText("Another window has set the passphrase of this Home. That one counts, not this one.", { exact: true }).waitFor();
+      const go = dialog.getByRole("button", { name: locked ? "Unlock Home" : "Open Home", exact: true });
+      await go.waitFor();
+      assert.deepEqual(await page.evaluate(() => [window.way, window.holds(), history.state?.second || ""]), ["waits", !locked, ""]);
+      if (locked) await dialog.locator("#keys-phrase").fill("seven maple lanterns");
+      await go.click();
+      await page.waitForFunction(() => window.way !== "waits");
+      assert.equal(await page.evaluate(() => window.way), "goes on");
       assert.equal(home.locked, false);
       assert.deepEqual(errors, []);
     });
@@ -124,7 +209,7 @@ test("The first start of a Home", { timeout: 180_000 }, async (t) => {
     await page.clock.runFor(11 * 60_000);
     assert.equal(await status.innerText(), "Creating passkey");
     making.open();
-    await page.frameLocator("#active-shell-frame").locator('body[data-home-status="ready"]').waitFor();
+    await page.locator('body[data-home-status="ready"] #desktop').waitFor();
     assert.deepEqual(home.asked.at(-1), ["import", kit]);
   });
 });

@@ -381,16 +381,17 @@ impl RequestHandler {
         });
 
         // Grant the capability
-        let token = self.capability_manager.grant(
+        match self.capability_manager.issue(
             capsule_id,
             ResourceId::new(resource),
             action,
             internal_constraints,
             expiry,
-        );
-
-        RuntimeResponse::CapabilityGranted {
-            token_id: token.id.to_string(),
+        ) {
+            Ok(token) => RuntimeResponse::CapabilityGranted {
+                token_id: token.id.to_string(),
+            },
+            Err(_) => RuntimeResponse::error("not_signed", "nobody could sign the capability"),
         }
     }
 

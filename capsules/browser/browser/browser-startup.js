@@ -1,10 +1,11 @@
 // Startup reads live window state across asynchronous permission and ownership checks.
+import "./words.js";
 export function startBrowser(state) {
   const requestedStartupUrl = state.params.get("url");
   const initialUrl = requestedStartupUrl || state.DEFAULT_URL;
   state.addressInput.value = initialUrl;
   state.setLoading(true);
-  state.showStatus("Browser is checking its Engine. Wait, or reopen Browser from Home to retry.", { sticky: true });
+  state.showStatus(say("browser.browser_is_checking_its_engine_wait_or_reopen"), { sticky: true });
   return state.checkBrowserInternet(initialUrl)
     .finally(() => {
       if (state.browserInternetPollingActive) state.watchInternetPermission();
@@ -18,7 +19,7 @@ export function startBrowser(state) {
       if (!state.browserInternetPollingActive || state.homeWindowCloseInFlight || state.homeWindowTerminalCloseConfirmed) return;
       if (!state.internetContinuationUrl && !state.explicitBrowserOpen) {
         state.setLoading(false);
-        state.showStatus("Type a website address to open it.");
+        state.showStatus(say("browser.type_a_website_address_to_open_it"));
         return;
       }
       const url = state.internetContinuationUrl || initialUrl;

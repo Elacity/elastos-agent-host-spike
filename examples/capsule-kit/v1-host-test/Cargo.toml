@@ -5,10 +5,12 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# The host-test harness shared by the Bus v1 component capsules of the capsule
+# The host-test harness shared by the core component capsules of the capsule
 # kit (item A2). A dev-dependency of each capsule's host-test; tests only.
 
 [dependencies]
+base64 = "0.22.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 elastos-common = { path = "../../../elastos/crates/elastos-common" }
 elastos-compute = { path = "../../../elastos/crates/elastos-compute" }
 # The Runtime's own component admission check and import table (kit item A2):
@@ -23,6 +25,7 @@ wasmtime = { version = "=48.0.12", default-features = false, features = [
     "runtime",
     "cranelift",
     "component-model",
+    "component-model-async",
     "std",
 ] }
 
@@ -32,5 +35,6 @@ wasmtime = { version = "=48.0.12", default-features = false, features = [
 # The Runtime's vendored and patched Carrier crates (elastos/Cargo.toml [patch.crates-io]):
 # this harness links elastos-server, so it must build the same iroh-relay and iroh-gossip.
 [patch.crates-io]
+iroh-base = { path = "../../../elastos/vendor/iroh-base" }
 iroh-relay = { path = "../../../elastos/vendor/iroh-relay" }
 iroh-gossip = { path = "../../../elastos/vendor/iroh-gossip" }

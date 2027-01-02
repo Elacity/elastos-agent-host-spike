@@ -54,6 +54,11 @@ sys.modules[timeout_spec.name] = timeouts
 timeout_spec.loader.exec_module(timeouts)
 
 
+glibc_spec = importlib.util.spec_from_file_location("glibc_programs", Path(__file__).with_name("verify-glibc-runtime-test.py"))
+glibc_programs = importlib.util.module_from_spec(glibc_spec)
+glibc_spec.loader.exec_module(glibc_programs)
+
+
 def binary(platform):
     data = bytearray(64)
     if platform.endswith("-linux"):
@@ -514,6 +519,124 @@ class PlatformInputTest(unittest.TestCase):
                 self.assertEqual(list(args.root.iterdir()), [])
                 args.root.rmdir()
                 self.write_json(inputs.SOURCE_ROOT / "components.json", self.template)
+
+    # The second Linux Runtime, which can load a connection module.
+    GLIBC_SOURCE = {"commit": "a" * 40, "tree": "b" * 40, "clean": True, "lockfiles": {"elastos/Cargo.lock": "c" * 64}}
+
+    def glibc_runtime(self, platform="x86_64-linux", version="0.7.1", program=None, name="glibc"):
+        folder = self.root / name
+        folder.mkdir()
+        path = folder / f"elastos-{platform}-glibc"
+        path.write_bytes(glibc_programs.glibc_program(platform) if program is None else program)
+        path.chmod(0o755)
+        args = SimpleNamespace(root=folder, platform=platform, version=version,
+                               source_commit="a" * 40, source_tree="b" * 40)
+        with patch.object(inputs, "source_identity", return_value=self.GLIBC_SOURCE), \
+                patch.object(inputs, "run", return_value="one toolchain"):
+            inputs.record_glibc_runtime(args)
+        return folder
+
+    def stage_glibc(self, folder, root, platform="x86_64-linux", version="0.7.1", tools="one toolchain", source=None):
+        args = SimpleNamespace(input=folder, root=root, platform=platform, version=version,
+                               source_commit="a" * 40, source_tree="b" * 40)
+        with patch.object(inputs, "source_identity", return_value=source or self.GLIBC_SOURCE), \
+                patch.object(inputs, "run", return_value=tools):
+            inputs.stage_glibc_runtime(args)
+
+    def test_the_second_linux_runtime_travels_from_its_build_to_the_signed_platform(self):
+        platform = "x86_64-linux"
+        name = f"elastos-{platform}-glibc"
+        root = self.bundles[platform]
+        folder = self.glibc_runtime(platform)
+        self.stage_glibc(folder, root)
+        self.assertEqual((root / "artifacts" / name).read_bytes(), (folder / name).read_bytes())
+        self.refresh(root)
+        self.assertIn("artifacts/" + name, inputs.verify(root)["files"])
+        fixture = self.signing_fixture(platform)
+        manifest = self.prepare_signing_fixture(fixture)
+        described = manifest["release"]["platforms"][platform]
+        self.assertEqual(set(described), {"binary", "components", "glibc"})
+        self.assertEqual(described["glibc"], {"min_version": "2.34", "binary": manifest["files"][name]})
+        self.assertEqual(described["binary"], manifest["files"][f"elastos-{platform}"])
+        self.assertEqual((fixture.output / name).read_bytes(), (folder / name).read_bytes())
+        # A changed copy is caught again after staging.
+        staged = fixture.stage / "artifacts" / name
+        staged.write_bytes(binary(platform))
+        with self.assertRaisesRegex(ValueError, "differs from admitted bytes"):
+            inputs.verify_staged_inputs(fixture.stage, allow_generated=True, preview_platform=platform)
+
+    def test_the_second_runtime_must_belong_to_this_release_input(self):
+        root = self.bundles["x86_64-linux"]
+        folder = self.glibc_runtime()
+        receipt_path = folder / inputs.GLIBC_RECEIPT
+        receipt = json.loads(receipt_path.read_text())
+        name = "elastos-x86_64-linux-glibc"
+        for key, value in (("schema", "other"), ("version", "0.7.2"), ("platform", "aarch64-linux"),
+                           ("target", "x86_64-unknown-linux-musl"), ("linked_glibc", "2.36"),
+                           ("carrier_relay", {"origin": "https://other.fixture/", "spki_sha256": ["ab" * 32]}),
+                           ("source", {**self.GLIBC_SOURCE, "commit": "d" * 40}),
+                           ("tools", {"rustc": "another", "cargo": "one toolchain"})):
+            with self.subTest(key=key):
+                self.write_json(receipt_path, {**receipt, key: value})
+                with self.assertRaisesRegex(ValueError, f"differs from this release input: {key}"):
+                    self.stage_glibc(folder, root)
+                self.assertFalse((root / "artifacts" / name).exists())
+        self.write_json(receipt_path, receipt)
+        with self.assertRaisesRegex(ValueError, "tools"):
+            self.stage_glibc(folder, root, tools="a newer toolchain")
+        with self.assertRaisesRegex(ValueError, "source"):
+            self.stage_glibc(folder, root, source={**self.GLIBC_SOURCE, "tree": "e" * 40})
+        (folder / "extra").write_text("unlisted")
+        with self.assertRaisesRegex(ValueError, "needs exactly"):
+            self.stage_glibc(folder, root)
+        (folder / "extra").unlink()
+        (folder / name).write_bytes(glibc_programs.glibc_program(trailer=b"changed"))
+        with self.assertRaisesRegex(ValueError, "differs from its receipt"):
+            self.stage_glibc(folder, root)
+
+    def test_a_release_input_holds_only_the_right_kind_of_second_runtime(self):
+        for platform, program, reason in (
+                ("x86_64-linux", binary("x86_64-linux"), "elastos-x86_64-linux-glibc"),
+                ("x86_64-linux", glibc_programs.glibc_program(versions=("GLIBC_2.38",)), "requires GLIBC_2.38"),
+                ("x86_64-linux", glibc_programs.glibc_program(symbols=()), "never asks for dlopen"),
+                ("x86_64-linux", glibc_programs.glibc_program("aarch64-linux"), "expected executable for x86_64-linux"),
+                ("aarch64-darwin", binary("aarch64-darwin"), "artifact inventory mismatch")):
+            with self.subTest(platform=platform, reason=reason):
+                path = self.bundles[platform] / "artifacts" / f"elastos-{platform}-glibc"
+                path.write_bytes(program)
+                path.chmod(0o755)
+                self.refresh(self.bundles[platform])
+                with self.assertRaisesRegex(ValueError, reason):
+                    inputs.verify(self.bundles[platform])
+                path.unlink()
+                self.refresh(self.bundles[platform])
+        with self.assertRaisesRegex(ValueError, "requires GLIBC_2.38"):
+            self.glibc_runtime(program=glibc_programs.glibc_program(versions=("GLIBC_2.38",)))
+
+    def test_reused_support_takes_neither_runtime_of_the_older_version(self):
+        platform = "x86_64-linux"
+        root = self.bundles[platform]
+        self.stage_glibc(self.glibc_runtime(), root)
+        self.refresh(root)
+        args = self.reuse_fixture(platform=platform)
+        args.input = root.resolve()
+        inputs.copy_support(args)
+        self.assertEqual({path.name for path in (args.root / "artifacts").iterdir()}, {"home.tar.gz", "shell-linux-amd64"})
+        # A new version without a second Runtime, and one with its own.
+        self.assertNotIn("--glibc-runtime", self.record_reuse(args)["build_command"])
+        (args.root / "platform-input.json").unlink()
+        newer = glibc_programs.glibc_program(trailer=b"0.7.2")
+        self.stage_glibc(self.glibc_runtime(version="0.7.2", program=newer, name="newer"), args.root, version="0.7.2")
+        receipt = self.record_reuse(args)
+        self.assertEqual(receipt["build_command"][-2:], ["--glibc-runtime", "<input>"])
+        self.assertEqual((args.root / f"artifacts/elastos-{platform}-glibc").read_bytes(), newer)
+
+    def test_every_release_tool_names_one_glibc_baseline(self):
+        scripts = Path(__file__).resolve().parent
+        baseline = glibc_programs.gate.BASELINE
+        self.assertIn(f"\nRELEASE_GLIBC={baseline}\n", (scripts / "publish-release.sh").read_text())
+        self.assertIn(f'"glibc {baseline}" ]] || {{', (scripts / "build/build-llama-server-bundle.sh").read_text())
+        self.assertIn(f'"GLIBC": ({baseline.replace(".", ", ")})', (scripts / "verify-linux-engine.py").read_text())
 
     def test_support_reuse_refuses_nested_origin_and_low_disk(self):
         args = self.reuse_fixture()
@@ -2637,7 +2760,7 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
         self.write_json(source / "components.json", template)
         manifest = json.loads((root / "components.json").read_bytes())
         manifest["external"][name] = {"platforms": {"darwin-arm64": {key: receipt[key] for key in
-            ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum") if key in receipt}}, "capsule_metadata": {
+            ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum", "files_checksum") if key in receipt}}, "capsule_metadata": {
             "role": "content", "type": "data", "install_path": "capsules/" + name, "platforms": {"darwin-arm64": receipt["capsule_metadata"]}}}
         self.write_json(root / "components.json", manifest)
         self.refresh(root)
@@ -2660,6 +2783,19 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
             with self.subTest(pin=pin):
                 receipt["executable_checksum"] = pin
                 with self.assertRaisesRegex(ValueError, "executable pin"):
+                    inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
+
+    def test_upstream_file_list_pin_matches_the_packaged_list(self):
+        root, recipe, receipt = self.upstream_fixture(executable=True)
+        path = root / "artifacts" / receipt["release_path"]
+        with tarfile.open(path) as archive:
+            listed = archive.extractfile("kubo/_elastos_object.json").read()
+        self.assertEqual(receipt["files_checksum"], "sha256:" + hashlib.sha256(listed).hexdigest())
+        inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
+        for pin in (None, "sha256:" + "0" * 64):
+            with self.subTest(pin=pin):
+                receipt["files_checksum"] = pin
+                with self.assertRaisesRegex(ValueError, "file list pin"):
                     inputs.check_upstream_archive(path, recipe, receipt, "aarch64-darwin")
 
     def test_upstream_missing_binary_path_is_refused(self):

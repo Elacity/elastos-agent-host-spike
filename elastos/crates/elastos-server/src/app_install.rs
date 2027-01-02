@@ -18,7 +18,7 @@ const MAX_INSTALLED_APPS: usize = 128;
 const MAX_OPEN_REMOVALS: usize = 32;
 /// 128 apps, each with four versions of 15 pins, stay under this.
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
-const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
+pub(crate) const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +51,13 @@ pub struct InstalledAppRecord {
     pub app_name: String,
     pub active_cid: String,
     pub active_version: String,
+    /// The active version's packages. Older records omitted this field.
+    /// An app of ElastOS 2.0.2 (Bus v1) has an explicitly empty map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wit_interfaces: Option<BTreeMap<String, String>>,
+    /// A modular manifest that names the proof package also names its item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<elastos_common::AccessPolicy>,
     pub approved_asks: Vec<ManifestAsk>,
     pub previous_cid: Option<String>,
     pub pending_update: Option<PendingAppUpdate>,
@@ -76,6 +83,34 @@ pub struct PendingAppUpdate {
     pub asks: Vec<ManifestAsk>,
 }
 
+/// What an app asks for in `now` and did not ask for in `before`.
+pub(crate) fn new_asks(before: &[ManifestAsk], now: &[ManifestAsk]) -> Vec<ManifestAsk> {
+    let mut new = Vec::new();
+    for ask in now {
+        let old: Vec<_> = before
+            .iter()
+            .filter(|old| old.resource == ask.resource)
+            .collect();
+        // One earlier line has to cover all actions of this one, as before.
+        let covered = |old: &&ManifestAsk| ask.actions.iter().all(|a| old.actions.contains(a));
+        if old.iter().any(covered) {
+            continue;
+        }
+        let mut ask = ask.clone();
+        let known = |action: &_| old.iter().any(|old| old.actions.contains(action));
+        if !ask.actions.iter().all(known) {
+            ask.actions.retain(|action| !known(action));
+        }
+        new.push(ask);
+    }
+    new
+}
+
+/// Whether an app that could ask for `before` can now ask for something more.
+pub(crate) fn asks_more(before: &[ManifestAsk], now: &[ManifestAsk]) -> bool {
+    !new_asks(before, now).is_empty()
+}
+
 impl InstalledAppRecord {
     fn versions(&self) -> impl Iterator<Item = &String> {
         [
@@ -96,25 +131,71 @@ impl InstalledAppRecord {
             .is_some_and(|p| set.contains_key(&(self.publisher_did.clone(), p.cid.clone())))
     }
 
-    fn widens(&self, asks: &[ManifestAsk]) -> bool {
-        asks.iter().any(|ask| {
-            !self.approved_asks.iter().any(|old| {
-                old.resource == ask.resource && ask.actions.iter().all(|a| old.actions.contains(a))
-            })
-        })
+    /// The card of an update that asks for more. What is new decides, so it
+    /// stands first. The rest is what the owner agreed to before, and the
+    /// publisher is still the same.
+    pub(crate) fn words_of_update(&self, update: &PendingAppUpdate) -> String {
+        let words = |asks: &[ManifestAsk]| {
+            crate::capability_summary::summarize_app_asks(&self.app_name, asks).render()
+        };
+        let new = new_asks(&self.approved_asks, &update.asks);
+        let mut body = format!(
+            say!("cli.this_version_asks_for_something_new_new"),
+            new = words(&new)
+        );
+        if !self.approved_asks.is_empty() {
+            let before = words(&self.approved_asks);
+            body.push_str(&format!("\nYou allowed it before\n{before}"));
+        }
+        let (publisher, cid) = (&self.publisher_did, &update.cid);
+        body.push_str(&format!("\nPublisher: {publisher}\nBundle: {cid}"));
+        body
     }
 
-    // Only the fields guaranteed by program admission. No launch or interface authority.
-    pub(crate) fn catalog_manifest(&self) -> Result<CapsuleManifest> {
-        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
+    fn widens(&self, asks: &[ManifestAsk]) -> bool {
+        asks_more(&self.approved_asks, asks)
+    }
+
+    // The catalogue describes the active version, even while an update waits.
+    pub(crate) fn record_manifest(&self) -> Result<CapsuleManifest> {
+        let mut manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
             "schema":"elastos.capsule/v1", "name":self.app_name, "version":self.active_version,
             "role":"app", "type":"wasm", "runtime_abi":"elastos.component/v1",
-            "bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT,
-            "wit_world_sha256":elastos_common::elastos_bus_v2_wit_sha256(),
             "execution":"component", "entrypoint":"", "asks":self.approved_asks
         }))?;
+        // An older record says nothing of its packages, and every app has the core.
+        let core = || elastos_common::named_interfaces(&["elastos:core@0.1"]);
+        manifest.wit_interfaces = self.wit_interfaces.clone().unwrap_or_else(core);
+        manifest.access.clone_from(&self.access);
+        if !manifest.uses_bounded_bus() {
+            manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V1_CONTRACT.into());
+            manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v1_wit_sha256());
+        }
+        Ok(manifest)
+    }
+
+    pub(crate) fn catalog_manifest(&self) -> Result<CapsuleManifest> {
+        let manifest = self.record_manifest()?;
         manifest.validate().map_err(anyhow::Error::msg)?;
         Ok(manifest)
+    }
+
+    /// Recover missing packages only for records written before Home kept
+    /// them. The staged bundle must match the installed version's CID.
+    pub(crate) fn catalog_manifest_for_home(&self, data_dir: &Path) -> Result<CapsuleManifest> {
+        if self.wit_interfaces.is_some() {
+            return self.catalog_manifest();
+        }
+        let Ok(active) = staged_app(data_dir, &self.active_cid) else {
+            return self.catalog_manifest();
+        };
+        if active.name != self.app_name || active.version != self.active_version {
+            return self.catalog_manifest();
+        }
+        let mut recovered = self.clone();
+        recovered.wit_interfaces = Some(active.wit_interfaces);
+        recovered.access = active.access;
+        recovered.catalog_manifest()
     }
 }
 
@@ -149,14 +230,17 @@ impl Ledger {
 
     fn validate(&self) -> Result<()> {
         use crate::bundle_admission::{BundleRefusal, CLOSURE_MAX_MEMBERS};
-        ensure!(self.schema == SCHEMA, "Unknown installed app ledger format");
+        ensure!(
+            self.schema == SCHEMA,
+            say!("cli.unknown_installed_app_ledger_format")
+        );
         ensure!(
             self.apps.len() <= MAX_INSTALLED_APPS,
-            "Too many installed apps"
+            say!("cli.too_many_installed_apps")
         );
         ensure!(
             self.open_removals.len() <= MAX_OPEN_REMOVALS,
-            "Too many apps are being removed"
+            say!("cli.too_many_apps_are_being_removed")
         );
         let parse_cid = |text: &str| {
             text.parse::<LabCid>()
@@ -172,8 +256,7 @@ impl Ledger {
                 parse_cid(cid)?;
                 crate::crypto::decode_did_key(signer).map_err(|_| {
                     BundleRefusal::SignatureUnparsed(
-                        "The installed app list has an invalid publisher key for a dependency."
-                            .into(),
+                        say!("cli.the_installed_app_list_has_an_invalid").into(),
                     )
                 })?;
             }
@@ -182,15 +265,21 @@ impl Ledger {
         for app in &self.apps {
             ensure!(
                 keys.insert((&app.publisher_did, &app.app_name)),
-                "Duplicate installed app"
+                say!("cli.duplicate_installed_app")
             );
             crate::crypto::decode_did_key(&app.publisher_did)?;
             app.active_cid.parse::<LabCid>()?;
             compare_release_versions("", &app.active_version)?;
-            let mut manifest = app.catalog_manifest()?;
+            let mut manifest = app.record_manifest()?;
+            manifest
+                .validate_installed_record()
+                .map_err(anyhow::Error::msg)?;
             if let Some(old) = &app.previous_cid {
                 old.parse::<LabCid>()?;
-                ensure!(old != &app.active_cid, "Invalid previous app version");
+                ensure!(
+                    old != &app.active_cid,
+                    say!("cli.invalid_previous_app_version")
+                );
             }
             if let Some(declined) = &app.declined_cid {
                 declined.parse::<LabCid>()?;
@@ -202,10 +291,12 @@ impl Ledger {
                         && app.widens(&p.asks)
                         && compare_release_versions(&app.active_version, &p.version)?
                             == Ordering::Greater,
-                    "Invalid pending app update"
+                    say!("cli.invalid_pending_app_update")
                 );
                 manifest.asks.clone_from(&p.asks);
-                manifest.validate().map_err(anyhow::Error::msg)?;
+                manifest
+                    .validate_installed_record()
+                    .map_err(anyhow::Error::msg)?;
             }
         }
         Ok(())
@@ -220,7 +311,9 @@ fn read_file(path: &Path) -> io::Result<Vec<u8>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Expected a regular installed app ledger"));
+        return Err(io::Error::other(say!(
+            "cli.expected_a_regular_installed_app_ledger"
+        )));
     }
     let mut bytes = Vec::new();
     file.take(MAX_LEDGER_BYTES as u64 + 1)
@@ -240,7 +333,9 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
         for part in ["ElastOS", "System", "Auth"] {
             parent.push(part);
             if !fs::symlink_metadata(&parent)?.is_dir() {
-                return Err(io::Error::other("Invalid installed app directory"));
+                return Err(io::Error::other(say!(
+                    "cli.invalid_installed_app_directory"
+                )));
             }
         }
         read_file(&dir.join(FILE))
@@ -262,7 +357,7 @@ fn read_ledger(dir: &Path) -> Result<Ledger> {
     };
     ensure!(
         bytes.len() <= MAX_LEDGER_BYTES,
-        "Installed app ledger too large"
+        say!("cli.installed_app_ledger_too_large")
     );
     let ledger: Ledger = serde_json::from_slice(&bytes)?;
     ledger.validate()?;
@@ -368,6 +463,20 @@ pub fn publisher_source(
         .into_iter()
         .filter(|app| app.publisher_did == publisher_did)
         .find_map(|app| app.publisher_ticket);
+    let known = match known {
+        Some(ticket) => Some(ticket),
+        // A publisher can be here with a service and no app.
+        None => {
+            let dir = shared_home_bundle_and_trust_dir(data_dir);
+            match crate::outside_services::kept::ticket_of(&dir, publisher_did)? {
+                Some(ticket) => Some(ticket),
+                // Or with a WebSpace alone.
+                None => crate::built_webspaces::files::makers(&dir)?
+                    .into_iter()
+                    .find_map(|(maker, ticket)| (maker == publisher_did).then_some(ticket)),
+            }
+        }
+    };
     Ok(known.map(|connect_ticket| crate::sources::TrustedSource {
         name: "app-publisher".into(),
         publisher_dids: vec![publisher_did.into()],
@@ -381,6 +490,23 @@ pub fn publisher_source(
         publisher_node_id: String::new(),
         ipns_name: String::new(),
     }))
+}
+
+/// Where a terminal asks for a publisher's catalog: at the source that the owner
+/// named for them with an address, or where their app or service came from.
+pub fn refresh_source(
+    data_dir: &Path,
+    publisher_did: &str,
+) -> Result<Option<crate::sources::TrustedSource>> {
+    let mut named = crate::sources::load_trusted_sources(data_dir)?.sources;
+    named.retain(|source| {
+        let answers = !source.connect_ticket.is_empty() || !source.publisher_node_id.is_empty();
+        answers && source.publisher_dids.iter().any(|did| did == publisher_did)
+    });
+    match named.into_iter().next() {
+        Some(source) => Ok(Some(source)),
+        None => publisher_source(data_dir, publisher_did),
+    }
 }
 
 /// What the list says about a new app or version, before it is stored.
@@ -494,13 +620,33 @@ pub(crate) fn staged_app(data_dir: &Path, cid: &str) -> Result<CapsuleManifest> 
     let slot = bundle_slot(&dir, &cid);
     ensure!(
         slot.try_exists()?,
-        "This app is not here yet. Run stage-bundle first."
+        say!("cli.this_app_is_not_here_yet_run_stage_bundle")
     );
     let bundle = crate::stage_cmd::staged_bundle(&slot)?;
-    ensure!(bundle.cid() == cid, "The files of this app were changed.");
+    ensure!(
+        bundle.cid() == cid,
+        say!("cli.the_files_of_this_app_were_changed")
+    );
     let app = admit_bundle_manifest(&bundle)?;
     needs_no_helper(&dir, app.pins)?;
     Ok(app.manifest)
+}
+
+/// Whose parts an app brings that its own publisher did not make, one line for
+/// each. Empty when all of it is the publisher's.
+pub(crate) fn words_of_part_makers(app: &CapsuleManifest) -> String {
+    let line = |(part, maker): (&String, &String)| {
+        let key = match crate::crypto::decode_did_key(maker) {
+            Ok(key) => crate::publisher_key::fingerprint(&key),
+            Err(_) => maker.escape_debug().to_string(),
+        };
+        format!(
+            say!("server.its_part_part_is_from_another_maker"),
+            part = part.escape_debug(),
+            key = key
+        )
+    };
+    app.part_makers.iter().map(line).collect()
 }
 
 /// What a staged app is and asks for, to read before installing it.
@@ -512,11 +658,13 @@ pub fn describe_staged_app(data_dir: &Path, cid: &str) -> Result<String> {
     } else {
         text.push_str(" may ask you for these permissions:");
     }
+    let makers = words_of_part_makers(&app);
     if !app.asks.is_empty() {
         for line in crate::capability_summary::summarize_app_asks(&app.name, &app.asks).lines {
             text.push_str(&format!("\n  {}", line.text));
         }
     }
+    text.push_str(&makers);
     Ok(text)
 }
 
@@ -543,7 +691,7 @@ pub async fn install_or_update_staged_app(
     data_dir: &Path,
     cid: &str,
 ) -> Result<InstalledAppRecord> {
-    install(runtime, data_dir, cid, Request::Owner(None)).await
+    Box::pin(install(runtime, data_dir, cid, Request::Owner(None))).await
 }
 
 /// An update the owner asked for while the app had this installation number.
@@ -573,7 +721,7 @@ pub(crate) async fn install_approved_app(
     cid: &str,
     number: Option<u64>,
 ) -> Result<InstalledAppRecord> {
-    install(runtime, data_dir, cid, Request::Owner(number)).await
+    Box::pin(install(runtime, data_dir, cid, Request::Owner(number))).await
 }
 
 /// The number of the list of installed apps, which every change to it moves on.
@@ -588,7 +736,7 @@ pub(crate) async fn offer_staged_update(
     data_dir: &Path,
     cid: &str,
 ) -> Result<InstalledAppRecord> {
-    install(runtime, data_dir, cid, Request::Refresh).await
+    Box::pin(install(runtime, data_dir, cid, Request::Refresh)).await
 }
 
 /// The owner approves only the pending CID, rechecked under current trust.
@@ -597,7 +745,7 @@ pub async fn approve_pending_app_update(
     data_dir: &Path,
     cid: &str,
 ) -> Result<InstalledAppRecord> {
-    install(runtime, data_dir, cid, Request::Approve).await
+    Box::pin(install(runtime, data_dir, cid, Request::Approve)).await
 }
 
 async fn install(
@@ -626,12 +774,16 @@ pub(crate) async fn install_admitted(
     } = admitted;
     let (_, publisher_did) = members
         .first()
-        .ok_or_else(|| anyhow::anyhow!("The app has no publisher"))?;
+        .ok_or_else(|| anyhow::anyhow!(say!("cli.the_app_has_no_publisher")))?;
+    // A new installation must match this Runtime, even when older entries do not.
+    manifest.validate().map_err(anyhow::Error::msg)?;
     let app = InstalledAppRecord {
         publisher_did: publisher_did.clone(),
         app_name: manifest.name,
         active_cid: cid.into(),
         active_version: manifest.version,
+        wit_interfaces: Some(manifest.wit_interfaces),
+        access: manifest.access,
         approved_asks: manifest.asks,
         previous_cid: None,
         pending_update: None,
@@ -640,6 +792,10 @@ pub(crate) async fn install_admitted(
         install_number: 0,
         updated_at: crate::auth::now_ts(),
     };
+    // An update that a refresh found waits for the owner in any case.
+    if request != Request::Refresh {
+        crate::outside_services::all_here(&dir, &app.approved_asks)?;
+    }
     // Two locks, always in this order: the one under which bundles and their
     // signatures are stored, and inside `commit` the one of the list. So the
     // list never names a publisher that the stored files do not have.
@@ -688,7 +844,7 @@ fn commit(
     let approve = request == Request::Approve;
     let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
         .lock()
-        .map_err(|_| anyhow::anyhow!("Installed app lock failed"))?;
+        .map_err(|_| anyhow::anyhow!(say!("cli.installed_app_lock_failed")))?;
     let path = dir.join(FILE);
     custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
     let lock =
@@ -706,6 +862,10 @@ fn commit(
         return Err(crate::bundle_admission::BundleRefusal::PublisherChanged(key).into());
     }
     crate::bundle_admission::check_stored_signatures(dir, signatures)?;
+    // The slots and signatures share one store. Its own name and the folders
+    // above it must last before the installed list can point to it.
+    let store = crate::bundle_admission::by_cid(dir);
+    elastos_common::durable_file::confirm(dir, &store.join(&app.active_cid))?;
     if let Request::Owner(Some(number)) = request {
         ensure!(ledger.number == number, APPS_CHANGED);
     }
@@ -722,6 +882,7 @@ fn commit(
         .find(|old| old.publisher_did == app.publisher_did && old.app_name == app.app_name);
     if let Some(old) = current {
         if !approve && old.active_cid == app.active_cid {
+            elastos_common::durable_file::confirm(dir, &path)?;
             return Ok(old.clone());
         }
         if request == Request::Refresh && old.declined_cid.as_ref() == Some(&app.active_cid) {
@@ -738,7 +899,7 @@ fn commit(
                     .is_some_and(|p| p.cid == app.active_cid
                         && p.version == app.active_version
                         && p.asks == app.approved_asks),
-                "Pending app update changed"
+                say!("cli.pending_app_update_changed")
             );
         }
         if !approve && old.widens(&app.approved_asks) {
@@ -757,7 +918,7 @@ fn commit(
             *old = app.clone();
         }
     } else {
-        ensure!(!approve, "This app has no pending update");
+        ensure!(!approve, say!("cli.this_app_has_no_pending_update"));
         ensure!(!matches!(request, Request::Update(_)), REMOVED_MEANWHILE);
         if let Request::New(number) = request {
             let key = removal_key(dir, &app.publisher_did, &app.app_name);
@@ -782,7 +943,7 @@ fn commit(
     ledger.validate()?;
     ensure!(
         serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,
-        "Installed app ledger too large"
+        say!("cli.installed_app_ledger_too_large")
     );
     if let Err(error) = custody::write_secret_json_atomic(&path, &ledger) {
         // The new list can be in place all the same. What it says is what happened.
@@ -791,7 +952,51 @@ fn commit(
         }
         tracing::warn!(%error, app = %app.app_name, "The app list was saved with an error");
     }
+    // A readable list after a failed rename sync can still disappear.
+    elastos_common::durable_file::confirm(dir, &path)?;
     Ok(app)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_install_waits_for_the_store_and_the_list_even_on_retry() -> Result<()> {
+    use crate::bundle_admission::tests::{did, key, signed, CID_A};
+    use elastos_common::durable_file::stop_after;
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let publisher = key(1);
+    let signer = did(&publisher.verifying_key());
+    let members: BundleMembers = vec![(CID_A.into(), signer.clone())].into();
+    let file = signed(CID_A, &publisher);
+    let slot = crate::bundle_admission::by_cid(dir);
+    fs::create_dir_all(slot.join(CID_A))?;
+    fs::write(slot.join(format!("{CID_A}.sig.json")), &file)?;
+    let signature = crate::bundle_admission::AcceptedSignature {
+        signer_did: signer.clone(),
+        file,
+    };
+    let signatures = [(CID_A.to_owned(), signature)];
+    let app: InstalledAppRecord = serde_json::from_value(serde_json::json!({
+        "publisher_did": signer, "app_name": "notes-app", "active_cid": CID_A,
+        "active_version": "0.1.0", "approved_asks": [], "updated_at": 1
+    }))?;
+    let install = || {
+        commit(
+            dir,
+            app.clone(),
+            &members,
+            &signatures,
+            Request::Owner(None),
+        )
+    };
+    assert!(stop_after(0, install).is_none());
+    assert!(read_ledger(dir)?.apps.is_empty());
+    assert!(stop_after(1, install).is_none());
+    assert_eq!(read_ledger(dir)?.apps.len(), 1);
+    assert!(stop_after(1, install).is_none());
+    assert_eq!(install()?.active_cid, CID_A);
+    assert_eq!(read_ledger(dir)?.number, 1);
+    Ok(())
 }
 
 /// Change the ledger under its locks. An error from `change` writes nothing.
@@ -800,7 +1005,7 @@ fn edit_ledger<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> 
     use crate::{auth_state_files as custody, host_lock::FileLock};
     let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
         .lock()
-        .map_err(|_| anyhow::anyhow!("Installed app lock failed"))?;
+        .map_err(|_| anyhow::anyhow!(say!("cli.installed_app_lock_failed")))?;
     let path = dir.join(FILE);
     custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
     let lock =
@@ -812,7 +1017,7 @@ fn edit_ledger<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> 
     ledger.validate()?;
     ensure!(
         serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,
-        "Installed app ledger too large"
+        say!("cli.installed_app_ledger_too_large")
     );
     custody::write_secret_json_atomic(&path, &ledger)?;
     Ok(done)
@@ -820,7 +1025,16 @@ fn edit_ledger<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> 
 
 #[cfg(not(unix))]
 fn edit_ledger<T>(_: &Path, _: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
-    anyhow::bail!("Installed app storage unsupported")
+    anyhow::bail!(say!("cli.installed_app_storage_unsupported"))
+}
+
+/// Whether this update still waits for the owner's answer about its rights. Inbox
+/// asks this before the passkey's yes is used up.
+pub(crate) fn update_waits(data_dir: &Path, cid: &str) -> Result<bool> {
+    let apps = list_installed_apps(data_dir)?;
+    let waits =
+        |app: &InstalledAppRecord| app.pending_update.as_ref().is_some_and(|p| p.cid == cid);
+    Ok(apps.iter().any(waits))
 }
 
 pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
@@ -830,7 +1044,7 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
                 .as_ref()
                 .is_some_and(|pending| pending.cid == cid)
         }) else {
-            anyhow::bail!("This app update is no longer pending.");
+            anyhow::bail!(NOT_PENDING);
         };
         app.pending_update = None;
         app.declined_cid = Some(cid.to_owned());
@@ -839,29 +1053,26 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
     })
 }
 
-pub(crate) const NOT_INSTALLED: &str = "This app is not installed";
-pub(crate) const DOWNGRADE: &str = "Cannot downgrade an installed app";
-pub(crate) const SAME_VERSION: &str = "This version already has an active bundle";
-pub(crate) const NEEDS_HELPER: &str =
-    "This app needs a helper program of its own. Home cannot install such apps yet.";
-pub(crate) const PAID_UPDATE: &str =
-    "A paid app has a new version. Whoever holds its pass can update it in Marketplace.";
-const BUSY: &str = "Home is busy with other files. Try again.";
-pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
-pub(crate) const REMOVED_MEANWHILE: &str =
-    "You removed this app while its update was loading. It stays removed.";
-const REMOVED_WHILE_INSTALLING: &str =
-    "You removed this app while another window was loading it. It stays removed.";
-pub(crate) const SAME_NAME: &str =
-    "An installed app has the same name, with other capital letters. Remove that one first.";
+pub(crate) const NOT_INSTALLED: &str = say!("cli.this_app_is_not_installed_2");
+pub(crate) const DOWNGRADE: &str = say!("cli.cannot_downgrade_an_installed_app");
+pub(crate) const SAME_VERSION: &str = say!("cli.this_version_already_has_an_active_bundle");
+pub(crate) const NEEDS_HELPER: &str = say!("cli.this_app_needs_a_helper_program_of_its_own");
+pub(crate) const NOT_PENDING: &str = say!("cli.this_app_update_is_no_longer_pending");
+pub(crate) const NO_LONGER_NEW: &str = say!("server.this_news_is_no_longer_current_your_app_was");
+pub(crate) const OTHER_VERSION: &str = say!("server.the_publisher_does_not_offer_this_version_any");
+pub(crate) const VERSION_WITHDRAWN: &str =
+    say!("server.the_publisher_withdrew_this_version_so_home");
+pub(crate) const PAID_UPDATE: &str = say!("cli.a_paid_app_has_a_new_version_whoever_holds");
+const BUSY: &str = say!("cli.home_is_busy_with_other_files_try_again");
+pub(crate) const APPS_CHANGED: &str = say!("cli.the_installed_apps_changed_since_this_was");
+pub(crate) const REMOVED_MEANWHILE: &str = say!("cli.you_removed_this_app_while_its_update_was");
+const REMOVED_WHILE_INSTALLING: &str = say!("cli.you_removed_this_app_while_another_window_was");
+pub(crate) const SAME_NAME: &str = say!("cli.an_installed_app_has_the_same_name_with_other");
 
-pub(crate) const HOME_NAME: &str =
-    "One of Home's own apps has this name, or it starts with \"home\" or \"wallet\". Ask the publisher for this app under another name.";
+pub(crate) const HOME_NAME: &str = say!("cli.one_of_homes_own_apps_has_this_name_or_it");
 /// The same for the person who makes the app.
-pub(crate) const CHOOSE_ANOTHER_NAME: &str =
-    "Home keeps this name for its own apps, like every name that starts with \"home\" or \"wallet\". No Home would install your app. Choose another name.";
-pub(crate) const NAME_TAKEN: &str =
-    "An app with this name from another publisher is already installed. Remove that one first. Its saved data stays.";
+pub(crate) const CHOOSE_ANOTHER_NAME: &str = say!("cli.home_keeps_this_name_for_its_own_apps_like");
+pub(crate) const NAME_TAKEN: &str = say!("cli.an_app_with_this_name_from_another_publisher");
 
 /// Why an app was not installed or removed, in words for the owner, when they are known.
 pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
@@ -873,30 +1084,48 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
         }
         return match cause {
             BundleRefusal::Revoked { .. } => {
-                Some("The publisher withdrew this app. It was not installed.".into())
+                Some(say!("cli.the_publisher_withdrew_this_app_it_was_not").into())
             }
-            BundleRefusal::AsksForAnotherAppsData(_) => Some(
-                "This app asks for the saved data of another app. Home does not allow that.".into(),
-            ),
-            BundleRefusal::AskTooWide(_) => Some(
-                "This app asks for more than one app may have. Home does not allow that.".into(),
-            ),
-            _ => cause.advice(),
+            BundleRefusal::AsksForAnotherAppsData(_) => {
+                Some(say!("cli.this_app_asks_for_the_saved_data_of_another").into())
+            }
+            BundleRefusal::AskTooWide(_) => {
+                Some(say!("cli.this_app_asks_for_more_than_one_app_may_have").into())
+            }
+            _ => refusal.advice(),
         };
     }
+    if let Some(missing) = error.downcast_ref::<crate::outside_services::Missing>() {
+        return Some(missing.to_string());
+    }
+    if let Some(why) = error.downcast_ref::<crate::built_webspaces::offer::NotTaken>() {
+        return Some(why.to_string());
+    }
     let text = error.to_string();
+    if [
+        crate::outside_services::kept::TOO_MANY,
+        crate::outside_services::kept::NOT_NEWER,
+        crate::outside_services::kept::CHANGING,
+    ]
+    .contains(&text.as_str())
+    {
+        return Some(text);
+    }
     Some(match text.as_str() {
-        DOWNGRADE => "You have a newer version of this app. It stays.".into(),
-        SAME_VERSION => "You have this version with other files. It stays. The publisher has to give the new files a higher version number.".into(),
+        DOWNGRADE => say!("cli.you_have_a_newer_version_of_this_app_it_stays").into(),
+        SAME_VERSION => say!("cli.you_have_this_version_with_other_files_it").into(),
         SAME_NAME
         | NAME_TAKEN
         | HOME_NAME
         | NEEDS_HELPER
+        | NO_LONGER_NEW
+        | OTHER_VERSION
+        | VERSION_WITHDRAWN
         | BUSY
         | REMOVED_MEANWHILE
         | REMOVED_WHILE_INSTALLING => text,
-        NOT_INSTALLED => "This app is not installed.".into(),
-        APPS_CHANGED => "This app was installed again since you asked. Look at it and ask again.".into(),
+        NOT_INSTALLED => say!("cli.this_app_is_not_installed").into(),
+        APPS_CHANGED => say!("cli.this_app_was_installed_again_since_you_asked").into(),
         _ => return None,
     })
 }
@@ -1018,5 +1247,5 @@ fn commit(
         | Request::Refresh
         | Request::Approve => {}
     }
-    anyhow::bail!("Installed app storage unsupported")
+    anyhow::bail!(say!("cli.installed_app_storage_unsupported"))
 }

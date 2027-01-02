@@ -139,8 +139,7 @@ struct CustodyRootSet {
     roots: BTreeMap<NodePublicKey, ConfiguredCustodyProvider>,
     /// The roots in the order `init` named them, for the private status. A
     /// root that did not load is listed `configured: false`, with its node
-    /// key when that key could still be read, and its pool is not served
-    /// (user decision 2026-11-12 10:26).
+    /// key when that key could still be read, and its pool is not served.
     listed: Vec<ListedRoot>,
 }
 
@@ -454,7 +453,7 @@ impl CustodyProvider {
         let pool = PoolDidV1::from_issuer(issuer);
         let handoff = match base64::engine::general_purpose::STANDARD.decode(&mint_handoff) {
             Ok(bytes) => {
-                elastos_protected_content_contracts::SignedPoolMintHandoffV1::from_canonical_bytes(
+                elastos_protected_content_contracts::SignedPoolMintHandoffAnyV1::from_canonical_bytes(
                     &bytes,
                 )
                 .ok()
@@ -464,17 +463,14 @@ impl CustodyProvider {
         let Some(handoff) = handoff else {
             return provisioning_refused();
         };
-        let Some(statement) = handoff.verify_at(now).ok() else {
+        if handoff.verify_at(now).is_err() {
             return provisioning_refused();
-        };
-        let Ok(operation_hash) = statement
-            .original_provisioning()
-            .statement()
-            .canonical_hash()
+        }
+        let Ok(operation_hash) = handoff.original_provisioning().statement().canonical_hash()
         else {
             return provisioning_refused();
         };
-        let node = statement.record().selected_node_public_key();
+        let node = handoff.record().selected_node_public_key();
         let Some(root) = set.roots.get_mut(&node) else {
             return set.unconfigured_or_unknown(node);
         };
@@ -905,9 +901,8 @@ impl ConfiguredCustodyProvider {
                 };
                 // The validated request names this node as the server. The
                 // node signs only for an item it holds a share of in the
-                // epoch the statement names (user decision 2026-11-11 21:52:
-                // no condition on the statement's Runtime issuer; the share
-                // stays loaded under this root's issuer).
+                // epoch the statement names (no condition on the statement's Runtime issuer; the
+                // share stays loaded under this root's issuer).
                 let statement = signing.recipient_attestation();
                 let key_envelope = statement.binding().key_envelope();
                 if key_envelope.custody_epoch() != statement.epoch() {
@@ -1150,6 +1145,11 @@ fn release_operation_ended(request: &Value, now: u64) -> bool {
             now >= statement.expires_at()
                 || now >= statement.rights_request().request().expires_at()
         }
+        RuntimeReleaseOperationAnyV1::V2Direct(operation) => {
+            let statement = operation.statement();
+            now >= statement.expires_at()
+                || now >= statement.rights_request().request().expires_at()
+        }
     }
 }
 
@@ -1222,7 +1222,7 @@ fn load_root_set(config: Value) -> Result<CustodyRootSet, ()> {
         });
     }
     // Two roots with one node key, loaded or only readable, cannot be routed
-    // apart: init fails closed (user decision 2026-11-12 10:26 (2), S2-F2).
+    // apart: init fails closed (S2-F2).
     let mut keys = std::collections::BTreeSet::new();
     if set
         .listed
@@ -2101,7 +2101,7 @@ mod tests {
 
     #[test]
     fn a_root_that_fails_to_load_is_listed_unconfigured_and_the_others_serve() {
-        // User decision 2026-11-12 10:26: per-root load.
+        // Per-root load.
         let temp = temp_root();
         let base = custody_base(temp.path());
         let first = provision_root(&base, "inactive");
@@ -2308,8 +2308,8 @@ mod tests {
     }
 
     /// S2-F2: a failed root whose readable key is a healthy root's never
-    /// borrows that root's status: two roots with one node key refuse init
-    /// (user decision 2026-11-12 10:26 (2)), whichever loads, in both orders.
+    /// borrows that root's status: two roots with one node key refuse init,
+    /// whichever loads, in both orders.
     #[test]
     fn a_failed_root_sharing_a_healthy_roots_key_refuses_init_in_both_orders() {
         let temp = temp_root();

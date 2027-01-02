@@ -1,7 +1,7 @@
 use super::*;
 use crate::auth::{r4_fixture, PrincipalKind, PrincipalRootObjectExpectation};
 use crate::object_authority::ObjectAuthorityV1;
-use crate::object_store::{LibraryObjectStore, NoteOfNew, ObjectStore};
+use crate::object_store::{LibraryObjectStore, ObjectStore, Onto};
 
 struct ExplicitStore;
 
@@ -52,7 +52,7 @@ impl LibraryObjectStore for ExplicitStore {
         uri: &str,
         path: &Path,
         bytes: &[u8],
-        new: Option<NoteOfNew<'_>>,
+        onto: Onto<'_>,
     ) -> anyhow::Result<()> {
         authority.content_access(None)?;
         let store = ObjectStore {
@@ -66,13 +66,14 @@ impl LibraryObjectStore for ExplicitStore {
             },
         };
         let write = store.prepare_write(None, bytes)?;
-        match new {
-            Some(note) => write.create(&|mark| {
+        match onto {
+            Onto::Free(note) => write.create(&|mark| {
                 note(mark, &|uri, path, bytes| {
-                    self.write(data_dir, authority, uri, path, bytes, None)
+                    self.write(data_dir, authority, uri, path, bytes, Onto::Anything)
                 })
             }),
-            None => write.replace(),
+            Onto::Anything => write.replace(),
+            Onto::Seen(mark) => write.replace_seen(mark),
         }
     }
 
@@ -137,7 +138,7 @@ impl LibraryObjectStore for GuardRefusingStore {
         _: &str,
         _: &Path,
         _: &[u8],
-        _: Option<NoteOfNew<'_>>,
+        _: Onto<'_>,
     ) -> anyhow::Result<()> {
         bail!("content was written")
     }
@@ -618,7 +619,14 @@ fn content_errors(
             .map(|_| ())
             .unwrap_err(),
         store
-            .write(data_dir, &context.authority, uri, path, b"changed", None)
+            .write(
+                data_dir,
+                &context.authority,
+                uri,
+                path,
+                b"changed",
+                Onto::Anything,
+            )
             .unwrap_err(),
         store
             .content_bound(data_dir, &context.authority, uri, path, None)
@@ -661,7 +669,7 @@ fn row_e_metadata_authority_refuses_content_io() {
             &new_uri,
             &new_path,
             b"x",
-            Some(&|_, _| Ok(()))
+            Onto::Free(&|_, _| Ok(()))
         )
         .is_err());
     assert_eq!(snapshot(dir.path()), before);
@@ -964,7 +972,7 @@ impl Coordinator {
     }
 
     async fn repair(&self, context: &LibraryContext<'_>, uri: &str) -> anyhow::Result<Value> {
-        library_repair_in_context(self.path(), self.registry.clone(), context, uri).await
+        library_repair_in_context(self.path(), self.registry.clone(), context, uri, false).await
     }
 
     async fn attach(
@@ -1368,7 +1376,7 @@ impl LibraryObjectStore for WriteRefusingStore {
         uri: &str,
         p: &Path,
         bytes: &[u8],
-        new: Option<NoteOfNew<'_>>,
+        onto: Onto<'_>,
     ) -> anyhow::Result<()> {
         let left = WRITES_BEFORE_THE_STOP.get();
         if left == 0 {
@@ -1384,7 +1392,7 @@ impl LibraryObjectStore for WriteRefusingStore {
             return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
         }
         WRITES_BEFORE_THE_STOP.set(left - 1);
-        ExplicitStore.write(d, a, uri, p, bytes, new)
+        ExplicitStore.write(d, a, uri, p, bytes, onto)
     }
 
     fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
@@ -2293,7 +2301,7 @@ fn row_4a2_r12_archive_entries_and_preview_read_through_the_store_without_auth()
         &context,
         json!({"op":"archive_entries", "uri":uri}),
     );
-    let pure = archive_entries_for_object(object.clone(), &uri, "Pack.zip", bytes.clone());
+    let pure = archive_entries_for_object(object.clone(), &uri, "Pack.zip", bytes.clone(), None);
     assert_eq!(entries, pure.unwrap());
     assert!(!entries["entries"].as_array().unwrap().is_empty());
     for (entry, truncated) in [("notes/a.txt", false), ("big.txt", true)] {
@@ -2548,6 +2556,45 @@ fn opened(data_dir: &Path, context: &LibraryContext<'_>, folder: &str) -> Vec<St
     }
     contents.sort();
     contents
+}
+
+#[test]
+fn library_writes_and_stats_an_object_beyond_path_max() {
+    let home = tempfile::tempdir().unwrap();
+    // Keep the 15-folder limit under Documents and exceed PATH_MAX on Linux and macOS.
+    let dir = home.path().join("d".repeat(255));
+    std::fs::create_dir(&dir).unwrap();
+    let principal = "person:local:library-long-path";
+    crate::auth::store_test_principal_root_protection(&dir, principal);
+    let context = LibraryContext::existing(&dir, principal).unwrap();
+    let folders = format!("{}/", "x".repeat(255)).repeat(15);
+    let uri = format!("{}/Documents/{folders}file.txt", context.root());
+    let path = rooted_localhost_fs_path(&dir, &uri).unwrap();
+    assert!(path.parent().unwrap().as_os_str().len() > 4096);
+
+    run(
+        &dir,
+        &context,
+        json!({"op":"write", "uri":uri, "data":"bmV3"}),
+    );
+    let stat = run(&dir, &context, json!({"op":"stat", "uri":uri}));
+    assert_eq!(stat["object"]["uri"], uri);
+    assert_eq!(stat["object"]["size"], 3);
+    assert_eq!(
+        stat["object"]["revision"],
+        format!("rev:{}", hex::encode(Sha256::digest(b"new")))
+    );
+    let read = run(&dir, &context, json!({"op":"read", "uri":uri}));
+    assert_eq!(decoded(&read), b"new");
+    // Home looks at every file before it starts and before it unlocks.
+    let root = context.root().to_string();
+    let declaration = crate::auth::PrincipalRootUpgradeDeclarationV1 {
+        inventory: crate::api::auth_gateway::principal_root_protected_object_inventory(&dir, &root),
+        principal_id: principal.into(),
+        localhost_root: root,
+    };
+    let ready = crate::auth::verify_declared_principal_roots_ready(&dir, &[declaration]);
+    assert_eq!(ready.unwrap(), Vec::<String>::new());
 }
 
 /// A disk that takes "Readme.txt" for "README.txt" keeps every file of an
@@ -3658,9 +3705,9 @@ impl LibraryObjectStore for CountingStore {
         uri: &str,
         p: &Path,
         bytes: &[u8],
-        new: Option<NoteOfNew<'_>>,
+        onto: Onto<'_>,
     ) -> anyhow::Result<()> {
-        ExplicitStore.write(d, a, uri, p, bytes, new)
+        ExplicitStore.write(d, a, uri, p, bytes, onto)
     }
 
     fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
@@ -3819,4 +3866,58 @@ fn a_second_list_of_a_persons_own_folder_reads_only_what_changed() {
     take_protected_read_bytes();
     ask(json!({"op": "stat", "uri": photo("a.jpg")}));
     assert!(take_protected_read_bytes() > 0);
+}
+
+/// Extracting an inner archive with the same name as the outer one keeps the
+/// outer archive, so the files that only it holds stay reachable.
+#[test]
+fn extract_of_an_inner_archive_does_not_replace_the_archive_itself() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let uri = format!("{documents}/Trip.zip");
+    let inner = zip_of(&[("inside.txt", b"inner")]);
+    let outer = zip_of(&[("Trip.zip", inner.as_slice()), ("unique.txt", b"unique")]);
+    seed(dir.path(), &uri, &outer);
+    let extract = json!({
+        "op": "archive_extract_entries",
+        "uri": uri,
+        "destination_uri": documents,
+        "entries": ["Trip.zip"],
+        "conflict_policy": "replace",
+    });
+    let told = try_run(dir.path(), &context, extract).expect("extract");
+    let kept = std::fs::read(rooted_localhost_fs_path(dir.path(), &uri).unwrap()).unwrap();
+    let files = archive_files(&kept, LibraryArchiveFormat::Zip);
+    assert!(
+        files.contains_key("unique.txt"),
+        "the outer archive stays, with unique.txt: {told:?} {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(kept, outer, "the archive itself is unchanged");
+}
+
+/// The same in a Space: Home asks nobody to write over the archive.
+#[tokio::test]
+async fn an_archive_in_a_space_does_not_replace_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let nobody = ProviderRegistry::new();
+    let space = "localhost://WebSpaces/Drive/Folder";
+    let source = format!("{space}/Pack.zip");
+    let paths = ["Pack.zip".to_string()];
+    let selected = ArchiveSelection {
+        paths: &paths,
+        numbers: None,
+    };
+    let mut outcome = selected.outcome().unwrap();
+    let writes = vec![ArchiveExtractWrite::File {
+        path: "Pack.zip".into(),
+        bytes: b"inner".to_vec(),
+    }];
+    let places = (source.as_str(), space);
+    apply_selected_archive_writes_to_webspace(dir.path(), &nobody, places, writes, &mut outcome)
+        .await
+        .unwrap();
+    assert!(outcome.written.is_empty());
+    let reason = &outcome.blocked[0]["reason"];
+    assert_eq!(reason, "The archive itself stays as it is");
 }

@@ -386,6 +386,17 @@ fn is_mdns_candidate_address(value: &str) -> bool {
         })
 }
 
+/// 64 bytes in hex, as dm-crypt takes them.
+fn is_disk_key(text: &str) -> bool {
+    text.len() == 128 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the engine of this Home has the private line that brings a secret.
+#[cfg(unix)]
+pub(in crate::api::gateway) fn browser_vz_transport_configured(data_dir: &Path) -> bool {
+    !matches!(read_browser_vz_transport_config(data_dir), Ok(None))
+}
+
 pub(in crate::api::gateway) fn validate_browser_vz_transport_secret(
     authority: &serde_json::Value,
     secret: &serde_json::Value,
@@ -394,10 +405,13 @@ pub(in crate::api::gateway) fn validate_browser_vz_transport_secret(
     let object = secret
         .as_object()
         .ok_or_else(|| "Browser VZ transport secret must be an object".to_string())?;
-    if object.len() != 4
+    // The key of the person's sealed disk comes along when their Home has a lock.
+    let disk_key = object.get("profile_disk_key");
+    if object.len() != 4 + usize::from(disk_key.is_some())
         || !["schema", "binding_hash", "credential", "auth_secret"]
             .iter()
             .all(|key| object.contains_key(*key))
+        || !disk_key.is_none_or(|key| key.as_str().is_some_and(is_disk_key))
         || secret.get("schema").and_then(serde_json::Value::as_str)
             != Some(BROWSER_VZ_TRANSPORT_SECRET_SCHEMA)
         || secret.get("binding_hash") != authority.get("binding_hash")
@@ -730,7 +744,7 @@ fn browser_vz_value_contains_secret(value: &serde_json::Value) -> bool {
         serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
             matches!(
                 key.as_str(),
-                "credential" | "auth_secret" | "transport_secret"
+                "credential" | "auth_secret" | "transport_secret" | "profile_disk_key"
             ) || browser_vz_value_contains_secret(value)
         }),
         _ => false,
@@ -1192,8 +1206,6 @@ fn current_unix_secs() -> Result<u64, String> {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::io::Write as _;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     #[cfg(unix)]
     use std::process::{Command, Stdio};
@@ -1423,54 +1435,30 @@ mod tests {
             });
             let script = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../scripts/browser-vm-remote-vz-launcher.integration.mjs");
-            let child = Command::new("node")
+            let mut input = request.to_string().into_bytes();
+            input.push(b'\n');
+            Command::new("node")
                 .arg(script)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|error| error.to_string());
-            match child {
-                Ok(mut child) => {
-                    let write_result = child
-                        .stdin
-                        .take()
-                        .ok_or_else(|| "wrapper integration stdin is unavailable".to_string())
-                        .and_then(|mut stdin| {
-                            serde_json::to_writer(&mut stdin, &request)
-                                .map_err(|error| error.to_string())?;
-                            stdin.write_all(b"\n").map_err(|error| error.to_string())
-                        });
-                    if let Err(error) = write_result {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        Err(error)
-                    } else {
-                        child
-                            .wait_with_output()
-                            .map_err(|error| error.to_string())
-                            .and_then(|output| {
-                                if !output.status.success() {
-                                    return Err(format!(
-                                        "wrapper integration failed: {}",
-                                        String::from_utf8_lossy(&output.stderr)
-                                    ));
-                                }
-                                serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|proof| {
-                                        if proof["binding_hash"] != expected_binding {
-                                            return Err(
-                                                "wrapper integration binding changed".to_string()
-                                            );
-                                        }
-                                        Ok(proof)
-                                    })
-                            })
+                .and_then(|mut child| elastos_common::test_process::finish(&mut child, Some(input)))
+                .map_err(|error| error.to_string())
+                .and_then(|output| {
+                    if !output.status.success() {
+                        return Err(format!(
+                            "wrapper integration failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        ));
                     }
-                }
-                Err(error) => Err(error),
-            }
+                    let proof: serde_json::Value = serde_json::from_slice(&output.stdout)
+                        .map_err(|error| error.to_string())?;
+                    if proof["binding_hash"] != expected_binding {
+                        return Err("wrapper integration binding changed".to_string());
+                    }
+                    Ok(proof)
+                })
         };
         release_browser_launch(&reservation).await;
         #[cfg(unix)]

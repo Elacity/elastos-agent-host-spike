@@ -2420,7 +2420,7 @@ ALIGNED_GROUPS = (
         ),
         12,
         (
-            "reference model, not the Runtime; counts toward no M1 check; the Runtime half is Anders's (#464, #463, #181)",
+            "reference model, not the Runtime; counts toward no M1 check; the Runtime half belongs to Runtime (#464, #463, #181)",
         ),
     ),
     (
@@ -3598,7 +3598,7 @@ class CitationCheckTests(unittest.TestCase):
         )
 
     def test_propose_line_in_a_fenced_block_is_refused(self):
-        # A fenced block holds code, not the proposal Anders reads.
+        # A fenced block holds code, not the proposal text.
         hidden = "```\n" + self._propose_line("A5", "grant handle") + "```\n"
         body = self._section_0().replace(
             self._propose_line("A5", "grant handle"), hidden
@@ -7512,6 +7512,25 @@ class CitationCheckTests(unittest.TestCase):
             self.test_append_block_arm_does_not_stand_for_line_8194,
             "CAUGHT append-block-arm",
         )
+
+    def test_the_kept_lines_answer_without_the_old_commit(self):
+        root = self._temp_root()  # no git repository, so no old commit
+        text = check.load_draft(check.worktree_root())
+        self._write(root, text, {})
+        self.assertEqual(check.problems(root), [])
+        sha = check.pin_sha(text)
+        rel, number = check._span_target(check.OWNED_SPAN)
+        self.assertIn(check.pinned_line(root, sha, rel, number), text)
+        self.assertIsNone(check.read_file(root, "not/kept.rs", sha))
+
+    def test_a_changed_kept_line_is_refused(self):
+        changed = Path(self._temp_root()) / "pinned-lines.txt"
+        changed.write_bytes(check.KEPT.read_bytes().replace(b"let ", b"var ", 1))
+        with patch.object(check, "KEPT", changed):
+            check.kept_files.cache_clear()
+            self.addCleanup(check.kept_files.cache_clear)
+            with self.assertRaisesRegex(ValueError, "not the lines of the pinned commit"):
+                check.kept_files()
 
     def test_worktree_root_contains_checker(self):
         root = check.worktree_root()

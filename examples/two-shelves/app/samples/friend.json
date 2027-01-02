@@ -1,0 +1,12 @@
+{
+  "format": "two-shelves/shelf@1",
+  "books": [
+    { "title": "A Clock for the Lighthouse", "author": "Maren Osei", "subjects": ["lighthouses", "time"], "place": "Cape Ferrow", "year": 1968, "open": true },
+    { "title": "Tides Without a Table", "author": "Maren Osei", "subjects": ["tides", "ships"], "year": 1971, "open": true },
+    { "title": "The Ledger of Ambermouth", "author": "Yusuf Carrow", "subjects": ["trade", "salt"], "place": "Ambermouth", "year": 1933, "mentions": ["The Salt Road of Ambermouth"], "open": true },
+    { "title": "Bees of the High Valley", "author": "Signe Aldous", "subjects": ["bees", "mountains"], "year": 1979, "open": true },
+    { "title": "Nine Winters, One Stove", "author": "Henk Ostrova", "subjects": ["winter", "cooking"], "year": 1988, "open": true },
+    { "title": "Walking the Paper Coast", "author": "Lio Marchetti", "subjects": ["maps", "walking"], "year": 1999, "open": true },
+    { "title": "Notes on My Father", "author": "A. Lindqvist-Roe", "subjects": ["family"], "year": 2011, "open": false }
+  ]
+}

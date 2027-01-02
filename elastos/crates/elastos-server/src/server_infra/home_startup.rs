@@ -2,18 +2,18 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
+use elastos_identity::DidSigner;
 use elastos_runtime::capability::CapabilityManager;
 use elastos_runtime::provider::{Provider, ProviderRegistry};
-use elastos_runtime::signature::SigningKey;
 
 use super::{collaboration_startup, library, local_apps};
 
 /// Carrier must wait for the publication check. Community then uses that
 /// same Carrier. Accept a future so the gateway test can supply local gossip.
-pub(crate) async fn setup_home_services(
+pub(crate) async fn setup_home_services<Signer: Into<DidSigner>>(
     data_dir: &Path,
     configuration: collaboration_startup::CollaborationStartupConfiguration,
-    start_carrier: impl Future<Output = anyhow::Result<(SigningKey, Option<Arc<dyn Provider>>)>>,
+    start_carrier: impl Future<Output = anyhow::Result<(Signer, Option<Arc<dyn Provider>>)>>,
     provider_registry: Arc<ProviderRegistry>,
     capability_manager: Option<Arc<CapabilityManager>>,
 ) -> anyhow::Result<Option<collaboration_startup::CollaborationRuntimeService>> {

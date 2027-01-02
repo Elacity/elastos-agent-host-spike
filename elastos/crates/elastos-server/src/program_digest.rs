@@ -22,7 +22,6 @@
 //! process reads the whole file, and nothing is written to disk.
 
 use std::fs::File;
-use std::io::Seek;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -170,8 +169,7 @@ fn digest_with(
 fn read_all(file: &mut File) -> anyhow::Result<String> {
     #[cfg(test)]
     tests::FULL_READS.with(|reads| reads.set(reads.get() + 1));
-    file.rewind()?;
-    crate::running_executable::sha256_of_all(file)
+    crate::running_executable::sha256_of_file(file)
 }
 
 #[cfg(test)]

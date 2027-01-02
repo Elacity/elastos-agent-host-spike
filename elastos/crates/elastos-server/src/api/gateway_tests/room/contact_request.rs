@@ -5,6 +5,15 @@ use super::super::home_system::{
 use super::*;
 use elastos_runtime::signature::{generate_keypair, SigningKey};
 
+// Apps run in a process of their own on these systems.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "contact_request/people_screen.rs"]
+mod people_screen;
+
 const NETWORK: &str = "gateway-chat-contact-request";
 const CONVERSATION: &str = "community";
 const CONTACT_REQUEST_PATH: &str = "/api/apps/chat-room/contacts/request";
@@ -37,6 +46,7 @@ struct RemotePerson {
     chat: crate::collaboration_product::CollaborationChatProductPort,
     profile: crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
     advertisement: Vec<u8>,
+    device_key: SigningKey,
 }
 
 impl RemotePerson {
@@ -98,6 +108,7 @@ impl RemotePerson {
             chat,
             profile,
             advertisement,
+            device_key,
         }
     }
 
@@ -113,7 +124,11 @@ impl RemotePerson {
 /// A Community node from before requests by DID: it answers the Discovery
 /// mailbox and refuses the rest. It counts what this Home asks it.
 #[derive(Default)]
-struct OlderCommunityNode(std::sync::atomic::AtomicUsize);
+struct OlderCommunityNode {
+    calls: std::sync::atomic::AtomicUsize,
+    silent: bool,
+    first_call: std::sync::OnceLock<u64>,
+}
 
 #[async_trait::async_trait]
 impl elastos_runtime::provider::ProviderCarrierInvoker for OlderCommunityNode {
@@ -131,7 +146,11 @@ impl elastos_runtime::provider::ProviderCarrierInvoker for OlderCommunityNode {
         invocation: &elastos_runtime::provider::ProviderInvocation,
         _request: serde_json::Value,
     ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.first_call.get_or_init(crate::auth::now_ts);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.silent {
+            return std::future::pending().await;
+        }
         if invocation.op == "poll_requests" {
             return Ok(serde_json::json!({
                 "status": "ok",
@@ -157,7 +176,12 @@ impl ContactRequestHome {
     /// A Home that has just started, behind an `OlderCommunityNode`.
     #[cfg(unix)]
     async fn behind_an_older_node() -> (Self, Arc<OlderCommunityNode>) {
-        let node = Arc::new(OlderCommunityNode::default());
+        Self::behind(OlderCommunityNode::default()).await
+    }
+
+    #[cfg(unix)]
+    async fn behind(node: OlderCommunityNode) -> (Self, Arc<OlderCommunityNode>) {
+        let node = Arc::new(node);
         let registry = elastos_runtime::provider::ProviderRegistry::new();
         registry.set_carrier_invoker(node.clone()).await;
         let (node_key, _) = generate_keypair();
@@ -360,11 +384,17 @@ impl ContactRequestHome {
     }
 
     fn incoming_request(&self) -> String {
-        let advertisement = self
-            .store
-            .published_local_advertisement(self.now)
-            .unwrap()
-            .unwrap();
+        let (key, profile) = self.requester();
+        self.incoming_request_from(&key, &profile)
+    }
+
+    /// Somebody on another Home whose Profile and device have one key.
+    fn requester(
+        &self,
+    ) -> (
+        SigningKey,
+        crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
+    ) {
         let (key, _) = generate_keypair();
         let key = SigningKey::from_bytes(&key.to_bytes());
         let profile = crate::collaboration_profile_authority::signed_profile_document_for_test(
@@ -377,8 +407,21 @@ impl ContactRequestHome {
             vec![crate::crypto::encode_signing_key_did(&key)],
         )
         .unwrap();
+        (key, profile)
+    }
+
+    fn incoming_request_from(
+        &self,
+        device_key: &SigningKey,
+        profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument,
+    ) -> String {
+        let advertisement = self
+            .store
+            .published_local_advertisement(self.now)
+            .unwrap()
+            .unwrap();
         let request = signed_discovery_message_for_test(
-            &key,
+            device_key,
             &profile.document().profile_did,
             TestCollaborationMessageScope {
                 network_id: NETWORK,
@@ -582,6 +625,766 @@ async fn the_people_app_gets_from_home_what_the_people_page_got() {
         assert!(told.starts_with("Choose another name"), "{name}: {told}");
     }
     assert_eq!(find("").await["data"]["profile"]["name"], "New Name");
+
+    // Two pages already open on the same Home. Each gets the change on
+    // its next request, then People reads the number through its own call.
+    crate::collaboration_direct_messages::numbers::switch(home.dir.path(), "here").unwrap();
+    let numbers = home.service.direct_message_service();
+    let me = context.principal_id();
+    numbers.look_again(me).await;
+    let (first, _) = events(String::new()).await;
+    let (second, _) = events(String::new()).await;
+    assert_eq!(events(first.clone()).await.1, 0);
+    numbers.take_number(me, 8, None, None).await.unwrap();
+    for cursor in [first, second] {
+        let (next, changed) = events(cursor).await;
+        assert_eq!(changed, 1);
+        assert_eq!(events(next).await.1, 0);
+    }
+    let number = numbers.number_view(home.dir.path(), me).number.unwrap();
+    let picture = find("").await;
+    assert_eq!(picture["data"]["number_unknown"], false);
+    assert_eq!(picture["data"]["number"], number.to_string());
+}
+
+/// Whoever is blocked is no contact in any picture of Home. The People app has
+/// them in a list of their own, and ends the block.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_people_app_lists_blocked_people_apart_and_lets_them_in_again() {
+    use crate::api::gateway::people_service;
+    use crate::api::home_door;
+    use crate::provider_resource::{PEOPLE_APP, PEOPLE_APP_PATTERN};
+    use crate::resource_bridge::handle_component_resource_request;
+    use crate::resource_bridge::tests::plan_wait_bridge_for_test;
+    use elastos_compute::providers::screen::words::Service::Contacts;
+
+    let home = &ContactRequestHome::new().await;
+    home.show(Vec::new());
+    let state = &contact_request_state(home.dir.path(), &home.service, &home.chat);
+    let inbox = issue_home_projection_launch_token_with_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        INBOX_CAPSULE_ID,
+        &home.chat_context,
+    )
+    .unwrap();
+    let accept = format!("contact-accept-request:{}", home.incoming_request());
+    let accept = serde_json::json!({ "action_id": accept });
+    let (status, body) = home
+        .post("/api/apps/inbox/actions", Some(&inbox), accept)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let context = &require_carried_home_launch_token(
+        home.dir.path(),
+        &home.authority.people_token,
+        &["people"],
+    )
+    .unwrap()
+    .context;
+    // Every call goes the app's own way: over the Bus, by its name, with the
+    // right that Home gives its People app, and through the door to Home.
+    let data = home.dir.path();
+    write_test_capsule_manifest(data, "people");
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _door = home_door::host(data, registry);
+    home_door::answer_people(state);
+    home_door::record_release_launch(data, "people-1", "people", context);
+    let mut bus = plan_wait_bridge_for_test(data, context.principal_id(), "people-1", "people-1");
+    bus.manifest_capabilities
+        .push(elastos_common::AuthorityBound {
+            resource: PEOPLE_APP_PATTERN.into(),
+            actions: None,
+        });
+    let bus = &bus;
+    let say = |request: serde_json::Value| async move {
+        let line = serde_json::json!({ "id": 1, "request": request }).to_string();
+        let said = handle_component_resource_request(&line, bus.clone()).await;
+        said.unwrap()["response"].take()
+    };
+    let right = |action: &'static str| {
+        say(serde_json::json!({
+            "type": "request_capability", "resource": PEOPLE_APP_PATTERN, "action": action,
+        }))
+    };
+    let (looks, changes) = (&right("read").await, &right("write").await);
+    let ask = |op: &'static str, params: serde_json::Value| async move {
+        let right = if op == "summary" { looks } else { changes };
+        let mut said = say(serde_json::json!({
+            "type": "resource_invoke", "uri": format!("{PEOPLE_APP}{op}"), "operation": op,
+            "token": right["token"], "body": params,
+        }))
+        .await;
+        assert_eq!(said["type"], "resource_result", "{op}: {said}");
+        said["result"].take()
+    };
+    let look = |params: serde_json::Value| async move {
+        let mut answered = ask("summary", params).await;
+        assert_eq!(answered["status"], "ok", "{answered}");
+        answered["data"].take()
+    };
+    let contacts = || look(serde_json::json!({}));
+    let blocked = |find: &str| look(serde_json::json!({ "find": find, "blocked": true }));
+    let of = |picture: &serde_json::Value, field: &str| -> Vec<String> {
+        let rows = picture["contacts"]["rows"].as_array().unwrap().iter();
+        let mut all: Vec<_> = rows
+            .map(|row| row[field].as_str().unwrap().to_string())
+            .collect();
+        all.sort();
+        all
+    };
+    assert_eq!(of(&contacts().await, "relationship"), ["connected"]);
+    let accepted = home.store.snapshot().unwrap();
+    assert_eq!(
+        of(&contacts().await, "public_id"),
+        [accepted.contacts()[0].remote_profile_did()]
+    );
+    let id = of(&contacts().await, "id").remove(0);
+
+    // One is a contact, and of the other Home has only the ID.
+    let stranger = RemotePerson::new("Stranger", home.now);
+    for whom in [&*id, stranger.did()] {
+        let whom = serde_json::json!({ "id": whom });
+        people_service::answer(state, context, true, Contacts, "block", whom)
+            .await
+            .unwrap();
+    }
+    let now = contacts().await;
+    assert_eq!(now["contacts"]["all"], 0, "{now}");
+    assert!(of(&now, "name").is_empty(), "{now}");
+    assert_eq!(
+        now["blocked"],
+        serde_json::json!({ "all": 2, "shown": false })
+    );
+    for (path, token, origin) in [
+        (
+            "/api/apps/home/summary",
+            &home.authority.home_token,
+            "http://localhost:61180",
+        ),
+        (
+            "/api/apps/people/summary",
+            &home.authority.people_token,
+            "null",
+        ),
+    ] {
+        let (status, summary) = home_test_get_json(&home.app, path, token, origin).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["people"]["contact_count"], 0, "{path}");
+        assert_eq!(summary["people"]["contacts"], serde_json::json!([]));
+        assert!(summary["people"].get("blocked").is_none(), "{path}");
+    }
+
+    let end = &stranger.did()[stranger.did().len() - 6..];
+    let nameless = format!("ID ending in {end}");
+    let list = blocked("").await;
+    assert_eq!(list["contacts"]["all"], 2, "{list}");
+    assert_eq!(list["blocked"]["shown"], true);
+    assert_eq!(of(&list, "name"), [&*nameless, "Requester"]);
+    assert_eq!(of(&list, "relationship"), ["blocked", "blocked"]);
+    for row in list["contacts"]["rows"].as_array().unwrap() {
+        assert!(row.get("public_id").is_none(), "{row}");
+    }
+    assert_eq!(of(&blocked("reque").await, "name"), ["Requester"]);
+    assert_eq!(of(&blocked(end).await, "name"), [&*nameless]);
+
+    let unblock = |id: String| ask("unblock", serde_json::json!({ "contact": id }));
+    let back = unblock(id.clone()).await;
+    assert_eq!(back["data"]["message"], "You unblocked Requester.");
+    let now = contacts().await;
+    assert_eq!(of(&now, "relationship"), ["connected"]);
+    assert_eq!(now["blocked"]["all"], 1);
+    let twice = unblock(id).await;
+    assert_eq!(twice["message"], "This person is not blocked.", "{twice}");
+    let other = of(&blocked("").await, "id").remove(0);
+    let back = unblock(other).await;
+    assert_eq!(back["data"]["message"], "You unblocked this person.");
+    assert_eq!(blocked("").await["contacts"]["all"], 0);
+
+    // The same way ends a contact.
+    let id = of(&contacts().await, "id").remove(0);
+    let gone = ask("remove", serde_json::json!({ "contact": id })).await;
+    assert_eq!(gone["data"]["message"], "Removed from People.", "{gone}");
+    assert_eq!(of(&contacts().await, "relationship"), ["removed"]);
+}
+
+/// The number that somebody typed goes to another person after Home said who has
+/// it. People, an app with the service and the page's route ask nobody then.
+/// Nor when that person moved to another device, or when nobody knows where they are.
+/// Falsifiers: let `whom_to_ask` not compare, or take a request without a person; leave
+/// `person` out of any of the three ways; let `person_of_number` name somebody
+/// without a device.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_by_number_goes_to_nobody_but_the_person_who_was_seen() {
+    use crate::api::gateway::people_service;
+    use crate::api::people_app::{self, PeopleCall};
+    use elastos_compute::providers::screen::words::Service::Contacts;
+    use serde_json::json;
+    let home = &ContactRequestHome::new().await;
+    let state = &contact_request_state(home.dir.path(), &home.service, &home.chat);
+    let context = &require_carried_home_launch_token(
+        home.dir.path(),
+        &home.authority.people_token,
+        &["people"],
+    )
+    .unwrap()
+    .context;
+    // The three ways: what `look` or `add` says of an ID or a number.
+    let ask = |way: usize, look: bool, id: &str, person: Option<&str>| {
+        let mut params = json!({ "id": id });
+        if let Some(person) = person {
+            params["person"] = json!(person);
+        }
+        async move {
+            let answer = match way {
+                0 => {
+                    let operation = if look { "look" } else { "add" };
+                    let call = PeopleCall::read(operation, params).unwrap();
+                    let since = std::time::Instant::now();
+                    people_app::answer(state, context, &call, since, || false, || true).await
+                }
+                1 => {
+                    let operation = if look { "who" } else { "add" };
+                    let answer =
+                        people_service::answer(state, context, false, Contacts, operation, params);
+                    match answer.await {
+                        Ok(data) => json!({ "data": data }),
+                        Err(refused) => json!({ "message": refused.said }),
+                    }
+                }
+                _ => {
+                    let path = if look {
+                        PEOPLE_LOOK_PATH
+                    } else {
+                        PEOPLE_REQUEST_PATH
+                    };
+                    params["profile_id"] = params["id"].take();
+                    params.as_object_mut().unwrap().remove("id");
+                    let token = Some(home.authority.people_token.as_str());
+                    let (status, body) = home.post(path, token, params).await;
+                    match status {
+                        StatusCode::OK => {
+                            json!({ "data": serde_json::from_str::<serde_json::Value>(&body).unwrap() })
+                        }
+                        _ => json!({ "message": body }),
+                    }
+                }
+            };
+            answer
+        }
+    };
+    let summary = PeopleCall::read("summary", json!({})).unwrap();
+    let since = std::time::Instant::now();
+    people_app::answer(state, context, &summary, since, || false, || true).await;
+    crate::config_file::update(home.dir.path(), |table| {
+        table.insert(crate::config_file::NUMBERS_KEY.into(), "here".into());
+        Ok(())
+    })
+    .unwrap();
+    let numbers = home.service.direct_message_service();
+    let me = context.principal_id();
+    numbers.take_number(me, 8, None, None).await.unwrap();
+    let view = numbers.number_view(home.dir.path(), me);
+    let number = view.number.unwrap().to_string();
+    assert!(numbers.whose_number(me, &number).await.is_ok());
+
+    // The number leads to this person now, and this Home knows it.
+    let own = home.local_profile.document().profile_did.clone();
+    let folder = home.dir.path().join("ElastOS/System/Numbers");
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    files.retain(|path| !path.ends_with("own.json"));
+    files.sort();
+    let [book, known] = &files[..] else {
+        panic!("the book and what is known: {files:?}");
+    };
+    let read = |path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let (in_book, was_known) = (read(book), read(known));
+    let leads_to = |person: &RemotePerson, here: bool| {
+        let mut changed = in_book.clone();
+        let entry = &mut changed["numbers"][&number];
+        let ask = elastos_number::Ask::Here {
+            number: serde_json::from_value(json!(number)).unwrap(),
+            until: home.now + 600,
+            turn: 1,
+        };
+        let profile = json!(person.profile.signed_envelope());
+        let key = &person.device_key;
+        let said = elastos_number::Said::new(key, profile, person.did(), "built-in", home.now, ask);
+        let word = json!({ "at": home.now, "until": home.now + 600, "said": said });
+        entry["person"] = json!(person.did());
+        entry["here"] = json!({});
+        if here {
+            entry["here"][said.device()] = word;
+        }
+        std::fs::write(book, changed.to_string()).unwrap();
+        let mut changed = was_known.clone();
+        let books = changed["people"][&own].as_object_mut().unwrap();
+        let seen = &mut books.values_mut().next().unwrap()[&number];
+        seen["known"]["person"] = json!(person.did());
+        seen["order"] = json!([0, 0, 0]);
+        std::fs::write(known, changed.to_string()).unwrap();
+    };
+    let key = |person: &RemotePerson| {
+        let device = crate::crypto::encode_signing_key_did(&person.device_key);
+        crate::connection_lines::person_key(&own, &format!("{} {device}", person.did()))
+    };
+    let sent = || home.outgoing_requests().len();
+    for way in 0..3 {
+        let [seen, next] = ["Seen", "Next"].map(|name| RemotePerson::new(name, home.now));
+        leads_to(&seen, true);
+        let looked = ask(way, true, &number, None).await;
+        assert_eq!(looked["data"]["person"], key(&seen), "{way}: {looked}");
+        leads_to(&next, false);
+        for look in [true, false] {
+            let person = key(&next);
+            let person = Some(person.as_str()).filter(|_| !look);
+            let refused = ask(way, look, &number, person).await;
+            let why = "Nobody has confirmed lately that this number is theirs. Try again later.";
+            assert_eq!((&refused["message"], sent()), (&json!(why), way), "{way}");
+        }
+        leads_to(&next, true);
+        for (person, why) in [
+            (
+                Some(key(&seen)),
+                "This number has changed since. Look again.",
+            ),
+            (None, "Look first who has this number."),
+        ] {
+            let refused = ask(way, false, &number, person.as_deref()).await;
+            assert_eq!((&refused["message"], sent()), (&json!(why), way), "{way}");
+        }
+        let looked = ask(way, true, &number, None).await;
+        let person = looked["data"]["person"].as_str();
+        assert_eq!(person, Some(key(&next).as_str()));
+        let asked = ask(way, false, &number, person).await;
+        assert_eq!(asked["data"]["message"], "Request sent.", "{way}: {asked}");
+        assert_eq!(sent(), way + 1);
+        let status = async |person: &RemotePerson| {
+            ask(1, true, person.did(), None).await["data"]["status"].clone()
+        };
+        assert_eq!(status(&seen).await, "new", "{way}: nobody asked them");
+        assert_ne!(status(&next).await, "new", "{way}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn contact_order_people_who_and_add_agree_after_a_large_clock_correction() {
+    use crate::api::gateway::people_service::answer;
+    use crate::collaboration_clock::CLOCK_SEEMS_WRONG_DETAIL;
+    use crate::collaboration_discovery::CollaborationContactDecision;
+    use elastos_compute::providers::screen::words::{Service, Why};
+
+    let home = ContactRequestHome::new().await;
+    home.show(Vec::new());
+    let (device, profile) = home.requester();
+    let request = home.incoming_request_from(&device, &profile);
+    let did = &profile.document().profile_did;
+    home.service
+        .submit_contact_decision(
+            &home.store,
+            &home.local_profile,
+            &request,
+            CollaborationContactDecision::Accepted,
+            home.now,
+        )
+        .await
+        .unwrap();
+    home.service
+        .remove_contact(&home.store, &home.local_profile, did, home.now + 3600)
+        .await
+        .unwrap();
+
+    let state = contact_request_state(home.dir.path(), &home.service, &home.chat);
+    let context = require_carried_home_launch_token(
+        home.dir.path(),
+        &home.authority.people_token,
+        &["people"],
+    )
+    .unwrap()
+    .context;
+    for operation in ["who", "add"] {
+        let params = serde_json::json!({ "id": did });
+        let refused = answer(&state, &context, true, Service::Contacts, operation, params)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.why, Why::Conflict, "{operation}");
+        assert_eq!(refused.said, CLOCK_SEEMS_WRONG_DETAIL, "{operation}");
+    }
+    assert!(home.outgoing_requests().is_empty());
+}
+
+#[test]
+fn contact_order_inbox_reports_a_clock_conflict() {
+    use crate::collaboration_clock::CLOCK_SEEMS_WRONG_DETAIL;
+    use crate::collaboration_discovery_runtime::ProfileContactRequestRefusal::ClockWentBack;
+
+    let (status, message) = inbox_error(ClockWentBack.into());
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(message, CLOCK_SEEMS_WRONG_DETAIL);
+}
+
+/// The services `contacts` and `profile`, asked as an app asks them.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_services_answer_for_the_person_who_opened_the_app() {
+    use crate::api::gateway::people_service::answer;
+    use elastos_compute::providers::screen::words::Service::{Contacts, Profile};
+    use elastos_compute::providers::screen::words::{Refused, Why};
+
+    let home = &ContactRequestHome::new().await;
+    home.show(vec![home.remote.advertisement.clone()]);
+    let state = &contact_request_state(home.dir.path(), &home.service, &home.chat);
+    // The person as Home knows them when they open an app.
+    let context = &require_carried_home_launch_token(
+        home.dir.path(),
+        &home.authority.people_token,
+        &["people"],
+    )
+    .unwrap()
+    .context;
+    let ask = |service, operation: &'static str, params: serde_json::Value| async move {
+        let answered = answer(state, context, true, service, operation, params).await;
+        let words = format!("{answered:?}");
+        assert!(!words.contains(" DID"), "{words}");
+        answered
+    };
+    let none = || serde_json::json!({});
+    let id = |id: &str| serde_json::json!({ "id": id });
+    let text = |refused: Result<serde_json::Value, Refused>| refused.unwrap_err().said;
+
+    let me = ask(Profile, "read", none()).await.unwrap();
+    assert_eq!(
+        (&me["state"], &me["name"]),
+        (&"ready".into(), &"Local Profile".into())
+    );
+    assert_eq!(me["id"], home.local_profile.document().profile_did.as_str());
+    assert_eq!(me["public"]["can"], true, "{me}");
+    assert_eq!(me["public"]["in_community"], false, "{me}");
+    let empty = ask(Contacts, "list", none()).await.unwrap();
+    assert_eq!(
+        (&empty["total"], &empty["requests"]),
+        (&0.into(), &0.into()),
+        "{empty}"
+    );
+    let near = ask(Contacts, "nearby", none()).await.unwrap();
+    assert_eq!(near["nearby"][0]["name"], "Remote", "{near}");
+    assert_eq!(near["nearby"][0]["status"], "visible");
+    assert!(!near.to_string().contains(home.remote.did()));
+    let listed = near["nearby"][0]["id"].as_str().unwrap().to_string();
+
+    // A change gives both lists another name, and nothing else does.
+    let names = || async {
+        let list = ask(Contacts, "list", none()).await.unwrap();
+        let near = ask(Contacts, "nearby", none()).await.unwrap();
+        (list["at"].clone(), near["at"].clone())
+    };
+    let before = names().await;
+    assert!(before.0.is_string() && before.1.is_string());
+    assert_eq!(names().await, before);
+    let asked = ask(Contacts, "ask", id(&listed)).await.unwrap();
+    assert_eq!(asked["message"], "Request sent.");
+    assert_eq!(home.outgoing_requests().len(), 1);
+    let changed = names().await;
+    assert!(changed.0 != before.0 && changed.1 != before.1);
+    let after = ask(Contacts, "list", none()).await.unwrap();
+    assert_eq!(after["contacts"][0]["status"], "requested", "{after}");
+    assert_eq!(after["nearby"][0]["status"], "requested");
+
+    let own = ask(
+        Contacts,
+        "add",
+        id(&home.local_profile.document().profile_did),
+    )
+    .await;
+    let own = own.unwrap();
+    assert_eq!(own["status"], "own_profile");
+    assert_eq!(own["message"], "That's your own ID.");
+    let odd = ask(Contacts, "add", id("somebody")).await.unwrap_err();
+    assert_eq!(odd.why, Why::Invalid);
+    assert_eq!(
+        odd.said,
+        "That isn't a person's ID. Ask them to copy it in People."
+    );
+    let unknown = RemotePerson::new("Unknown", home.now);
+    let who = ask(Contacts, "who", id(unknown.did())).await.unwrap();
+    let end = &unknown.did()[unknown.did().len() - 6..];
+    let told = format!(
+        "Your Home does not know this person yet. Their ID ends in {end}. If that is right, \
+         send the request."
+    );
+    assert_eq!(
+        (&who["status"], &who["message"]),
+        (&"new".into(), &told.into())
+    );
+    assert_eq!(home.outgoing_requests().len(), 1, "looking sends nothing");
+    let who = ask(Contacts, "who", id(home.remote.did())).await.unwrap();
+    assert_eq!(who["message"], "You already sent Remote a request.");
+    assert_eq!(
+        text(ask(Contacts, "who", id("somebody")).await),
+        "That isn't a person's ID. Ask them to copy it in People."
+    );
+    let device = home.remote.chat.test_core().test_local_device_did();
+    let both = [
+        text(ask(Contacts, "who", id(&device)).await),
+        text(ask(Contacts, "add", id(&device)).await),
+    ];
+    assert!(
+        both[1].starts_with("That's the ID of their device."),
+        "{both:?}"
+    );
+    let added = ask(Contacts, "add", id(unknown.did())).await.unwrap();
+    assert_eq!(
+        (&added["status"], &added["name"]),
+        (&"requested".into(), &"".into())
+    );
+    assert_eq!(home.outgoing_requests().len(), 2);
+    let gone = ask(Contacts, "remove", id(unknown.did())).await;
+    assert_eq!(text(gone), "Could not complete that. Try again.");
+
+    // Somebody who asks, and is blocked from there.
+    let hash = home.incoming_request();
+    let waits = ask(Contacts, "list", none()).await.unwrap();
+    assert_eq!(
+        (&waits["requests"], &waits["asking"][0]["name"]),
+        (&1.into(), &"Requester".into())
+    );
+    assert_eq!(waits["asking"][0]["id"], hash.as_str());
+    let out = ask(Contacts, "block", id(&hash)).await.unwrap();
+    assert_eq!(out["message"], "You blocked Requester.");
+    let quiet = ask(Contacts, "list", none()).await.unwrap();
+    assert_eq!(
+        (&quiet["requests"], &quiet["blocked"]),
+        (&0.into(), &1.into()),
+        "{quiet}"
+    );
+
+    // Blocked from the people who are public: they are in no list but Blocked,
+    // and cannot be asked until that ends.
+    let out = ask(Contacts, "block", id(&listed)).await.unwrap();
+    assert_eq!(out["message"], "You blocked Remote.");
+    let near = ask(Contacts, "nearby", none()).await.unwrap();
+    assert_eq!(near["total"], 0, "{near}");
+    let only = ask(Contacts, "list", serde_json::json!({ "show": "blocked" }))
+        .await
+        .unwrap();
+    let names: Vec<_> = only["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["name"])
+        .collect();
+    assert_eq!(names, ["Remote", "Requester"]);
+    assert_eq!(only["contacts"][0]["public_id"], home.remote.did());
+    assert_eq!(only["contacts"][0]["status"], "blocked");
+    let refused = ask(Contacts, "add", id(home.remote.did()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.why, Why::Conflict);
+    assert_eq!(
+        refused.said,
+        "You blocked this person. Unblock them in People first."
+    );
+    let who = ask(Contacts, "who", id(home.remote.did())).await;
+    assert_eq!(who.unwrap_err(), refused);
+    // Chat says no more than that something is between the two.
+    let card = home
+        .request(Some(&home.chat_token), &home.remote.participant_ref())
+        .await;
+    assert_ne!(card.0, StatusCode::OK, "{card:?}");
+    let back = ask(Contacts, "unblock", id(home.remote.did()))
+        .await
+        .unwrap();
+    assert_eq!(back["message"], "You unblocked Remote.");
+    let twice = ask(Contacts, "unblock", id(home.remote.did()))
+        .await
+        .unwrap_err();
+    assert_eq!(twice.why, Why::NotFound);
+    let near = ask(Contacts, "nearby", none()).await.unwrap();
+    assert_eq!(near["nearby"][0]["status"], "requested", "{near}");
+
+    // An unknown public ID is blocked without a name, a computer's not at all.
+    let stranger = RemotePerson::new("Stranger", home.now);
+    let out = ask(Contacts, "block", id(stranger.did())).await.unwrap();
+    assert_eq!(out["message"], "You blocked this person.");
+    for (wrong, told) in [
+        (
+            home.local_profile.document().profile_did.as_str(),
+            "You cannot block yourself.",
+        ),
+        ("did:key:z6Mk", "This is not somebody's ID."),
+        (device.as_str(), "This is not somebody's ID."),
+        ("sha256:none", "This person is no longer here. Look again."),
+    ] {
+        assert_eq!(text(ask(Contacts, "block", id(wrong)).await), told);
+    }
+
+    // Another app may add and remove with the person's leave, and not block.
+    let other = answer(state, context, false, Contacts, "block", id(&listed)).await;
+    assert_eq!(other.unwrap_err().why, Why::Denied);
+    let other = answer(state, context, false, Contacts, "list", none())
+        .await
+        .unwrap();
+    assert_eq!(other["contacts"], serde_json::json!([]), "{other}");
+
+    let named = ask(
+        Profile,
+        "rename",
+        serde_json::json!({ "name": " New Name " }),
+    )
+    .await;
+    let named = named.unwrap();
+    assert_eq!(
+        (&named["name"], &named["message"]),
+        (&"New Name".into(), &"Profile saved.".into())
+    );
+    for name in [" ", &"x".repeat(65), "a/b", "ElastOS user"] {
+        let refused = ask(Profile, "rename", serde_json::json!({ "name": name })).await;
+        assert!(text(refused).starts_with("Choose another name"), "{name}");
+    }
+    assert_eq!(
+        ask(Profile, "read", none()).await.unwrap()["name"],
+        "New Name"
+    );
+    let on = ask(Profile, "public", serde_json::json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(on["on"], true, "{on}");
+    let off = ask(Profile, "public", serde_json::json!({ "on": false }))
+        .await
+        .unwrap();
+    assert_eq!(off["on"], false, "{off}");
+    let unknown = ask(Profile, "delete", none()).await.unwrap_err();
+    assert_eq!(unknown.why, Why::NotFound);
+    assert_eq!(unknown.said, "profile has no operation named delete");
+}
+
+/// While Home's question stands in Community, nobody has read what is behind
+/// it. The messages stay unread until the person has answered.
+#[cfg(unix)]
+#[tokio::test]
+async fn community_stays_unread_while_homes_question_is_open_in_it() {
+    let mut home = ContactRequestHome::new().await;
+    let mut state = contact_request_state(home.dir.path(), &home.service, &home.chat);
+    let presence = crate::collaboration_presence::CollaborationPresenceProductPort::new(
+        home.chat.test_core().clone(),
+    );
+    let authority = crate::collaboration_presence_grant::test_authority();
+    state.collaboration_presence_product_port =
+        Some(presence.unwrap().with_presence_authority(authority));
+    home.app = gateway_router(state.clone());
+    let opened = require_carried_home_launch_token(
+        home.dir.path(),
+        &home.chat_token,
+        &[CHAT_ROOM_CAPSULE_ID],
+    );
+    let app = super::chat_app::App::of(state, &opened.unwrap().context);
+    let unread = async |looks: bool| {
+        // What this look reads is read in the next one.
+        app.news("community", looks).await;
+        let news = app.news("community", false).await;
+        let chats = app.rows(&news, "chats").await;
+        let community = chats.iter().find(|row| row["shared"] == true).unwrap();
+        (community["unread"].clone(), news["presence"].clone())
+    };
+    assert_eq!(unread(false).await.0, true);
+    for _looks_again in 0..2 {
+        let (stays, question) = unread(true).await;
+        assert_eq!(question, "requested");
+        assert_eq!(stays, true, "the question stands before the messages");
+    }
+    let (status, body) = home
+        .post(
+            "/api/apps/system/community/presence",
+            Some(&home.authority.system_token),
+            serde_json::json!({ "mode": "while_open" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(unread(true).await.0, false);
+}
+
+/// Home's own Chat app shows Community as the page does: the message, whoever
+/// wrote it, and what can be done with them, without any key.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_chat_app_shows_community_and_asks_people_there() {
+    let home = &ContactRequestHome::new().await;
+    let state = contact_request_state(home.dir.path(), &home.service, &home.chat);
+    let opened = require_carried_home_launch_token(
+        home.dir.path(),
+        &home.chat_token,
+        &[CHAT_ROOM_CAPSULE_ID],
+    );
+    let app = super::chat_app::App::of(state, &opened.unwrap().context);
+    let news = app.news("community", true).await;
+    assert_eq!(news["community"], true);
+    assert_eq!(news["state"], "starting", "{news}");
+    assert_eq!(news["me"], "Local Profile");
+    assert!(news.get("access").is_none(), "Community has no owner");
+    let rows = app.rows(&news, "community").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "hello from Remote");
+    assert_eq!(
+        (&rows[0]["who"], &rows[0]["own"]),
+        (&json("\"Remote\""), &json("false"))
+    );
+    let remote = home.remote.participant_ref();
+    assert_eq!(rows[0]["person"], remote.as_str());
+    let people = app.rows(&news, "people").await;
+    let remote_row = people
+        .iter()
+        .find(|row| row["person"] == remote.as_str())
+        .unwrap();
+    assert_eq!(remote_row["can_add"], true, "{remote_row}");
+    assert_eq!(remote_row["relationship"], "none");
+    for shown in rows.iter().chain(&people) {
+        assert!(!shown.to_string().contains("did:key"), "{shown}");
+    }
+
+    let who = || serde_json::json!({ "person": remote });
+    let id = app.ask("person_id", who()).await;
+    assert_eq!(id["data"]["id"], home.remote.did(), "{id}");
+    let unknown = app
+        .ask("person_id", serde_json::json!({ "person": "contact:none" }))
+        .await;
+    assert_eq!(
+        unknown["message"],
+        "This person is no longer listed in Community."
+    );
+    let asked = app.ask("add_contact", who()).await;
+    assert_eq!(asked["data"]["status"], "requested", "{asked}");
+    assert_eq!(home.outgoing_requests().len(), 1);
+    let after = app.news("community", true).await;
+    assert_ne!(after["people"]["blocks"], news["people"]["blocks"]);
+    let people = app.rows(&after, "people").await;
+    let remote_row = people
+        .iter()
+        .find(|row| row["person"] == remote.as_str())
+        .unwrap();
+    assert_eq!(remote_row["relationship"], "requested");
+
+    // The same request is one message, and both rows have their own block mark.
+    let say = |request: &str| serde_json::json!({ "conversation": "community", "text": "hi there", "request": request });
+    for request in ["chat-message:1", "chat-message:1", "chat-message:2"] {
+        let sent = app.ask("send", say(request)).await;
+        assert_eq!(sent["data"]["state"], "sent", "{sent}");
+    }
+    let news = app.news("community", true).await;
+    let rows = app.rows(&news, "community").await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        (&rows[1]["own"], &rows[1]["state"]),
+        (&json("true"), &json("\"sending\""))
+    );
+    let odd = app.ask("send", say("not a name")).await;
+    assert_eq!(odd["status"], "error", "{odd}");
 }
 
 /// The list of calls is closed: no other operation, no field that names a
@@ -595,6 +1398,8 @@ fn the_people_app_cannot_say_more_than_the_list() {
     // An app that names no picture gets the one of now.
     assert!(read("summary", r#"{"seen":null,"find":""}"#));
     assert!(read("remove", r#"{"contact":"contact:a"}"#));
+    assert!(read("unblock", r#"{"contact":"contact:a"}"#));
+    assert!(read("summary", r#"{"find":"","blocked":true}"#));
     assert!(read("look", r#"{"id":"did:key:z6MkBo"}"#));
     for (op, params) in [
         ("opened", "{}"),
@@ -722,6 +1527,30 @@ async fn test_chat_contact_request_binds_to_the_listing_of_a_person_visible_in_d
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(json(&body)["status"], "already_requested");
     assert_eq!(home.outgoing_requests().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn contact_order_chat_records_a_request_before_the_card_gives_up_offline() {
+    let (home, node) = ContactRequestHome::behind(OlderCommunityNode {
+        silent: true,
+        ..Default::default()
+    })
+    .await;
+    home.show(vec![home.remote.advertisement.clone()]);
+    let participant = home.remote.participant_ref();
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(9),
+        home.request(Some(&home.chat_token), &participant),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json(&body)["message"], "Request sent.");
+    let outgoing = home.outgoing_requests();
+    assert_eq!(outgoing.len(), 1);
+    assert_eq!(node.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(outgoing[0].created_at <= *node.first_call.get().unwrap());
 }
 
 /// Whoever makes a Profile in People shows their invite at once. Home looks for
@@ -1102,6 +1931,413 @@ async fn test_people_says_who_an_id_belongs_to_before_anything_is_sent() {
     );
 }
 
+/// This Home does not hear itself in Community. When it could not write down there
+/// that its own person exchanged their key, it does so at the next look at its
+/// Profiles, before a thief can speak as that person.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_community_hears_of_an_own_exchange_that_it_missed() {
+    use crate::collaboration_profile_authority as profiles;
+    let home = ContactRequestHome::new().await;
+    let (dir, person) = (home.dir.path(), home.authority.principal_id.as_str());
+    let root = home.store.localhost_root();
+    let proof = home.authority.proof_binding_id.as_str();
+    let next = profiles::new_renewal_file(
+        dir,
+        person,
+        root,
+        proof,
+        profiles::RenewalFileFor::AfterRenewal,
+    )
+    .unwrap()
+    .to_bytes()
+    .unwrap();
+    let files = profiles::RenewalFiles {
+        this_time: None,
+        next_time: &next,
+    };
+    profiles::renew_identity_key(dir, person, root, proof, files, home.now, || Ok(())).unwrap();
+    std::fs::remove_file(dir.join("collaboration/known-identity-keys.json")).unwrap();
+    home.service.register_runtime_owned_contexts(dir).unwrap();
+    assert!(!crate::known_identity_keys::admit(dir, &home.local_profile).unwrap());
+}
+
+/// An ID from after an exchange names the new key. Home takes that key down only
+/// with a request that can go out, and says what really stands in the way.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_keeps_the_key_of_an_id_only_with_a_request_that_goes_out() {
+    let home = ContactRequestHome::new().await;
+    let post = |path: &'static str, did: &str| {
+        let body = serde_json::json!({ "profile_id": did });
+        let home = &home;
+        async move {
+            home.post(path, Some(&home.authority.people_token), body)
+                .await
+        }
+    };
+    let new_key = crate::crypto::encode_signing_key_did(&generate_keypair().0);
+    let with_key = |did: &str| crate::identity_renewal::shared_id(did, &new_key);
+    let uri = format!(
+        "{}/.AppData/ElastOS/People/identity-key-state.json",
+        home.store.localhost_root()
+    );
+    let keys = elastos_common::localhost::rooted_localhost_fs_path(home.dir.path(), &uri).unwrap();
+    let stranger = RemotePerson::new("Stranger", home.now);
+
+    let own = home.local_profile.document().profile_did.clone();
+    let (status, body) = post(PEOPLE_REQUEST_PATH, &with_key(&own)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json(&body)["status"], "own_profile");
+    assert!(!keys.exists());
+    let own_device =
+        crate::collaboration_profile_authority::load_existing_device_did(home.dir.path())
+            .unwrap()
+            .unwrap();
+    let their_device = home.remote.chat.test_core().test_local_device_did();
+    let no_key = with_key(stranger.did()).replacen(&new_key, "did:key:z6Mk", 1);
+    for refused in [with_key(&own_device), with_key(&their_device), no_key] {
+        let (status, body) = post(PEOPLE_REQUEST_PATH, &refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        let looked = post(PEOPLE_LOOK_PATH, &refused).await;
+        assert_eq!(looked, (status, body), "{refused}");
+        assert!(!keys.exists(), "{refused}");
+    }
+
+    let (status, body) = post(PEOPLE_REQUEST_PATH, &with_key(stranger.did())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json(&body)["status"], "requested");
+    let kept = std::fs::read(&keys).unwrap();
+
+    // The key of somebody who cannot be asked now is not kept.
+    home.service.set_profile_relay_unsupported_for_test();
+    let late = with_key(RemotePerson::new("Late", home.now).did());
+    let (status, body) = post(PEOPLE_REQUEST_PATH, &late).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(std::fs::read(&keys).unwrap(), kept);
+
+    // A file that cannot be read says nothing about the ID.
+    std::fs::write(&keys, b"{}").unwrap();
+    let (status, body) = post(PEOPLE_REQUEST_PATH, &late).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
+/// Several requests can look at the last free place at once, and one gets it. The
+/// others leave nothing about the key of their ID behind.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_keeps_no_key_of_a_request_that_came_too_late() {
+    let home = ContactRequestHome::new().await;
+    let key = || crate::crypto::encode_signing_key_did(&generate_keypair().0);
+    for _ in 1..crate::collaboration_contact_store::MAX_WAITING_OUTGOING_PROFILE_REQUESTS {
+        home.service
+            .send_profile_contact_request(&home.store, &key(), &[], &home.local_profile, home.now)
+            .await
+            .unwrap();
+    }
+    let ids: Vec<_> = (0..6).map(|_| (key(), key())).collect();
+    let answers = futures_util::future::join_all(ids.iter().map(|(did, key)| {
+        let id = crate::identity_renewal::shared_id(did, key);
+        home.post(
+            PEOPLE_REQUEST_PATH,
+            Some(&home.authority.people_token),
+            serde_json::json!({ "profile_id": id }),
+        )
+    }))
+    .await;
+    let read = home.store.read_only_snapshot().unwrap();
+    let mut sent = 0;
+    for ((did, key), (status, body)) in ids.iter().zip(answers) {
+        sent += usize::from(status == StatusCode::OK);
+        assert!(
+            [StatusCode::OK, StatusCode::CONFLICT].contains(&status),
+            "{body}"
+        );
+        assert_eq!(
+            read.expects_identity_key(did, key, None),
+            status == StatusCode::OK,
+            "{body}"
+        );
+    }
+    assert_eq!(sent, 1);
+}
+
+/// Somebody else can ask as this person with the earlier key. Whoever holds the
+/// person's new ID is told so, and cannot take the wrong one for them.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_tells_a_request_with_another_key_from_the_persons_own() {
+    let home = ContactRequestHome::new().await;
+    home.show(vec![home.remote.advertisement.clone()]);
+    home.incoming_request();
+    let asked = home.store.pending_incoming_requests(home.now).unwrap();
+    let did = asked[0].requester_profile_did().to_string();
+    let post = |path: &'static str, id: String| {
+        let body = serde_json::json!({ "profile_id": id });
+        let home = &home;
+        async move {
+            let (status, body) = home
+                .post(path, Some(&home.authority.people_token), body)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            json(&body)
+        }
+    };
+    let own = "Requester already asked to connect. Open Inbox to answer.";
+    let earlier = format!("{did}#{}", did.strip_prefix("did:key:").unwrap());
+    for id in [did.clone(), earlier] {
+        for path in [PEOPLE_LOOK_PATH, PEOPLE_REQUEST_PATH] {
+            let answer = post(path, id.clone()).await;
+            assert_eq!(answer["status"], "pending_from_them");
+            assert_eq!(answer["message"], own);
+        }
+    }
+    let key = crate::crypto::encode_signing_key_did(&generate_keypair().0);
+    let id = crate::identity_renewal::shared_id(&did, &key);
+    let looked = post(PEOPLE_LOOK_PATH, id.clone()).await;
+    assert_eq!(looked["status"], "new");
+    let told = looked["message"].as_str().unwrap();
+    assert!(
+        told.starts_with("Requester already asked to connect, but not with this key. Call them"),
+        "{told}"
+    );
+    // From then on this Home waits for the key in the ID, and Inbox accepts no
+    // other. Whoever looks again is not sent there to accept it.
+    let decline = "Requester already asked to connect, but not with this key. Decline that request in Inbox, then add them again.";
+    let ask = "Requester already asked to connect, but not with the key that your Home has for them. Call them, ask for their ID and add it in People.";
+    for (path, id, told) in [
+        (PEOPLE_REQUEST_PATH, &id, decline),
+        (PEOPLE_LOOK_PATH, &id, decline),
+        (PEOPLE_REQUEST_PATH, &id, decline),
+        (PEOPLE_LOOK_PATH, &did, ask),
+        (PEOPLE_REQUEST_PATH, &did, ask),
+    ] {
+        let answer = post(path, id.clone()).await;
+        assert_eq!(answer["status"], "pending_from_them", "{path} {id}");
+        assert_eq!(answer["message"], told, "{path} {id}");
+        let read = home.store.read_only_snapshot().unwrap();
+        assert!(read.expects_identity_key(&did, &key, None));
+    }
+    let inbox = issue_home_projection_launch_token_with_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        INBOX_CAPSULE_ID,
+        &home.chat_context,
+    )
+    .unwrap();
+    for (act, taken) in [("accept", false), ("decline", true)] {
+        let action = format!("contact-{act}-request:{}", asked[0].request_hash());
+        let body = serde_json::json!({ "action_id": action });
+        let (status, body) = home
+            .post("/api/apps/inbox/actions", Some(&inbox), body)
+            .await;
+        assert_eq!(status.is_success(), taken, "{act}: {body}");
+    }
+    assert_eq!(post(PEOPLE_LOOK_PATH, id.clone()).await["status"], "new");
+    assert_eq!(post(PEOPLE_REQUEST_PATH, id).await["status"], "requested");
+}
+
+/// Somebody asked, exchanged their key, and this Home saw the new one in Community
+/// before the person answered. Inbox does not accept the earlier key any more, so
+/// nobody is sent there to accept it, and the words fit the ID that was pasted.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_sends_nobody_to_inbox_for_a_key_that_community_saw_exchanged() {
+    use crate::collaboration_profile_authority::renewed_profile_for_test;
+    use crate::crypto::encode_signing_key_did as did_of;
+    let home = ContactRequestHome::new().await;
+    home.show(vec![home.remote.advertisement.clone()]);
+    let post = |path: &'static str, id: &str| {
+        let body = serde_json::json!({ "profile_id": id });
+        let home = &home;
+        async move {
+            let (status, body) = home
+                .post(path, Some(&home.authority.people_token), body)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer = json(&body);
+            let said = |field: &str| answer[field].as_str().unwrap().to_string();
+            (said("status"), said("message"))
+        }
+    };
+    let inbox = issue_home_projection_launch_token_with_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        INBOX_CAPSULE_ID,
+        &home.chat_context,
+    )
+    .unwrap();
+    let answer_in_inbox = |act: &str, request: &str| {
+        let action = format!("contact-{act}-request:{request}");
+        let body = serde_json::json!({ "action_id": action });
+        let (home, inbox) = (&home, &inbox);
+        async move {
+            let (status, _) = home
+                .post("/api/apps/inbox/actions", Some(inbox), body)
+                .await;
+            status.is_success()
+        }
+    };
+    let pending = |told: &str| ("pending_from_them".to_string(), told.to_string());
+    let open = "Requester already asked to connect. Open Inbox to answer.";
+    let ask = "Requester already asked to connect, but not with the key that your Home has for them. Call them, ask for their ID and add it in People.";
+    let other = "Requester already asked to connect, but not with this key. Call them and ask which one is theirs.";
+    let decline = "Requester already asked to connect, but not with this key. Decline that request in Inbox, then add them again.";
+    let same = "Requester already asked to connect with this key, but your Home knows another one for them. Call them and ask which one is theirs.";
+
+    // They ask with their first key, or with one that came after it.
+    for exchanged_before in [0, 1] {
+        let (device, first) = home.requester();
+        let did = first.document().profile_did.clone();
+        let (mut key, mut renewal, mut steps) = (device.clone(), generate_keypair().0, Vec::new());
+        let mut exchange = |previous: &_| {
+            let (new, next) = (generate_keypair().0, generate_keypair().0);
+            steps = crate::identity_renewal::sign_renewal_step(
+                &did,
+                &steps,
+                &key,
+                &renewal,
+                &new,
+                &did_of(&next),
+            )
+            .unwrap();
+            (key, renewal) = (new, next);
+            renewed_profile_for_test(&key, previous, &steps, &did_of(&device), home.now).unwrap()
+        };
+        let mut asked = first;
+        for _ in 0..exchanged_before {
+            asked = exchange(&asked);
+        }
+        let request = home.incoming_request_from(&device, &asked);
+        for path in [PEOPLE_LOOK_PATH, PEOPLE_REQUEST_PATH] {
+            assert_eq!(post(path, &did).await, pending(open));
+        }
+
+        let now = exchange(&asked);
+        assert!(crate::known_identity_keys::admit(home.dir.path(), &now).unwrap());
+        for path in [PEOPLE_LOOK_PATH, PEOPLE_REQUEST_PATH] {
+            assert_eq!(post(path, &did).await, pending(ask), "{path}");
+        }
+        let id_with = |profile: &crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument| {
+            crate::identity_renewal::shared_id(&did, profile.signed_envelope().signer_did())
+        };
+        if exchanged_before > 0 {
+            let told = format!(
+                "{same} If it is this one, decline that request in Inbox, then add them again."
+            );
+            assert_eq!(
+                post(PEOPLE_LOOK_PATH, &id_with(&asked)).await,
+                pending(&told)
+            );
+        }
+        assert!(!answer_in_inbox("accept", &request).await);
+
+        // Their new ID is the way out.
+        let (status, told) = post(PEOPLE_LOOK_PATH, &id_with(&now)).await;
+        assert_eq!(status, "new");
+        assert!(told.starts_with(other), "{told}");
+        for path in [PEOPLE_REQUEST_PATH, PEOPLE_LOOK_PATH] {
+            assert_eq!(post(path, &id_with(&now)).await, pending(decline), "{path}");
+        }
+        if exchanged_before > 0 {
+            let (status, told) = post(PEOPLE_LOOK_PATH, &id_with(&asked)).await;
+            assert_eq!(status, "new");
+            assert!(told.starts_with(same), "{told}");
+        }
+        assert!(answer_in_inbox("decline", &request).await);
+        assert_eq!(
+            post(PEOPLE_REQUEST_PATH, &id_with(&now)).await.0,
+            "requested"
+        );
+    }
+}
+
+/// What this Home saw exchanged cannot be read. That is no yes: nobody is sent to
+/// Inbox, which could not accept the request either.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_does_not_guess_about_a_request_when_the_known_keys_are_damaged() {
+    let home = ContactRequestHome::new().await;
+    home.show(vec![home.remote.advertisement.clone()]);
+    let (device, asked) = home.requester();
+    home.incoming_request_from(&device, &asked);
+    let folder = home.dir.path().join("collaboration");
+    crate::collaboration_core::ensure_owner_only_directory(&folder).unwrap();
+    crate::auth::atomic_write(&folder.join("known-identity-keys.json"), b"{}").unwrap();
+    for path in [PEOPLE_LOOK_PATH, PEOPLE_REQUEST_PATH] {
+        let body = serde_json::json!({ "profile_id": asked.document().profile_did });
+        let (status, body) = home
+            .post(path, Some(&home.authority.people_token), body)
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {body}");
+    }
+}
+
+/// An ID that names a key is that person's only if the key is theirs too: Home
+/// says which key it is and whether it knows it, and a wrong one can be put
+/// right while the request waits.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_people_shows_the_key_of_an_id_and_lets_a_wrong_one_be_put_right() {
+    let home = ContactRequestHome::new().await;
+    let post = |path: &'static str, did: &str| {
+        let body = serde_json::json!({ "profile_id": did });
+        let home = &home;
+        async move {
+            let (status, body) = home
+                .post(path, Some(&home.authority.people_token), body)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer = json(&body);
+            let said = |field: &str| answer[field].as_str().unwrap().to_string();
+            (said("status"), said("message"))
+        }
+    };
+    let end = |did: &str| did[did.len() - 6..].to_string();
+    let remote = home.remote.did();
+    let key = || crate::crypto::encode_signing_key_did(&generate_keypair().0);
+    let (wrong, right) = (key(), key());
+    let compare = |key: &str| {
+        format!(
+            "Their ID ends in {}, and the key in it ends in {}. If both are right, send the request.",
+            end(remote),
+            end(key)
+        )
+    };
+    let id = |key: &str| crate::identity_renewal::shared_id(remote, key);
+
+    // The name in front of it is Remote's; nothing here says that the key is.
+    let unseen = "This is Remote's ID, but with a key that your Home has not seen.";
+    assert_eq!(
+        post(PEOPLE_LOOK_PATH, &id(&wrong)).await,
+        ("new".into(), format!("{unseen} {}", compare(&wrong)))
+    );
+    assert_eq!(post(PEOPLE_REQUEST_PATH, &id(&wrong)).await.0, "requested");
+    // The same ID needs no second request; one with another key does.
+    let asked = "You already sent Remote a request.";
+    for same in [id(&wrong), remote.to_string()] {
+        assert_eq!(
+            post(PEOPLE_LOOK_PATH, &same).await,
+            ("already_requested".into(), asked.into())
+        );
+    }
+    let other = "You already sent Remote a request, but not with this key.";
+    assert_eq!(
+        post(PEOPLE_LOOK_PATH, &id(&right)).await,
+        ("new".into(), format!("{other} {}", compare(&right)))
+    );
+    assert_eq!(
+        post(PEOPLE_REQUEST_PATH, &id(&right)).await.0,
+        "already_requested"
+    );
+    assert_eq!(home.outgoing_requests().len(), 1);
+    assert_eq!(
+        post(PEOPLE_LOOK_PATH, &id(&right)).await,
+        ("already_requested".into(), asked.into())
+    );
+    assert_eq!(post(PEOPLE_LOOK_PATH, &id(&wrong)).await.0, "new");
+}
+
 /// The first look since this Home started already knows whether its Community
 /// node can deliver a request, and answers as sending would.
 #[cfg(unix)]
@@ -1114,7 +2350,7 @@ async fn test_people_invites_no_request_that_the_community_node_cannot_deliver()
         let (home, token) = (&home, token.clone());
         async move { home.post(path, Some(&token), body).await }
     };
-    let asked = || node.0.load(std::sync::atomic::Ordering::SeqCst);
+    let asked = || node.calls.load(std::sync::atomic::Ordering::SeqCst);
 
     // What needs no request is answered by this Home alone.
     let own = home.local_profile.document().profile_did.clone();
@@ -1183,7 +2419,7 @@ async fn test_people_says_what_sending_says_while_all_requests_wait() {
         };
 
         // Somebody who was asked already is known without the node.
-        let asked = || node.0.load(std::sync::atomic::Ordering::SeqCst);
+        let asked = || node.calls.load(std::sync::atomic::Ordering::SeqCst);
         let before = asked();
         let (status, body) = post(PEOPLE_LOOK_PATH, &waiting[0]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1282,6 +2518,15 @@ async fn left_home_refuses_new_contact_intent_and_both_inbox_decisions_without_m
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body, expected);
     assert_eq!(home.contact_bytes(), before);
+
+    // Somebody who was only asked is no contact yet.
+    for path in [PEOPLE_LOOK_PATH, PEOPLE_REQUEST_PATH] {
+        let body = serde_json::json!({ "profile_id": home.remote.did() });
+        let token = Some(home.authority.people_token.as_str());
+        let answer = home.post(path, token, body).await;
+        assert_eq!(answer, (StatusCode::CONFLICT, expected.to_string()));
+        assert_eq!(home.contact_bytes(), before);
+    }
 
     let advertisement_id =
         elastos_common::collaboration_protocol::collaboration_message_envelope_sha256(

@@ -19,6 +19,26 @@ pub(in crate::api::gateway) async fn capsule_catalog_summary_async(
     blocking_capsule_inventory(move || capsule_catalog_summary(&data)).await
 }
 
+/// Both the launcher and a fresh Open request need the current service list.
+pub(in crate::api::gateway) async fn launch_catalog(
+    state: &GatewayState,
+) -> CapsuleCatalogResponse {
+    let data = state.data_dir.clone();
+    let running = match &state.provider_registry {
+        Some(registry) => registry.schemes().await,
+        None => Vec::new(),
+    };
+    blocking_capsule_inventory(move || {
+        capsule_catalog_summary_for_with_host_check(
+            &data,
+            &crate::setup::detect_platform(),
+            crate::setup::host_setup_message,
+            Some(&running),
+        )
+    })
+    .await
+}
+
 pub(in crate::api::gateway) fn capsule_catalog_summary(
     data_dir: &std::path::Path,
 ) -> CapsuleCatalogResponse {
@@ -33,6 +53,7 @@ pub(in crate::api::gateway) fn capsule_catalog_summary_for(
         data_dir,
         platform,
         crate::setup::host_setup_message,
+        None,
     )
 }
 
@@ -40,6 +61,7 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
     data_dir: &std::path::Path,
     platform: &str,
     host_check: impl Fn(&std::path::Path, &str) -> Option<&'static str>,
+    running: Option<&[String]>,
 ) -> CapsuleCatalogResponse {
     let launch_targets = home_launch_targets(data_dir)
         .into_iter()
@@ -60,7 +82,10 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
                 || !crate::protected_content_runtime::is_protected_content_capsule(&manifest.name)
         })
         // Supported Linux owners can find Browser before granting host access.
-        .filter(|manifest| manifest.name != "browser" || crate::setup::browser_available(platform))
+        .filter(|manifest| {
+            manifest.name != "browser"
+                || crate::api::browser_capsules::browser_app_available(manifest, platform)
+        })
         // An unconfigured WalletConnect is absent here as in Wallet. Sharing is
         // a part of System and no app to get.
         .filter(|manifest| {
@@ -81,12 +106,15 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             summary
         })
         .collect::<Vec<_>>();
-    // These helpers open content from Library and Marketplace only, so Home
-    // does not show them as standalone launcher apps.
+    // These helpers open files and content from Library and Marketplace only, so
+    // Home does not show them as standalone launcher apps.
     for capsule in capsules.iter_mut().filter(|capsule| {
         matches!(
             capsule.name.as_str(),
-            "archive-manager" | "elacity-player" | "elacity-reader"
+            "archive-manager"
+                | "elacity-player"
+                | "elacity-reader"
+                | crate::file_viewer::FILE_VIEWER_APP
         )
     }) {
         capsule.launchable = false;
@@ -131,8 +159,8 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
                 summary.source = "signed-model-catalog".into();
                 summary.content_size_bytes = Some(entry.size_bytes);
                 summary.icon.clear();
-                summary.projection.audit_mirror.note = Some(
-                    "Catalog publisher verified; content admission and provider readiness remain pending.".into());
+                summary.projection.audit_mirror.note =
+                    Some(say!("server.catalog_publisher_verified_content_admission").into());
                 capsules.push(summary);
             }
             "verified"
@@ -143,7 +171,8 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             "unavailable"
         }
     };
-    match installed_apps(data_dir) {
+    let mut apps_unread = false;
+    match installed_apps(data_dir, running) {
         Ok(mut apps) => {
             // A name-only Home request cannot choose between two publishers
             // or replace a built-in target with an installed bundle.
@@ -162,9 +191,9 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
                     row.launch_target = None;
                     if matches!(row.closed_because(), None | Some("app_has_homes_name")) {
                         row.description = if row.has_homes_own_name() {
-                            "One of Home's own apps has this name, so this app does not open. Remove it, and ask its publisher for it under another name."
+                            say!("server.one_of_homes_own_apps_has_this_name_so_this")
                         } else {
-                            "Another app on this Home has the same name, so this one cannot open."
+                            say!("server.another_app_on_this_home_has_the_same_name_so")
                         }
                         .into();
                     }
@@ -172,7 +201,10 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
             }
             capsules.extend(apps);
         }
-        Err(error) => tracing::warn!(%error, "Installed app catalog unavailable"),
+        Err(error) => {
+            tracing::warn!(%error, "Installed app catalog unavailable");
+            apps_unread = true;
+        }
     }
     capsules.sort_by(|left, right| {
         capsule_category_order(&left.category)
@@ -211,16 +243,18 @@ pub(super) fn capsule_catalog_summary_for_with_host_check(
     CapsuleCatalogResponse {
         schema: CAPSULE_CATALOG_SCHEMA.to_string(),
         model_catalog_state: model_catalog_state.to_string(),
+        apps_unread,
         counts,
         capsules,
         policy: CapsuleCatalogPolicy {
             install_state: "signed-app-install-pending".to_string(),
-            install_note: "Marketplace can open installed apps now. Installing new apps will require verified app signatures, receipts, and provider policy.".to_string(),
+            install_note: say!("server.marketplace_can_open_installed_apps_now").to_string(),
             payment_state: "provider-rail-required".to_string(),
-            payment_note: "Paid apps and services must use wallet/payment provider receipts, not embedded payment SDKs.".to_string(),
+            payment_note: say!("server.paid_apps_and_services_must_use_wallet").to_string(),
             drm_state: "provider-rail-required".to_string(),
-            drm_note: "Protected apps and content use the Runtime-owned protect, custody, and decrypt plane with Chain rights evidence; capsules never call those providers.".to_string(),
+            drm_note: say!("server.protected_apps_and_content_use_the_runtime").to_string(),
             protected_content,
+            owned_copies: crate::owned_copies::enabled(data_dir),
             left_out: crate::release_left_out::left_out(data_dir),
         },
     }
@@ -296,23 +330,35 @@ pub(in crate::api::gateway) fn capsule_interface_registry_summary_from_catalog(
         interfaces,
         policy: CapsuleInterfaceRegistryPolicy {
             descriptor_state: "manifest-declared".to_string(),
-            descriptor_note: "Interfaces describe callable affordances declared by installed apps and providers. They are not authority grants; Runtime approval, expiry, and audit still govern invocation.".to_string(),
+            descriptor_note: say!("server.interfaces_describe_callable_affordances").to_string(),
             invocation_state: "runtime-gated".to_string(),
-            invocation_note: "Runtime executes only methods marked executable by a concrete generic Runtime binding. Provider-path, approval-required, descriptive, unavailable, and unbound methods fail closed.".to_string(),
+            invocation_note: say!("server.runtime_executes_only_methods_marked").to_string(),
         },
     }
 }
 
 impl CapsuleSummary {
-    /// Why an installed app does not open, when its publisher or its name is the reason.
+    /// Why an installed app does not open.
     /// The words for a person are in the description.
     pub(in crate::api::gateway) fn closed_because(&self) -> Option<&'static str> {
         match (self.launchable, self.revoked, self.publisher_approved) {
             (false, Some(true), _) => Some("bundle_revoked"),
             (false, _, Some(false)) => Some("publisher_not_approved"),
+            (false, ..) if self.incompatible_interface => Some("incompatible_interface"),
             (false, ..) if self.has_homes_own_name() => Some("app_has_homes_name"),
+            (false, ..) if self.state == "no_screen" => Some("no_screen"),
+            (false, ..) if self.state == "service_waiting" => Some("service_waiting"),
+            (false, ..) if self.state == "service_missing" => Some("service_missing"),
+            (false, ..) if self.state == "service_withdrawn" => Some("service_withdrawn"),
+            (false, ..) if self.state == "service_not_running" => Some("service_not_running"),
             _ => None,
         }
+    }
+
+    /// Home starts the service of this app again. The app keeps its place
+    /// meanwhile, and a press on it says to try again.
+    pub(in crate::api::gateway) fn comes_back(&self) -> bool {
+        self.state == "service_not_running"
     }
 
     /// An installed app with a name that Home keeps for its own apps.
@@ -322,7 +368,10 @@ impl CapsuleSummary {
 }
 
 // Installed apps have no name-based launch target or release component.
-fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSummary>> {
+fn installed_apps(
+    data_dir: &std::path::Path,
+    running: Option<&[String]>,
+) -> anyhow::Result<Vec<CapsuleSummary>> {
     let apps = crate::app_install::list_installed_apps(data_dir)?;
     if apps.is_empty() {
         return Ok(Vec::new());
@@ -337,10 +386,48 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
     let approved = crate::runtime::read_trusted_publishers_bounded(&dir);
     #[cfg(not(unix))]
     let accepted = |did: &str| approved.iter().any(|one| one.did == did);
+    let makers = crate::lasting::MakerNotes::read(&dir, crate::lasting::now());
+    let services = std::cell::OnceCell::new();
+    let service_block = |name: String| {
+        // The static inventory also preserves saved desktop positions across restarts.
+        let running = running?;
+        let here =
+            services.get_or_init(|| crate::outside_services::kept::here(&dir).unwrap_or_default());
+        let Some(service) = here.get(&name) else {
+            return Some((
+                "service_missing",
+                say!("server.this_service_is_not_on_this_home"),
+            ));
+        };
+        let withdrawn =
+            |cid: &String| revocations.contains_key(&(service.publisher_did.clone(), cid.clone()));
+        match &service.active {
+            Some(_) if running.contains(&name) => None,
+            // The app can still open to report a withdrawn service.
+            Some(cid) if withdrawn(cid) => None,
+            None if service.waiting.as_ref().is_some_and(withdrawn) => Some((
+                "service_withdrawn",
+                say!("server.the_publisher_of_this_service_withdrew_it"),
+            )),
+            None if service.waiting.is_some() => Some((
+                "service_waiting",
+                say!("server.it_waits_for_your_yes_in_inbox").trim(),
+            )),
+            _ => Some((
+                "service_not_running",
+                say!("server.home_is_not_ready_try_again"),
+            )),
+        }
+    };
     let mut rows = Vec::with_capacity(apps.len());
     for app in apps {
+        // Keep the installation visible for removal if a package changes or is switched off.
+        let (manifest, incompatible) = match app.catalog_manifest_for_home(data_dir) {
+            Ok(manifest) => (manifest, false),
+            Err(_) => (app.record_manifest()?, true),
+        };
         let mut row = catalog_capsule_summary(
-            app.catalog_manifest()?,
+            manifest,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -349,26 +436,47 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         let revoked = notice.is_some();
         let update_withdrawn = app.update_withdrawn(&revocations);
         let trusted = accepted(&app.publisher_did);
-        row.launchable = !revoked && trusted;
+        row.incompatible_interface = incompatible;
+        row.launchable = !revoked && trusted && !incompatible;
         if let Some((withdrawal, _)) = notice {
-            row.description = format!("Revoked by publisher: {}", withdrawal.reason);
+            row.withdrawal_reason = Some(withdrawal.reason.clone());
+            row.description = format!(
+                say!("server.revoked_by_publisher_reason"),
+                reason = withdrawal.reason
+            );
         } else if !trusted {
-            row.description =
-                "You no longer approve this app's publisher. To open it, approve the publisher again on this app's page in Marketplace."
-                    .into();
+            row.description = say!("server.you_no_longer_approve_this_apps_publisher_to").into();
+        } else if incompatible {
+            row.description = say!("server.this_app_needs_an_interface").into();
+        } else if !crate::api::browser_capsules::is_typed_frame_contract(
+            row.runtime_abi.as_ref(),
+            &row.wit_interfaces,
+        ) {
+            row.launchable = false;
+            row.state = "no_screen".into();
+            row.description = say!("server.this_app_has_no_screen").into();
+        } else if let Some((state, reason)) = crate::outside_services::needed(&app.approved_asks)
+            .into_iter()
+            .find_map(service_block)
+        {
+            row.launchable = false;
+            row.state = state.into();
+            row.description = reason.into();
         } else {
-            row.launch_target = Some(app.app_name);
+            row.maker_note = makers.as_ref().and_then(|makers| makers.about(&dir, &app));
+            row.launch_target = Some(app.app_name.clone());
             row.route = Some(String::new());
             if let Some(update) = &app.pending_update {
                 row.description = if update_withdrawn {
                     format!(
-                        "The publisher withdrew version {}. You keep {}.",
-                        update.version, app.active_version
+                        say!("server.the_publisher_withdrew_version_version_you"),
+                        version = update.version,
+                        active_version = app.active_version
                     )
                 } else {
                     format!(
-                        "Review the permissions for version {} in Inbox.",
-                        update.version
+                        say!("server.review_the_permissions_for_version_version_in"),
+                        version = update.version
                     )
                 };
             }
@@ -392,8 +500,8 @@ fn installed_apps(data_dir: &std::path::Path) -> anyhow::Result<Vec<CapsuleSumma
         }
         .into();
         row.projection.audit_mirror.note = Some(format!(
-            "Runtime verified the staged bundle at installation. Publisher status for this CID is {}.",
-            if revoked { "revoked" } else { "not revoked" }
+            say!("server.runtime_verified_the_staged_bundle_at"),
+            revoked = if revoked { "revoked" } else { "not revoked" }
         ));
         row.icon.clear();
         rows.push(row);
@@ -487,8 +595,11 @@ fn catalog_capsule_summary(
         active_cid: None,
         publisher_key: None,
         publisher_approved: None,
+        incompatible_interface: false,
+        maker_note: None,
         install_number: None,
         revoked: None,
+        withdrawal_reason: None,
         update_pending: None,
         version: manifest.version,
         title: target
@@ -497,7 +608,9 @@ fn catalog_capsule_summary(
         description: target
             .map(|target| target.description.clone())
             .or_else(|| manifest.description.clone())
-            .unwrap_or_else(|| "Capsule metadata available through Runtime.".to_string()),
+            .unwrap_or_else(|| {
+                say!("server.capsule_metadata_available_through_runtime").to_string()
+            }),
         window_policy,
         role,
         capsule_type,
@@ -597,20 +710,18 @@ fn capsule_category(role: &CapsuleRole) -> &'static str {
 
 fn capsule_title(name: &str) -> String {
     let service_title = match name {
-        "availability-provider" => Some("Content Availability"),
+        "availability-provider" => Some(say!("server.content_availability_2")),
         "browser-engine-adapter" => Some("Browser Engine"),
         "chain-provider" => Some("Chains"),
-        "content-block-graph-provider" => Some("Content Index"),
+        "content-block-graph-provider" => Some(say!("server.content_index")),
         "did-provider" => Some("Identity"),
-        "exit-provider" => Some("Browser Exit"),
-        "ipfs-provider" => Some("Content Storage"),
-        "net-provider" => Some("Network"),
+        "exit-provider" => Some(say!("server.browser_exit")),
+        "ipfs-provider" => Some(say!("server.content_storage")),
+        "net-provider" => Some(say!("server.connection")),
         "object-provider" => Some("Storage"),
         "operator-drive-adapter" => Some("Drive"),
-        "tunnel-provider" => Some("Network Tunnel"),
-        "wallet-metamask" => Some("MetaMask"),
-        "wallet-provider" => Some("Wallet Security"),
-        "wallet-unisat" => Some("UniSat"),
+        "tunnel-provider" => Some(say!("server.network_tunnel")),
+        "wallet-provider" => Some(say!("server.wallet_security")),
         "wallet-walletconnect" => Some("WalletConnect"),
         "webspace-provider" => Some("Webspaces"),
         _ => None,
@@ -730,7 +841,7 @@ fn capsule_projection_summary(input: CapsuleProjectionInput<'_>) -> CapsuleProje
             .to_string(),
             route: input.route.map(ToOwned::to_owned),
             schemas: Vec::new(),
-            note: Some("Web projection is launched only through Runtime Home tokens.".to_string()),
+            note: Some(say!("server.web_projection_is_launched_only_through").to_string()),
         },
         cli: CapsuleProjectionSurface {
             state: if declares_cli || declares_terminal || has_cli_interface {
@@ -750,7 +861,7 @@ fn capsule_projection_summary(input: CapsuleProjectionInput<'_>) -> CapsuleProje
                 CAPSULE_CATALOG_SCHEMA.to_string(),
                 CAPSULE_INTERFACE_REGISTRY_SCHEMA.to_string(),
             ],
-            note: Some("CLI renders Runtime facts and emits host intents; it does not call providers directly.".to_string()),
+            note: Some(say!("server.cli_renders_runtime_facts_and_emits_host").to_string()),
         },
         facts: CapsuleProjectionSurface {
             state: "available".to_string(),
@@ -761,7 +872,7 @@ fn capsule_projection_summary(input: CapsuleProjectionInput<'_>) -> CapsuleProje
                 CAPSULE_INTERFACE_REGISTRY_SCHEMA.to_string(),
                 "elastos.esp.initialize/v0".to_string(),
             ],
-            note: Some("Facts are read-only projections and shells must ignore unknown fields.".to_string()),
+            note: Some(say!("server.facts_are_read_only_projections_and_shells").to_string()),
         },
         affordances: CapsuleProjectionSurface {
             state: if method_count > 0 {
@@ -774,10 +885,7 @@ fn capsule_projection_summary(input: CapsuleProjectionInput<'_>) -> CapsuleProje
             route: Some("/api/capsules/interfaces".to_string()),
             schemas: Vec::new(),
             note: Some(format!(
-                "{} interfaces / {} methods; descriptors are not grants.",
-                input.interfaces.len(),
-                method_count
-            )),
+                say!("server.interfaces_interfaces_method_count_methods"), interfaces = input.interfaces.len(), method_count = method_count)),
         },
         gates: CapsuleProjectionSurface {
             state: if has_gate_metadata {
@@ -789,7 +897,7 @@ fn capsule_projection_summary(input: CapsuleProjectionInput<'_>) -> CapsuleProje
             source: "manifest.interfaces.methods+routing_policy".to_string(),
             route: Some("/api/esp/initialize".to_string()),
             schemas: Vec::new(),
-            note: Some("Runtime route policy, launch tokens, Inbox/Wallet approval, and provider gates remain authoritative.".to_string()),
+            note: Some(say!("server.runtime_route_policy_launch_tokens_inbox").to_string()),
         },
         audit_mirror: CapsuleProjectionSurface {
             state: "redacted".to_string(),
@@ -813,7 +921,7 @@ fn capsule_projection_summary(input: CapsuleProjectionInput<'_>) -> CapsuleProje
             source: "manifest.provides+manifest.capabilities+manifest.projections".to_string(),
             route: None,
             schemas: Vec::new(),
-            note: Some("Future Carrier transport must preserve the same Runtime schemas, gates, consent path, and audit.".to_string()),
+            note: Some(say!("server.future_carrier_transport_must_preserve_the").to_string()),
         },
     }
 }
@@ -957,9 +1065,316 @@ mod tests {
         assert!(browser.description.contains("elastos setup --browser"));
         let unsupported = super::capsule_catalog_summary_for(root.path(), "linux-amd64");
         assert!(unsupported.capsules.iter().all(|row| row.name != "browser"));
+
+        std::fs::write(
+            capsule.join("capsule.json"),
+            include_str!("../../../../../../capsules/browser/sealed/capsule.json"),
+        )
+        .unwrap();
+        std::fs::write(capsule.join("browser.component.wasm"), b"\0asm").unwrap();
+        let sealed = super::capsule_catalog_summary_for(root.path(), "linux-amd64");
+        assert!(sealed.capsules.iter().any(|row| row.name == "browser"));
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    async fn install_screens(names: &[&str]) -> anyhow::Result<tempfile::TempDir> {
+        use crate::app_install::{install_admitted, staged_app, Request};
+        use std::fs;
+        let publisher = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let data = home.path();
+        let (runtime, ..) = crate::cc4_update_revoke_tests::homes(publisher.path(), data).await?;
+        let guest = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
+        let bytes = wat::parse_str(guest)?;
+        let mut manifest = crate::bundle_start_tests::modular_manifest();
+        let ui = "elastos:ui@0.3";
+        manifest["wit_interfaces"][ui] =
+            elastos_common::earlier_interfaces(&[ui])[ui].clone().into();
+        for &name in names {
+            let folder = publisher.path().join(name);
+            fs::create_dir(&folder)?;
+            manifest["name"] = name.into();
+            fs::write(folder.join("capsule.json"), manifest.to_string())?;
+            fs::write(folder.join("app.component.wasm"), &bytes)?;
+            let signed = crate::publisher_key::sign_bundle(publisher.path(), &folder, None)?;
+            let staged =
+                crate::stage_cmd::stage_bundle(&runtime, data, &folder, &signed.signature_file)
+                    .await?;
+            // The in-process test linker has no larger screen. Start at
+            // install_admitted with the signed bundle that was staged.
+            let cid = staged.cid;
+            let signature = runtime
+                .check_bundle_signature(&signed.signature_file, &cid.parse()?)
+                .await?;
+            let manifest = staged_app(data, &cid)?;
+            crate::component::validate_component_imports_for_manifest(&bytes, &manifest)
+                .map_err(anyhow::Error::msg)?;
+            let admitted = crate::runtime::AdmittedApp {
+                members: vec![(cid.clone(), staged.signer_did)].into(),
+                manifest,
+                signatures: vec![(cid.clone(), signature)],
+            };
+            install_admitted(data, &cid, admitted, Request::Owner(None)).await?;
+        }
+        Ok(home)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_tracks_the_required_service_in_the_registry() -> anyhow::Result<()> {
+        use crate::outside_services::tests::Pretended;
+        use elastos_runtime::provider::ProviderRegistry;
+        use std::fs;
+
+        let home = install_screens(&["screen-kit"]).await?;
+        let data = home.path();
+        elastos_identity::load_or_create_did(data)?;
+        let registry = Arc::new(ProviderRegistry::new());
+        let service = Pretended::new(data, &registry, "person:ana").await;
+        let path = data.join(crate::app_install::FILE);
+        let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        ledger["apps"][0]["approved_asks"] = serde_json::json!([{
+            "resource": format!("elastos://{}/*", service.name), "actions": ["read"]
+        }]);
+        fs::write(path, serde_json::to_vec(&ledger)?)?;
+
+        assert!(home_targets(data)
+            .iter()
+            .any(|app| app.target == "screen-kit"));
+        let stopped = installed_apps(data, Some(&[]))?;
+        assert!(!stopped[0].launchable);
+        assert!(stopped[0].launch_target.is_none());
+        assert_eq!(stopped[0].closed_because(), Some("service_not_running"));
+        assert!(stopped[0].description.contains("Try again"));
+        let running = installed_apps(data, Some(&registry.schemes().await))?;
+        assert!(running[0].launchable);
+        assert_eq!(running[0].launch_target.as_deref(), Some("screen-kit"));
+
+        let state = GatewayState {
+            provider_registry: Some(registry.clone()),
+            ..gateway_tests::test_state(data)
+        };
+        let on_desktop = async || {
+            let reply = home_summary(State(state.clone()), HeaderMap::new()).await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(reply.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            summary["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["target"] == "screen-kit")
+        };
+        assert!(on_desktop().await);
+        let (owner, _) = registry.get_with_owner(&service.name).await.unwrap();
+        registry.unregister(&owner, &service.name).await?;
+        // An update of the service takes some seconds. The icon does not go and
+        // come back; the press below hears why.
+        assert!(on_desktop().await);
+        assert!(home_targets(data)
+            .iter()
+            .any(|app| app.target == "screen-kit"));
+
+        let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID])?;
+        let request = CapsuleInterfaceInvokeRequest {
+            request_id: "stopped-service".into(),
+            capsule: "elastos://capsules/*".into(),
+            interface: "capsule.open".into(),
+            method: "launch".into(),
+            input: serde_json::json!({"target": "screen-kit"}),
+        };
+        let (status, code, _) = dispatch_capsule_launch_affordance(&state, &context, &request)
+            .await
+            .expect_err("the service has stopped");
+        assert_eq!(
+            (status, code),
+            (StatusCode::FORBIDDEN, "service_not_running")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_screen_persists_pins_and_recovers_older_records() -> anyhow::Result<()> {
+        use std::fs;
+        let home = install_screens(&["screen-kit"]).await?;
+        let path = home.path().join(crate::app_install::FILE);
+        let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let pins = ledger["apps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("wit_interfaces")
+            .unwrap();
+        assert_eq!(
+            pins["elastos:ui@0.3"],
+            elastos_common::earlier_interfaces(&["elastos:ui@0.3"])["elastos:ui@0.3"]
+        );
+        let check = || -> anyhow::Result<()> {
+            let rows = installed_apps(home.path(), None)?;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].launchable);
+            assert_eq!(serde_json::json!(rows[0].wit_interfaces), pins);
+            let mut catalog = capsule_catalog_summary(home.path());
+            catalog.capsules = rows;
+            let targets = home_targets_from_catalog(&catalog);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].route, "");
+            assert_eq!(targets[0].attach_kind, "screen");
+            Ok(())
+        };
+        check()?;
+        fs::write(path, serde_json::to_vec(&ledger)?)?;
+        check()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_screen_with_incompatible_pins_only_blocks_that_app() -> anyhow::Result<()> {
+        use crate::app_install::{begin_removal, list_installed_apps, Removal, FILE};
+        use std::fs;
+        let home = install_screens(&["screen-kit", "other-screen"]).await?;
+        let data = home.path();
+        let path = data.join(FILE);
+        let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let ui = "elastos:ui@0.3";
+        let save = |ledger: &serde_json::Value| fs::write(&path, ledger.to_string());
+        ledger["apps"][0]["pending_update"] = serde_json::json!({
+            "cid": crate::bundle_admission::tests::CID_A, "version": "0.2.0",
+            "asks": [{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}]
+        });
+        let original = ledger["apps"][0]["wit_interfaces"].clone();
+        ledger["apps"][0]["wit_interfaces"]["bad"] = "0".repeat(64).into();
+        save(&ledger)?;
+        assert!(list_installed_apps(data)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid interface"));
+        ledger["apps"][0]["wit_interfaces"] = original.clone();
+        ledger["apps"][0]["wit_interfaces"][ui] = "bad".into();
+        save(&ledger)?;
+        assert!(list_installed_apps(data)
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256"));
+        for id in [ui, "elastos:retired@0.1"] {
+            ledger["apps"][0]["wit_interfaces"] = original.clone();
+            ledger["apps"][0]["wit_interfaces"][id] = "0".repeat(64).into();
+            save(&ledger)?;
+            let apps = list_installed_apps(data)?;
+            assert_eq!(apps.len(), 2);
+            assert!(apps[0].catalog_manifest_for_home(data).is_err());
+            let rows = installed_apps(data, None)?;
+            assert_eq!(rows.len(), 2);
+            let blocked = rows.iter().find(|row| row.name == "screen-kit").unwrap();
+            assert!(blocked.installed);
+            assert_eq!(blocked.source, "installed-app");
+            assert_eq!(blocked.active_cid.as_ref(), Some(&apps[0].active_cid));
+            assert_eq!(blocked.publisher_did.as_ref(), Some(&apps[0].publisher_did));
+            assert_eq!(blocked.install_number, Some(apps[0].install_number));
+            assert!(!blocked.launchable);
+            assert!(blocked.launch_target.is_none());
+            assert!(blocked.route.is_none());
+            assert_eq!(blocked.closed_because(), Some("incompatible_interface"));
+            assert!(blocked.description.contains("interface"));
+            let other = rows.iter().find(|row| row.name == "other-screen").unwrap();
+            assert!(other.launchable);
+            let mut catalog = capsule_catalog_summary(data);
+            catalog.capsules = rows;
+            let targets = home_targets_from_catalog(&catalog);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].target, "other-screen");
+        }
+        let app = capsule_catalog_summary(data)
+            .capsules
+            .into_iter()
+            .find(|row| row.name == "screen-kit")
+            .unwrap();
+        begin_removal(
+            data,
+            &Removal {
+                publisher_did: app.publisher_did.unwrap(),
+                app_name: app.name,
+                install_number: app.install_number.unwrap(),
+            },
+        )?;
+        let remaining = list_installed_apps(data)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].app_name, "other-screen");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_core_only_install_stays_in_the_catalog_without_a_launch_target() -> anyhow::Result<()>
+    {
+        let home = install_screens(&["screen-kit"]).await?;
+        let path = home.path().join(crate::app_install::FILE);
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        saved["apps"][0]["wit_interfaces"] =
+            serde_json::json!(elastos_common::named_interfaces(&["elastos:core@0.1"]));
+        std::fs::write(path, saved.to_string())?;
+        let rows = installed_apps(home.path(), None)?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].installed);
+        assert!(!rows[0].launchable);
+        assert_eq!(rows[0].closed_because(), Some("no_screen"));
+        assert!(rows[0].route.is_none() && rows[0].launch_target.is_none());
+        assert!(home_targets(home.path())
+            .iter()
+            .all(|app| app.target != "screen-kit"));
+        Ok(())
+    }
+
+    #[test]
+    fn installed_screen_survives_a_catalogue_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let mut catalog = capsule_catalog_summary(home.path());
+        for (ui, kind) in [
+            ("elastos:ui@0.3", "screen"),
+            ("elastos:ui@0.2", "component"),
+        ] {
+            let pins: BTreeMap<_, _> = ["elastos:core@0.1", ui]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        elastos_common::wit_interface_sha256(id).unwrap(),
+                    )
+                })
+                .collect();
+            let saved = serde_json::json!({
+                "publisher_did": "publisher", "app_name": "screen-kit",
+                "active_cid": "bundle", "active_version": "0.1.0",
+                "approved_asks": [], "updated_at": 1, "wit_interfaces": pins
+            });
+            let app: crate::app_install::InstalledAppRecord =
+                serde_json::from_value(saved).unwrap();
+            let wire = serde_json::to_vec(&app).unwrap();
+            let reloaded: crate::app_install::InstalledAppRecord =
+                serde_json::from_slice(&wire).unwrap();
+            let manifest = reloaded.catalog_manifest_for_home(home.path()).unwrap();
+            assert_eq!(manifest.wit_interfaces, pins);
+            assert!(manifest.bus_contract.is_none() && manifest.wit_world_sha256.is_none());
+            let mut row = catalog_capsule_summary(
+                manifest,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            );
+            row.launchable = true;
+            row.launch_target = Some(row.name.clone());
+            row.route = Some(String::new());
+            catalog.capsules = vec![row];
+            let targets = home_targets_from_catalog(&catalog);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].route, "");
+            assert_eq!(targets[0].attach_kind, kind);
+        }
+    }
 
     #[test]
     fn catalog_projects_modular_pins() {
@@ -1163,8 +1578,6 @@ mod tests {
 
     #[test]
     fn capsule_title_preserves_product_names() {
-        assert_eq!(capsule_title("wallet-metamask"), "MetaMask");
-        assert_eq!(capsule_title("wallet-unisat"), "UniSat");
         assert_eq!(capsule_title("wallet-walletconnect"), "WalletConnect");
     }
 
@@ -1212,6 +1625,9 @@ mod tests {
 pub(in crate::api::gateway) struct CapsuleCatalogResponse {
     pub(in crate::api::gateway) schema: String,
     pub(in crate::api::gateway) model_catalog_state: String,
+    /// The apps of other publishers could not be read, so none stands here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(in crate::api::gateway) apps_unread: bool,
     pub(in crate::api::gateway) counts: CapsuleCatalogCounts,
     pub(in crate::api::gateway) capsules: Vec<CapsuleSummary>,
     pub(in crate::api::gateway) policy: CapsuleCatalogPolicy,
@@ -1241,6 +1657,9 @@ pub(in crate::api::gateway) struct CapsuleCatalogPolicy {
     pub(in crate::api::gateway) drm_note: String,
     /// Whether Home shows protected-content surfaces (Media, Protect and List).
     pub(in crate::api::gateway) protected_content: bool,
+    /// Marketplace shows the numbered copies of a person only while this is on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(in crate::api::gateway) owned_copies: bool,
     /// What the installed release leaves out, so that no page leads there. Empty in the official one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(in crate::api::gateway) left_out: Vec<String>,
@@ -1266,6 +1685,11 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     publisher_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publisher_approved: Option<bool>,
+    #[serde(skip)]
+    incompatible_interface: bool,
+    /// Said of a maker who does not answer. Only with `lasting_goods`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maker_note: Option<String>,
     /// Which installation of an app this is. A removal names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     install_number: Option<u64>,
@@ -1278,6 +1702,8 @@ pub(in crate::api::gateway) struct CapsuleSummary {
     pub(in crate::api::gateway) active_cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api::gateway) revoked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    withdrawal_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_pending: Option<bool>,
     pub(in crate::api::gateway) title: String,

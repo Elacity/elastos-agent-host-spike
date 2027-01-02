@@ -1,10 +1,12 @@
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer } from "./lib/stand-in.mjs";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
+import { savedDocument } from "./lib/assistant-workspace-save.mjs";
 
 // The real Assistant page in Chromium, framed as Home frames it; only the
 // answers of Home are made up. `ctl` changes them while a test runs.
@@ -27,13 +29,14 @@ export async function until(predicate, label) {
 
 export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = localOffer, others = [], sessions = [], unread = false } = {}) {
   let stored = { schema, revision: 0, document: { v: 1, liveOfferId: offerId, sessions, activeSessionId: sessions[0]?.id ?? null } };
-  const creates = [], cancels = [], errors = [];
+  const creates = [], cancels = [], errors = [], looks = [];
   // hold: a run keeps writing ("silent": it has no text yet). failCreate: no run starts.
   // approval: Inbox asks first. gone: Home no longer
   // has the run. fullAt: the largest document Home saves, in characters.
   // named: Home names a new run only when this promise is done. listed: the same for the list of models.
   // unread: Home cannot give the saved chats. unsure: nobody can say whether a stopped run has ended.
-  const ctl = { hold: false, failCreate: null, gone: false, approval: false, fullAt: 0, named: null, listed: null, unread, unsure: false };
+  // silent: these runs have no text, whatever the others do.
+  const ctl = { hold: false, failCreate: null, gone: false, approval: false, fullAt: 0, named: null, listed: null, unread, unsure: false, silent: [] };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token",
@@ -62,10 +65,11 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
               json({ schema: "elastos.assistant.workspace.error/v1", code: "assistant_workspace_full", message: "full" }, 413); return;
             }
             if (body.if_revision !== stored.revision) { json({ code: "assistant_workspace_revision_conflict" }, 409); return; }
-            stored = { schema, revision: stored.revision + 1, document: body.document };
+            stored = { schema, revision: stored.revision + 1, document: savedDocument(body, stored.document) };
           }
           json(stored); return;
         }
+        if (["offers_list", "catalog"].includes(op)) looks.push(op);
         if (op === "offers_list") { await ctl.listed; json({ offers: [offer, ...others] }); return; }
         if (op === "catalog") { json({ schema: "elastos.capsules.catalog/v1", capsules: [] }); return; }
         if (op === "runs_create") {
@@ -88,9 +92,10 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
         if (op === "runs_events") {
           const text = reply(Number(body.run_id.split(":").at(-1)));
           const half = Math.ceil(text.length / 2);
-          const events = [{ sequence: 1, kind: "text_delta", data: { text: text.slice(0, half) } }];
+          const quiet = ctl.silent.includes(body.run_id);
+          const events = quiet ? [] : [{ sequence: 1, kind: "text_delta", data: { text: text.slice(0, half) } }];
           if (cancels.includes(body.run_id)) events.push({ sequence: 2, kind: ctl.unsure ? "settlement_unknown" : "cancelled", terminal: true, data: {} });
-          else if (!ctl.hold) events.push({ sequence: 2, kind: "text_delta", data: { text: text.slice(half) } },
+          else if (!ctl.hold && !quiet) events.push({ sequence: 2, kind: "text_delta", data: { text: text.slice(half) } },
             { sequence: 3, kind: "completed", terminal: true, data: {} });
           const page = ctl.hold === "silent" ? [] : events.filter(event => event.sequence > body.after_sequence);
           json({ status: "ok", data: { schema: "elastos.model.run-events/v1", run_id: body.run_id,
@@ -100,7 +105,7 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
       }
       const match = url.pathname.match(/^\/apps\/(assistant|home)\/(.*)$/);
       assert.ok(match, `Unexpected asset: ${url.pathname}`);
-      const base = resolve(root, "capsules", match[1], "browser");
+      const base = resolve(root, pageFolder(match[1]));
       const path = resolve(base, match[2] || "index.html");
       assert.ok(path.startsWith(`${base}/`));
       const bytes = await readFile(path);
@@ -170,7 +175,7 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
     };
   }
   return {
-    ...(await openWindow()), openWindow, creates, cancels, errors, ctl,
+    ...(await openWindow()), openWindow, creates, cancels, errors, looks, ctl,
     /** What the model was asked in run N, counted from 1. */
     sent: n => creates[n - 1].input.messages,
     chats: () => stored.document.sessions,

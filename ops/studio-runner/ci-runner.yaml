@@ -1,4 +1,4 @@
-# Merge-queue runner VM (Sash's yes, 7 Dec 2026). No host folders shared; no lab access.
+# Merge-queue runner VM. No host folders shared; no lab access.
 vmType: vz
 arch: aarch64
 cpus: 24

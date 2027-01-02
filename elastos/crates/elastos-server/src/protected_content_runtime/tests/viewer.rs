@@ -122,6 +122,86 @@ fn profile_authorized_runtime_release_assembly_is_exact_and_side_effect_free() {
     );
 }
 
+/// What somebody bought stays theirs when they exchange a stolen identity key:
+/// the new key signs the request to open it, and the stolen one cannot.
+#[cfg(unix)]
+#[tokio::test]
+async fn bought_content_opens_with_the_new_identity_key() {
+    use crate::collaboration_profile_authority as authority;
+    let harness = runtime_custody_prebuy_availability_harness(
+        0x61,
+        ContentAvailabilityTestConfig::accepted(),
+    )
+    .await;
+    let home = &harness.data_dir;
+    let principal_id = "person:local:exchanged-key";
+    let localhost_root = crate::auth::principal_localhost_root(principal_id);
+    let mint = runtime_mint_journal(home).load(harness.mint_id).unwrap();
+    let (proof, first_identity) = install_profile_authority_keeping_device_key(home, principal_id);
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        home,
+        &mint,
+        principal_id,
+        &load_profile_did_for_test(home, principal_id),
+        crate::auth::now_ts(),
+    );
+    let receipt = || {
+        super::super::reconstructed_buy_receipt(
+            mint.draft(),
+            &elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::from(
+                mint.content_availability().unwrap().clone(),
+            ),
+            &purchase,
+            &super::super::load_runtime_custody_profile(home, principal_id).unwrap(),
+        )
+        .unwrap()
+    };
+    let before = receipt();
+    assert_eq!(before.profile(), first_identity);
+    let next = authority::new_renewal_file(
+        home,
+        principal_id,
+        &localhost_root,
+        &proof,
+        authority::RenewalFileFor::AfterRenewal,
+    )
+    .unwrap()
+    .to_bytes()
+    .unwrap();
+    let renewed = authority::renew_identity_key(
+        home,
+        principal_id,
+        &localhost_root,
+        &proof,
+        authority::RenewalFiles {
+            this_time: None,
+            next_time: &next,
+        },
+        crate::auth::now_ts(),
+        || Ok(()),
+    )
+    .unwrap();
+
+    let after = receipt();
+    let new_key = crate::crypto::decode_did_key(renewed.signed_envelope().signer_did()).unwrap();
+    assert_eq!(
+        after.profile(),
+        ProfileIdentityV1::from_public_key_bytes(new_key.to_bytes()).unwrap()
+    );
+    let open = |identity| {
+        super::super::assemble_protected_content_runtime_release_operation(
+            home,
+            principal_id,
+            &localhost_root,
+            &proof,
+            release_operation_assembly_input(identity),
+            NOW + 3,
+        )
+    };
+    open(after.profile()).unwrap();
+    assert!(open(first_identity).is_err());
+}
+
 /// A release operation that ran out of time is replaced from the same Wallet
 /// signature: the rebuilt operation is a different, later operation over the
 /// same signed rights request, recipient and audit ID.
@@ -634,7 +714,7 @@ async fn runtime_custody_release_wallet_pends_on_managed_approval_and_resumes_ex
             mint.content_availability().unwrap().clone(),
         ),
         &purchase,
-        &current_profile_did,
+        &super::super::load_runtime_custody_profile(&harness.data_dir, principal_id).unwrap(),
     )
     .unwrap();
     let wallet = Arc::new(ManagedReleaseWalletProvider::new());
@@ -835,7 +915,7 @@ async fn runtime_custody_release_wallet_uses_fresh_binding_per_session() {
             mint.content_availability().unwrap().clone(),
         ),
         &purchase,
-        &current_profile_did,
+        &super::super::load_runtime_custody_profile(&harness.data_dir, principal_id).unwrap(),
     )
     .unwrap();
     let registry = Arc::new(ProviderRegistry::new());

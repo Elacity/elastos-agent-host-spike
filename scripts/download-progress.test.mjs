@@ -1,9 +1,11 @@
+import { pageFolder } from "./lib/app-page-folder.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { formatBytes, formatBytesOf } from "../capsules/_shared/byte-format.js";
 import { createTransferProgress, announceTransferProgress } from "../capsules/_shared/transfer-progress.js";
-import { createLibraryUploads } from "../capsules/library/browser/src/uploads.js";
+import { createLibraryUploads } from "../scripts/fixtures/former-pages/library/browser/src/uploads.js";
+import { spoken } from "./words.mjs";
 
 class Element {
   constructor(tag) { this.tagName = tag; this.attributes = new Map(); this.children = []; this.dataset = {}; this.ownerDocument = doc; }
@@ -109,28 +111,33 @@ test("Browser disk-space refusal uses the shared size rule", async () => {
 
 test("update admission handles a missing candidate with an error", async () => {
   const { readFile } = await import("node:fs/promises");
-  const source = await readFile(new URL("../elastos/crates/elastos-server/src/update.rs", import.meta.url), "utf8");
+  const source = spoken(await readFile(new URL("../elastos/crates/elastos-server/src/update.rs", import.meta.url), "utf8"));
   assert.doesNotMatch(source, /next_admission\.take\(\)\.unwrap\(\)/);
 });
 
 test("changed capsule entry points retain download progress and current cache versions", async () => {
   const { readFile } = await import("node:fs/promises");
+  const folder = (name) => `../${pageFolder(name)}`;
   for (const [name, entry, version, progressModule] of [
-    ["system", "system.js", "no-server-1", "transfer-progress.js?v=download-progress-20261112"],
+    ["system", "system.js", "home-20261227b", "transfer-progress.js?v=download-progress-20261112"],
     ["library", "src/app.js", "home-sixth-1", "model.js?v=home-sixth-1"],
-    ["browser", "browser.js", "download-progress-20261112", "browser-status.js?v=browser-20261222a"],
+    ["browser", "browser.js", "browser-20261230b", "browser-status.js?v=browser-20261222a"],
   ]) {
-    const html = await readFile(new URL(`../capsules/${name}/browser/index.html`, import.meta.url), "utf8");
+    const html = spoken(await readFile(new URL(`../capsules/${folder(name)}/index.html`, import.meta.url), "utf8"));
     assert.ok(html.includes(`${entry}?v=${version}\"`), `${name} loads its current entry point`);
-    const source = await readFile(new URL(`../capsules/${name}/browser/${entry}`, import.meta.url), "utf8");
+    const source = await readFile(new URL(`../capsules/${folder(name)}/${entry}`, import.meta.url), "utf8");
     assert.ok(source.includes(`./${progressModule}"`), `${name} retains the current progress module`);
+    if (name === "browser") {
+      assert.ok(html.includes(`./browser-location.js?v=${version}"`));
+      assert.ok(source.includes(`./browser-location.js?v=${version}"`));
+    }
     if (name === "system") assert.match(html, /^<link rel="stylesheet" href="\.\/elastos-ui\.css">$/m);
   }
 });
 
 test("advisory progress writer uses atomic replacement without disk sync", async () => {
   const { readFile } = await import("node:fs/promises");
-  const source = await readFile(new URL("../elastos/crates/elastos-server/src/update_controller.rs", import.meta.url), "utf8");
+  const source = spoken(await readFile(new URL("../elastos/crates/elastos-server/src/update_controller.rs", import.meta.url), "utf8"));
   const writer = source.slice(source.indexOf("fn write_advisory_progress("), source.indexOf("fn write_private(path:"));
   assert.match(writer, /fs::rename/);
   assert.match(writer, /libc::O_NOFOLLOW/);
@@ -139,19 +146,19 @@ test("advisory progress writer uses atomic replacement without disk sync", async
 
 test("vendored model views load the current shared progress modules", async () => {
   const { readFile } = await import("node:fs/promises");
-  const model = await readFile(new URL("../capsules/_shared/model-management.js", import.meta.url), "utf8");
+  const model = spoken(await readFile(new URL("../capsules/_shared/model-management.js", import.meta.url), "utf8"));
   for (const module of ["byte-format", "transfer-progress"]) {
     assert(model.includes(`./${module}.js?v=download-progress-20261112`));
   }
-  for (const capsule of ["system", "marketplace"]) {
-    const html = await readFile(new URL(`../capsules/${capsule}/browser/index.html`, import.meta.url), "utf8");
+  for (const folder of ["home/browser/settings", "../scripts/fixtures/former-pages/marketplace/browser"]) {
+    const html = spoken(await readFile(new URL(`../capsules/${folder}/index.html`, import.meta.url), "utf8"));
     assert.match(html, /model-management\.js\?v=download-progress-20261112/);
   }
 });
 
 for (const [size, expected] of [[undefined, "Size unknown"], [null, "Size unknown"], [0, "0 B"]]) {
   test(`Library properties preserve the size meaning for ${size}`, async () => {
-    const { createLibraryDialog } = await import("../capsules/library/browser/src/dialog.js");
+    const { createLibraryDialog } = await import("../scripts/fixtures/former-pages/library/browser/src/dialog.js");
     const dialog = { classList: { remove() {} }, innerHTML: "" };
     const view = createLibraryDialog({ dialog, roots: () => [] });
     view.showProperties({ uri: "localhost://Users/fixture/Documents/notes.txt", name: "notes.txt", kind: "file", size });
@@ -161,7 +168,7 @@ for (const [size, expected] of [[undefined, "Size unknown"], [null, "Size unknow
 
 test("Library loads the current properties and list renderers", async () => {
   const { readFile } = await import("node:fs/promises");
-  const app = await readFile(new URL("../capsules/library/browser/src/app.js", import.meta.url), "utf8");
+  const app = spoken(await readFile(new URL("../scripts/fixtures/former-pages/library/browser/src/app.js", import.meta.url), "utf8"));
   assert(app.includes("./dialog.js?v=home-sixth-1"));
   assert(app.includes("./render.js?v=download-progress-20261112"));
 });

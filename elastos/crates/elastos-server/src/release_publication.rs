@@ -166,27 +166,38 @@ impl Publication {
                 "unsupported release platform"
             );
             let refs = refs.as_object().context("platform descriptors required")?;
+            let glibc = refs.get("glibc");
             ensure!(
-                refs.len() == 2 && refs.contains_key("binary") && refs.contains_key("components"),
+                refs.len() == 2 + usize::from(glibc.is_some())
+                    && refs.contains_key("binary")
+                    && refs.contains_key("components"),
                 "platform descriptor fields refused"
             );
-            for kind in ["binary", "components"] {
-                let name = if kind == "binary" {
-                    format!("elastos-{platform}")
-                } else {
-                    format!("components-{platform}.json")
-                };
+            let mut files = vec![
+                (format!("elastos-{platform}"), &refs["binary"]),
+                (format!("components-{platform}.json"), &refs["components"]),
+            ];
+            if let Some(glibc) = glibc {
+                ensure!(
+                    platform.ends_with("-linux")
+                        && glibc.as_object().is_some_and(|fields| fields.len() == 2)
+                        && crate::release_program::is_c_library_version(&glibc["min_version"]),
+                    "platform descriptor fields refused"
+                );
+                files.push((format!("elastos-{platform}-glibc"), &glibc["binary"]));
+            }
+            for (name, descriptor) in files {
                 admit_descriptor(
                     &artifact_directory,
                     &names,
                     &mut artifacts,
-                    &refs[kind],
+                    descriptor,
                     Some(&name),
                 )?;
             }
         }
         // Each capsule record is signed on its own by the pinned publisher and
-        // matches its components row; platforms stay limited to binary and components.
+        // matches its components row; platforms stay limited to their programs and components.
         let capsule_records =
             crate::capsule_record::CapsuleRecords::from_release(r, &[pinned_did.to_owned()])?;
         let mut visited = BTreeSet::new();
@@ -1159,6 +1170,7 @@ pub(crate) mod few_descriptors {
     /// Runs `test` in its own process and returns what it printed. In that
     /// process it returns nothing, and the test goes on with a low limit.
     pub(crate) fn in_own_process(test: &str) -> Option<String> {
+        use elastos_common::test_process::TestCommand as _;
         if std::env::var_os(CHILD).is_some() {
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
@@ -1176,7 +1188,7 @@ pub(crate) mod few_descriptors {
             .args(["--color", "never"])
             .env(CHILD, "1")
             .stdin(std::process::Stdio::null())
-            .output()
+            .test_output()
             .unwrap();
         let printed = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
@@ -1788,6 +1800,64 @@ mod tests {
         fixture.release["source"]["tree"] = json!("B".repeat(40));
         fixture.write_signed();
         assert!(fixture.open().is_err());
+    }
+
+    #[test]
+    fn a_linux_platform_may_have_a_second_program_and_no_other_platform_may() {
+        let system = b"program for the system's C library";
+        let linux = |change: fn(&mut Value)| {
+            let mut fixture = PublicPublicationFixture::new();
+            for name in ["elastos-", "components-"] {
+                let end = if name == "elastos-" { "" } else { ".json" };
+                std::fs::rename(
+                    fixture.input.join(format!("{name}aarch64-darwin{end}")),
+                    fixture.input.join(format!("{name}x86_64-linux{end}")),
+                )
+                .unwrap();
+            }
+            std::fs::write(fixture.input.join("elastos-x86_64-linux-glibc"), system).unwrap();
+            let mut platform = fixture.release["platforms"]["aarch64-darwin"].take();
+            platform["glibc"] = json!({"min_version":"2.35","binary":descriptor(system)});
+            change(&mut platform);
+            fixture.release["platforms"] = json!({"x86_64-linux":platform});
+            fixture.write_signed();
+            fixture
+        };
+        let fixture = linux(|_| {});
+        let publication = fixture.open().unwrap();
+        assert_eq!(
+            publication
+                .read_verified_artifact("elastos-x86_64-linux-glibc")
+                .unwrap(),
+            system
+        );
+        for change in [
+            (|platform| {
+                platform["glibc"].as_object_mut().unwrap().remove("binary");
+            }) as fn(&mut Value),
+            |platform| platform["glibc"]["min_version"] = json!("2.35.1"),
+            |platform| platform["glibc"]["min_version"] = json!(null),
+            |platform| platform["glibc"]["note"] = json!("text"),
+            |platform| platform["glibc"] = json!([]),
+            |platform| platform["glibc"]["binary"]["size"] = json!(1),
+            |platform| platform["glibc"]["binary"] = platform["binary"].clone(),
+            |platform| platform["glibc"]["binary"] = descriptor(b"absent bytes"),
+            |platform| platform["other"] = platform["glibc"].take(),
+        ] {
+            assert!(linux(change).open().is_err());
+        }
+        // A file the release does not name is refused as before.
+        let unnamed = linux(|platform| {
+            platform.as_object_mut().unwrap().remove("glibc");
+        });
+        assert!(unnamed.open().is_err());
+        let mut mac = PublicPublicationFixture::new();
+        std::fs::write(mac.input.join("elastos-aarch64-darwin-glibc"), system).unwrap();
+        mac.release["platforms"]["aarch64-darwin"]["glibc"] =
+            json!({"min_version":"2.35","binary":descriptor(system)});
+        mac.write_signed();
+        let error = mac.open().err().expect("a Mac has one program");
+        assert!(format!("{error:#}").contains("platform descriptor fields refused"));
     }
 
     #[test]

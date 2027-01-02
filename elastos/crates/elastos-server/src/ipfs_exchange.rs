@@ -17,9 +17,8 @@ use tempfile::TempDir;
 const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Free space that an operation leaves on the disk.
 const KEEP_FREE: u64 = 256 * 1024 * 1024;
-const NO_SPACE: &str =
-    "There is not enough free disk space on this Home. Free some space, then try again.";
-const TOO_LARGE: &str = "This is too large to share. The most is 16 GB.";
+const NO_SPACE: &str = say!("server.there_is_not_enough_free_disk_space_on_this");
+const TOO_LARGE: &str = say!("server.this_is_too_large_to_share_the_most_is_16_gb");
 const NOT_THE_CONTENT: &str = "the fetched content does not match its content ID";
 
 /// One operation's folder. It is removed when this is dropped.
@@ -161,7 +160,7 @@ impl Exchange {
 /// Removes what an earlier Home left here. Nothing is removed while an
 /// operation of another process is still running.
 pub(crate) fn clear(home: &Path) -> io::Result<()> {
-    let lock = lock_file(home)?;
+    let lock = lock_file(home, "ipfs-exchange.lock")?;
     // A child that another thread is just starting can hold the lock a moment.
     let mut tries = 0;
     while lock.try_lock().is_err() {
@@ -192,7 +191,7 @@ pub(crate) fn clear(home: &Path) -> io::Result<()> {
 }
 
 fn open(home: &Path, name: &str) -> io::Result<Exchange> {
-    let in_use = lock_file(home)?;
+    let in_use = lock_file(home, "ipfs-exchange.lock")?;
     in_use.lock_shared()?;
     let parent = home.join(name);
     match fs::create_dir(&parent) {
@@ -225,15 +224,45 @@ fn open(home: &Path, name: &str) -> io::Result<Exchange> {
     })
 }
 
-fn lock_file(home: &Path) -> io::Result<File> {
+// An add and its pin are separate Kubo calls. Keep collection out of that
+// interval, even after the exchange folder has been released.
+pub(crate) fn staging_guard(home: &Path) -> io::Result<File> {
+    let file = lock_file(home, "ipfs-gc.lock")?;
+    once_free(|| file.try_lock_shared())?;
+    Ok(file)
+}
+
+/// A child that another thread is just starting has the open files of Home for a
+/// moment, and with them a lock that Home let go. That is no other user of it.
+fn once_free(take: impl Fn() -> Result<(), fs::TryLockError>) -> io::Result<()> {
+    for _ in 0..8 {
+        match take() {
+            Err(fs::TryLockError::WouldBlock) => {}
+            taken => return Ok(taken?),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(take()?)
+}
+
+#[cfg(unix)]
+pub(crate) fn collection_guard(home: &Path) -> io::Result<File> {
+    let file = lock_file(home, "ipfs-gc.lock")?;
+    once_free(|| file.try_lock())?;
+    Ok(file)
+}
+
+fn lock_file(home: &Path, name: &str) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        #[cfg(test)]
+        crate::install_transaction::room_for(&home.join(name))?;
     }
-    options.open(home.join("ipfs-exchange.lock"))
+    options.open(home.join(name))
 }
 
 #[cfg(unix)]
@@ -276,7 +305,8 @@ fn free_bytes(_path: &Path) -> io::Result<u64> {
 }
 
 fn no_space(error: io::Error) -> io::Error {
-    if error.kind() == io::ErrorKind::StorageFull {
+    use io::ErrorKind::{QuotaExceeded, StorageFull};
+    if matches!(error.kind(), StorageFull | QuotaExceeded) {
         return io::Error::new(io::ErrorKind::StorageFull, NO_SPACE);
     }
     error
@@ -490,7 +520,8 @@ mod tests {
         let (home, _) = home();
         let error = require_room(home.path(), MAX_BYTES + 1).unwrap_err();
         assert_eq!(error.to_string(), TOO_LARGE);
-        let full = no_space(io::ErrorKind::StorageFull.into());
-        assert_eq!(full.to_string(), NO_SPACE);
+        for full in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            assert_eq!(no_space(full.into()).to_string(), NO_SPACE);
+        }
     }
 }

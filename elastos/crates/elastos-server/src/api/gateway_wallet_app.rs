@@ -404,7 +404,7 @@ pub(in crate::api::gateway) async fn wallet_app_external_approval_complete(
     .await
     {
         Ok(mut summary) => {
-            summary.note = Some("Signed by Wallet.".to_string());
+            summary.note = Some(say!("server.signed_by_wallet").to_string());
             Json(summary).into_response()
         }
         Err(err) => system_error_response(err),

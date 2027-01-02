@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>archive</title>
+  <path fill="#dfe2e7" d="M12 2h18l11 11v28a5 5 0 0 1-5 5H12a5 5 0 0 1-5-5V7a5 5 0 0 1 5-5z"/>
+  <path fill="#aab0ba" d="M30 2l11 11h-7a4 4 0 0 1-4-4z"/>
+  <path stroke="#565d69" fill="none" stroke-width="5" stroke-dasharray="2.5 2.5" d="M20 2v20"/>
+  <rect x="16" y="23" width="8" height="12" rx="2.5" fill="#565d69"/>
+  <circle cx="20" cy="31" r="1.8" fill="#dfe2e7"/>
+</svg>

@@ -404,7 +404,7 @@ impl CarrierServiceBridge {
         {
             // Non-Unix platforms (including Windows) refuse carrier service
             // requests here. The Windows `NonBlockingPipe` framing adapter is
-            // a follow-up (DECISIONS.md, 21 Dec); Windows acceptance for this
+            // a follow-up; Windows acceptance for this
             // unit is compilation with warnings denied (tests included) plus
             // this explicit refusal.
             // Test: carrier_service_unsupported_platform_refuses_request
@@ -763,6 +763,7 @@ printf '%s\n' '{"status":"ok"}'
 "#;
 
     fn home() -> (tempfile::TempDir, PathBuf) {
+        use elastos_common::test_process::TestCommand as _;
         let root = tempfile::tempdir().unwrap();
         let data = std::fs::canonicalize(root.path()).unwrap();
         for folder in ["bin", "identity"] {
@@ -785,9 +786,12 @@ printf '%s\n' '{"status":"ok"}'
             .args(["-std=c99", "-D_POSIX_C_SOURCE=200809L"])
             .args(["-Werror=implicit-function-declaration", "-o"])
             .args([&data.join("bin/cloudflared"), &source])
-            .status()
+            .test_status()
             .unwrap();
         assert!(built.success());
+        // A test ends it and removes its folder soon after, so macOS checks it first.
+        #[cfg(target_os = "macos")]
+        elastos_common::first_check::let_macos_check([data.join("bin/cloudflared")]);
         (root, data)
     }
 

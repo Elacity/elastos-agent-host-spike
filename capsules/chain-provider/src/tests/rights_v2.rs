@@ -10,10 +10,10 @@ use elastos_protected_content_contracts::{
     DeliveryKeyIdentityV1, MintPolicyV1, PoolDescriptorStatementV3, PoolDidV1, PoolEpochBundleV1,
     PoolMemberRolesV1, PoolMemberRouteV2, PoolMemberV2, PoolMemberV3,
     PoolRecipientAttestationStatementV2, PoolSessionRecipientV1, PoolTrustModeV1, RightsError,
-    RightsRequestV2, RuntimeReleaseOperationError, RuntimeReleaseOperationStatementV2,
-    ServePolicyV1, SignedCustodyCommitteeAuthorizationV1, SignedCustodyPoolV1,
-    SignedPoolDescriptorV3, SignedPoolRecipientAttestationV2, SignedRuntimeReleaseOperationV2,
-    WalletSignedRightsRequestV2,
+    RightsRequestV2, RuntimeIssuerPolicyV1, RuntimeReleaseOperationError,
+    RuntimeReleaseOperationStatementV2, ServePolicyV1, SignedCustodyCommitteeAuthorizationV1,
+    SignedCustodyPoolV1, SignedPoolDescriptorV3, SignedPoolRecipientAttestationV2,
+    SignedRuntimeReleaseOperationV2, WalletSignedRightsRequestV2,
 };
 
 const T0: u64 = 2_000_000_000;
@@ -696,5 +696,75 @@ fn adv01_declared_issuer_b_is_served_only_for_the_v2_consent_text() {
     assert_eq!(
         evidence.runtime_operation_hash(),
         through_a.statement().canonical_hash().unwrap()
+    );
+}
+
+#[test]
+fn v2_direct_operation_gets_evidence_for_its_own_hash() {
+    use elastos_protected_content_contracts::{
+        LocalPlaybackRecipientV1, PlaybackIsolationTierV1,
+        RuntimeReleaseOperationStatementV2Direct, RuntimeReleaseOperationV2DirectFields,
+        SignedRuntimeReleaseOperationV2Direct,
+    };
+    let pooled = signed_runtime_operation_v2(0x43);
+    let base = pooled.statement();
+    let rights = base.rights_request().request();
+    let direct = RightsRequestV2::new_direct(
+        rights.binding().clone(),
+        rights.action(),
+        recipient_identity(0x30),
+        rights.issued_at(),
+        rights.expires_at(),
+        ReplayNonce16::new([0x56; 16]),
+        rights.chain_id(),
+    )
+    .unwrap();
+    let (signature, recovery_id) = WalletSigningKey::from_slice(&[7; 32])
+        .unwrap()
+        .sign_prehash_recoverable(&direct.signing_hash().unwrap())
+        .unwrap();
+    let mut signature = signature.to_bytes().to_vec();
+    signature.push(recovery_id.to_byte());
+    let statement =
+        RuntimeReleaseOperationStatementV2Direct::new(RuntimeReleaseOperationV2DirectFields {
+            runtime_operation_issuer: base.runtime_operation_issuer(),
+            rights_request: WalletSignedRightsRequestV2::new(direct, signature).unwrap(),
+            recipient: LocalPlaybackRecipientV1::new(
+                recipient_public_key(0x30),
+                recipient_identity(0x30),
+                PlaybackIsolationTierV1::NativeSandboxed,
+                Vec::new(),
+            )
+            .unwrap(),
+            policy_body: base.policy_body().clone(),
+            evidence_request: base.evidence_request().clone(),
+            pool_descriptor: base.pool_descriptor().clone(),
+            audit_request_id: base.audit_request_id(),
+            issued_at: base.issued_at(),
+            expires_at: base.expires_at(),
+        })
+        .unwrap();
+    let operation = SignedRuntimeReleaseOperationV2Direct::new(
+        statement.clone(),
+        sign(
+            &SigningKey::from_bytes(&[0x43; 32]),
+            &statement.canonical_bytes().unwrap(),
+        ),
+    )
+    .unwrap();
+    let mut provider = v2_rights_provider(&pooled);
+    let evidence = evidence_of(&ok_data(read_evidence(
+        &mut provider,
+        contract_hex(&operation),
+    )));
+    let operation_hash = statement.canonical_hash().unwrap();
+    assert_eq!(evidence.runtime_operation_hash(), operation_hash);
+    assert_eq!(evidence.release_request_hash(), operation_hash);
+    assert!(evidence.has_access());
+
+    let forged = SignedRuntimeReleaseOperationV2Direct::new(statement, vec![0; 64]).unwrap();
+    assert_eq!(
+        error_code(read_evidence(&mut provider, contract_hex(&forged))),
+        "invalid_runtime_operation"
     );
 }

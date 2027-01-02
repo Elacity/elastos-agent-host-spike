@@ -11,6 +11,8 @@ const STORAGE: &str = "/api/apps/wallet-walletconnect/storage";
 const RELAY: &str =
     "wss://relay.walletconnect.org/?projectId=test_walletconnect_project&auth=fixture";
 
+#[path = "phone_wallet.rs"]
+mod phone_wallet;
 #[path = "walletconnect_real_relay.rs"]
 mod real_relay;
 
@@ -32,6 +34,35 @@ async fn persistent_internet(data: &std::path::Path) -> Arc<BrowserInternetServi
         .unwrap(),
     );
     Arc::new(BrowserInternetService::new(Some(manager)))
+}
+
+/// The relay service of a test under the name of the real one.
+fn relay_certificate() -> (Arc<rustls::ClientConfig>, tokio_rustls::TlsAcceptor) {
+    let cert = rcgen::generate_simple_self_signed(vec!["relay.walletconnect.org".into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    (
+        Arc::new(client),
+        tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+    )
 }
 
 struct Exit {
@@ -113,30 +144,8 @@ impl Fixture {
         let inbox = app_token_for_authority(data.path(), INBOX_CAPSULE_ID, &owner);
         let mut state = test_state(data.path());
         state.browser_internet = persistent_internet(data.path()).await;
-        let cert =
-            rcgen::generate_simple_self_signed(vec!["relay.walletconnect.org".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        *state.walletconnect.tls.lock().unwrap() = Some(Arc::new(client));
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (client, acceptor) = relay_certificate();
+        *state.walletconnect.tls.lock().unwrap() = Some(client);
         let path = data.path().join("relay.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let pings = Arc::new(AtomicUsize::new(0));
@@ -367,6 +376,53 @@ impl Fixture {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+/// The same as for Browser: a yes with the passkey that nobody could sign counts later.
+#[tokio::test]
+async fn walletconnect_keeps_a_yes_that_nobody_could_sign() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    seed_walletconnect_connector_config(dir.path());
+    let connector = projection_launch_token_for_authority_context(
+        dir.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID,
+        &owner,
+    );
+    let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &owner);
+    let signer = crate::saved_permission::SignerThatLeaves::here([6; 32]);
+    let mut state = test_state(dir.path());
+    let manager = Some(Arc::new(signer.manager()));
+    state.browser_internet = Arc::new(BrowserInternetService::new(manager));
+    let app = gateway_router(state);
+    let route = gateway_browser_route_tests::internet_route;
+    let ask = Some(json!({"action":"request"}));
+    let (_, pending) = route(&app, &connector, INTERNET, ask).await;
+    let step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        dir.path(),
+        &inbox,
+        INBOX_CAPSULE_ID,
+        gateway_walletconnect::GRANT,
+        &pending["request"],
+    )
+    .unwrap();
+    let id = pending["request"]["id"].as_str().unwrap();
+    let yes = json!({
+        "action_id": format!("walletconnect-internet-allow:{id}"),
+        "step_up_token": step,
+    });
+    for when in ["away", "leaves after the look", "here"] {
+        let away = when != "here";
+        match when {
+            "leaves after the look" => signer.leaves_after_a_look(),
+            _ => signer.leaves(away),
+        }
+        let (status, answer) =
+            route(&app, &inbox, "/api/apps/inbox/actions", Some(yes.clone())).await;
+        assert_eq!(status == StatusCode::OK, !away, "{when}: {status} {answer}");
+        let (_, now) = route(&app, &connector, INTERNET, None).await;
+        assert_eq!(now["status"] == "granted", !away, "{when}: {now}");
     }
 }
 
@@ -622,7 +678,7 @@ async fn n5_guest_request_creates_no_question() {
         .route(&token, INTERNET, Some(json!({"action":"request"})))
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(plain["text"], "Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow internet access in Inbox.");
+    assert_eq!(plain["text"], "Ask an admin of this Home to open WalletConnect, choose Connect wallet, then allow web access in Inbox.");
     let response = f
         .app
         .clone()
@@ -2688,7 +2744,7 @@ async fn walletconnect_goes_on_with_a_permission_from_ahead_of_the_clock() {
     std::fs::write(&path, record.to_string()).unwrap();
     assert_eq!(
         f.inbox_says().await,
-        "WalletConnect can use the internet for wallet connections and sign-in."
+        "WalletConnect can use the web for wallet connections and sign-in."
     );
     assert_eq!(
         f.saves_a_session().await,
@@ -2720,7 +2776,7 @@ async fn walletconnect_permission_waits_while_an_update_can_go_back() {
 #[tokio::test]
 async fn walletconnect_says_that_it_continues_when_the_update_finishes() {
     const WAITS: &str = "WalletConnect continues when the update finishes.";
-    const WORKS: &str = "WalletConnect can use the internet for wallet connections and sign-in.";
+    const WORKS: &str = "WalletConnect can use the web for wallet connections and sign-in.";
     let (f, _) = saved_walletconnect_permission("walletconnect").await;
     let begin = json!({"action":"add","connector":"wallet-walletconnect","address":"",
         "chain_id":20,"browser_secret":"11".repeat(32)});

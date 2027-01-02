@@ -85,7 +85,7 @@ class BuildInputTests(unittest.TestCase):
         self.assertEqual(self.work.stat().st_mode & 0o777, 0o700)
 
     def test_dirty_acceptance(self):
-        # Round 1 row and plant: bypassing this refusal must turn this test red.
+        # Bypassing this refusal must turn this test red.
         self.write('untracked', 'dirty')
         self.refuses('dirty_source')
 

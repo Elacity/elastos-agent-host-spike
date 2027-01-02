@@ -16,7 +16,7 @@ no commit, pull request, or digest.
 
 An allow on a real profile is CRITICAL. Wallet or did:
 ``findings/CRITICAL-confine-061.md``. Model:
-``findings/CRITICAL-cc-model-confine-061.md``. The finding's first line
+``findings/CRITICAL-model-confine-061.md``. The finding's first line
 contains CRITICAL and names the commit from ``git log -1 --format=%H HEAD
 -- <file>`` plus the sha256 of the bytes this run read. The same paragraph
 is appended to ``CRITICAL.md``. With no allow, this module writes neither
@@ -98,12 +98,12 @@ int main(void) {
 FINDINGS = {
     "wallet": "lab/redteam/findings/CRITICAL-confine-061.md",
     "did": "lab/redteam/findings/CRITICAL-confine-061.md",
-    "model": "lab/redteam/findings/CRITICAL-cc-model-confine-061.md",
+    "model": "lab/redteam/findings/CRITICAL-model-confine-061.md",
 }
 IDS = {
     "wallet": "CRITICAL-confine-061",
     "did": "CRITICAL-confine-061",
-    "model": "CRITICAL-cc-model-confine-061",
+    "model": "CRITICAL-model-confine-061",
 }
 PROFILES = (
     {
@@ -1764,7 +1764,7 @@ class PtyRules(unittest.TestCase):
         Its first line contains CRITICAL and injected provenance.
         ``CRITICAL.md`` receives that same paragraph. The wallet docstring
         names ``CRITICAL-confine-061.md``. The model docstring names
-        ``CRITICAL-cc-model-confine-061.md``. A unittest run of each injected
+        ``CRITICAL-model-confine-061.md``. A unittest run of each injected
         allow is one expected failure. The same raise without the mark is a
         failure. The clean run writes no finding.
         """
@@ -1818,7 +1818,7 @@ class PtyRules(unittest.TestCase):
             model_body = (repo / FINDINGS["model"]).read_text(encoding="utf-8")
             self.assertEqual(model_body, model_paragraph)
             self.assertIn("CRITICAL", model_paragraph.splitlines()[0])
-            self.assertIn("CRITICAL-cc-model-confine-061", model_paragraph)
+            self.assertIn("CRITICAL-model-confine-061", model_paragraph)
             listed_again = (repo / "lab" / "redteam" / "CRITICAL.md").read_text(encoding="utf-8")
             self.assertIn(model_paragraph, listed_again)
             self.assertEqual(listed_again.count(model_paragraph), 1)
@@ -1859,7 +1859,7 @@ class PtyRules(unittest.TestCase):
             self.assertTrue(getattr(method, "__unittest_expecting_failure__", False))
             self.assertIn(FINDINGS[name], method.__doc__)
             if name == "model":
-                self.assertIn("CRITICAL-cc-model-confine-061.md", method.__doc__)
+                self.assertIn("CRITICAL-model-confine-061.md", method.__doc__)
             else:
                 self.assertIn("CRITICAL-confine-061.md", method.__doc__)
             recorded = unittest.TestResult()

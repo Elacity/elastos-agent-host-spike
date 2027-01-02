@@ -1,0 +1,2 @@
+delta = 86
+reason = "The key that signs the permissions of apps can be kept by another process: a manager without the key, a signer that it asks, and an answer for when nobody can sign. Measured with scripts/core-size.py on 27 Dec 2026, against the commit before."

@@ -11,3 +11,11 @@ elastos-frame-rules = { path = "../elastos-frame-rules" }
 
 [features]
 fake = []
+
+# Home's own checks, which those of an app have to agree with.
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
+elastos-common = { path = "../elastos-common" }
+elastos-module-record = { path = "../elastos-module-record" }
+hex = "0.4"
+sha2 = { version = "0.11", default-features = false }

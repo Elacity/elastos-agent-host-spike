@@ -1,4 +1,5 @@
 use super::*;
+use elastos_common::test_process::TestCommand as _;
 use std::cell::RefCell;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -130,7 +131,7 @@ fn start_native(data: &Path, name: &str, path: &Path, marker: &Path) -> Result<(
     let mut command = std::process::Command::new(prepared.exec_path());
     command.arg(marker);
     prepared.attach_std(&mut command, false)?;
-    anyhow::ensure!(command.status()?.success());
+    anyhow::ensure!(command.test_status()?.success());
     Ok(())
 }
 
@@ -356,7 +357,7 @@ fn installed_native_provider_refuses_changed_capsule_manifest() {
     let mut command = std::process::Command::new(executable.exec_path());
     command.arg(&marker);
     executable.attach_std(&mut command, false).unwrap();
-    assert!(command.status().unwrap().success());
+    assert!(command.test_status().unwrap().success());
     assert_eq!(fs::read(&marker).unwrap(), b"ran");
     fs::remove_file(&marker).unwrap();
     let mut changed: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
@@ -558,7 +559,7 @@ fn check_controller_provider_repair(held_copy: bool) {
     if let Some(image) = &held {
         image.attach_std(&mut command, false).unwrap();
     }
-    let output = command.output().unwrap();
+    let output = command.test_output().unwrap();
     let reported = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -696,7 +697,7 @@ fn a_controller_opened_home_admits_native_providers_after_the_update_journal_cle
     assert!(format!("{error:#}").contains("repair"), "{error:#}");
     assert_user_document(&fixture.data);
 
-    let root = tempfile::tempdir().unwrap();
+    let root = elastos_common::ProgramDir::new().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     // Signed inputs refuse a second link (`nlink == 1`). A copy keeps the
     // signed bytes, gives this process its own journal, and leaves the shared
@@ -762,7 +763,9 @@ fn a_controller_opened_home_admits_native_providers_after_the_update_journal_cle
     fs::write(&journal_gone, b"gone").unwrap();
     wait_for_cutover_marker(&lock_held, &mut child);
     drop(guard);
-    let status = child.wait().unwrap();
+    let status = elastos_common::test_process::finish(&mut child, None)
+        .unwrap()
+        .status;
     let reported = format!(
         "{}{}",
         String::from_utf8_lossy(&stdout_task.join().unwrap()),
@@ -1491,7 +1494,7 @@ fn installed_shell_runs_verified_bytes_after_path_swap() {
     let mut command = std::process::Command::new(prepared.exec_path());
     command.arg(&marker);
     prepared.attach_std(&mut command, false).unwrap();
-    assert!(command.status().unwrap().success());
+    assert!(command.test_status().unwrap().success());
     assert_eq!(fs::read(marker).unwrap(), b"ran");
 }
 
@@ -1512,7 +1515,7 @@ fn installed_shell_runs_verified_bytes_after_symlink_swap() {
     let mut command = std::process::Command::new(prepared.exec_path());
     command.arg(&marker);
     prepared.attach_std(&mut command, false).unwrap();
-    assert!(command.status().unwrap().success());
+    assert!(command.test_status().unwrap().success());
     assert_eq!(fs::read(marker).unwrap(), b"ran");
 }
 
@@ -2162,6 +2165,121 @@ fn signed_standalone_support_bytes_and_regular_file_are_required() {
         }
         assert_eq!(fixture.load().is_ok(), case == "valid", "{case}");
     }
+}
+
+/// Whoever starts Home reads first which part was changed and what to do. A part
+/// that belongs to every Home comes back with `elastos setup`, another one only
+/// when it is named, and one that no release hands out not at all.
+#[test]
+fn a_start_names_the_changed_part_and_what_to_do_about_it() {
+    for (strategy, required, next) in [
+        (
+            None,
+            true,
+            "Close Home, run `elastos setup`, then start Home again.",
+        ),
+        (
+            None,
+            false,
+            "Close Home, run `elastos setup --with helper`, then start Home again.",
+        ),
+        (
+            Some("source-build"),
+            false,
+            "Keep the installation files and ask for help at ",
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        let bytes = b"signed helper";
+        let path = fixture.data.join("bin/helper");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let profile = if required { vec!["helper"] } else { vec![] };
+        let components = json!({"schema":"elastos.components/v1", "external":{"helper":{
+            "platforms":{(crate::setup::detect_platform()):{
+                "strategy":strategy, "install_path":"bin/helper", "cid":raw_cid(bytes),
+                "checksum":format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+            }}
+        }}, "capsules":{}, "profiles":{"home":{"components":profile}}});
+        fs::write(
+            fixture.data.join("components.json"),
+            serde_json::to_vec(&components).unwrap(),
+        )
+        .unwrap();
+        fixture.bind_components();
+        let said = |fixture: &Fixture| {
+            let error =
+                read_without_migration(&fixture.data, &fixture.binary, &fixture.source).err();
+            error.map(|error| (error.to_string(), format!("{error:#}")))
+        };
+        assert_eq!(said(&fixture), None);
+
+        fs::write(&path, b"other helper!").unwrap();
+        let (first, whole) = said(&fixture).unwrap();
+        assert!(
+            first.starts_with("A part of Home was changed or is damaged: helper. "),
+            "{first}"
+        );
+        assert!(first.contains(next), "{first}");
+        assert!(
+            whole.contains("Installed component differs from its signed checksum"),
+            "{whole}"
+        );
+
+        // A file that cannot be read is not called changed.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let (first, _) = said(&fixture).unwrap();
+        assert!(
+            first.starts_with("Home could not check one of its parts: helper. "),
+            "{first}"
+        );
+        assert!(first.contains(next), "{first}");
+        fs::remove_dir(&path).unwrap();
+        if required {
+            let (first, _) = said(&fixture).unwrap();
+            assert!(
+                first.starts_with("A part of Home is missing: helper. "),
+                "{first}"
+            );
+            assert!(first.contains(next), "{first}");
+        }
+    }
+}
+
+/// The program of Home and the list of its parts are parts too.
+#[test]
+fn a_start_names_a_changed_program_of_home_and_a_changed_list_of_parts() {
+    let fixture = Fixture::new();
+    let said = |fixture: &Fixture| {
+        read_without_migration(&fixture.data, &fixture.binary, &fixture.source)
+            .err()
+            .map(|error| (error.to_string(), format!("{error:#}")))
+    };
+    assert_eq!(said(&fixture), None);
+    let list = fixture.data.join("components.json");
+    let kept = fs::read(&list).unwrap();
+    fs::write(&list, [&kept[..], b" "].concat()).unwrap();
+    let (first, _) = said(&fixture).unwrap();
+    assert!(
+        first.starts_with("A part of Home was changed or is damaged: components.json. "),
+        "{first}"
+    );
+    fs::write(&list, &kept).unwrap();
+    assert_eq!(said(&fixture), None);
+
+    let mut program = fs::read(&fixture.binary).unwrap();
+    program[0] ^= 1;
+    fs::write(&fixture.binary, program).unwrap();
+    let (first, whole) = said(&fixture).unwrap();
+    assert!(
+        first.starts_with("A part of Home was changed or is damaged: elastos. "),
+        "{first}"
+    );
+    assert!(
+        whole.contains("Installed artifact differs from its signed checksum"),
+        "{whole}"
+    );
 }
 
 #[test]

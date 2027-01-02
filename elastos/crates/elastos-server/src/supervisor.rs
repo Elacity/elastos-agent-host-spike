@@ -16,96 +16,21 @@ use tokio::sync::RwLock;
 
 use crate::carrier_service::CarrierServiceProvider;
 use crate::ownership;
-use crate::setup::{
-    read_artifact_sha256_receipt, write_artifact_sha256_receipt, CapsuleEntry, ComponentsManifest,
-};
+use crate::setup::{write_artifact_sha256_receipt, CapsuleEntry, ComponentsManifest};
 use crate::vm_provider::VmCapsuleProvider;
 
 use elastos_crosvm::{CrosvmConfig, NetworkConfig, RunningVm, VmConfig};
-use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::session::{SessionRegistry, SessionType};
 
-/// Remove the image and the kernel that a launch copied for its machine.
-async fn remove_launch_copies(overlay: &Path) -> std::io::Result<()> {
-    let mut result = Ok(());
-    for copy in [overlay.to_path_buf(), overlay.with_extension("kernel")] {
-        match tokio::fs::remove_file(&copy).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => result = Err(error),
-            _ => {}
-        }
-    }
-    result
-}
+#[path = "supervisor_capsule_launch.rs"]
+mod capsule_launch;
+use capsule_launch::{
+    cached_capsule_matches, checked_vm_rootfs_base, copy_boot_files, refuse_vm_claim,
+    remove_launch_copies, vm_provider_bridge_enabled, CACHED_CID_FILE, VM_PROVIDER_PORT,
+};
 
-/// Give a machine an image and a kernel of its own, and keep them only when
-/// `files` are still those of before their check.
-async fn copy_boot_files(
-    vm_config: &mut VmConfig,
-    image: &Path,
-    overlay: &Path,
-    files: &elastos_crosvm::BootFiles,
-) -> Result<()> {
-    let kernel = overlay.with_extension("kernel");
-    remove_launch_copies(overlay).await?;
-    let copied = async {
-        elastos_crosvm::private_copy(image, overlay).await?;
-        elastos_crosvm::private_copy(&vm_config.kernel_path, &kernel).await?;
-        files.check()
-    };
-    if let Err(error) = copied.await {
-        remove_launch_copies(overlay).await?;
-        return Err(error.into());
-    }
-    vm_config.rootfs_path = overlay.to_path_buf();
-    vm_config.kernel_path = kernel;
-    Ok(())
-}
-
-/// TCP port used by VM provider capsules for raw JSON request/response over the
-/// Carrier-managed control network.
-const VM_PROVIDER_PORT: u16 = 7000;
-const CACHED_CID_FILE: &str = ".elastos-cid";
 const CHAT_RETURN_HOME_EXIT_CODE: i32 = 73;
-
-async fn checked_vm_rootfs_base(
-    capsule_dir: &Path,
-    manifest: &elastos_common::CapsuleManifest,
-) -> Result<PathBuf> {
-    check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
-    if manifest.entrypoint != "rootfs.ext4" {
-        check_entrypoint_file(capsule_dir, "rootfs.ext4").await?;
-    }
-    Ok(capsule_dir.join("rootfs.ext4"))
-}
-
-// Complete the refused launch even when VM shutdown reports an error.
-async fn refuse_vm_claim(
-    mut error: anyhow::Error,
-    stop: impl std::future::Future<Output = elastos_common::Result<()>>,
-    overlay: Option<&Path>,
-) -> anyhow::Error {
-    if let Err(stop_error) = stop.await {
-        let message = format!("{error}; VM stop failed: {stop_error}");
-        error = error.context(message);
-    }
-    if let Some(overlay) = overlay {
-        if let Err(cleanup_error) = remove_launch_copies(overlay).await {
-            let message = format!("{error}; overlay cleanup failed: {cleanup_error}");
-            error = error.context(message);
-        }
-    }
-    error
-}
-
-fn vm_provider_bridge_enabled() -> bool {
-    std::env::var("ELASTOS_VM_PROVIDER_BRIDGE")
-        .map(|v| {
-            let n = v.to_ascii_lowercase();
-            !(n == "0" || n == "false" || n == "no" || n == "off")
-        })
-        .unwrap_or(true)
-}
 
 pub use super::supervisor_protocol::{SupervisorRequest, SupervisorResponse};
 
@@ -833,9 +758,9 @@ impl Supervisor {
             }
         };
         if capsule_dir.exists() {
-            eprintln!(
-                "  Refreshing cached capsule '{}' (registry CID changed or cache metadata missing)...",
-                name
+            tell_error!(
+                "cli.refreshing_cached_capsule_name_registry_cid",
+                name = name
             );
         }
         self.download_capsule(&row, &capsule_dir).await?;
@@ -878,9 +803,10 @@ impl Supervisor {
             .as_deref()
             .and_then(|checksum| checksum.strip_prefix("sha256:"))
             .unwrap_or_default();
-        println!(
-            "  Fetching capsule '{}' via content provider (CID: {})...",
-            name, cid
+        tell!(
+            "cli.fetching_capsule_name_via_content_provider",
+            name = name,
+            cid = cid
         );
 
         let bytes = self.content_fetch_via_provider(cid).await?;
@@ -908,7 +834,10 @@ impl Supervisor {
         let _ = std::fs::remove_dir_all(&retired);
         let _ = ownership::repair_path_recursive(dest);
 
-        println!("  Extracted to {} (via content provider)", dest.display());
+        tell!(
+            "cli.extracted_to_dest_via_content_provider",
+            dest = dest.display()
+        );
         Ok(())
     }
 
@@ -1014,17 +943,23 @@ impl Supervisor {
         let rootfs_base = checked_vm_rootfs_base(&capsule_dir, &manifest).await?;
         let platform = crate::setup::detect_platform();
         if let Some(reason) = Self::microvm_unavailable(&self.registry, &platform) {
-            bail!("{reason}. Cannot launch capsule '{name}'.");
+            bail!(
+                say!("cli.reason_cannot_launch_capsule_name"),
+                reason = reason,
+                name = name
+            );
         }
         // VM path — hard require KVM
         if !elastos_crosvm::is_supported() {
-            bail!("/dev/kvm not available — crosvm requires KVM. Cannot launch capsule '{name}'.");
+            bail!(
+                say!("cli.dev_kvm_not_available_crosvm_requires_kvm"),
+                name = name
+            );
         }
         self.crosvm_config.validate().map_err(|e| {
             anyhow::anyhow!(
-                "VM prerequisites missing: {}. Run `elastos setup --with crosvm --with vmlinux` \
-                 and ensure files exist under ~/.local/share/elastos/bin/",
-                e
+                say!("cli.vm_prerequisites_missing_value_run_elastos"),
+                value = e
             )
         })?;
         self.verify_host_artifact("crosvm", &self.crosvm_config.crosvm_bin)?;
@@ -1174,7 +1109,13 @@ impl Supervisor {
         let mut vm = RunningVm::new(vm_config, manifest, socket_path);
         vm.start(&self.crosvm_config.crosvm_bin, &self.data_dir)
             .await
-            .map_err(|e| anyhow::anyhow!("VM boot failed for '{}': {}", name, e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    say!("cli.vm_boot_failed_for_name_value"),
+                    name = name,
+                    value = e
+                )
+            })?;
 
         eprintln!(
             "[supervisor] Launched VM '{}': handle={} vsock_cid={}",
@@ -1347,9 +1288,13 @@ impl Supervisor {
 
         match capsule.backend {
             CapsuleBackend::Vm(mut vm) => {
-                vm.stop()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("VM stop failed for '{}': {}", capsule.name, e))?;
+                vm.stop().await.map_err(|e| {
+                    anyhow::anyhow!(
+                        say!("cli.vm_stop_failed_for_name_value"),
+                        name = capsule.name,
+                        value = e
+                    )
+                })?;
 
                 // Clean up rootfs overlay
                 let overlay_path = self
@@ -1412,7 +1357,7 @@ impl Supervisor {
                 };
                 let Some(ended) = ended else {
                     vm.stop().await?;
-                    bail!("Home was locked");
+                    bail!(say!("cli.home_was_locked"));
                 };
                 let code = match ended {
                     Ok(status) => {
@@ -1428,7 +1373,11 @@ impl Supervisor {
                             "[supervisor] Error waiting for capsule '{}': {}",
                             capsule.name, e
                         );
-                        bail!("VM wait failed for '{}': {}", capsule.name, e);
+                        bail!(
+                            say!("cli.vm_wait_failed_for_name_value"),
+                            name = capsule.name,
+                            value = e
+                        );
                     }
                 };
 
@@ -1652,18 +1601,6 @@ fn registry_entry<'a>(registry: &'a ComponentsManifest, name: &str) -> Result<&'
         bail!("capsule '{name}' has no CID in registry (not yet published)");
     }
     Ok(entry)
-}
-
-/// The cached capsule at `dir` holds exactly `entry`'s bytes.
-fn cached_capsule_matches(dir: &Path, entry: &CapsuleEntry) -> bool {
-    if !dir.join("capsule.json").is_file() {
-        return false;
-    }
-    let cached_cid = std::fs::read_to_string(dir.join(CACHED_CID_FILE))
-        .map(|cid| cid.trim().to_string())
-        .unwrap_or_default();
-    let cached_sha = read_artifact_sha256_receipt(dir).unwrap_or_default();
-    cached_cid == entry.cid && (entry.sha256.is_empty() || cached_sha == entry.sha256)
 }
 
 #[cfg(test)]
@@ -2111,7 +2048,8 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn on_demand_chat_home_launch_uses_carrier_and_refuses_checksum_mismatch() {
-        let capsule = include_bytes!("../../../../capsules/chat-room/capsule.json");
+        let capsule =
+            include_bytes!("../../../../scripts/fixtures/former-pages/chat-room/capsule.json");
         let page = b"<!doctype html><title>Chat fixture</title>";
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
@@ -2309,7 +2247,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn capsule_install_records_its_walk_cid_and_a_reinstall_updates_it() {
-        let capsule = include_bytes!("../../../../capsules/chat-room/capsule.json");
+        let capsule =
+            include_bytes!("../../../../scripts/fixtures/former-pages/chat-room/capsule.json");
         let data = tempfile::tempdir().unwrap();
         let cache = data.path().join("capsules/chat-room");
         let mut recorded = Vec::new();

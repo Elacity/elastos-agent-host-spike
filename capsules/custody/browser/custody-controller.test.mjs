@@ -1,6 +1,7 @@
 // The Custody controller against a fake DOM, Home and Runtime: the branches
 // that live in bootCustodyApp rather than in the pure model and view.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 class Element {
@@ -194,8 +195,9 @@ function boot(routes, bootOptions = {}) {
   };
   const realNow = Date.now;
   Date.now = () => clock;
-  bootCustodyApp(bootOptions);
+  const app = bootCustodyApp(bootOptions);
   return {
+    app,
     calls,
     requestTokens,
     stepUps,
@@ -278,6 +280,46 @@ test("A renewed Home token is used by the next request and by Copy", async () =>
     assert.equal(summaries.at(-1).token, "renewed-token");
     assert.equal(clipboards.length, 1);
     assert.equal(clipboards[0].token, "renewed-token");
+  } finally {
+    app.restore();
+  }
+});
+
+test("in a tab of its own every passkey goes through Home's page, with what it is for, and a no changes nothing", async () => {
+  const source = await readFile(new URL("./custody.js", import.meta.url), "utf8");
+  // One function asks, and each step calls it: none has a way of its own to Home.
+  assert.equal(source.match(/requestHomePasskeyStepUp\(\s*homeToken,\s*homeParentOrigin,/g).length, 7);
+  assert.equal(source.match(/passkey-step-up\.request/g).length, 1);
+  const asked = [];
+  let says = async (operation) => `proof-${operation}`;
+  const app = boot({
+    "GET /api/apps/custody/summary": () => ok(summary()),
+    "DELETE /api/apps/custody/local-node": () => ok({ provisioned: false }),
+  }, {
+    tab: { opening: "tab-one", passkey: (operation, request) => { asked.push([operation, request]); return says(operation); } },
+  });
+  try {
+    await settle();
+    app.click("go", { step: "nodes" });
+    assert.equal(app.app.hasDraft(), false);
+    app.click("include-open", { slot: "0" });
+    await settle();
+    assert.equal(app.app.hasDraft(), true, "a card that was chosen is only here");
+    says = async () => { throw new Error("Passkey verification failed."); };
+    app.click("remove", { slot: "0" });
+    await settle();
+    assert.deepEqual(app.calls.filter((call) => call.method === "DELETE"), []);
+    says = async (operation) => `proof-${operation}`;
+    app.click("remove", { slot: "0" });
+    await settle();
+    assert.deepEqual(asked, [["custody.local_node.remove", {}], ["custody.local_node.remove", {}]]);
+    assert.deepEqual(app.calls.filter((call) => call.method === "DELETE").map((call) => call.body), [{ step_up_token: "proof-custody.local_node.remove" }]);
+    assert.deepEqual(app.stepUps, [], "nothing goes to a page around it");
+    const before = app.calls.length;
+    app.app.refresh();
+    await settle();
+    assert.ok(app.calls.length > before);
+    assert.ok(app.requestTokens.every((call) => call.token === "tab-one"), JSON.stringify(app.requestTokens));
   } finally {
     app.restore();
   }
